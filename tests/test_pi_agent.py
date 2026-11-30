@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -102,6 +103,23 @@ def _read_ok(data: dict) -> ExecOutcome:
 def _read_absent() -> ExecOutcome:
     """A pi settings-file read probe whose file does not exist."""
     return _outcome(stdout=f"{_PI_ABSENT_SENTINEL}\n")
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _plain_help(output: str) -> str:
+    """Help text with ANSI styling removed, for substring assertions.
+
+    Rich decides on colour from the environment, not from CliRunner's
+    ``color`` argument: on GitHub Actions (``GITHUB_ACTIONS=true``) it emits
+    colour even into a captured pipe, splitting flag names into separate
+    escape-delimited spans (``-``/``-pi``/``-only``). Strip those spans, and
+    as a belt-and-braces guard against a renderer that pads spans with
+    spaces, drop whitespace that sits between two hyphens.
+    """
+    plain = _ANSI_ESCAPE_RE.sub("", output)
+    return re.sub(r"(?<=-)\s+(?=-)", "", plain)
 
 
 def _pi_exec_result_fake(
@@ -1583,9 +1601,12 @@ class TestCliPiOnly:
         from sandboxctl.cli import app
 
         runner = CliRunner()
-        result = runner.invoke(app, ["open", "--help"])
+        # TERM=dumb/NO_COLOR keep rich from styling the help on CI; the
+        # assertion still strips ANSI so a colour-forcing environment cannot
+        # split the flag into spans.
+        result = runner.invoke(app, ["open", "--help"], env={"TERM": "dumb", "NO_COLOR": "1"})
         assert result.exit_code == 0
-        assert "--pi-only" in result.output
+        assert "--pi-only" in _plain_help(result.output)
 
     def test_open_pi_only_maps_to_pi_mode(self) -> None:
         from typer.testing import CliRunner

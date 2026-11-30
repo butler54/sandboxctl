@@ -2,6 +2,53 @@
 
 <!-- version list -->
 
+## v1.33.0 (2026-11-30)
+
+### Bug Fixes
+
+- **create**: Close brace group in config upsert; fail loud on injection errors
+  ([#241](https://github.com/butler54/sandboxctl/pull/241),
+  [`ab1bf94`](https://github.com/butler54/sandboxctl/commit/ab1bf947c02d695392b5b488b3326544fb3f2df5))
+
+- **create**: Preserve synced provider endpoint keys when policy is silent
+  ([#241](https://github.com/butler54/sandboxctl/pull/241),
+  [`ab1bf94`](https://github.com/butler54/sandboxctl/commit/ab1bf947c02d695392b5b488b3326544fb3f2df5))
+
+- **credentials**: Upsert sandbox env secrets so rotated keys propagate
+  ([#241](https://github.com/butler54/sandboxctl/pull/241),
+  [`ab1bf94`](https://github.com/butler54/sandboxctl/commit/ab1bf947c02d695392b5b488b3326544fb3f2df5))
+
+- **doctor**: Log profile load failures during config re-injection
+  ([#241](https://github.com/butler54/sandboxctl/pull/241),
+  [`ab1bf94`](https://github.com/butler54/sandboxctl/commit/ab1bf947c02d695392b5b488b3326544fb3f2df5))
+
+- **profile**: Validate raw [opencode.config] fragment early
+  ([#241](https://github.com/butler54/sandboxctl/pull/241),
+  [`ab1bf94`](https://github.com/butler54/sandboxctl/commit/ab1bf947c02d695392b5b488b3326544fb3f2df5))
+
+### Documentation
+
+- **profile**: Document raw config precedence and auth.json injection
+  ([#241](https://github.com/butler54/sandboxctl/pull/241),
+  [`ab1bf94`](https://github.com/butler54/sandboxctl/commit/ab1bf947c02d695392b5b488b3326544fb3f2df5))
+
+### Features
+
+- **create**: Propagate opencode config to running sandboxes + model context limits
+  ([#241](https://github.com/butler54/sandboxctl/pull/241),
+  [`ab1bf94`](https://github.com/butler54/sandboxctl/commit/ab1bf947c02d695392b5b488b3326544fb3f2df5))
+
+- **profile**: Raw opencode config fragments via [opencode.config]
+  ([#241](https://github.com/butler54/sandboxctl/pull/241),
+  [`ab1bf94`](https://github.com/butler54/sandboxctl/commit/ab1bf947c02d695392b5b488b3326544fb3f2df5))
+
+### Testing
+
+- **profile**: Prove [opencode.config] overrides generated provider block
+  ([#241](https://github.com/butler54/sandboxctl/pull/241),
+  [`ab1bf94`](https://github.com/butler54/sandboxctl/commit/ab1bf947c02d695392b5b488b3326544fb3f2df5))
+
+
 ## v1.32.4 (2026-11-30)
 
 ### Bug Fixes

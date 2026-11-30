@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import subprocess
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -196,3 +199,110 @@ class TestModuleLevelFunctions:
             mock_shutil.which.return_value = None
             assert delete_credential("test-svc", "default") is True
         sandboxctl.credentials._backend = None
+
+
+def _run_upsert_script(script: str, rc_path: Path) -> None:
+    """Execute a generated upsert script against a temporary .bashrc."""
+    localized = script.replace("/sandbox/.bashrc", str(rc_path))
+    subprocess.run(
+        ["bash", "-c", localized],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _source_var(rc_path: Path, variable: str) -> str:
+    """Source a temporary .bashrc in bash and print the variable's exact value."""
+    result = subprocess.run(
+        ["bash", "-c", 'source "$1"; printf "%s" "${!2}"', "_", str(rc_path), variable],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout
+
+
+class TestUpsertBashrcExport:
+    """Tests for the .bashrc export upsert used for credential injection."""
+
+    def test_script_replaces_existing_export(self) -> None:
+        from sandboxctl.credentials import upsert_bashrc_export
+
+        with patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe:
+            upsert_bashrc_export("mybox", "MY_LLM_API_KEY", "sk-x")
+        script = mock_pipe.call_args.args[1]
+        assert mock_pipe.call_args.args[0] == "mybox"
+        # Existing export lines (including indented variants) are deleted
+        # first so rotation propagates.
+        assert (
+            r"sed -i '/^[[:space:]]*export[[:space:]]\+MY_LLM_API_KEY=/d'"
+            " /sandbox/.bashrc" in script
+        )
+        # The value travels base64-encoded and is decoded at source time;
+        # the plaintext never appears in the transport script.
+        encoded = base64.b64encode(b"sk-x").decode()
+        assert encoded in script
+        assert "sk-x" not in script
+        assert "base64 -d" in script
+        assert f"$(printf %%s {encoded} | base64 -d)" in script
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "sk-x",
+            "single'quote",
+            'double"quote',
+            "$HOME ${VAR} $(id)",
+            "back`tick` `id`",
+            "spaces and\ttabs",
+            "shell; meta && chars | & ;",
+            "back\\slash and % percent",
+            "unicode-\u00e9\u4e2d",
+        ],
+    )
+    def test_round_trip_sources_exact_value(self, tmp_path: Path, value: str) -> None:
+        """Executing the script then sourcing .bashrc yields the exact value."""
+        from sandboxctl.credentials import upsert_bashrc_export
+
+        rc_path = tmp_path / ".bashrc"
+        rc_path.write_text("")
+        with patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe:
+            upsert_bashrc_export("mybox", "MY_LLM_API_KEY", value)
+        script = mock_pipe.call_args.args[1]
+
+        _run_upsert_script(script, rc_path)
+
+        assert _source_var(rc_path, "MY_LLM_API_KEY") == value
+        contents = rc_path.read_text()
+        # The plaintext secret is never written to the profile.
+        assert value not in contents
+        assert value not in script
+
+    def test_replaces_indented_and_legacy_exports(self, tmp_path: Path) -> None:
+        """Indented and legacy double-quoted exports are both replaced."""
+        from sandboxctl.credentials import upsert_bashrc_export
+
+        rc_path = tmp_path / ".bashrc"
+        rc_path.write_text(
+            '  export MY_LLM_API_KEY="stale-indented"\nexport MY_LLM_API_KEY="stale-legacy"\nexport OTHER_VAR=keep-me\n'
+        )
+        with patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe:
+            upsert_bashrc_export("mybox", "MY_LLM_API_KEY", "fresh")
+        script = mock_pipe.call_args.args[1]
+
+        _run_upsert_script(script, rc_path)
+
+        contents = rc_path.read_text()
+        assert "stale-indented" not in contents
+        assert "stale-legacy" not in contents
+        assert "export OTHER_VAR=keep-me" in contents
+        matching = [line for line in contents.splitlines() if "MY_LLM_API_KEY=" in line]
+        assert len(matching) == 1
+        assert _source_var(rc_path, "MY_LLM_API_KEY") == "fresh"
+
+    def test_invalid_variable_name_rejected(self) -> None:
+        from sandboxctl.credentials import upsert_bashrc_export
+
+        with pytest.raises(ValueError, match="Invalid environment variable name"):
+            upsert_bashrc_export("mybox", "EVIL; rm -rf", "sk-x")

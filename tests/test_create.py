@@ -667,7 +667,7 @@ class TestPostLaunchSetup:
         assert not any(".mcp.json" in s for s in scripts)
         assert not any("OPENCODE_CONFIG_CONTENT" in s for s in scripts)
 
-    def test_gitlab_token_injected_without_shell_expansion(self, tmp_path: Path) -> None:
+    def test_gitlab_token_upserted_without_plaintext(self, tmp_path: Path) -> None:
         config = self._make_config(tmp_path)
         profile = Profile(name="test", repos={"gitlab.com": ["group/project"]}, mlflow=False)
 
@@ -681,10 +681,15 @@ class TestPostLaunchSetup:
 
         token_calls = [c for c in mock_pipe.call_args_list if "GITLAB_TOKEN" in str(c)]
         assert len(token_calls) >= 2  # token injection + credential helper
-        inject_call = [c for c in token_calls if "base64" in str(c)]
+        inject_call = [c for c in token_calls if "/sandbox/.bashrc" in str(c)]
         assert len(inject_call) == 1
         script = inject_call[0][0][1]
-        assert "$(" not in script  # no command substitution
+        # Upsert semantics: replace any existing export so rotated tokens
+        # propagate instead of being skipped.
+        assert r"export[[:space:]]\+GITLAB_TOKEN=" in script
+        assert base64.b64encode(b"glpat-test-token").decode() in script
+        # The plaintext token is never written to the profile.
+        assert "glpat-test-token" not in script
 
     def test_gitlab_credential_helper_per_server(self, tmp_path: Path) -> None:
         config = self._make_config(tmp_path)

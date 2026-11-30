@@ -22,6 +22,10 @@ sandboxctl doctor NAME [OPTIONS]
 | `--no-recover` | Skip auto-recovery, diagnose only. | `False` |
 | `--all` | Check or fix every running sandbox. | `False` |
 
+`doctor --fix` re-reads credentials from the host store and replaces existing
+exports in the sandbox profile, so rotated credentials are refreshed without
+recreating the sandbox.
+
 ## Policy Drift
 
 For a sandbox whose name matches a profile, doctor compares the running base

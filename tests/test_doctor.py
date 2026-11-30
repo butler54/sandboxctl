@@ -13,6 +13,7 @@ import pytest
 from typer.testing import CliRunner
 
 from sandboxctl.cli import app
+from sandboxctl.config import load_config
 from sandboxctl.doctor import (
     ALL_CHECKS,
     CABundleCheck,
@@ -700,31 +701,108 @@ class TestOrchestration:
         assert results[1].success is False
         assert "injection error" in results[1].details
 
-    def test_fix_sandbox_reinjects_opencode_config(self) -> None:
-        """doctor --fix re-pushes a regenerated OPENCODE_CONFIG_CONTENT."""
-        cfg = _make_config()
+    def _capture_reinjected_patch(self) -> tuple[dict | None, list[str], list[FixResult]]:
+        """Run the real re-injection path and decode the injected patch.
+
+        Returns the decoded OPENCODE_CONFIG_CONTENT JSON object (None when
+        nothing was injected), the list of exec scripts that were run, and
+        the fix results.
+        """
+        ok = MagicMock(exit_code=0, stdout="configured\n", stderr="")
         health_report = MagicMock(healthy=True)
+        cfg = load_config(config_dir=self._tmp_dir)
+        cfg.opencode.model = "anthropic/claude-x"
         with (
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="opencode"),
-            patch("sandboxctl.create._refresh_opencode_configuration") as mock_refresh,
-            patch("sandboxctl.profile.load_profile", side_effect=FileNotFoundError("no profile")),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+            patch("sandboxctl.create.get_credential", return_value=None),
         ):
-            results = fix_sandbox_credentials("mybox", cfg, checks=[])
+            results = fix_sandbox_credentials(self._sandbox, cfg, checks=[])
 
-        mock_refresh.assert_called_once()
+        scripts = [call.args[1] for call in mock_exec.call_args_list]
+        config_scripts = [s for s in scripts if "OPENCODE_CONFIG_CONTENT" in s]
+        if not config_scripts:
+            return None, scripts, results
+        b64 = re.search(r"printf %s ([A-Za-z0-9+/=]+) \| base64 -d", config_scripts[0]).group(1)
+        patch_obj = json.loads(base64.b64decode(b64))
+        return patch_obj, scripts, results
+
+    def test_fix_sandbox_reinjects_opencode_config(self, tmp_path: Path) -> None:
+        """doctor --fix re-pushes a regenerated OPENCODE_CONFIG_CONTENT.
+
+        The sandbox name doubles as the profile name (the historical
+        convention), so the profile's [opencode.config] fragment and the
+        host-configured model must both land in the re-injected patch.
+        """
+        self._tmp_dir = tmp_path
+        self._sandbox = "mybox"
+        profiles_dir = tmp_path / "profiles"
+        profiles_dir.mkdir()
+        (profiles_dir / "mybox.toml").write_text('[opencode.config.agent.reviewer]\nmode = "subagent"\n')
+        patch_obj, _, results = self._capture_reinjected_patch()
+
         assert results[-1].success is True
         assert results[-1].name == "opencode config"
         assert "re-injected" in results[-1].details
+        # The profile fragment and the model are both present — a host-only
+        # patch ({"model": ...} with no reviewer) is the regression this guards.
+        assert patch_obj["model"] == "anthropic/claude-x"
+        assert patch_obj["agent"]["reviewer"]["mode"] == "subagent"
+
+    def test_fix_sandbox_reinjects_opencode_config_via_association(self, tmp_path: Path) -> None:
+        """A --name sandbox resolves its profile through the association store.
+
+        The sandbox name differs from the profile name; the re-injected
+        OPENCODE_CONFIG_CONTENT must carry the associated profile's
+        [opencode.config] fragment, not a host-config-only patch.
+        """
+        from sandboxctl.policy import record_policy_association
+
+        self._tmp_dir = tmp_path
+        self._sandbox = "box1"
+        profiles_dir = tmp_path / "profiles"
+        profiles_dir.mkdir()
+        (profiles_dir / "proj.toml").write_text('[opencode.config.agent.reviewer]\nmode = "subagent"\n')
+        cfg = load_config(config_dir=tmp_path)
+        record_policy_association(cfg, "box1", "proj")
+
+        patch_obj, _, results = self._capture_reinjected_patch()
+
+        assert results[-1].success is True
+        assert results[-1].name == "opencode config"
+        assert patch_obj["model"] == "anthropic/claude-x"
+        assert patch_obj["agent"]["reviewer"]["mode"] == "subagent"
+
+    def test_fix_sandbox_reinjection_skipped_without_resolvable_profile(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """No resolvable profile ⇒ the live config is never clobbered."""
+        self._tmp_dir = tmp_path
+        self._sandbox = "orphan"
+        (tmp_path / "profiles").mkdir()
+
+        with caplog.at_level(logging.WARNING, logger="sandboxctl.doctor"):
+            patch_obj, scripts, results = self._capture_reinjected_patch()
+
+        # Nothing was re-injected: the live OPENCODE_CONFIG_CONTENT is intact.
+        assert patch_obj is None
+        assert not any("OPENCODE_CONFIG_CONTENT" in s for s in scripts)
+        result = results[-1]
+        assert result.name == "opencode config"
+        assert result.success is False
+        assert "left untouched" in result.details
+        assert "no profile" in result.details
 
     def test_fix_sandbox_logs_broken_profile_during_reinjection(self, caplog: pytest.LogCaptureFixture) -> None:
-        """A non-FileNotFoundError profile load is logged, not silently ignored."""
+        """A profile that resolves but fails to load is logged, never clobbered."""
         cfg = _make_config()
         health_report = MagicMock(healthy=True)
         with (
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.create._refresh_opencode_configuration") as mock_refresh,
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="opencode"),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
             patch("sandboxctl.profile.load_profile", side_effect=ValueError("bad fragment")),
             caplog.at_level(logging.WARNING, logger="sandboxctl.doctor"),
         ):
@@ -732,10 +810,13 @@ class TestOrchestration:
 
         assert "bad fragment" in caplog.text
         assert "mybox" in caplog.text
-        # Re-injection still proceeds with the generated (fragment-free) config.
-        mock_refresh.assert_called_once()
+        # Re-injection must NOT proceed: a fragment-free patch would REPLACE
+        # the sandbox's live OPENCODE_CONFIG_CONTENT (upsert), silently
+        # dropping the profile's [opencode.config] settings.
+        mock_refresh.assert_not_called()
         assert results[-1].name == "opencode config"
-        assert results[-1].success is True
+        assert results[-1].success is False
+        assert "left untouched" in results[-1].details
 
 
 # =========================================================================

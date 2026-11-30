@@ -379,10 +379,14 @@ def stage_pi_config(stage_dir: Path, config: SandboxctlConfig) -> int:
         raise ValueError(msg)
     expected_api_key = f"${{{enmaas_env}}}"
     if enmaas_entry.get("apiKey") != expected_api_key:
+        # Never interpolate the configured value here: the mismatch case is
+        # exactly the user pasting a real key instead of the env reference,
+        # and echoing it would leak the secret to the terminal and CI logs.
         msg = (
             "Host pi models.json providers.enmaas.apiKey must be exactly "
             f"'{expected_api_key}' so pi consumes the injected {enmaas_env} "
-            f"credential, got {enmaas_entry.get('apiKey')!r}: {models_src}"
+            f"credential, but it is not an env-var reference (a literal "
+            f"value was found): {models_src}"
         )
         raise ValueError(msg)
     _warn_pi_literal_api_keys(providers, models_src)
@@ -440,15 +444,26 @@ def _inject_opencode_config_content(name: str, patch: dict) -> None:
     and `doctor --fix` instead of being skipped by a stale create-time value —
     the same failure mode fixed for rotated credentials in c967321.
 
+    The export line uses the hardened decode-at-source form from
+    ``credentials.upsert_bashrc_export``:
+    ``export OPENCODE_CONFIG_CONTENT="$(printf %s <base64> | base64 -d)"``.
+    The old form appended the decoded JSON between single quotes, so any
+    single quote in the payload (e.g. a profile fragment like
+    ``description = "Reviewer — don't nitpick"``) terminated the quoting
+    early: sourcing .bashrc failed with ``unexpected EOF`` and every
+    subsequent export line (OPENCODE_PERMISSION, GITLAB_TOKEN, ...) was
+    silently skipped. Only the base64 alphabet — which cannot contain
+    quotes, ``$`` or backticks — is written literally.
+
     Failure-loud: the outcome is checked (004 FR-002 pattern) because the
     stdout-only exec helper silently discards shell syntax errors.
     """
     encoded = base64.b64encode(json.dumps(patch).encode()).decode()
     script = (
-        "sed -i '/^export OPENCODE_CONFIG_CONTENT=/d' /sandbox/.bashrc 2>/dev/null; "
-        '{ printf "export OPENCODE_CONFIG_CONTENT=\'" >> /sandbox/.bashrc && '
-        f"echo {encoded} | base64 -d >> /sandbox/.bashrc && "
-        'printf "\'\\n" >> /sandbox/.bashrc; }; '
+        "sed -i '/^[[:space:]]*export[[:space:]]\\+OPENCODE_CONFIG_CONTENT=/d' "
+        "/sandbox/.bashrc 2>/dev/null; "
+        f"printf 'export OPENCODE_CONFIG_CONTENT=\"$(printf %s {encoded} | base64 -d)\"\\n' "
+        ">> /sandbox/.bashrc; "
         'echo "OpenCode config content: configured"'
     )
     outcome = osh.sandbox_exec_pipe_result(name, script)
@@ -460,6 +475,26 @@ def _inject_opencode_config_content(name: str, patch: dict) -> None:
         raise SandboxError(msg)
 
 
+def _read_existing_opencode_auth(name: str) -> dict:
+    """Best-effort read of the sandbox's current opencode auth.json.
+
+    Returns {} when the file is absent, unreadable, or not a JSON object —
+    reading credentials must never crash the create/doctor --fix path, and
+    the contents are never surfaced in logs or error messages.
+    """
+    try:
+        raw = osh.sandbox_exec_pipe(name, "cat /sandbox/.local/share/opencode/auth.json 2>/dev/null")
+    except Exception:  # noqa: BLE001 - best-effort: exec failure means "no existing file"
+        return {}
+    if not isinstance(raw, str):
+        return {}
+    try:
+        existing = json.loads(raw)
+    except ValueError:
+        return {}
+    return existing if isinstance(existing, dict) else {}
+
+
 def _inject_opencode_auth_content(name: str, auth: dict) -> None:
     """Inject OpenCode auth without copying unrelated host-provider credentials.
 
@@ -467,8 +502,15 @@ def _inject_opencode_auth_content(name: str, auth: dict) -> None:
     an env var (OPENCODE_AUTH_CONTENT exists nowhere in @opencode/cli) — write
     the file directly, mode 600. Any legacy dead OPENCODE_AUTH_CONTENT export
     from older sandboxctl versions is removed from the shell profile.
+
+    The file is the sandbox's real opencode credential store: a user may have
+    run `opencode auth login` for other providers inside a long-lived sandbox.
+    Existing entries are therefore merged (new keys win on conflict) instead
+    of being silently overwritten by `doctor --fix` re-runs.
     """
-    encoded = base64.b64encode(json.dumps(auth).encode()).decode()
+    existing = _read_existing_opencode_auth(name)
+    merged = {**existing, **auth}
+    encoded = base64.b64encode(json.dumps(merged).encode()).decode()
     script = (
         "sed -i '/^export OPENCODE_AUTH_CONTENT=/d' /sandbox/.bashrc 2>/dev/null; "
         "mkdir -p /sandbox/.local/share/opencode && "
@@ -795,15 +837,14 @@ def _ensure_provider_yaml(
             continue
         path = endpoint.get("path") if isinstance(endpoint.get("path"), str) else ""
         matching = policy_settings.get((host, port, path)) or policy_settings.get((host, port, ""))
-        if matching:
-            endpoint.update(matching)
-        elif (host, port, path) in existing_settings or (host, port, "") in existing_settings:
-            # This create's policy is silent about the endpoint: keep keys an
-            # earlier create synced instead of resetting them to the template
-            # defaults (see _existing_endpoint_settings).
-            carried = existing_settings.get((host, port, path)) or existing_settings.get((host, port, ""))
-            for key, value in carried.items():
-                endpoint.setdefault(key, value)
+        carried = existing_settings.get((host, port, path)) or existing_settings.get((host, port, "")) or {}
+        # Merge per key: start from settings an earlier create synced (so
+        # silent keys are preserved), then overlay the keys this create's
+        # policy declares (so declared keys win). All-or-nothing overlay here
+        # would drop previously synced keys when the policy sets only some.
+        merged = {**carried, **(matching or {})}
+        for key, value in merged.items():
+            endpoint[key] = value
     yaml_path.write_text(yaml.safe_dump(profile, sort_keys=False))
     return yaml_path
 

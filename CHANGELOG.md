@@ -2,6 +2,65 @@
 
 <!-- version list -->
 
+## v1.34.5 (2026-11-30)
+
+### Bug Fixes
+
+- **provider**: Merge carried endpoint settings per key
+  ([#255](https://github.com/butler54/sandboxctl/pull/255),
+  [`5cf0458`](https://github.com/butler54/sandboxctl/commit/5cf045831d89e0f3e9a6c0a84b9cbff8094c6216))
+
+
+## v1.34.4 (2026-11-30)
+
+### Bug Fixes
+
+- **pi**: Stop echoing literal api keys in staging errors
+  ([#254](https://github.com/butler54/sandboxctl/pull/254),
+  [`f120cc2`](https://github.com/butler54/sandboxctl/commit/f120cc267d85a4f9d7bbbd948db7c790cfdd3a03))
+
+
+## v1.34.3 (2026-11-30)
+
+### Bug Fixes
+
+- **create**: Merge opencode auth.json instead of overwriting it
+  ([#253](https://github.com/butler54/sandboxctl/pull/253),
+  [`c20ce2a`](https://github.com/butler54/sandboxctl/commit/c20ce2a62af280811739f6247c1bbe1afdabb69d))
+
+
+## v1.34.2 (2026-11-30)
+
+### Bug Fixes
+
+- **create**: Decode opencode config at source to stop quote breakage
+  ([#252](https://github.com/butler54/sandboxctl/pull/252),
+  [`a8bdd92`](https://github.com/butler54/sandboxctl/commit/a8bdd92819b6a60246b46f6a83eac2a0f914bea0))
+
+
+## v1.34.1 (2026-11-30)
+
+### Bug Fixes
+
+- **doctor**: Resolve profile associations when re-injecting opencode config
+  ([#251](https://github.com/butler54/sandboxctl/pull/251),
+  [`7b3190d`](https://github.com/butler54/sandboxctl/commit/7b3190d018f70039cd6a98c0a7390cc5c7349580))
+
+### Chores
+
+- Bump astral-sh/setup-uv from 10.3.0 to 10.4.0
+  ([#245](https://github.com/butler54/sandboxctl/pull/245),
+  [`83f4397`](https://github.com/butler54/sandboxctl/commit/83f4397ef019d780ab1f97346203060697f8361b))
+
+- Bump step-security/harden-runner from 2.22.2 to 2.23.0
+  ([#246](https://github.com/butler54/sandboxctl/pull/246),
+  [`6a34e14`](https://github.com/butler54/sandboxctl/commit/6a34e14b2286ddb9ac9758ee055110778b3290c8))
+
+- **ci**: Run dependabot daily with grouped updates
+  ([#249](https://github.com/butler54/sandboxctl/pull/249),
+  [`67ce31f`](https://github.com/butler54/sandboxctl/commit/67ce31ff88cabc3534f42c4862b8d394609fdf1e))
+
+
 ## v1.34.0 (2026-11-30)
 
 ### Bug Fixes

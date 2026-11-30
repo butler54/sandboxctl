@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -445,6 +446,140 @@ network_policies:
         assert carried["allow_uninspected_credentials"] is True
         assert carried["enforcement"] == "enforce"
 
+    def test_provider_profile_merges_carried_and_declared_keys(self, tmp_path: Path) -> None:
+        """A partially-silent policy must not drop previously synced keys.
+
+        Regression: when the policy declared the endpoint but set only one
+        key (e.g. enforcement), the carry-over was skipped entirely and
+        previously synced tls/allow_uninspected_credentials were reset to
+        template defaults — reintroducing the endpoint-ambiguity gateway
+        crash loop #241 fixed. Declared keys must win; silent keys carry.
+        """
+        from sandboxctl.create import _ensure_provider_yaml
+
+        provider_yaml = """\
+id: matilda
+description: Custom OpenAI-compatible provider (sandboxctl-managed)
+endpoints:
+  - host: matilda.maincode.com
+    port: 443
+    protocol: rest
+    access: read-write
+    enforcement: enforce
+"""
+        tls_policy = tmp_path / "policy-tls.yaml"
+        tls_policy.write_text(
+            """\
+network_policies:
+  matilda:
+    endpoints:
+      - host: matilda.maincode.com
+        port: 443
+        enforcement: enforce
+        tls: skip
+        allow_uninspected_credentials: true
+"""
+        )
+        partial_policy = tmp_path / "policy-partial.yaml"
+        partial_policy.write_text(
+            """\
+network_policies:
+  matilda:
+    endpoints:
+      - host: matilda.maincode.com
+        port: 443
+        enforcement: audit
+"""
+        )
+
+        # First create: syncs tls/allow_uninspected_credentials into the profile.
+        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, tls_policy)
+        synced = yaml.safe_load(path.read_text())["endpoints"][0]
+        assert synced["tls"] == "skip"
+        assert synced["allow_uninspected_credentials"] is True
+
+        # Second create: policy declares the endpoint but only sets enforcement.
+        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, partial_policy)
+        merged = yaml.safe_load(path.read_text())["endpoints"][0]
+        assert merged["enforcement"] == "audit", "declared key must win"
+        assert merged["tls"] == "skip", "silent key must carry over"
+        assert merged["allow_uninspected_credentials"] is True
+
+    def test_provider_profile_declared_tls_overrides_carried_tls(self, tmp_path: Path) -> None:
+        """When policy declares tls, its value wins over the carried one."""
+        from sandboxctl.create import _ensure_provider_yaml
+
+        provider_yaml = """\
+id: matilda
+description: Custom OpenAI-compatible provider (sandboxctl-managed)
+endpoints:
+  - host: matilda.maincode.com
+    port: 443
+    protocol: rest
+    access: read-write
+    enforcement: enforce
+"""
+        tls_policy = tmp_path / "policy-tls.yaml"
+        tls_policy.write_text(
+            """\
+network_policies:
+  matilda:
+    endpoints:
+      - host: matilda.maincode.com
+        port: 443
+        enforcement: enforce
+        tls: skip
+"""
+        )
+        tls_flip_policy = tmp_path / "policy-flip.yaml"
+        tls_flip_policy.write_text(
+            """\
+network_policies:
+  matilda:
+    endpoints:
+      - host: matilda.maincode.com
+        port: 443
+        tls: strict
+"""
+        )
+
+        _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, tls_policy)
+        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, tls_flip_policy)
+        merged = yaml.safe_load(path.read_text())["endpoints"][0]
+        assert merged["tls"] == "strict", "declared tls must override carried tls"
+
+    def test_provider_profile_without_existing_profile_uses_policy_only(self, tmp_path: Path) -> None:
+        """No existing provider profile to carry from: policy settings apply as before."""
+        from sandboxctl.create import _ensure_provider_yaml
+
+        provider_yaml = """\
+id: matilda
+description: Custom OpenAI-compatible provider (sandboxctl-managed)
+endpoints:
+  - host: matilda.maincode.com
+    port: 443
+    protocol: rest
+    access: read-write
+    enforcement: enforce
+"""
+        policy = tmp_path / "policy.yaml"
+        policy.write_text(
+            """\
+network_policies:
+  matilda:
+    endpoints:
+      - host: matilda.maincode.com
+        port: 443
+        enforcement: audit
+"""
+        )
+
+        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, policy)
+        endpoint = yaml.safe_load(path.read_text())["endpoints"][0]
+        assert endpoint["enforcement"] == "audit"
+        assert "tls" not in endpoint
+        assert "allow_uninspected_credentials" not in endpoint
+
     def test_github_provider_skipped_without_keychain_token(self, tmp_path: Path) -> None:
         config = MagicMock(vertex_project_id="", keychain_github="sandboxctl-github-token", config_dir=tmp_path)
         with (
@@ -486,7 +621,7 @@ class TestOpencodeConfigInjection:
             _inject_opencode_config_content("mybox", {"model": "x"})
         script = mock_exec.call_args[0][1]
         self._assert_valid_bash(script)
-        assert "sed -i '/^export OPENCODE_CONFIG_CONTENT=/d'" in script
+        assert r"sed -i '/^[[:space:]]*export[[:space:]]\+OPENCODE_CONFIG_CONTENT=/d'" in script
         assert "grep -q OPENCODE_CONFIG_CONTENT" not in script
         assert "OPENCODE_CONFIG_CONTENT" in script
 
@@ -497,10 +632,91 @@ class TestOpencodeConfigInjection:
             with pytest.raises(SandboxError, match="injection failed"):
                 _inject_opencode_config_content("mybox", {"model": "x"})
 
+    def test_config_content_round_trips_hostile_json(self, tmp_path: Path) -> None:
+        """JSON with quotes/metachars must source cleanly and round-trip exactly.
+
+        The old single-quoted form was terminated early by any single quote
+        in the payload: sourcing .bashrc failed with ``unexpected EOF`` and
+        every subsequent export line was silently skipped. Regression test
+        executed in real bash, mirroring the TestUpsertBashrcExport style
+        in tests/test_credentials.py.
+        """
+        patch_obj = {
+            "description": "Reviewer — don't nitpick",
+            "double": 'a "quoted" value',
+            "dollar": "$HOME ${VAR} $(id)",
+            "backtick": "back`tick` `id`",
+            "backslash": "back\\slash and % percent",
+            "unicode": "unicode-é中",
+        }
+        ok = MagicMock(exit_code=0, stdout="OpenCode config content: configured\n", stderr="")
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec:
+            _inject_opencode_config_content("mybox", patch_obj)
+        script = mock_exec.call_args[0][1]
+
+        # The JSON payload never appears literally in the transport script.
+        payload = json.dumps(patch_obj)
+        assert payload not in script
+        assert "don't" not in script
+
+        # A subsequent export line must still source after the config line —
+        # this is exactly what the old quoting bug broke.
+        rc_path = tmp_path / ".bashrc"
+        rc_path.write_text("export OPENCODE_PERMISSION=plan\n")
+        localized = script.replace("/sandbox/.bashrc", str(rc_path))
+        result = subprocess.run(["bash", "-c", localized], check=True, capture_output=True, text=True)
+        assert "configured" in result.stdout
+
+        source_result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source "$1"; printf "%s" "$OPENCODE_CONFIG_CONTENT"; printf "\\n%s" "$OPENCODE_PERMISSION"',
+                "_",
+                str(rc_path),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert source_result.returncode == 0, source_result.stderr
+        assert source_result.stderr == ""
+        lines = source_result.stdout.split("\n")
+        assert json.loads(lines[0]) == patch_obj
+        assert lines[1] == "plan"
+        # The plaintext JSON is never written to the profile.
+        assert payload not in rc_path.read_text()
+
+    def test_config_content_round_trip_replaces_existing_export(self, tmp_path: Path) -> None:
+        """Upsert: a stale decode-at-source export line is replaced, not duplicated."""
+        ok = MagicMock(exit_code=0, stdout="OpenCode config content: configured\n", stderr="")
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec:
+            _inject_opencode_config_content("mybox", {"model": "first"})
+            _inject_opencode_config_content("mybox", {"model": "second"})
+        script = mock_exec.call_args[0][1]
+
+        rc_path = tmp_path / ".bashrc"
+        rc_path.write_text("")
+        localized = script.replace("/sandbox/.bashrc", str(rc_path))
+        for _ in range(2):
+            subprocess.run(["bash", "-c", localized], check=True, capture_output=True, text=True)
+
+        contents = rc_path.read_text()
+        assert contents.count("export OPENCODE_CONFIG_CONTENT=") == 1
+        source_result = subprocess.run(
+            ["bash", "-c", 'source "$1"; printf "%s" "$OPENCODE_CONFIG_CONTENT"', "_", str(rc_path)],
+            capture_output=True,
+            text=True,
+        )
+        assert source_result.returncode == 0, source_result.stderr
+        assert json.loads(source_result.stdout) == {"model": "second"}
+
     def test_auth_content_writes_auth_json(self) -> None:
         """opencode reads ~/.local/share/opencode/auth.json, not an env var."""
         ok = MagicMock(exit_code=0, stdout="OpenCode authentication: configured\n", stderr="")
-        with patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec:
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=""),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+        ):
             _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": "k"}})
         script = mock_exec.call_args[0][1]
         self._assert_valid_bash(script)
@@ -508,6 +724,93 @@ class TestOpencodeConfigInjection:
         assert "chmod 600" in script
         # Legacy dead env-var export from older sandboxctl versions is removed.
         assert "sed -i '/^export OPENCODE_AUTH_CONTENT=/d'" in script
+
+    @staticmethod
+    def _decoded_auth_payload(script: str) -> dict:
+        """Extract the JSON payload from the base64 transport in the script."""
+        match = re.search(r"echo ([A-Za-z0-9+/=]+) \| base64 -d >", script)
+        assert match, f"no base64 auth payload found in script: {script[:200]}"
+        return json.loads(base64.b64decode(match.group(1)))
+
+    def test_auth_content_preserves_existing_providers(self) -> None:
+        """A user's `opencode auth login` entries must survive re-injection.
+
+        auth.json is the sandbox's real opencode credential store; overwriting
+        it on every `doctor --fix` silently dropped credentials the user added
+        for other providers.
+        """
+        ok = MagicMock(exit_code=0, stdout="OpenCode authentication: configured\n", stderr="")
+        existing = json.dumps({"other-provider": {"type": "api", "key": "x"}})
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=existing),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+        ):
+            _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": "k"}})
+        script = mock_exec.call_args[0][1]
+        self._assert_valid_bash(script)
+        assert self._decoded_auth_payload(script) == {
+            "opencode-go": {"type": "api", "key": "k"},
+            "other-provider": {"type": "api", "key": "x"},
+        }
+
+    def test_auth_content_new_value_wins_on_conflict(self) -> None:
+        """Conflicting providers are replaced; other keys survive."""
+        ok = MagicMock(exit_code=0, stdout="OpenCode authentication: configured\n", stderr="")
+        existing = json.dumps(
+            {
+                "opencode-go": {"type": "api", "key": "stale"},
+                "other-provider": {"type": "api", "key": "x"},
+            }
+        )
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=existing),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+        ):
+            _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": "fresh"}})
+        assert self._decoded_auth_payload(mock_exec.call_args[0][1]) == {
+            "opencode-go": {"type": "api", "key": "fresh"},
+            "other-provider": {"type": "api", "key": "x"},
+        }
+
+    @pytest.mark.parametrize(
+        "existing",
+        ["", "not json at all ", '["a", "list"]'],
+        ids=["absent", "invalid", "non-object"],
+    )
+    def test_auth_content_falls_back_when_existing_unusable(self, existing: str) -> None:
+        """Absent/unreadable/invalid existing file: write only the new dict."""
+        ok = MagicMock(exit_code=0, stdout="OpenCode authentication: configured\n", stderr="")
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=existing),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+        ):
+            _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": "k"}})
+        assert self._decoded_auth_payload(mock_exec.call_args[0][1]) == {"opencode-go": {"type": "api", "key": "k"}}
+
+    def test_auth_content_read_failure_is_swallowed(self) -> None:
+        """An exec failure while reading must not crash the injection path."""
+        ok = MagicMock(exit_code=0, stdout="OpenCode authentication: configured\n", stderr="")
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=RuntimeError("boom")),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+        ):
+            _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": "k"}})
+        assert self._decoded_auth_payload(mock_exec.call_args[0][1]) == {"opencode-go": {"type": "api", "key": "k"}}
+
+    def test_auth_content_secrets_not_in_transport_script(self) -> None:
+        """Plaintext credentials must never appear in the script (base64 only)."""
+        ok = MagicMock(exit_code=0, stdout="OpenCode authentication: configured\n", stderr="")
+        secret = "sk-super-secret-value"
+        existing = json.dumps({"other-provider": {"type": "api", "key": "another-secret"}})
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=existing),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+        ):
+            _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": secret}})
+        script = mock_exec.call_args[0][1]
+        assert secret not in script
+        assert "another-secret" not in script
+        assert json.dumps({"opencode-go": {"type": "api", "key": secret}}) not in script
 
     def test_custom_provider_models_carry_context_limits(self) -> None:
         """Configured context_windows land as per-model limits in the patch."""
@@ -537,7 +840,7 @@ class TestOpencodeConfigInjection:
         assert config_scripts, "OPENCODE_CONFIG_CONTENT was not injected"
         import re as _re
 
-        b64 = _re.search(r"echo ([A-Za-z0-9+/=]+) \| base64 -d", config_scripts[0]).group(1)
+        b64 = _re.search(r"printf %s ([A-Za-z0-9+/=]+) \| base64 -d", config_scripts[0]).group(1)
         patch_dict = json.loads(base64.b64decode(b64))
         models = patch_dict["provider"]["example"]["models"]
         assert models["m-1m"] == {"limit": {"context": 1000000}}
@@ -589,7 +892,7 @@ class TestOpencodeConfigInjection:
         assert config_scripts, "OPENCODE_CONFIG_CONTENT was not injected"
         import re as _re
 
-        b64 = _re.search(r"echo ([A-Za-z0-9+/=]+) \| base64 -d", config_scripts[0]).group(1)
+        b64 = _re.search(r"printf %s ([A-Za-z0-9+/=]+) \| base64 -d", config_scripts[0]).group(1)
         block = json.loads(base64.b64decode(b64))["provider"]["example"]
         # Profile fragment wins over the generated name/apiKey...
         assert block["name"] == "Profile Override"

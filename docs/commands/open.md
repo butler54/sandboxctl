@@ -6,7 +6,7 @@ mode, resuming the most recent session in the sandbox's default workspace.
 ## Usage
 
 ```
-sandboxctl open NAME [--new] [--shell | --code-only | --claude-only | --code | --opencode-server]
+sandboxctl open NAME [--new] [--shell | --code-only | --claude-only | --pi-only | --code | --opencode-server]
 ```
 
 ## Arguments
@@ -23,6 +23,7 @@ sandboxctl open NAME [--new] [--shell | --code-only | --claude-only | --code | -
 | `--shell` | Open an interactive shell |
 | `--code-only` | Open VS Code only |
 | `--claude-only` | Open Claude Code (legacy) |
+| `--pi-only` | Open the pi coding agent |
 | `--code` | Open both VS Code and OpenCode |
 | `--opencode-server` | Start the OpenCode server and set up an SSH port-forward |
 
@@ -32,13 +33,14 @@ sandboxctl open NAME [--new] [--shell | --code-only | --claude-only | --code | -
   session in the sandbox's default workspace (`opencode -c`). If there is no
   prior session (for example on a freshly created sandbox), a new session
   starts automatically. Claude Code mode behaves the same way
-  (`claude --continue`, falling back to a fresh session).
+  (`claude --continue`, falling back to a fresh session), and so does pi mode
+  (`pi --continue`, falling back to a fresh session).
 - **`--new`** (`sandboxctl open NAME --new`): a fresh session starts and the
   most recent session is left untouched for later resumption. With
-  `--claude-only` this skips the resume attempt; with the other modes
-  (`--shell`, `--code-only`, `--code`, `--opencode-server`) the flag has no
-  effect.
-- **Failure fallback**: if OpenCode (or Claude Code) cannot start, the
+  `--claude-only` or `--pi-only` this skips the resume attempt; with the other
+  modes (`--shell`, `--code-only`, `--code`, `--opencode-server`) the flag has
+  no effect.
+- **Failure fallback**: if OpenCode (or Claude Code, or pi) cannot start, the
   command falls back to an interactive shell and prints the command to run
   manually inside the sandbox.
 
@@ -53,6 +55,9 @@ sandboxctl open my-project --new
 
 # Open an interactive shell instead
 sandboxctl open my-project --shell
+
+# Open the pi coding agent (for profiles with agent = "pi")
+sandboxctl open my-project --pi-only
 ```
 
 ## See also

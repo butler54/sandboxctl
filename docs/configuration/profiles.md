@@ -32,6 +32,9 @@ All sections and keys are optional.
 # Sandbox profile: my-project
 # Usage: sandboxctl create --profile my-project
 
+# Coding agent: "opencode" (default) or "pi" (EnMaaS-only)
+# agent = "opencode"
+
 [sandbox]
 # containerfile = "Containerfile"       # Custom Containerfile (optional)
 # policy = "policy.yaml"               # Custom policy (optional)
@@ -161,6 +164,31 @@ plan_model = "openai-work/gpt-6.1-sol"
 `enabled_providers` and `disabled_providers` follow the same precedence rule.
 An empty list inherits the corresponding host list.
 
+#### `agent`
+
+Select the coding agent configured at create time and launched by
+`sandboxctl open`: `"opencode"` (the default) or `"pi"` (the
+[pi coding agent](https://pi.dev)). The host-wide default lives in
+`[defaults].agent` in `config.toml`; a profile key overrides it.
+
+```toml
+agent = "pi"
+```
+
+pi sandboxes are **EnMaaS-only**: creation fails loudly unless the `enmaas`
+custom provider is configured in `config.toml` (pi's `models.json` consumes
+the same `ENMAAS_KEY` credential injection as opencode). `sandboxctl create`
+stages the host's `~/.pi/agent/{models.json,settings.json,advisor.json,
+APPEND_SYSTEM.md}` into `/sandbox/.pi/agent/` — the sandbox image owns the pi
+binary, its npm packages, and extensions, so those are never staged, and the
+image-owned `packages`/changelog keys are stripped from `settings.json`. pi
+runs with `PI_OFFLINE=1` (no phone-homes; updates happen only via the
+container lifecycle), and the OpenCode-specific injections
+(`OPENCODE_PERMISSION`, `OPENCODE_CONFIG_CONTENT`) are skipped.
+
+Open an existing sandbox with pi explicitly via `sandboxctl open NAME
+--pi-only` (see [`open`](../commands/open.md)).
+
 ### Shared Policy Fragments
 
 Policies may reuse YAML maps with a `!include` tag. Include paths are relative
@@ -174,7 +202,10 @@ network_policies:
 When an included or local policy allowlists `/usr/local/bin/opencode` or
 `/usr/bin/opencode`, sandboxctl also adds OpenCode's kernel-resolved compiled
 binary path. This works around OpenShell deployments that cannot resolve the
-launcher symlink from the sandbox filesystem.
+launcher symlink from the sandbox filesystem. The same auto-expansion applies
+to pi: a policy allowlisting `/usr/local/bin/pi` also gets pi's
+package-tree paths (`/usr/lib/node_modules/@earendil-works/**` and
+`/sandbox/.pi/agent/npm/**`).
 
 To update every local policy for OpenCode scoped npm packages, Matilda, and
 Copilot executable attribution, preview then apply the included migration:

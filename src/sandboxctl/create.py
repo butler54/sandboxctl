@@ -282,7 +282,6 @@ def _has_literal_api_key(entry: object) -> bool:
 def _warn_pi_literal_api_keys(
     providers: dict,
     models_src: Path,
-    enmaas_env: str,
 ) -> None:
     """Warn (non-fatally) about literal apiKey values in non-enmaas providers.
 
@@ -292,6 +291,10 @@ def _warn_pi_literal_api_keys(
     must already be an env reference. This is the user's own host file, so a
     literal is reported, never staged as an error: the sandbox still starts,
     and the user is told which provider to fix.
+
+    The message deliberately names only the provider id and the host file:
+    never the key, and never the configured api_key_env (a field CodeQL treats
+    as a credential-shaped source, which is why it is not interpolated here).
     """
     # Collect ids from the mapping's keys and reduce each entry to a boolean:
     # the warning below never consumes a value read out of the dict that holds
@@ -302,16 +305,12 @@ def _warn_pi_literal_api_keys(
         if provider_id != "enmaas" and _has_literal_api_key(providers[provider_id])
     ]
     for provider_id in literal_providers:
-        # The message interpolates only the provider id, the expected env-var
-        # name and the host models.json path — never the apiKey. CodeQL's
-        # container taint cannot see that through the parsed mapping, so the
-        # false positive is suppressed narrowly here.
-        logger.warning(  # codeql[py/clear-text-logging-sensitive-data]
+        logger.warning(
             "pi models.json provider %r declares a literal apiKey; it will be "
-            "copied into the sandbox verbatim — use an env reference such as "
-            "${%s} to keep the secret out of the staged file (%s)",
+            "copied into the sandbox verbatim — replace it with an env "
+            "reference such as ${MY_PROVIDER_API_KEY} so the secret stays out "
+            "of the staged file (%s)",
             provider_id,
-            enmaas_env,
             models_src,
         )
 
@@ -386,7 +385,7 @@ def stage_pi_config(stage_dir: Path, config: SandboxctlConfig) -> int:
             f"credential, got {enmaas_entry.get('apiKey')!r}: {models_src}"
         )
         raise ValueError(msg)
-    _warn_pi_literal_api_keys(providers, models_src, enmaas_env)
+    _warn_pi_literal_api_keys(providers, models_src)
     dest.mkdir(parents=True, exist_ok=True)
     shutil.copy2(models_src, dest / "models.json")
     staged += 1

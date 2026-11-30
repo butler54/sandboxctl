@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.34.5 (2026-11-30)
+
+### Bug Fixes
+
+- **provider**: Merge carried endpoint settings per key
+  ([#255](https://github.com/butler54/sandboxctl/pull/255),
+  [`5cf0458`](https://github.com/butler54/sandboxctl/commit/5cf045831d89e0f3e9a6c0a84b9cbff8094c6216))
+
+
 ## v1.34.4 (2026-11-30)
 
 ### Bug Fixes

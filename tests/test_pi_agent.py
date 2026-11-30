@@ -1096,21 +1096,31 @@ class TestOpenDefaultMode:
 
 
 class TestDoctorAgentAwarePush:
-    def test_pi_profile_repushes_pi_config(self) -> None:
+    """F4: the sandbox filesystem probe is the primary agent signal; the
+    profile is only a fallback for inconclusive probes."""
+
+    def _run_fix(self, cfg: MagicMock, *, probe: str | Exception, profile: MagicMock | None) -> tuple:
         from sandboxctl.doctor import fix_sandbox_credentials
 
-        cfg = MagicMock()
         health_report = MagicMock(healthy=True)
-        profile = MagicMock()
-        profile.agent = "pi"
-
+        probe_kwargs: dict = {"side_effect": probe} if isinstance(probe, Exception) else {"return_value": probe}
+        profile_kwargs: dict = (
+            {"side_effect": FileNotFoundError("no profile")} if profile is None else {"return_value": profile}
+        )
         with (
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", **probe_kwargs),
             patch("sandboxctl.create.push_pi_configuration") as mock_push,
             patch("sandboxctl.create._refresh_opencode_configuration") as mock_refresh,
-            patch("sandboxctl.profile.load_profile", return_value=profile),
+            patch("sandboxctl.profile.load_profile", **profile_kwargs),
         ):
             results = fix_sandbox_credentials("mybox", cfg, checks=[])
+        return results, mock_push, mock_refresh
+
+    def test_pi_filesystem_with_missing_profile_repushes_pi(self) -> None:
+        """F4: profile deleted after creation + pi sandbox filesystem ⇒ pi."""
+        cfg = MagicMock()
+        results, mock_push, mock_refresh = self._run_fix(cfg, probe="pi", profile=None)
 
         mock_push.assert_called_once_with("mybox", cfg)
         mock_refresh.assert_not_called()
@@ -1118,27 +1128,42 @@ class TestDoctorAgentAwarePush:
         assert results[-1].name == "pi config"
         assert "re-staged" in results[-1].details
 
-    def test_opencode_profile_keeps_opencode_repush(self) -> None:
-        from sandboxctl.doctor import fix_sandbox_credentials
-
+    def test_opencode_filesystem_keeps_opencode_repush(self) -> None:
+        """F4: opencode sandbox unchanged — the probe wins even when the
+        profile was edited to pi after creation."""
         cfg = MagicMock()
-        health_report = MagicMock(healthy=True)
         profile = MagicMock()
-        profile.agent = "opencode"
+        profile.agent = "pi"  # profile says pi, sandbox filesystem says opencode
 
-        with (
-            patch("sandboxctl.doctor.diagnose", return_value=health_report),
-            patch("sandboxctl.create.push_pi_configuration") as mock_push,
-            patch("sandboxctl.create._refresh_opencode_configuration") as mock_refresh,
-            patch("sandboxctl.profile.load_profile", return_value=profile),
-        ):
-            results = fix_sandbox_credentials("mybox", cfg, checks=[])
+        results, mock_push, mock_refresh = self._run_fix(cfg, probe="opencode", profile=profile)
 
         mock_refresh.assert_called_once_with("mybox", cfg, profile)
         mock_push.assert_not_called()
         assert results[-1].success is True
         assert results[-1].name == "opencode config"
         assert "OPENCODE_CONFIG_CONTENT re-injected" in results[-1].details
+
+    def test_probe_failure_falls_back_to_profile(self) -> None:
+        """F4: exec failure reads as unknown → the profile's agent wins."""
+        cfg = MagicMock()
+        profile = MagicMock()
+        profile.agent = "pi"
+
+        results, mock_push, mock_refresh = self._run_fix(
+            cfg, probe=RuntimeError("sandbox unreachable"), profile=profile
+        )
+
+        mock_push.assert_called_once_with("mybox", cfg)
+        mock_refresh.assert_not_called()
+        assert results[-1].name == "pi config"
+
+    def test_unknown_probe_without_profile_defaults_to_opencode(self) -> None:
+        cfg = MagicMock()
+        results, mock_push, mock_refresh = self._run_fix(cfg, probe="", profile=None)
+
+        mock_refresh.assert_called_once()
+        mock_push.assert_not_called()
+        assert results[-1].name == "opencode config"
 
     def test_pi_push_failure_is_reported(self) -> None:
         from sandboxctl.doctor import fix_sandbox_credentials
@@ -1150,6 +1175,7 @@ class TestDoctorAgentAwarePush:
 
         with (
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
             patch("sandboxctl.create.push_pi_configuration", side_effect=RuntimeError("upload failed")),
             patch("sandboxctl.profile.load_profile", return_value=profile),
         ):

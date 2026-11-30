@@ -661,6 +661,7 @@ class TestOrchestration:
         health_report = MagicMock(healthy=True)
         with (
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="opencode"),
             patch("sandboxctl.create._refresh_opencode_configuration") as mock_refresh,
             patch("sandboxctl.profile.load_profile", side_effect=FileNotFoundError("no profile")),
         ):

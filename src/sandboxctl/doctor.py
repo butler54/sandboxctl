@@ -951,7 +951,7 @@ def fix_sandbox_credentials(
     # config files for pi sandboxes. Credential fixes above refresh secrets;
     # this refreshes the config itself so model-list additions and provider
     # changes reach running sandboxes without recreation (both upsert).
-    agent = "opencode"
+    agent: str | None = None
     try:
         from sandboxctl.create import _refresh_opencode_configuration, push_pi_configuration
         from sandboxctl.profile import load_profile
@@ -960,8 +960,27 @@ def fix_sandbox_credentials(
             profile = load_profile(sandbox_name, config)
         except FileNotFoundError:
             profile = None
-        if profile is not None:
-            agent = profile.agent
+
+        # Probe the sandbox as the primary agent signal (#247): the profile
+        # may have been renamed, deleted, or edited to another agent after
+        # creation, while the sandbox filesystem still holds the staged agent
+        # config. /sandbox/.pi/agent/models.json exists ⇒ pi. An
+        # inconclusive probe (exec failure, unexpected output) falls back to
+        # the profile's agent — opencode when there is no profile either.
+        # Nothing new is persisted; the probe runs on every fix.
+        try:
+            probe = osh.sandbox_exec_pipe(
+                sandbox_name,
+                "test -f /sandbox/.pi/agent/models.json && echo pi || echo opencode",
+            )
+        except Exception:  # noqa: BLE001 — exec failure reads as "unknown"
+            probe = ""
+        if "pi" in probe:
+            agent = "pi"
+        elif "opencode" in probe:
+            agent = "opencode"
+        if agent is None:
+            agent = profile.agent if profile is not None else "opencode"
 
         if agent == "pi":
             push_pi_configuration(sandbox_name, config)
@@ -985,7 +1004,7 @@ def fix_sandbox_credentials(
         results.append(
             FixResult(
                 success=False,
-                name=f"{agent} config",
+                name=f"{agent or 'opencode'} config",
                 details=f"Re-injection failed: {exc}",
             )
         )

@@ -6,7 +6,7 @@ from urllib.parse import urlparse
 
 import yaml
 
-from sandboxctl.policy import OPENCODE_POLICY_BINARIES
+from sandboxctl.policy import OPENCODE_POLICY_BINARIES, PI_POLICY_BINARIES
 
 # OpenShell 0.1 no longer ships the Vertex profile with the local gateway. Keep
 # this profile in sync with OpenShell's documented google-vertex-ai profile so
@@ -147,6 +147,8 @@ def custom_provider_profile(provider_id: str, display_name: str, base_url: str, 
                 "enforcement": "enforce",
             }
         ],
-        "binaries": list(OPENCODE_POLICY_BINARIES),
+        # OpenCode + pi launcher/package paths: the profile is agent-agnostic —
+        # either coding agent may connect through the custom endpoint (#247).
+        "binaries": sorted([*OPENCODE_POLICY_BINARIES, *PI_POLICY_BINARIES]),
     }
     return yaml.safe_dump(profile, sort_keys=False)

@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field, model_validator
+from typing import Any
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+# Coding agents selectable via a profile's `agent` key (#247).
+SUPPORTED_AGENTS = ("opencode", "pi")
 
 
 class SandboxConfig(BaseModel):
@@ -92,8 +97,54 @@ class OpencodeProfileConfig(BaseModel):
     model: str = ""
     build_model: str = ""
     plan_model: str = ""
+    config: dict[str, Any] = Field(default_factory=dict)
 
     model_config = {"extra": "ignore"}
+
+    @field_validator("config", mode="before")
+    @classmethod
+    def _validate_config_fragment(cls, value: Any) -> Any:
+        """Reject a non-table ``[opencode.config]`` fragment early.
+
+        The fragment is merged into the generated opencode config and injected
+        as JSON, so a scalar/array (``config = "..."``) can never be valid.
+        Catch that at profile-load time with a clear message instead of
+        failing later inside the sandbox. Keys/values must also be
+        JSON-compatible (TOML datetime/date/time values are not), but this is
+        deliberately not a full opencode schema check: unknown but
+        JSON-compatible keys still fail only when opencode loads the config.
+        """
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            msg = (
+                "[opencode.config] must be a TOML table (mapping), e.g. "
+                "add 'config' as a table with sub-keys — not a scalar or array"
+            )
+            raise ValueError(msg)
+
+        def _check_json_compatible(node: Any, path: str) -> None:
+            if isinstance(node, dict):
+                for key, item in node.items():
+                    if not isinstance(key, str):
+                        msg = f"[opencode.config] key at {path} must be a string, got {type(key).__name__}"
+                        raise ValueError(msg)
+                    _check_json_compatible(item, f"{path}.{key}")
+            elif isinstance(node, list):
+                for index, item in enumerate(node):
+                    _check_json_compatible(item, f"{path}[{index}]")
+            elif node is None or isinstance(node, str | int | float | bool):
+                return
+            else:
+                msg = (
+                    f"[opencode.config] value at {path} has unsupported type "
+                    f"{type(node).__name__}; use strings, numbers, booleans, "
+                    "arrays, or tables"
+                )
+                raise ValueError(msg)
+
+        _check_json_compatible(value, "opencode.config")
+        return value
 
 
 class Profile(BaseModel):
@@ -112,10 +163,22 @@ class Profile(BaseModel):
     mlflow: bool = False
     gsd: GsdConfig = Field(default_factory=GsdConfig)
     opencode: OpencodeProfileConfig = Field(default_factory=OpencodeProfileConfig)
+    # Coding agent for this profile (#247): "opencode" (default) or "pi".
+    # The host [defaults].agent value applies when the profile is silent
+    # (merged in load_profile).
+    agent: str = "opencode"
     # Per-profile staging allowlists (empty = stage all, preserving default behavior).
     # Entries are directory/file names under ~/.claude/skills and ~/.claude/agents.
     skills: list[str] = Field(default_factory=list)
     agents: list[str] = Field(default_factory=list)
+
+    @field_validator("agent")
+    @classmethod
+    def _validate_agent(cls, value: str) -> str:
+        if value not in SUPPORTED_AGENTS:
+            msg = f"agent must be one of {', '.join(repr(a) for a in SUPPORTED_AGENTS)}, got {value!r}"
+            raise ValueError(msg)
+        return value
 
 
 class ClaudePermissions(BaseModel):

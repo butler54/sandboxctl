@@ -9,7 +9,7 @@ import shutil
 from pathlib import Path
 from typing import Any, ClassVar
 
-from pydantic import Field, model_validator
+from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict, TomlConfigSettingsSource
 
 
@@ -20,7 +20,17 @@ def _default_config_dir() -> Path:
     return Path.home() / ".config" / "sandboxctl"
 
 
-class _SubConfig(BaseSettings):
+class _SubConfig(BaseModel):
+    """Base for nested config sections.
+
+    Deliberately a plain BaseModel, not BaseSettings: nested sections are data
+    populated by the TOML source and the parent's documented
+    ``SANDBOXCTL_<SECTION>__<FIELD>`` env interface. As BaseSettings they
+    additionally read *bare* env vars matching field names — an unrelated
+    ``AGENT=1`` exported by a coding-agent harness leaked into
+    ``[defaults].agent`` and broke every profile load (#247).
+    """
+
     model_config = SettingsConfigDict(extra="ignore")
 
 
@@ -47,6 +57,10 @@ class DefaultsConfig(_SubConfig):
     model: str = "claude-sonnet-4-20250514"
     theme: str = "dark"
     zoom: int = -1
+    # Host-wide coding agent for profiles that don't set their own `agent`
+    # key (#247): "opencode" (default) or "pi". Validated when merged into a
+    # Profile at load time.
+    agent: str = "opencode"
 
 
 class ProvidersConfig(_SubConfig):
@@ -129,6 +143,11 @@ class CustomProviderConfig(_SubConfig):
     display_name: str = ""
     # Optional allowlist of model IDs selectable as <provider-id>/<model-id>.
     models: list[str] = Field(default_factory=list)
+    # Optional per-model context window sizes (tokens). Without these,
+    # opencode's fallback assumes 200k for unknown models — silently
+    # truncating planning for large-context models (e.g. the 1M-context
+    # EnMaaS free tier) inside sandboxes.
+    context_windows: dict[str, int] = Field(default_factory=dict)
     # Env var injected into the sandbox holding the API key. Defaults to the
     # uppercased provider id (non-alphanumeric → "_") plus "_API_KEY".
     api_key_env: str = ""
@@ -237,6 +256,8 @@ class ResolvedCustomProvider:
     models: tuple[str, ...]
     api_key_env: str
     keychain_service: str
+    # Per-model context window sizes (tokens); empty when unconfigured.
+    context_windows: dict[str, int] = dataclasses.field(default_factory=dict)
 
 
 # The built-in declaration the legacy `matilda = true` flag expands to.
@@ -272,6 +293,7 @@ def resolved_custom_providers(opencode: OpencodeConfig) -> dict[str, ResolvedCus
             models=tuple(provider.models),
             api_key_env=api_key_env,
             keychain_service=provider.keychain_service or f"sandboxctl-{provider_id}-api-key",
+            context_windows=dict(getattr(provider, "context_windows", {}) or {}),
         )
     if getattr(opencode, "matilda", False) is True and "matilda" not in resolved:
         resolved["matilda"] = MATILDA_PROVIDER
@@ -424,6 +446,7 @@ CONFIG_TEMPLATE = """\
 # model = "claude-sonnet-4-20250514"
 # theme = "dark"
 # zoom = -1
+# agent = "opencode"  # coding agent for sandboxes: "opencode" (default) or "pi" (#247)
 
 [providers]
 # vertex_project_id = ""

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 from typer.testing import CliRunner
 
 from sandboxctl.cli import app
@@ -223,6 +225,49 @@ class TestGitLabPATCheck:
         chk = GitLabPATCheck()
         assert chk.required_by(CredentialConfig(gitlab=True)) is True
         assert chk.required_by(CredentialConfig()) is False
+
+    def test_fix_injects_env_var(self) -> None:
+        cfg = _make_config()
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value="glpat-test"),
+            patch("sandboxctl.doctor.list_profiles", return_value=[]),
+            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+        ):
+            result = GitLabPATCheck().fix("mybox", cfg)
+        assert result.success is True
+        script = mock_pipe.call_args.args[1]
+        # Upsert semantics: an existing export is replaced, not skipped, so
+        # rotated tokens propagate to running sandboxes.
+        assert (
+            r"sed -i '/^[[:space:]]*export[[:space:]]\+GITLAB_TOKEN=/d'"
+            " /sandbox/.bashrc" in script
+        )
+        assert base64.b64encode(b"glpat-test").decode() in script
+        # The plaintext token never appears in the transport script.
+        assert "glpat-test" not in script
+
+    def test_fix_replaces_rotated_credential(self) -> None:
+        """A second fix with a rotated token must replace the stale export."""
+        cfg = _make_config()
+        with (
+            patch("sandboxctl.doctor.get_credential", side_effect=["glpat-old", "glpat-new"]),
+            patch("sandboxctl.doctor.list_profiles", return_value=[]),
+            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+        ):
+            first = GitLabPATCheck().fix("mybox", cfg)
+            second = GitLabPATCheck().fix("mybox", cfg)
+        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        assert first.success is True
+        assert second.success is True
+        assert len(scripts) == 2
+        assert base64.b64encode(b"glpat-old").decode() in scripts[0]
+        assert base64.b64encode(b"glpat-new").decode() in scripts[1]
+        # Both scripts replace rather than skip an existing export.
+        for script in scripts:
+            assert (
+                r"sed -i '/^[[:space:]]*export[[:space:]]\+GITLAB_TOKEN=/d'"
+                " /sandbox/.bashrc" in script
+            )
 
 
 # =========================================================================
@@ -620,9 +665,13 @@ class TestOrchestration:
             patch("sandboxctl.doctor.osh.sandbox_exec_pipe"),
             patch("sandboxctl.doctor.osh.sandbox_upload"),
             patch("sandboxctl.doctor.list_profiles", return_value=[]),
+            patch("sandboxctl.create.get_credential", return_value=None),
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
         ):
             results = fix_sandbox_credentials("mybox", cfg)
-        assert len(results) == len(ALL_CHECKS)
+        # All credential checks plus the opencode-config re-injection step.
+        assert len(results) == len(ALL_CHECKS) + 1
+        assert results[-1].name == "opencode config"
 
     def test_fix_sandbox_best_effort(self) -> None:
         """One fix succeeds, another raises — both are returned."""
@@ -638,13 +687,55 @@ class TestOrchestration:
         fail_check.check_name = "fail-check"
         fail_check.fix.side_effect = RuntimeError("injection error")
 
-        with patch("sandboxctl.doctor.diagnose", return_value=health_report):
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=health_report),
+            patch("sandboxctl.create.get_credential", return_value=None),
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+        ):
             results = fix_sandbox_credentials("mybox", cfg, checks=[ok_check, fail_check])
 
-        assert len(results) == 2
+        # The two checks plus the opencode-config re-injection step.
+        assert len(results) == 3
         assert results[0].success is True
         assert results[1].success is False
         assert "injection error" in results[1].details
+
+    def test_fix_sandbox_reinjects_opencode_config(self) -> None:
+        """doctor --fix re-pushes a regenerated OPENCODE_CONFIG_CONTENT."""
+        cfg = _make_config()
+        health_report = MagicMock(healthy=True)
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=health_report),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="opencode"),
+            patch("sandboxctl.create._refresh_opencode_configuration") as mock_refresh,
+            patch("sandboxctl.profile.load_profile", side_effect=FileNotFoundError("no profile")),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[])
+
+        mock_refresh.assert_called_once()
+        assert results[-1].success is True
+        assert results[-1].name == "opencode config"
+        assert "re-injected" in results[-1].details
+
+    def test_fix_sandbox_logs_broken_profile_during_reinjection(self, caplog: pytest.LogCaptureFixture) -> None:
+        """A non-FileNotFoundError profile load is logged, not silently ignored."""
+        cfg = _make_config()
+        health_report = MagicMock(healthy=True)
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=health_report),
+            patch("sandboxctl.create._refresh_opencode_configuration") as mock_refresh,
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="opencode"),
+            patch("sandboxctl.profile.load_profile", side_effect=ValueError("bad fragment")),
+            caplog.at_level(logging.WARNING, logger="sandboxctl.doctor"),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[])
+
+        assert "bad fragment" in caplog.text
+        assert "mybox" in caplog.text
+        # Re-injection still proceeds with the generated (fragment-free) config.
+        mock_refresh.assert_called_once()
+        assert results[-1].name == "opencode config"
+        assert results[-1].success is True
 
 
 # =========================================================================

@@ -32,6 +32,9 @@ All sections and keys are optional.
 # Sandbox profile: my-project
 # Usage: sandboxctl create --profile my-project
 
+# Coding agent: "opencode" (default) or "pi" (EnMaaS-only)
+# agent = "opencode"
+
 [sandbox]
 # containerfile = "Containerfile"       # Custom Containerfile (optional)
 # policy = "policy.yaml"               # Custom policy (optional)
@@ -161,6 +164,116 @@ plan_model = "openai-work/gpt-6.1-sol"
 `enabled_providers` and `disabled_providers` follow the same precedence rule.
 An empty list inherits the corresponding host list.
 
+#### `[opencode.config]`
+
+Raw OpenCode configuration can be declared as TOML tables under
+`[opencode.config]`. sandboxctl folds the fragment into the generated
+`OPENCODE_CONFIG_CONTENT` patch, merged over (after) the configuration it
+generates — so a profile can add agents, MCP servers, model variants, or refine
+a generated provider block without maintaining a separate `opencode.json`.
+
+```toml
+[opencode.config]
+
+[opencode.config.agent.reviewer]
+mode = "subagent"
+model = "openai-work/gpt-6-luna"
+
+[opencode.config.mcp.atlassian]
+type = "remote"
+url = "https://mcp.atlassian.com/mcp"
+enabled = true
+
+# Refine a provider sandboxctl generated for a custom provider.
+[opencode.config.provider.my-llm.options]
+apiKey = "{env:MY_LLM_API_KEY}"
+```
+
+Merge semantics:
+
+- Nested tables merge key-by-key. Sibling keys sandboxctl generated are
+  preserved unless the fragment sets the same key.
+- Arrays and scalar values replace the generated value wholesale.
+- **The profile fragment wins over generated configuration on conflict**,
+  including generated provider blocks and their `options.apiKey`. Only set
+  provider keys here when you intend to override what sandboxctl injects.
+- Prefer `{env:VAR}` interpolation over literal secrets. The merged config is
+  written to `/sandbox/.bashrc`, and OpenCode resolves `{env:VAR}` from the
+  sandbox environment, keeping the secret out of the config text.
+
+Validation is intentionally limited to shape: the fragment must be a TOML
+table (mapping) containing JSON-compatible values — strings, numbers, booleans,
+arrays, and nested tables. TOML dates/times are rejected because the fragment
+is injected as JSON. sandboxctl does **not** validate OpenCode's own schema:
+an unknown or malformed OpenCode key is passed through and fails when OpenCode
+loads the configuration inside the sandbox.
+
+#### `agent`
+
+Select the coding agent configured at create time and launched by
+`sandboxctl open`: `"opencode"` (the default) or `"pi"` (the
+[pi coding agent](https://pi.dev)). The host-wide default lives in
+`[defaults].agent` in `config.toml`; a profile key overrides it.
+
+```toml
+agent = "pi"
+```
+
+pi sandboxes are **EnMaaS-only**: creation fails loudly unless the `enmaas`
+custom provider is configured in `config.toml`, and the host `models.json`'s
+`providers.enmaas.apiKey` must read exactly `${ENMAAS_KEY}` (or
+`${ENMAAS_API_KEY}` when `api_key_env` is unset) so pi consumes the same
+credential injection as opencode. Providers other than `enmaas` in that file
+are staged verbatim; any of them declaring a literal (`${VAR}`-free) `apiKey`
+triggers a non-fatal warning naming the provider, since the value would be
+copied into the sandbox. `sandboxctl create` stages the host's
+`~/.pi/agent/{models.json,settings.json,advisor.json,APPEND_SYSTEM.md}` into
+`/sandbox/.pi/agent/` — the sandbox image owns the pi binary, its npm
+packages, and extensions, so those are never staged. The image-owned
+`packages`/changelog keys are stripped from the staged `settings.json` and
+then re-merged from the image's own build-time declarations
+(`/sandbox/.pi/agent/image-settings.json`); when that file is missing (older
+images) sandboxctl warns loudly that pi packages are unavailable and the
+image should be rebuilt. pi runs with `PI_OFFLINE=1 PI_TELEMETRY=0` (no
+phone-homes; updates happen only via the container lifecycle), and the
+OpenCode-specific injections (`OPENCODE_PERMISSION`,
+`OPENCODE_CONFIG_CONTENT`) are skipped.
+
+A sandbox whose profile sets `agent = "pi"` opens pi by default:
+`sandboxctl open NAME` and the post-create auto-open both follow the
+profile's agent. `--pi-only` forces it explicitly (see
+[`open`](../commands/open.md)).
+
+!!! warning "Egress allowlist residual risk"
+    `/sandbox/.pi/agent/` is user-writable by pi's design — pi manages its
+    own packages, extensions, and session state there. The generated policy
+    allowlists only `/sandbox/.pi/agent/npm/node_modules/**` from that tree
+    (the hoisted dependencies pi's packages must execute), not the whole
+    directory, but a process already running as the sandbox user could still
+    plant executables inside `node_modules`. Every other allowlisted root is
+    root-owned image content; the pi agent directory is the one deliberate
+    exception.
+
+!!! warning "pi config files must not be symlinks"
+    Staging rejects symlinked pi config files outright — dangling or valid
+    alike — for `models.json`, `settings.json`, `advisor.json`, and
+    `APPEND_SYSTEM.md`. This is a deliberate divergence from the opencode
+    staging paths, which follow symlinks: pi's config feeds a strict
+    validation path that must fail loud on surprises, and a dangling symlink
+    must not be mistaken for an absent file (which would silently fall back
+    to the minimal settings and mask the host's broken state). Create fails
+    with a clear error instead of staging the wrong thing.
+
+!!! warning "Merge-snapshot residual risk"
+    `/sandbox/.pi/agent/image-settings.json` is sandbox-writable, so a
+    process already running inside the sandbox could rewrite the image's
+    package declarations; the next staging push (`create`, `doctor --fix`)
+    would merge those into `settings.json`. The exposure is bounded: pi runs
+    with `PI_OFFLINE=1 PI_TELEMETRY=0` (no phone-homes for catalog or
+    package data), and the merge only affects pi settings inside the sandbox
+    trust boundary — an in-sandbox process could equally edit
+    `settings.json` directly.
+
 ### Shared Policy Fragments
 
 Policies may reuse YAML maps with a `!include` tag. Include paths are relative
@@ -174,7 +287,10 @@ network_policies:
 When an included or local policy allowlists `/usr/local/bin/opencode` or
 `/usr/bin/opencode`, sandboxctl also adds OpenCode's kernel-resolved compiled
 binary path. This works around OpenShell deployments that cannot resolve the
-launcher symlink from the sandbox filesystem.
+launcher symlink from the sandbox filesystem. The same auto-expansion applies
+to pi: a policy allowlisting `/usr/local/bin/pi` or `/usr/bin/pi` also gets
+pi's package-tree paths (`/usr/lib/node_modules/@earendil-works/**` and
+`/sandbox/.pi/agent/npm/node_modules/**`).
 
 To update every local policy for OpenCode scoped npm packages, Matilda, and
 Copilot executable attribution, preview then apply the included migration:

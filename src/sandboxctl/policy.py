@@ -29,6 +29,19 @@ _OPENCODE_COMPILED_BINARIES = (
 # Public superset of OpenCode's launcher and compiled-binary paths, for use by
 # sandboxctl-managed OpenShell resources (see provider_profiles.py).
 OPENCODE_POLICY_BINARIES = sorted(_OPENCODE_LAUNCHERS | set(_OPENCODE_COMPILED_BINARIES))
+_PI_LAUNCHERS = {"/usr/local/bin/pi"}
+# pi is an npm-installed JS entry executed by node (#247): like opencode,
+# require_binary_identity matches the kernel exec path, which lands inside the
+# scoped @earendil-works package tree (or the pi agent-dir npm tree the
+# sandbox image installs pi's packages into), so allowlist each known package
+# root as a glob.
+_PI_COMPILED_BINARIES = (
+    "/usr/lib/node_modules/@earendil-works/**",
+    "/sandbox/.pi/agent/npm/**",
+)
+# Public superset of pi's launcher and package paths, for use by
+# sandboxctl-managed OpenShell resources (see provider_profiles.py).
+PI_POLICY_BINARIES = sorted(_PI_LAUNCHERS | set(_PI_COMPILED_BINARIES))
 _NPM_LAUNCHERS = {"/usr/local/bin/npm", "/usr/bin/npm"}
 _NPM_CLI = "/usr/lib/node_modules/npm/bin/npm-cli.js"
 _CLAUDE_LAUNCHER = "/usr/local/bin/claude"
@@ -153,6 +166,12 @@ def render_policy(path: Path, profiles_dir: Path) -> str:
         paths = {path for entry in binaries if (path := _binary_path(entry)) is not None}
         if _OPENCODE_LAUNCHERS.intersection(paths):
             for compiled in _OPENCODE_COMPILED_BINARIES:
+                if compiled not in paths:
+                    binaries.append({"path": compiled})
+        # pi (#247): same launcher-vs-kernel-path mismatch as opencode — a
+        # /usr/local/bin/pi allowlist also needs the package-tree globs.
+        if _PI_LAUNCHERS.intersection(paths):
+            for compiled in _PI_COMPILED_BINARIES:
                 if compiled not in paths:
                     binaries.append({"path": compiled})
         # npm's launcher is a script, so OpenShell identifies direct npm

@@ -9,7 +9,7 @@ import shutil
 from pathlib import Path
 from typing import Any, ClassVar
 
-from pydantic import Field, model_validator
+from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict, TomlConfigSettingsSource
 
 
@@ -20,7 +20,17 @@ def _default_config_dir() -> Path:
     return Path.home() / ".config" / "sandboxctl"
 
 
-class _SubConfig(BaseSettings):
+class _SubConfig(BaseModel):
+    """Base for nested config sections.
+
+    Deliberately a plain BaseModel, not BaseSettings: nested sections are data
+    populated by the TOML source and the parent's documented
+    ``SANDBOXCTL_<SECTION>__<FIELD>`` env interface. As BaseSettings they
+    additionally read *bare* env vars matching field names — an unrelated
+    ``AGENT=1`` exported by a coding-agent harness leaked into
+    ``[defaults].agent`` and broke every profile load (#247).
+    """
+
     model_config = SettingsConfigDict(extra="ignore")
 
 

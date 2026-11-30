@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.34.4 (2026-11-30)
+
+### Bug Fixes
+
+- **pi**: Stop echoing literal api keys in staging errors
+  ([#254](https://github.com/butler54/sandboxctl/pull/254),
+  [`f120cc2`](https://github.com/butler54/sandboxctl/commit/f120cc267d85a4f9d7bbbd948db7c790cfdd3a03))
+
+
 ## v1.34.3 (2026-11-30)
 
 ### Bug Fixes

@@ -1388,6 +1388,7 @@ class TestDoctorAgentAwarePush:
             patch("sandboxctl.openshell.sandbox_exec_pipe", **probe_kwargs),
             patch("sandboxctl.create.push_pi_configuration") as mock_push,
             patch("sandboxctl.create._refresh_opencode_configuration") as mock_refresh,
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
             patch("sandboxctl.profile.load_profile", **profile_kwargs),
         ):
             results = fix_sandbox_credentials("mybox", cfg, checks=[])
@@ -1437,9 +1438,14 @@ class TestDoctorAgentAwarePush:
         cfg = MagicMock()
         results, mock_push, mock_refresh = self._run_fix(cfg, probe="", profile=None)
 
-        mock_refresh.assert_called_once()
+        # The agent classification still defaults to opencode, but with no
+        # loadable profile the re-injection is skipped (never a blind
+        # fragment-free upsert) and surfaced as a failure.
+        mock_refresh.assert_not_called()
         mock_push.assert_not_called()
         assert results[-1].name == "opencode config"
+        assert results[-1].success is False
+        assert "left untouched" in results[-1].details
 
     def test_probe_substring_does_not_match_pi(self) -> None:
         """A probe line like "pip 24.3" must NOT read as the pi agent — the
@@ -1448,8 +1454,9 @@ class TestDoctorAgentAwarePush:
         results, mock_push, mock_refresh = self._run_fix(cfg, probe="pip 24.3", profile=None)
 
         mock_push.assert_not_called()
-        mock_refresh.assert_called_once()
+        mock_refresh.assert_not_called()
         assert results[-1].name == "opencode config"
+        assert results[-1].success is False
 
     def test_probe_with_motd_noise_still_matches(self) -> None:
         """Leading MOTD/noise lines don't defeat the probe: the last
@@ -1468,8 +1475,9 @@ class TestDoctorAgentAwarePush:
         results, mock_push, mock_refresh = self._run_fix(cfg, probe="spinning up\npi\nopencode", profile=None)
 
         mock_push.assert_not_called()
-        mock_refresh.assert_called_once()
+        mock_refresh.assert_not_called()
         assert results[-1].name == "opencode config"
+        assert results[-1].success is False
 
     def test_pi_push_failure_is_reported(self) -> None:
         from sandboxctl.doctor import fix_sandbox_credentials

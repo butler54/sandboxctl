@@ -837,15 +837,14 @@ def _ensure_provider_yaml(
             continue
         path = endpoint.get("path") if isinstance(endpoint.get("path"), str) else ""
         matching = policy_settings.get((host, port, path)) or policy_settings.get((host, port, ""))
-        if matching:
-            endpoint.update(matching)
-        elif (host, port, path) in existing_settings or (host, port, "") in existing_settings:
-            # This create's policy is silent about the endpoint: keep keys an
-            # earlier create synced instead of resetting them to the template
-            # defaults (see _existing_endpoint_settings).
-            carried = existing_settings.get((host, port, path)) or existing_settings.get((host, port, ""))
-            for key, value in carried.items():
-                endpoint.setdefault(key, value)
+        carried = existing_settings.get((host, port, path)) or existing_settings.get((host, port, "")) or {}
+        # Merge per key: start from settings an earlier create synced (so
+        # silent keys are preserved), then overlay the keys this create's
+        # policy declares (so declared keys win). All-or-nothing overlay here
+        # would drop previously synced keys when the policy sets only some.
+        merged = {**carried, **(matching or {})}
+        for key, value in merged.items():
+            endpoint[key] = value
     yaml_path.write_text(yaml.safe_dump(profile, sort_keys=False))
     return yaml_path
 

@@ -564,11 +564,57 @@ class TestPolicyPiBinaries:
         profiles.mkdir()
         profile.mkdir()
         policy = profile / "policy.yaml"
-        policy.write_text("network_policies:\n  pi: {binaries: [{path: /usr/local/bin/pi}]}\n")
+        policy.write_text("network_policies:\n  pi: {binaries: [{path: /usr/bin/pi}]}\n")
 
         rendered = render_policy(policy, profiles)
         assert rendered.count("/usr/lib/node_modules/@earendil-works/**") == 1
-        assert rendered.count("/sandbox/.pi/agent/npm/**") == 1
+        assert rendered.count("/sandbox/.pi/agent/npm/node_modules/**") == 1
+
+    def test_usr_bin_pi_triggers_expansion(self, tmp_path: Path) -> None:
+        """F2: /usr/bin/pi is the launcher path in the image (npm prefix
+        /usr) — it must trigger the package-glob expansion."""
+        profiles = tmp_path / "profiles"
+        profile = profiles / "dev"
+        profiles.mkdir()
+        profile.mkdir()
+        policy = profile / "policy.yaml"
+        policy.write_text("network_policies:\n  pi: {binaries: [{path: /usr/bin/pi}]}\n")
+
+        rendered = render_policy(policy, profiles)
+        assert "/usr/lib/node_modules/@earendil-works/**" in rendered
+        assert "/sandbox/.pi/agent/npm/node_modules/**" in rendered
+
+    def test_local_bin_pi_triggers_expansion(self, tmp_path: Path) -> None:
+        """F2: /usr/local/bin/pi (locally installed hosts) still triggers it."""
+        profiles = tmp_path / "profiles"
+        profile = profiles / "dev"
+        profiles.mkdir()
+        profile.mkdir()
+        policy = profile / "policy.yaml"
+        policy.write_text("network_policies:\n  pi: {binaries: [{path: /usr/local/bin/pi}]}\n")
+
+        rendered = render_policy(policy, profiles)
+        assert "/usr/lib/node_modules/@earendil-works/**" in rendered
+        assert "/sandbox/.pi/agent/npm/node_modules/**" in rendered
+
+    def test_pi_expansion_emits_exact_paths(self, tmp_path: Path) -> None:
+        """F7: the allowlist under the user-writable pi agent dir is exactly
+        npm/node_modules — the functional minimum, not the whole npm tree."""
+        for launcher in ("/usr/bin/pi", "/usr/local/bin/pi"):
+            profiles = tmp_path / f"profiles-{launcher.replace('/', '_')}"
+            profile = profiles / "dev"
+            profiles.mkdir()
+            profile.mkdir()
+            policy = profile / "policy.yaml"
+            policy.write_text(f"network_policies:\n  pi: {{binaries: [{{path: {launcher}}}]}}\n")
+
+            data = yaml.safe_load(render_policy(policy, profiles))
+            paths = [entry["path"] for entry in data["network_policies"]["pi"]["binaries"]]
+            assert paths == [
+                launcher,
+                "/usr/lib/node_modules/@earendil-works/**",
+                "/sandbox/.pi/agent/npm/node_modules/**",
+            ]
 
     def test_pi_expansion_does_not_touch_opencode_rules(self, tmp_path: Path) -> None:
         profiles = tmp_path / "profiles"
@@ -580,6 +626,7 @@ class TestPolicyPiBinaries:
 
         rendered = render_policy(policy, profiles)
         assert "/usr/local/bin/pi" not in rendered
+        assert "/usr/bin/pi" not in rendered
         assert "@earendil-works" not in rendered
 
     def test_provider_profile_carries_pi_binaries(self) -> None:
@@ -588,8 +635,11 @@ class TestPolicyPiBinaries:
         )
         binaries = profile["binaries"]
         assert "/usr/local/bin/pi" in binaries
+        assert "/usr/bin/pi" in binaries
         assert "/usr/lib/node_modules/@earendil-works/**" in binaries
-        assert "/sandbox/.pi/agent/npm/**" in binaries
+        assert "/sandbox/.pi/agent/npm/node_modules/**" in binaries
+        # The whole npm tree is deliberately NOT allowlisted (F7).
+        assert "/sandbox/.pi/agent/npm/**" not in binaries
         # The opencode paths are still carried (agent-agnostic profile).
         assert "/usr/local/bin/opencode" in binaries
 

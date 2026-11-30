@@ -29,15 +29,23 @@ _OPENCODE_COMPILED_BINARIES = (
 # Public superset of OpenCode's launcher and compiled-binary paths, for use by
 # sandboxctl-managed OpenShell resources (see provider_profiles.py).
 OPENCODE_POLICY_BINARIES = sorted(_OPENCODE_LAUNCHERS | set(_OPENCODE_COMPILED_BINARIES))
-_PI_LAUNCHERS = {"/usr/local/bin/pi"}
+# Both known pi launcher locations (#247): the image's npm global prefix is
+# /usr, so the launcher is /usr/bin/pi there; /usr/local/bin/pi covers
+# locally installed hosts. Mirrors _OPENCODE_LAUNCHERS, which also carries
+# both prefixes.
+_PI_LAUNCHERS = {"/usr/local/bin/pi", "/usr/bin/pi"}
 # pi is an npm-installed JS entry executed by node (#247): like opencode,
 # require_binary_identity matches the kernel exec path, which lands inside the
 # scoped @earendil-works package tree (or the pi agent-dir npm tree the
 # sandbox image installs pi's packages into), so allowlist each known package
-# root as a glob.
+# root as a glob. The agent-dir glob stops at npm/node_modules — the hoisted
+# dependencies pi's packages must execute — rather than the whole npm tree:
+# /sandbox/.pi/agent is user-writable by pi's design, so the allowlist is
+# kept to the functional minimum (every other allowlisted root is root-owned
+# image content; see docs/configuration/profiles.md).
 _PI_COMPILED_BINARIES = (
     "/usr/lib/node_modules/@earendil-works/**",
-    "/sandbox/.pi/agent/npm/**",
+    "/sandbox/.pi/agent/npm/node_modules/**",
 )
 # Public superset of pi's launcher and package paths, for use by
 # sandboxctl-managed OpenShell resources (see provider_profiles.py).

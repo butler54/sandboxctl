@@ -176,18 +176,36 @@ agent = "pi"
 ```
 
 pi sandboxes are **EnMaaS-only**: creation fails loudly unless the `enmaas`
-custom provider is configured in `config.toml` (pi's `models.json` consumes
-the same `ENMAAS_KEY` credential injection as opencode). `sandboxctl create`
-stages the host's `~/.pi/agent/{models.json,settings.json,advisor.json,
-APPEND_SYSTEM.md}` into `/sandbox/.pi/agent/` — the sandbox image owns the pi
-binary, its npm packages, and extensions, so those are never staged, and the
-image-owned `packages`/changelog keys are stripped from `settings.json`. pi
-runs with `PI_OFFLINE=1` (no phone-homes; updates happen only via the
-container lifecycle), and the OpenCode-specific injections
-(`OPENCODE_PERMISSION`, `OPENCODE_CONFIG_CONTENT`) are skipped.
+custom provider is configured in `config.toml`, and the host `models.json`'s
+`providers.enmaas.apiKey` must read exactly `${ENMAAS_KEY}` (or
+`${ENMAAS_API_KEY}` when `api_key_env` is unset) so pi consumes the same
+credential injection as opencode. `sandboxctl create` stages the host's
+`~/.pi/agent/{models.json,settings.json,advisor.json,APPEND_SYSTEM.md}` into
+`/sandbox/.pi/agent/` — the sandbox image owns the pi binary, its npm
+packages, and extensions, so those are never staged. The image-owned
+`packages`/changelog keys are stripped from the staged `settings.json` and
+then re-merged from the image's own build-time declarations
+(`/sandbox/.pi/agent/image-settings.json`); when that file is missing (older
+images) sandboxctl warns loudly that pi packages are unavailable and the
+image should be rebuilt. pi runs with `PI_OFFLINE=1 PI_TELEMETRY=0` (no
+phone-homes; updates happen only via the container lifecycle), and the
+OpenCode-specific injections (`OPENCODE_PERMISSION`,
+`OPENCODE_CONFIG_CONTENT`) are skipped.
 
-Open an existing sandbox with pi explicitly via `sandboxctl open NAME
---pi-only` (see [`open`](../commands/open.md)).
+A sandbox whose profile sets `agent = "pi"` opens pi by default:
+`sandboxctl open NAME` and the post-create auto-open both follow the
+profile's agent. `--pi-only` forces it explicitly (see
+[`open`](../commands/open.md)).
+
+!!! warning "Egress allowlist residual risk"
+    `/sandbox/.pi/agent/` is user-writable by pi's design — pi manages its
+    own packages, extensions, and session state there. The generated policy
+    allowlists only `/sandbox/.pi/agent/npm/node_modules/**` from that tree
+    (the hoisted dependencies pi's packages must execute), not the whole
+    directory, but a process already running as the sandbox user could still
+    plant executables inside `node_modules`. Every other allowlisted root is
+    root-owned image content; the pi agent directory is the one deliberate
+    exception.
 
 ### Shared Policy Fragments
 
@@ -203,9 +221,9 @@ When an included or local policy allowlists `/usr/local/bin/opencode` or
 `/usr/bin/opencode`, sandboxctl also adds OpenCode's kernel-resolved compiled
 binary path. This works around OpenShell deployments that cannot resolve the
 launcher symlink from the sandbox filesystem. The same auto-expansion applies
-to pi: a policy allowlisting `/usr/local/bin/pi` also gets pi's
-package-tree paths (`/usr/lib/node_modules/@earendil-works/**` and
-`/sandbox/.pi/agent/npm/**`).
+to pi: a policy allowlisting `/usr/local/bin/pi` or `/usr/bin/pi` also gets
+pi's package-tree paths (`/usr/lib/node_modules/@earendil-works/**` and
+`/sandbox/.pi/agent/npm/node_modules/**`).
 
 To update every local policy for OpenCode scoped npm packages, Matilda, and
 Copilot executable attribution, preview then apply the included migration:

@@ -1,7 +1,9 @@
 # sandboxctl open
 
-Open an existing sandbox. By default this launches OpenCode in interactive
-mode, resuming the most recent session in the sandbox's default workspace.
+Open an existing sandbox. By default this launches the coding agent selected
+by the sandbox's profile (`agent` key — OpenCode unless the profile sets
+`agent = "pi"`), resuming the most recent session in the sandbox's default
+workspace.
 
 ## Usage
 
@@ -29,12 +31,13 @@ sandboxctl open NAME [--new] [--shell | --code-only | --claude-only | --pi-only 
 
 ## Session behavior
 
-- **Default** (`sandboxctl open NAME`): OpenCode resumes the most recent
-  session in the sandbox's default workspace (`opencode -c`). If there is no
-  prior session (for example on a freshly created sandbox), a new session
-  starts automatically. Claude Code mode behaves the same way
-  (`claude --continue`, falling back to a fresh session), and so does pi mode
-  (`pi --continue`, falling back to a fresh session).
+- **Default** (`sandboxctl open NAME`): the profile's coding agent resumes
+  the most recent session in the sandbox's default workspace — OpenCode runs
+  `opencode -c` unless the profile sets `agent = "pi"`, in which case pi
+  runs. If there is no prior session (for example on a freshly created
+  sandbox), a new session starts automatically. Claude Code mode behaves the
+  same way (`claude --continue`, falling back to a fresh session), and so
+  does pi mode (`pi --continue`, falling back to a fresh session).
 - **`--new`** (`sandboxctl open NAME --new`): a fresh session starts and the
   most recent session is left untouched for later resumption. With
   `--claude-only` or `--pi-only` this skips the resume attempt; with the other
@@ -56,7 +59,7 @@ sandboxctl open my-project --new
 # Open an interactive shell instead
 sandboxctl open my-project --shell
 
-# Open the pi coding agent (for profiles with agent = "pi")
+# Open the pi coding agent explicitly (the default for agent = "pi" profiles)
 sandboxctl open my-project --pi-only
 ```
 

@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.34.2 (2026-11-30)
+
+### Bug Fixes
+
+- **create**: Decode opencode config at source to stop quote breakage
+  ([#252](https://github.com/butler54/sandboxctl/pull/252),
+  [`a8bdd92`](https://github.com/butler54/sandboxctl/commit/a8bdd92819b6a60246b46f6a83eac2a0f914bea0))
+
+
 ## v1.34.1 (2026-11-30)
 
 ### Bug Fixes

@@ -600,9 +600,10 @@ class TestStagePiConfigModelsValidation:
 
     def test_models_json_wrong_api_key_fails_loud(self, tmp_path: Path) -> None:
         """The apiKey must be exactly ${ENMAAS_KEY} for this config — the
-        error names the expected env var (F6)."""
+        error names the expected env var (F6) and never echoes the literal
+        value the user pasted (a likely real secret)."""
         models = json.dumps(
-            {"providers": {"enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_API_KEY}"}}}
+            {"providers": {"enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "sk-CANARY-123"}}}
         )
         home = _write_pi_host(tmp_path, models=models)
         stage_dir = tmp_path / "stage"
@@ -610,9 +611,15 @@ class TestStagePiConfigModelsValidation:
 
         with (
             patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match=r"ENMAAS_KEY.*ENMAAS_API_KEY"),
+            pytest.raises(ValueError) as excinfo,
         ):
             stage_pi_config(stage_dir, _pi_config(tmp_path))
+        message = str(excinfo.value)
+        assert "must be exactly '${ENMAAS_KEY}'" in message
+        assert "not an env-var reference" in message
+        # The literal value (a sentinel for a real pasted key) must never
+        # reach the exception message.
+        assert "sk-CANARY-123" not in message
 
     def test_models_json_expected_env_var_defaults_to_provider_id(self, tmp_path: Path) -> None:
         """Without an explicit api_key_env the expected variable is
@@ -632,7 +639,7 @@ class TestStagePiConfigModelsValidation:
 
         with (
             patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match=r"ENMAAS_API_KEY.*ENMAAS_KEY"),
+            pytest.raises(ValueError, match=r"ENMAAS_API_KEY.*not an env-var reference"),
         ):
             stage_pi_config(stage_dir, config)
 

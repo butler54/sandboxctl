@@ -37,11 +37,14 @@ _OPENAI_CURATED_MODELS = (
 # pi settings.json keys owned by the sandbox image (#247): the image installs
 # pi's npm packages, so the staged settings must not carry the host's package
 # list or changelog bookkeeping — pi would otherwise try to (re)install or
-# update them at runtime.
+# update them at runtime. The image records its own build-time declarations
+# in /sandbox/.pi/agent/image-settings.json, which _merge_pi_image_settings
+# folds back into the staged settings after every staging push.
 _PI_SETTINGS_IMAGE_OWNED_KEYS = ("packages", "lastChangelogVersion", "extensionChangelogVersions")
 
 # Default EnMaaS model ids for the minimal pi settings fallback (#247) —
-# used only when the host's enmaas custom provider declares no models list.
+# used only when the staged models.json's enmaas provider declares no
+# models list.
 _PI_DEFAULT_MODELS = (
     "rits/zai-org/glm-5-3",
     "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
@@ -186,21 +189,62 @@ def stage_opencode_commands(stage_dir: Path) -> int:
     return count
 
 
-def _pi_minimal_settings(config: SandboxctlConfig) -> dict:
+def _pi_enmaas_model_ids(models_data: object) -> list[str]:
+    """Model ids declared by the enmaas provider in a parsed models.json.
+
+    pi's models.json declares each provider's models as either plain id
+    strings or objects with an ``id`` key; both forms are collected so the
+    minimal-settings fallback can mirror what pi will actually read.
+    """
+    providers = models_data.get("providers") if isinstance(models_data, dict) else None
+    entry = providers.get("enmaas") if isinstance(providers, dict) else None
+    models = entry.get("models") if isinstance(entry, dict) else None
+    if not isinstance(models, list):
+        return []
+    ids: list[str] = []
+    for model in models:
+        if isinstance(model, str):
+            ids.append(model)
+        elif isinstance(model, dict) and isinstance(model.get("id"), str):
+            ids.append(model["id"])
+    return ids
+
+
+def _pi_minimal_settings(models_data: object) -> dict:
     """Minimal pi settings staged when the host has no ~/.pi/agent/settings.json.
 
     Model selection only — the sandbox image owns package installation, and
-    pi sandboxes are EnMaaS-only by design (#247). enabledModels follows the
-    host's enmaas custom-provider declaration when it lists models.
+    pi sandboxes are EnMaaS-only by design (#247). defaultModel/enabledModels
+    follow the enmaas provider's models list in the staged models.json (what
+    pi actually reads) when it declares one, falling back to the curated
+    free-tier defaults. ``extensions`` disables pi's builtin MCP client — the
+    sandbox image ships pi-mcp-adapter, which reads the standard
+    /sandbox/.mcp.json written by post-launch setup instead.
     """
-    enmaas = resolved_custom_providers(config.opencode)["enmaas"]
-    enabled = list(enmaas.models) or list(_PI_DEFAULT_MODELS)
+    enabled = _pi_enmaas_model_ids(models_data) or list(_PI_DEFAULT_MODELS)
     default = "rits/zai-org/glm-5-3" if "rits/zai-org/glm-5-3" in enabled else enabled[0]
     return {
         "defaultProvider": "enmaas",
         "defaultModel": default,
         "enabledModels": enabled,
+        "extensions": ["-builtin:mcp"],
     }
+
+
+def _reject_pi_symlink(path: Path) -> None:
+    """Reject a symlinked pi config file — including dangling symlinks.
+
+    Deliberate divergence from the opencode staging functions, which follow
+    symlinks (shutil.copy2/copytree): pi's config files feed a strict JSON
+    validation path that must fail loud on surprises, and a dangling symlink
+    must not be mistaken for an absent file — that would silently fall back
+    to the minimal settings and mask the host's broken state. is_symlink()
+    is therefore checked before exists(): a symlink pointing nowhere still
+    reads as a symlink, not as "missing".
+    """
+    if path.is_symlink():
+        msg = f"pi config file is a symlink: {path}"
+        raise ValueError(msg)
 
 
 def stage_pi_config(stage_dir: Path, config: SandboxctlConfig) -> int:
@@ -208,9 +252,17 @@ def stage_pi_config(stage_dir: Path, config: SandboxctlConfig) -> int:
 
     Copies ~/.pi/agent/{models.json,settings.json,advisor.json,APPEND_SYSTEM.md}
     into /sandbox/.pi/agent/. models.json is required — pi cannot reach any
-    model without it — and advisor.json / APPEND_SYSTEM.md are optional (skipped
-    silently when absent). settings.json is copied with the image-owned keys
-    (packages, changelog bookkeeping) stripped; when the host has none, a
+    model without it — and validated: it must be a JSON object with a
+    providers.enmaas entry whose apiKey is exactly ``${<api_key_env>}`` for
+    the configured enmaas custom provider (ENMAAS_KEY when api_key_env is
+    set, ENMAAS_API_KEY by default), and any defaultProvider named by the
+    staged settings.json must exist among its providers. advisor.json /
+    APPEND_SYSTEM.md are optional (skipped silently when absent).
+
+    settings.json is copied with the image-owned keys (packages, changelog
+    bookkeeping) stripped — the image's own declarations live in
+    /sandbox/.pi/agent/image-settings.json and are merged back after every
+    staging push (see _merge_pi_image_settings); when the host has none, a
     minimal EnMaaS-only one is written. The pi binary, its npm packages, and
     the extensions/ tree are owned by the sandbox image and are never staged.
 
@@ -219,37 +271,56 @@ def stage_pi_config(stage_dir: Path, config: SandboxctlConfig) -> int:
     custom provider fails loud instead of staging config that can never
     authenticate. Returns the number of staged files.
     """
-    if "enmaas" not in resolved_custom_providers(config.opencode):
+    custom_providers = resolved_custom_providers(config.opencode)
+    if "enmaas" not in custom_providers:
         msg = (
             "agent = 'pi' requires the 'enmaas' custom provider "
             "([opencode.custom_providers.enmaas] in config.toml) — pi sandboxes "
             "are EnMaaS-only (#247)"
         )
         raise ValueError(msg)
+    enmaas_env = custom_providers["enmaas"].api_key_env
 
     pi_src = Path.home() / ".pi" / "agent"
     dest = stage_dir / ".pi" / "agent"
     staged = 0
 
     models_src = pi_src / "models.json"
+    _reject_pi_symlink(models_src)
     if not models_src.exists():
         msg = (
             f"pi agent requires a host models.json at {models_src} — pi cannot "
             "reach any model without it (see butler54/settings docs/pi.md)"
         )
         raise FileNotFoundError(msg)
-    if models_src.is_symlink():
-        msg = f"pi config file is a symlink: {models_src}"
+    try:
+        models_data = json.loads(models_src.read_text())
+    except json.JSONDecodeError as exc:
+        msg = f"Host pi models.json is not valid JSON: {models_src}"
+        raise ValueError(msg) from exc
+    if not isinstance(models_data, dict):
+        msg = f"Host pi models.json must be a JSON object: {models_src}"
+        raise ValueError(msg)
+    providers = models_data.get("providers")
+    enmaas_entry = providers.get("enmaas") if isinstance(providers, dict) else None
+    if not isinstance(enmaas_entry, dict):
+        msg = f"Host pi models.json has no providers.enmaas entry: {models_src} — pi sandboxes are EnMaaS-only (#247)"
+        raise ValueError(msg)
+    expected_api_key = f"${{{enmaas_env}}}"
+    if enmaas_entry.get("apiKey") != expected_api_key:
+        msg = (
+            "Host pi models.json providers.enmaas.apiKey must be exactly "
+            f"'{expected_api_key}' so pi consumes the injected {enmaas_env} "
+            f"credential, got {enmaas_entry.get('apiKey')!r}: {models_src}"
+        )
         raise ValueError(msg)
     dest.mkdir(parents=True, exist_ok=True)
     shutil.copy2(models_src, dest / "models.json")
     staged += 1
 
     settings_src = pi_src / "settings.json"
+    _reject_pi_symlink(settings_src)
     if settings_src.exists():
-        if settings_src.is_symlink():
-            msg = f"pi config file is a symlink: {settings_src}"
-            raise ValueError(msg)
         try:
             settings = json.loads(settings_src.read_text())
         except json.JSONDecodeError as exc:
@@ -260,18 +331,24 @@ def stage_pi_config(stage_dir: Path, config: SandboxctlConfig) -> int:
             raise ValueError(msg)
         for key in _PI_SETTINGS_IMAGE_OWNED_KEYS:
             settings.pop(key, None)
-        (dest / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
     else:
-        (dest / "settings.json").write_text(json.dumps(_pi_minimal_settings(config), indent=2) + "\n")
+        settings = _pi_minimal_settings(models_data)
+    default_provider = settings.get("defaultProvider")
+    if isinstance(default_provider, str) and default_provider and default_provider not in providers:
+        declared = ", ".join(sorted(providers)) or "none"
+        msg = (
+            f"Host pi settings.json defaultProvider '{default_provider}' is not a "
+            f"provider declared in models.json (providers: {declared})"
+        )
+        raise ValueError(msg)
+    (dest / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
     staged += 1
 
     for filename in ("advisor.json", "APPEND_SYSTEM.md"):
         optional_src = pi_src / filename
+        _reject_pi_symlink(optional_src)
         if not optional_src.exists():
             continue
-        if optional_src.is_symlink():
-            msg = f"pi config file is a symlink: {optional_src}"
-            raise ValueError(msg)
         shutil.copy2(optional_src, dest / filename)
         staged += 1
 
@@ -773,6 +850,37 @@ def _inject_custom_provider_secrets(name: str, config: SandboxctlConfig) -> dict
     return opencode_providers
 
 
+def _register_codebase_memory_mcp(name: str, opencode_config: dict | None = None) -> None:
+    """Register the codebase-memory MCP server when the image ships it (#123).
+
+    Agent-agnostic (#247): /sandbox/.mcp.json is written for every sandbox —
+    Claude Code reads it directly, and pi's pi-mcp-adapter also reads the
+    standard .mcp.json — so the registration must not be gated on the coding
+    agent. The opencode ``mcp`` patch entry, by contrast, is only merged when
+    the caller passes the accumulated OPENCODE_CONFIG_CONTENT patch (the
+    opencode paths in _refresh_opencode_configuration).
+    """
+    cbm_bin = "/usr/local/bin/codebase-memory-mcp"
+    cbm_present = "present" in osh.sandbox_exec_pipe(name, f"test -x {cbm_bin} && echo present || echo missing")
+    if not cbm_present:
+        return
+    if opencode_config is not None:
+        # opencode: merge an mcp entry (verified against opencode's McpLocalConfig schema).
+        opencode_config.setdefault("mcp", {})["codebase-memory"] = {
+            "type": "local",
+            "command": [cbm_bin],
+            "enabled": True,
+        }
+    # Claude Code / pi (via pi-mcp-adapter): write /sandbox/.mcp.json with the
+    # equivalent mcpServers entry.
+    claude_mcp = json.dumps({"mcpServers": {"codebase-memory": {"command": cbm_bin}}})
+    encoded_mcp = base64.b64encode(claude_mcp.encode()).decode()
+    osh.sandbox_exec_pipe(
+        name,
+        f'echo {encoded_mcp} | base64 -d > /sandbox/.mcp.json; echo "codebase-memory MCP: registered"',
+    )
+
+
 def _refresh_opencode_configuration(name: str, config: SandboxctlConfig, profile: Profile | None) -> None:
     """Inject the sandbox's opencode credentials, providers, and config patch.
 
@@ -842,25 +950,12 @@ def _refresh_opencode_configuration(name: str, config: SandboxctlConfig, profile
     if profile_opencode_raw:
         _deep_merge_config(opencode_config, profile_opencode_raw)
 
-    # codebase-memory-mcp (#123): the base image ships this as a static binary
-    # (arm64-only). When present in the sandbox, register it as a local MCP server for
-    # both agents so it's actually usable, not just an inert binary on disk.
-    cbm_bin = "/usr/local/bin/codebase-memory-mcp"
-    cbm_present = "present" in osh.sandbox_exec_pipe(name, f"test -x {cbm_bin} && echo present || echo missing")
-    if cbm_present:
-        # opencode: merge an mcp entry (verified against opencode's McpLocalConfig schema).
-        opencode_config.setdefault("mcp", {})["codebase-memory"] = {
-            "type": "local",
-            "command": [cbm_bin],
-            "enabled": True,
-        }
-        # Claude Code: write /sandbox/.mcp.json with the equivalent mcpServers entry.
-        claude_mcp = json.dumps({"mcpServers": {"codebase-memory": {"command": cbm_bin}}})
-        encoded_mcp = base64.b64encode(claude_mcp.encode()).decode()
-        osh.sandbox_exec_pipe(
-            name,
-            f'echo {encoded_mcp} | base64 -d > /sandbox/.mcp.json; echo "codebase-memory MCP: registered"',
-        )
+    # codebase-memory-mcp (#123): merge the opencode mcp entry into the patch
+    # (and write /sandbox/.mcp.json) when the image ships the binary. The
+    # registration is agent-agnostic — see _register_codebase_memory_mcp —
+    # but the patch entry only applies to opencode sandboxes, so it is merged
+    # here, on the opencode-only path (doctor --fix re-push included).
+    _register_codebase_memory_mcp(name, opencode_config)
 
     # Inject the combined opencode config via OPENCODE_CONFIG_CONTENT — opencode merges
     # this JSON env var into the user's own config at load time, so providers and the MCP
@@ -880,13 +975,77 @@ def _export_pi_offline(name: str) -> None:
     upsert_bashrc_export(name, "PI_OFFLINE", "1")
 
 
+def _parse_pi_json(raw: object) -> dict | None:
+    """Parse JSON exec output into an object; None when absent or invalid."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _merge_pi_image_settings(name: str) -> None:
+    """Merge the image's build-time pi settings into the staged settings.json (#247).
+
+    The container image installs pi's npm packages at build time and records
+    the declarations (packages, changelog bookkeeping) in
+    /sandbox/.pi/agent/image-settings.json. Staging deliberately strips those
+    image-owned keys from the host settings.json so host declarations never
+    fight the image — without this merge pi would therefore run with zero
+    packages. Reads image-settings.json and the staged settings.json through
+    the sandbox exec machinery, merges the image-owned keys into the staged
+    settings, and writes the merged file back.
+
+    A missing or unreadable image-settings.json is a loud warning, not a hard
+    failure: sandboxes on older images keep working, but pi packages are
+    unavailable there until the image is rebuilt.
+    """
+    raw_image = osh.sandbox_exec_pipe(name, "cat /sandbox/.pi/agent/image-settings.json 2>/dev/null")
+    image_settings = _parse_pi_json(raw_image)
+    if image_settings is None:
+        typer.echo(
+            "  WARNING: /sandbox/.pi/agent/image-settings.json is missing or unreadable — "
+            "pi packages are unavailable in this sandbox; rebuild the sandbox image to restore them"
+        )
+        return
+    staged_settings = _parse_pi_json(osh.sandbox_exec_pipe(name, "cat /sandbox/.pi/agent/settings.json 2>/dev/null"))
+    if staged_settings is None:
+        typer.echo(
+            "  WARNING: could not read /sandbox/.pi/agent/settings.json — image pi package declarations were not merged"
+        )
+        return
+    merged = False
+    for key in _PI_SETTINGS_IMAGE_OWNED_KEYS:
+        if key in image_settings:
+            staged_settings[key] = image_settings[key]
+            merged = True
+    if not merged:
+        # image-settings.json carries none of the image-owned keys — the
+        # staged settings already are the desired end state.
+        return
+    encoded = base64.b64encode(json.dumps(staged_settings, indent=2).encode()).decode()
+    outcome = osh.sandbox_exec_pipe_result(
+        name,
+        f"echo {encoded} | base64 -d > /sandbox/.pi/agent/settings.json && echo merged",
+    )
+    if outcome.exit_code != 0 or "merged" not in outcome.stdout:
+        details = outcome.stderr.strip() or outcome.stdout.strip()
+        msg = f"pi image-settings merge failed (rc={outcome.exit_code})"
+        if details:
+            msg = f"{msg}: {details[:200]}"
+        raise SandboxError(msg)
+
+
 def push_pi_configuration(name: str, config: SandboxctlConfig) -> None:
     """Re-push staged pi config into a running sandbox (doctor --fix, #247).
 
     Mirrors the opencode OPENCODE_CONFIG_CONTENT re-push: re-runs the host →
     /sandbox/.pi/agent staging over the live filesystem so config edits (new
     models, changed defaults) reach running pi sandboxes without recreation,
-    and re-asserts PI_OFFLINE.
+    re-merges the image's package declarations into the freshly staged
+    settings.json, and re-asserts PI_OFFLINE.
     """
     with tempfile.TemporaryDirectory() as stage_root:
         stage_dir = Path(stage_root) / "sandbox"
@@ -896,6 +1055,7 @@ def push_pi_configuration(name: str, config: SandboxctlConfig) -> None:
         staged_dir = stage_dir / ".pi" / "agent"
         for item in sorted(staged_dir.iterdir()):
             osh.sandbox_upload(name, item, f"/sandbox/.pi/agent/{item.name}")
+    _merge_pi_image_settings(name)
     _export_pi_offline(name)
 
 
@@ -983,11 +1143,18 @@ def post_launch_setup(
     # Coding-agent-specific configuration (#247). opencode (default): the YOLO
     # permission export plus the generated credentials/config patch. pi: its
     # config was staged at create time (stage_pi_config) and it runs offline —
-    # only the shared custom-provider API keys (ENMAAS_KEY) are injected here.
-    # Claude Code staging above stays unconditional for both agents.
+    # only the shared custom-provider API keys (ENMAAS_KEY) are injected here,
+    # plus the merge of the image's package declarations into the staged
+    # settings.json. Claude Code staging above stays unconditional for both
+    # agents.
     if profile.agent == "pi":
         _inject_custom_provider_secrets(name, config)
         _export_pi_offline(name)
+        # F1/#247: staging strips the image-owned keys from the host
+        # settings.json; the image's own declarations live in
+        # image-settings.json and must be merged back or pi runs with zero
+        # packages.
+        _merge_pi_image_settings(name)
     else:
         # OpenCode autonomous ("YOLO") mode (#128): auto-approve all tool actions inside
         # the isolated sandbox. opencode reads OPENCODE_PERMISSION as JSON; "*" applies to
@@ -1003,6 +1170,14 @@ def post_launch_setup(
         # and the OPENCODE_CONFIG_CONTENT patch. Extracted so doctor --fix can
         # re-push a regenerated patch into running sandboxes.
         _refresh_opencode_configuration(name, config, profile)
+
+    # codebase-memory MCP (#123): agent-agnostic registration — the
+    # /sandbox/.mcp.json write serves Claude Code (which reads it directly)
+    # and pi (pi-mcp-adapter reads the standard .mcp.json) alike. opencode
+    # sandboxes registered above through _refresh_opencode_configuration,
+    # which also merges the mcp patch entry into OPENCODE_CONFIG_CONTENT;
+    # this unconditional call is idempotent for them.
+    _register_codebase_memory_mcp(name)
 
     if profile.ssh:
         typer.echo("Configuring SSH proxy hosts...")
@@ -1248,15 +1423,20 @@ def create_sandbox(
     typer.echo(f"{'=' * 40}")
     typer.echo(f"Creating sandbox: {name}")
     typer.echo(f"Profile: {profile.name}")
-    typer.echo(f"Model: {model}")
-    if config.opencode.openai_accounts:
-        typer.echo(f"OpenCode configured accounts: {', '.join(config.opencode.openai_accounts)}")
-    if opencode_model := opencode_config.get("model"):
-        typer.echo(f"OpenCode model: {opencode_model}")
-    agents = opencode_config.get("agent", {})
-    for agent in ("plan", "build"):
-        if agent_model := agents.get(agent, {}).get("model"):
-            typer.echo(f"OpenCode {agent} model: {agent_model}")
+    if profile.agent == "pi":
+        # pi selects its model from the staged models.json/settings.json —
+        # the Claude/opencode model line would be misleading (#247).
+        typer.echo("Agent: pi")
+    else:
+        typer.echo(f"Model: {model}")
+        if config.opencode.openai_accounts:
+            typer.echo(f"OpenCode configured accounts: {', '.join(config.opencode.openai_accounts)}")
+        if opencode_model := opencode_config.get("model"):
+            typer.echo(f"OpenCode model: {opencode_model}")
+        agents = opencode_config.get("agent", {})
+        for agent in ("plan", "build"):
+            if agent_model := agents.get(agent, {}).get("model"):
+                typer.echo(f"OpenCode {agent} model: {agent_model}")
     typer.echo(f"{'=' * 40}\n")
 
     with tempfile.TemporaryDirectory() as stage_root, tempfile.TemporaryDirectory() as policy_root:

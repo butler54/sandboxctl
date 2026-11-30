@@ -13,6 +13,7 @@ from sandboxctl.config import CustomProviderConfig, OpencodeConfig, SandboxctlCo
 from sandboxctl.create import post_launch_setup, push_pi_configuration, stage_pi_config
 from sandboxctl.models import Profile
 from sandboxctl.open_cmd import open_sandbox
+from sandboxctl.openshell import SandboxError
 from sandboxctl.policy import render_policy
 from sandboxctl.profile import load_profile
 from sandboxctl.provider_profiles import custom_provider_profile
@@ -31,6 +32,20 @@ ENMAAS = CustomProviderConfig(
     keychain_service="sandboxctl-enmaas-key",
 )
 
+# A valid host models.json for the ENMAAS provider declaration above: the
+# enmaas entry's apiKey must match the resolved api_key_env exactly (F6).
+ENMAAS_MODELS_JSON = json.dumps(
+    {
+        "providers": {
+            "enmaas": {
+                "baseUrl": "https://api.enmaas.devshift.net/v1",
+                "api": "openai-completions",
+                "apiKey": "${ENMAAS_KEY}",
+            }
+        }
+    }
+)
+
 
 def _pi_config(tmp_path: Path) -> SandboxctlConfig:
     return SandboxctlConfig(
@@ -42,7 +57,7 @@ def _pi_config(tmp_path: Path) -> SandboxctlConfig:
 def _write_pi_host(
     tmp_path: Path,
     *,
-    models: str = '{"providers": {}}',
+    models: str = ENMAAS_MODELS_JSON,
     settings: dict | None = None,
     advisor: bool = True,
     append_system: bool = True,
@@ -59,6 +74,18 @@ def _write_pi_host(
     if append_system:
         (pi_dir / "APPEND_SYSTEM.md").write_text("# extra system prompt")
     return home
+
+
+def _json_loads_b64(token: str) -> dict:
+    """Decode a base64 JSON fragment embedded in an exec script (test helper)."""
+    import base64 as _b64
+
+    return json.loads(_b64.b64decode(token).decode())
+
+
+def _b64_payload(script: str) -> str:
+    """Extract the base64 payload from an `echo <b64> | base64 -d ...` script."""
+    return script.split("echo ", 1)[1].split(" | base64", 1)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -135,12 +162,14 @@ class TestStagePiConfig:
 
         dest = stage_dir / ".pi" / "agent"
         assert staged == 4
-        assert (dest / "models.json").read_text() == '{"providers": {}}'
+        assert (dest / "models.json").read_text() == ENMAAS_MODELS_JSON
         assert json.loads((dest / "settings.json").read_text()) == {"defaultProvider": "enmaas"}
         assert (dest / "advisor.json").read_text() == '{"enabled": true}'
         assert (dest / "APPEND_SYSTEM.md").read_text() == "# extra system prompt"
 
-    def test_settings_strips_image_owned_keys(self, tmp_path: Path) -> None:
+    def test_settings_strips_host_image_owned_keys(self, tmp_path: Path) -> None:
+        """Staging strips the host's image-owned keys; the image's own
+        declarations are merged back post-launch (see TestMergePiImageSettings)."""
         home = _write_pi_host(
             tmp_path,
             settings={
@@ -164,6 +193,7 @@ class TestStagePiConfig:
         assert "extensionChangelogVersions" not in settings
 
     def test_minimal_settings_when_host_settings_missing(self, tmp_path: Path) -> None:
+        """No models list in models.json → curated free-tier defaults (F1)."""
         home = _write_pi_host(tmp_path, settings=None)
         stage_dir = tmp_path / "stage"
         stage_dir.mkdir()
@@ -176,11 +206,69 @@ class TestStagePiConfig:
             "defaultProvider": "enmaas",
             "defaultModel": "rits/zai-org/glm-5-3",
             "enabledModels": list(ENMAAS_MODELS),
+            "extensions": ["-builtin:mcp"],
         }
 
+    def test_minimal_settings_derived_from_models_json(self, tmp_path: Path) -> None:
+        """enabledModels/defaultModel follow the staged models.json's enmaas
+        provider models list — what pi actually reads (F1)."""
+        models = json.dumps(
+            {
+                "providers": {
+                    "enmaas": {
+                        "baseUrl": "https://api.enmaas.devshift.net/v1",
+                        "apiKey": "${ENMAAS_KEY}",
+                        "models": [
+                            {"id": "rits/zai-org/glm-5-3", "name": "GLM 5.3"},
+                            {"id": "custom/other-model", "name": "Other"},
+                        ],
+                    }
+                }
+            }
+        )
+        home = _write_pi_host(tmp_path, models=models, settings=None)
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with patch("sandboxctl.create.Path.home", return_value=home):
+            stage_pi_config(stage_dir, _pi_config(tmp_path))
+
+        settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
+        assert settings["enabledModels"] == ["rits/zai-org/glm-5-3", "custom/other-model"]
+        assert settings["defaultModel"] == "rits/zai-org/glm-5-3"
+        assert settings["extensions"] == ["-builtin:mcp"]
+
+    def test_minimal_settings_default_model_falls_back_to_first(self, tmp_path: Path) -> None:
+        """Without the GLM default in the models list, the first model wins."""
+        models = json.dumps(
+            {
+                "providers": {
+                    "enmaas": {
+                        "baseUrl": "https://api.enmaas.devshift.net/v1",
+                        "apiKey": "${ENMAAS_KEY}",
+                        "models": [{"id": "custom/other-model", "name": "Other"}],
+                    }
+                }
+            }
+        )
+        home = _write_pi_host(tmp_path, models=models, settings=None)
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with patch("sandboxctl.create.Path.home", return_value=home):
+            stage_pi_config(stage_dir, _pi_config(tmp_path))
+
+        settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
+        assert settings["defaultModel"] == "custom/other-model"
+        assert settings["enabledModels"] == ["custom/other-model"]
+
     def test_minimal_settings_fall_back_to_default_models(self, tmp_path: Path) -> None:
-        """Without an enmaas models list, the curated free-tier defaults apply."""
-        home = _write_pi_host(tmp_path, settings=None)
+        """Without an enmaas models list in models.json, the curated
+        free-tier defaults apply (config declaration no longer consulted)."""
+        models = json.dumps(
+            {"providers": {"enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_API_KEY}"}}}
+        )
+        home = _write_pi_host(tmp_path, models=models, settings=None)
         stage_dir = tmp_path / "stage"
         stage_dir.mkdir()
         config = SandboxctlConfig(
@@ -201,7 +289,7 @@ class TestStagePiConfig:
         ]
 
     def test_missing_models_json_fails_loud(self, tmp_path: Path) -> None:
-        home = _write_pi_host(tmp_path, models="{}")
+        home = _write_pi_host(tmp_path)
         (home / ".pi" / "agent" / "models.json").unlink()
         stage_dir = tmp_path / "stage"
         stage_dir.mkdir()
@@ -263,8 +351,59 @@ class TestStagePiConfig:
         pi_dir = home / ".pi" / "agent"
         (pi_dir / "models.json").unlink()
         outside = tmp_path / "outside.json"
-        outside.write_text("{}")
+        outside.write_text(ENMAAS_MODELS_JSON)
         (pi_dir / "models.json").symlink_to(outside)
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            pytest.raises(ValueError, match="symlink"),
+        ):
+            stage_pi_config(stage_dir, _pi_config(tmp_path))
+
+    def test_symlinked_settings_json_rejected(self, tmp_path: Path) -> None:
+        """A settings.json symlink fails loud even though it points somewhere
+        valid — pi staging rejects symlinks outright (F12)."""
+        home = _write_pi_host(tmp_path, settings={"defaultProvider": "enmaas"})
+        pi_dir = home / ".pi" / "agent"
+        real_settings = pi_dir / "settings.json"
+        content = real_settings.read_text()
+        real_settings.unlink()
+        outside = tmp_path / "outside-settings.json"
+        outside.write_text(content)
+        (pi_dir / "settings.json").symlink_to(outside)
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            pytest.raises(ValueError, match="symlink"),
+        ):
+            stage_pi_config(stage_dir, _pi_config(tmp_path))
+
+    def test_dangling_symlinked_settings_fails_loud(self, tmp_path: Path) -> None:
+        """A DANGLING settings.json symlink must fail loud, not silently fall
+        back to the minimal settings (F12): is_symlink() is checked before
+        exists()."""
+        home = _write_pi_host(tmp_path, settings={"defaultProvider": "enmaas"})
+        pi_dir = home / ".pi" / "agent"
+        (pi_dir / "settings.json").unlink()
+        (pi_dir / "settings.json").symlink_to(tmp_path / "nonexistent-settings.json")
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            pytest.raises(ValueError, match="symlink"),
+        ):
+            stage_pi_config(stage_dir, _pi_config(tmp_path))
+
+    def test_dangling_symlinked_optional_file_fails_loud(self, tmp_path: Path) -> None:
+        home = _write_pi_host(tmp_path, settings={"defaultProvider": "enmaas"})
+        pi_dir = home / ".pi" / "agent"
+        (pi_dir / "advisor.json").unlink()
+        (pi_dir / "advisor.json").symlink_to(tmp_path / "nonexistent-advisor.json")
         stage_dir = tmp_path / "stage"
         stage_dir.mkdir()
 
@@ -285,6 +424,155 @@ class TestStagePiConfig:
             pytest.raises(ValueError, match="not valid JSON"),
         ):
             stage_pi_config(stage_dir, _pi_config(tmp_path))
+
+
+# ---------------------------------------------------------------------------
+# models.json validation (F6)
+# ---------------------------------------------------------------------------
+
+
+class TestStagePiConfigModelsValidation:
+    def test_models_json_invalid_json_fails_loud(self, tmp_path: Path) -> None:
+        home = _write_pi_host(tmp_path, models="{not json")
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            pytest.raises(ValueError, match="models.json is not valid JSON"),
+        ):
+            stage_pi_config(stage_dir, _pi_config(tmp_path))
+
+    def test_models_json_non_object_fails_loud(self, tmp_path: Path) -> None:
+        home = _write_pi_host(tmp_path, models="[]")
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            pytest.raises(ValueError, match="models.json must be a JSON object"),
+        ):
+            stage_pi_config(stage_dir, _pi_config(tmp_path))
+
+    def test_models_json_missing_enmaas_entry_fails_loud(self, tmp_path: Path) -> None:
+        models = json.dumps({"providers": {"openai": {"apiKey": "${ENMAAS_KEY}"}}})
+        home = _write_pi_host(tmp_path, models=models)
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            pytest.raises(ValueError, match="providers.enmaas"),
+        ):
+            stage_pi_config(stage_dir, _pi_config(tmp_path))
+
+    def test_models_json_missing_providers_fails_loud(self, tmp_path: Path) -> None:
+        home = _write_pi_host(tmp_path, models="{}")
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            pytest.raises(ValueError, match="providers.enmaas"),
+        ):
+            stage_pi_config(stage_dir, _pi_config(tmp_path))
+
+    def test_models_json_wrong_api_key_fails_loud(self, tmp_path: Path) -> None:
+        """The apiKey must be exactly ${ENMAAS_KEY} for this config — the
+        error names the expected env var (F6)."""
+        models = json.dumps(
+            {"providers": {"enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_API_KEY}"}}}
+        )
+        home = _write_pi_host(tmp_path, models=models)
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            pytest.raises(ValueError, match=r"ENMAAS_KEY.*ENMAAS_API_KEY"),
+        ):
+            stage_pi_config(stage_dir, _pi_config(tmp_path))
+
+    def test_models_json_expected_env_var_defaults_to_provider_id(self, tmp_path: Path) -> None:
+        """Without an explicit api_key_env the expected variable is
+        ENMAAS_API_KEY (not ENMAAS_KEY) — and the error names it (F6)."""
+        models = json.dumps(
+            {"providers": {"enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_KEY}"}}}
+        )
+        home = _write_pi_host(tmp_path, models=models)
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                custom_providers={"enmaas": CustomProviderConfig(base_url="https://api.enmaas.devshift.net/v1")}
+            ),
+        )
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            pytest.raises(ValueError, match=r"ENMAAS_API_KEY.*ENMAAS_KEY"),
+        ):
+            stage_pi_config(stage_dir, config)
+
+    def test_models_json_default_env_var_happy_path(self, tmp_path: Path) -> None:
+        """${ENMAAS_API_KEY} is accepted when api_key_env is unset."""
+        models = json.dumps(
+            {"providers": {"enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_API_KEY}"}}}
+        )
+        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "enmaas"})
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                custom_providers={"enmaas": CustomProviderConfig(base_url="https://api.enmaas.devshift.net/v1")}
+            ),
+        )
+
+        with patch("sandboxctl.create.Path.home", return_value=home):
+            staged = stage_pi_config(stage_dir, config)
+
+        assert staged == 4
+        assert json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text()) == {"defaultProvider": "enmaas"}
+
+    def test_settings_default_provider_not_in_models_fails_loud(self, tmp_path: Path) -> None:
+        models = json.dumps(
+            {
+                "providers": {
+                    "enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_KEY}"},
+                    "openai": {"apiKey": "${OPENAI_API_KEY}"},
+                }
+            }
+        )
+        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "ghost"})
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            pytest.raises(ValueError, match="defaultProvider 'ghost'"),
+        ):
+            stage_pi_config(stage_dir, _pi_config(tmp_path))
+
+    def test_settings_default_provider_in_models_passes(self, tmp_path: Path) -> None:
+        models = json.dumps(
+            {
+                "providers": {
+                    "enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_KEY}"},
+                    "openai": {"apiKey": "${OPENAI_API_KEY}"},
+                }
+            }
+        )
+        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "openai"})
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with patch("sandboxctl.create.Path.home", return_value=home):
+            staged = stage_pi_config(stage_dir, _pi_config(tmp_path))
+
+        assert staged == 4
+        assert json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text()) == {"defaultProvider": "openai"}
 
 
 # ---------------------------------------------------------------------------
@@ -359,6 +647,117 @@ class TestPostLaunchPiGating:
         assert '\\"*\\":\\"allow\\"' in perm_scripts[0]
         assert not any("PI_OFFLINE" in s for s in scripts)
 
+    def test_pi_merges_image_settings_after_staging(self, tmp_path: Path) -> None:
+        """F1: post-launch merges the image's package declarations into the
+        staged settings.json — without it pi runs with zero packages."""
+
+        image_settings = {
+            "packages": ["npm:pi-web-access"],
+            "lastChangelogVersion": "1.6.1",
+            "extensionChangelogVersions": {"pi-web-access": "1.0.0"},
+        }
+        staged_settings = {"defaultProvider": "enmaas", "defaultModel": "rits/zai-org/glm-5-3"}
+        config = _post_launch_config(tmp_path)
+
+        def fake_exec(name: str, script: str) -> str:
+            if "cat /sandbox/.pi/agent/image-settings.json" in script:
+                return json.dumps(image_settings)
+            if "cat /sandbox/.pi/agent/settings.json" in script:
+                return json.dumps(staged_settings)
+            return ""
+
+        def credential_for(service: str, account: str) -> str | None:
+            return "enmaas-secret" if service == "sandboxctl-enmaas-key" else None
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="merged\n", stderr=""),
+            ) as mock_result,
+            patch("sandboxctl.create.get_credential", side_effect=credential_for),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", Profile(name="test", mlflow=False, agent="pi"), config)
+
+        merge_calls = [
+            c.args[1] for c in mock_result.call_args_list if "base64 -d > /sandbox/.pi/agent/settings.json" in c.args[1]
+        ]
+        assert len(merge_calls) == 1
+        merged = _json_loads_b64(_b64_payload(merge_calls[0]))
+        assert merged["packages"] == ["npm:pi-web-access"]
+        assert merged["lastChangelogVersion"] == "1.6.1"
+        assert merged["extensionChangelogVersions"] == {"pi-web-access": "1.0.0"}
+        # Host-owned keys survive the merge.
+        assert merged["defaultProvider"] == "enmaas"
+        assert merged["defaultModel"] == "rits/zai-org/glm-5-3"
+
+    def test_pi_warns_when_image_settings_missing(self, tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+        """F1: an absent image-settings.json is a loud warning, not a failure."""
+        config = _post_launch_config(tmp_path)
+
+        def fake_exec(name: str, script: str) -> str:
+            if "cat /sandbox/.pi/agent/image-settings.json" in script:
+                return ""
+            if "cat /sandbox/.pi/agent/settings.json" in script:
+                return json.dumps({"defaultProvider": "enmaas"})
+            return ""
+
+        def credential_for(service: str, account: str) -> str | None:
+            return "enmaas-secret" if service == "sandboxctl-enmaas-key" else None
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result") as mock_result,
+            patch("sandboxctl.create.get_credential", side_effect=credential_for),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", Profile(name="test", mlflow=False, agent="pi"), config)
+
+        out = capsys.readouterr().out
+        assert "WARNING" in out
+        assert "image-settings.json" in out
+        assert "rebuild" in out
+        # No merge write was attempted.
+        assert not any("base64 -d > /sandbox/.pi/agent/settings.json" in str(c) for c in mock_result.call_args_list)
+
+    def test_pi_still_gets_codebase_memory_mcp(self, tmp_path: Path) -> None:
+        """F5: the codebase-memory registration is agent-agnostic — a pi
+        sandbox gets /sandbox/.mcp.json (pi-mcp-adapter reads it) even though
+        the opencode patch path is skipped."""
+        config = _post_launch_config(tmp_path)
+
+        def fake_exec(name: str, script: str) -> str:
+            if "codebase-memory-mcp" in script and "test -x" in script:
+                return "present"
+            if "cat /sandbox/.pi/agent/image-settings.json" in script:
+                return json.dumps({"packages": ["npm:pi-web-access"]})
+            if "cat /sandbox/.pi/agent/settings.json" in script:
+                return json.dumps({"defaultProvider": "enmaas"})
+            return ""
+
+        def credential_for(service: str, account: str) -> str | None:
+            return "enmaas-secret" if service == "sandboxctl-enmaas-key" else None
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec) as mock_pipe,
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="merged\n", stderr=""),
+            ),
+            patch("sandboxctl.create.get_credential", side_effect=credential_for),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", Profile(name="test", mlflow=False, agent="pi"), config)
+
+        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        assert any(".mcp.json" in s and "codebase-memory" in s for s in scripts)
+        # ...but no opencode OPENCODE_CONFIG_CONTENT injection.
+        assert not any("OPENCODE_PERMISSION" in s for s in scripts)
+
 
 # ---------------------------------------------------------------------------
 # push_pi_configuration (doctor --fix re-push)
@@ -397,6 +796,95 @@ class TestPushPiConfiguration:
             patch("sandboxctl.create.Path.home", return_value=home),
             patch("sandboxctl.openshell.sandbox_exec_pipe"),
             pytest.raises(ValueError, match="enmaas"),
+        ):
+            push_pi_configuration("mybox", config)
+
+    def test_repush_merges_image_settings(self, tmp_path: Path) -> None:
+        """F1: the doctor re-push merges the image's package declarations
+        into the freshly staged settings.json (upload → merge → offline)."""
+        home = _write_pi_host(tmp_path, settings={"defaultProvider": "enmaas"})
+        config = _pi_config(tmp_path)
+        image_settings = {
+            "packages": ["npm:pi-web-access", "npm:pi-mcp-adapter"],
+            "lastChangelogVersion": "1.6.1",
+        }
+        staged_settings = {"defaultProvider": "enmaas"}
+
+        def fake_exec(name: str, script: str) -> str:
+            if "cat /sandbox/.pi/agent/image-settings.json" in script:
+                return json.dumps(image_settings)
+            if "cat /sandbox/.pi/agent/settings.json" in script:
+                return json.dumps(staged_settings)
+            return ""
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_upload"),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="merged\n", stderr=""),
+            ) as mock_result,
+        ):
+            push_pi_configuration("mybox", config)
+
+        merge_calls = [
+            c.args[1] for c in mock_result.call_args_list if "base64 -d > /sandbox/.pi/agent/settings.json" in c.args[1]
+        ]
+        assert len(merge_calls) == 1
+        merged = _json_loads_b64(_b64_payload(merge_calls[0]))
+        assert merged["packages"] == ["npm:pi-web-access", "npm:pi-mcp-adapter"]
+        assert merged["lastChangelogVersion"] == "1.6.1"
+        assert merged["defaultProvider"] == "enmaas"
+
+    def test_repush_warns_when_image_settings_missing(self, tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+        """F1: no image-settings.json in the sandbox → loud warning, push
+        still completes (older images must not hard-fail)."""
+        home = _write_pi_host(tmp_path, settings={"defaultProvider": "enmaas"})
+        config = _pi_config(tmp_path)
+
+        def fake_exec(name: str, script: str) -> str:
+            if "cat /sandbox/.pi/agent/image-settings.json" in script:
+                return ""
+            if "cat /sandbox/.pi/agent/settings.json" in script:
+                return json.dumps({"defaultProvider": "enmaas"})
+            return ""
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_upload"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result") as mock_result,
+        ):
+            push_pi_configuration("mybox", config)
+
+        out = capsys.readouterr().out
+        assert "WARNING" in out
+        assert "image-settings.json" in out
+        # PI_OFFLINE is still re-asserted despite the warning.
+        assert not any("base64 -d > /sandbox/.pi/agent/settings.json" in str(c) for c in mock_result.call_args_list)
+
+    def test_repush_merge_write_failure_fails_loud(self, tmp_path: Path) -> None:
+        """A failed merge write is an operational error, not image age."""
+        home = _write_pi_host(tmp_path, settings={"defaultProvider": "enmaas"})
+        config = _pi_config(tmp_path)
+
+        def fake_exec(name: str, script: str) -> str:
+            if "cat /sandbox/.pi/agent/image-settings.json" in script:
+                return json.dumps({"packages": ["npm:pi-web-access"]})
+            if "cat /sandbox/.pi/agent/settings.json" in script:
+                return json.dumps({"defaultProvider": "enmaas"})
+            return ""
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_upload"),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=1, stdout="", stderr="disk full"),
+            ),
+            pytest.raises(SandboxError, match="merge failed"),
         ):
             push_pi_configuration("mybox", config)
 

@@ -486,7 +486,7 @@ class TestOpencodeConfigInjection:
             _inject_opencode_config_content("mybox", {"model": "x"})
         script = mock_exec.call_args[0][1]
         self._assert_valid_bash(script)
-        assert "sed -i '/^export OPENCODE_CONFIG_CONTENT=/d'" in script
+        assert r"sed -i '/^[[:space:]]*export[[:space:]]\+OPENCODE_CONFIG_CONTENT=/d'" in script
         assert "grep -q OPENCODE_CONFIG_CONTENT" not in script
         assert "OPENCODE_CONFIG_CONTENT" in script
 
@@ -496,6 +496,84 @@ class TestOpencodeConfigInjection:
         with patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=bad):
             with pytest.raises(SandboxError, match="injection failed"):
                 _inject_opencode_config_content("mybox", {"model": "x"})
+
+    def test_config_content_round_trips_hostile_json(self, tmp_path: Path) -> None:
+        """JSON with quotes/metachars must source cleanly and round-trip exactly.
+
+        The old single-quoted form was terminated early by any single quote
+        in the payload: sourcing .bashrc failed with ``unexpected EOF`` and
+        every subsequent export line was silently skipped. Regression test
+        executed in real bash, mirroring the TestUpsertBashrcExport style
+        in tests/test_credentials.py.
+        """
+        patch_obj = {
+            "description": "Reviewer — don't nitpick",
+            "double": 'a "quoted" value',
+            "dollar": "$HOME ${VAR} $(id)",
+            "backtick": "back`tick` `id`",
+            "backslash": "back\\slash and % percent",
+            "unicode": "unicode-é中",
+        }
+        ok = MagicMock(exit_code=0, stdout="OpenCode config content: configured\n", stderr="")
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec:
+            _inject_opencode_config_content("mybox", patch_obj)
+        script = mock_exec.call_args[0][1]
+
+        # The JSON payload never appears literally in the transport script.
+        payload = json.dumps(patch_obj)
+        assert payload not in script
+        assert "don't" not in script
+
+        # A subsequent export line must still source after the config line —
+        # this is exactly what the old quoting bug broke.
+        rc_path = tmp_path / ".bashrc"
+        rc_path.write_text("export OPENCODE_PERMISSION=plan\n")
+        localized = script.replace("/sandbox/.bashrc", str(rc_path))
+        result = subprocess.run(["bash", "-c", localized], check=True, capture_output=True, text=True)
+        assert "configured" in result.stdout
+
+        source_result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source "$1"; printf "%s" "$OPENCODE_CONFIG_CONTENT"; printf "\\n%s" "$OPENCODE_PERMISSION"',
+                "_",
+                str(rc_path),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert source_result.returncode == 0, source_result.stderr
+        assert source_result.stderr == ""
+        lines = source_result.stdout.split("\n")
+        assert json.loads(lines[0]) == patch_obj
+        assert lines[1] == "plan"
+        # The plaintext JSON is never written to the profile.
+        assert payload not in rc_path.read_text()
+
+    def test_config_content_round_trip_replaces_existing_export(self, tmp_path: Path) -> None:
+        """Upsert: a stale decode-at-source export line is replaced, not duplicated."""
+        ok = MagicMock(exit_code=0, stdout="OpenCode config content: configured\n", stderr="")
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec:
+            _inject_opencode_config_content("mybox", {"model": "first"})
+            _inject_opencode_config_content("mybox", {"model": "second"})
+        script = mock_exec.call_args[0][1]
+
+        rc_path = tmp_path / ".bashrc"
+        rc_path.write_text("")
+        localized = script.replace("/sandbox/.bashrc", str(rc_path))
+        for _ in range(2):
+            subprocess.run(["bash", "-c", localized], check=True, capture_output=True, text=True)
+
+        contents = rc_path.read_text()
+        assert contents.count("export OPENCODE_CONFIG_CONTENT=") == 1
+        source_result = subprocess.run(
+            ["bash", "-c", 'source "$1"; printf "%s" "$OPENCODE_CONFIG_CONTENT"', "_", str(rc_path)],
+            capture_output=True,
+            text=True,
+        )
+        assert source_result.returncode == 0, source_result.stderr
+        assert json.loads(source_result.stdout) == {"model": "second"}
 
     def test_auth_content_writes_auth_json(self) -> None:
         """opencode reads ~/.local/share/opencode/auth.json, not an env var."""
@@ -537,7 +615,7 @@ class TestOpencodeConfigInjection:
         assert config_scripts, "OPENCODE_CONFIG_CONTENT was not injected"
         import re as _re
 
-        b64 = _re.search(r"echo ([A-Za-z0-9+/=]+) \| base64 -d", config_scripts[0]).group(1)
+        b64 = _re.search(r"printf %s ([A-Za-z0-9+/=]+) \| base64 -d", config_scripts[0]).group(1)
         patch_dict = json.loads(base64.b64decode(b64))
         models = patch_dict["provider"]["example"]["models"]
         assert models["m-1m"] == {"limit": {"context": 1000000}}
@@ -589,7 +667,7 @@ class TestOpencodeConfigInjection:
         assert config_scripts, "OPENCODE_CONFIG_CONTENT was not injected"
         import re as _re
 
-        b64 = _re.search(r"echo ([A-Za-z0-9+/=]+) \| base64 -d", config_scripts[0]).group(1)
+        b64 = _re.search(r"printf %s ([A-Za-z0-9+/=]+) \| base64 -d", config_scripts[0]).group(1)
         block = json.loads(base64.b64decode(b64))["provider"]["example"]
         # Profile fragment wins over the generated name/apiKey...
         assert block["name"] == "Profile Override"

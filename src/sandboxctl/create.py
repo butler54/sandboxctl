@@ -440,15 +440,26 @@ def _inject_opencode_config_content(name: str, patch: dict) -> None:
     and `doctor --fix` instead of being skipped by a stale create-time value —
     the same failure mode fixed for rotated credentials in c967321.
 
+    The export line uses the hardened decode-at-source form from
+    ``credentials.upsert_bashrc_export``:
+    ``export OPENCODE_CONFIG_CONTENT="$(printf %s <base64> | base64 -d)"``.
+    The old form appended the decoded JSON between single quotes, so any
+    single quote in the payload (e.g. a profile fragment like
+    ``description = "Reviewer — don't nitpick"``) terminated the quoting
+    early: sourcing .bashrc failed with ``unexpected EOF`` and every
+    subsequent export line (OPENCODE_PERMISSION, GITLAB_TOKEN, ...) was
+    silently skipped. Only the base64 alphabet — which cannot contain
+    quotes, ``$`` or backticks — is written literally.
+
     Failure-loud: the outcome is checked (004 FR-002 pattern) because the
     stdout-only exec helper silently discards shell syntax errors.
     """
     encoded = base64.b64encode(json.dumps(patch).encode()).decode()
     script = (
-        "sed -i '/^export OPENCODE_CONFIG_CONTENT=/d' /sandbox/.bashrc 2>/dev/null; "
-        '{ printf "export OPENCODE_CONFIG_CONTENT=\'" >> /sandbox/.bashrc && '
-        f"echo {encoded} | base64 -d >> /sandbox/.bashrc && "
-        'printf "\'\\n" >> /sandbox/.bashrc; }; '
+        "sed -i '/^[[:space:]]*export[[:space:]]\\+OPENCODE_CONFIG_CONTENT=/d' "
+        "/sandbox/.bashrc 2>/dev/null; "
+        f"printf 'export OPENCODE_CONFIG_CONTENT=\"$(printf %s {encoded} | base64 -d)\"\\n' "
+        ">> /sandbox/.bashrc; "
         'echo "OpenCode config content: configured"'
     )
     outcome = osh.sandbox_exec_pipe_result(name, script)

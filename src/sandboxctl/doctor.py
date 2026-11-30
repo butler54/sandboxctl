@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -24,6 +25,8 @@ from sandboxctl.policy import (
     fix_policy_drift,  # noqa: F401
 )
 from sandboxctl.profile import list_profiles, load_profile
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Result dataclasses (CheckResult and FixResult live in sandboxctl.policy and
@@ -957,6 +960,16 @@ def fix_sandbox_credentials(
         try:
             profile = load_profile(sandbox_name, config)
         except FileNotFoundError:
+            profile = None
+        except Exception as exc:  # noqa: BLE001
+            # A broken profile must not silently drop the [opencode.config]
+            # fragment from the re-injected patch: surface it, then continue
+            # with the generated (fragment-free) configuration.
+            logger.warning(
+                "Could not load profile %r for opencode config re-injection: %s",
+                sandbox_name,
+                exc,
+            )
             profile = None
         _refresh_opencode_configuration(sandbox_name, config, profile)
         results.append(

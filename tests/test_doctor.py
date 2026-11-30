@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 from typer.testing import CliRunner
 
 from sandboxctl.cli import app
@@ -713,6 +715,25 @@ class TestOrchestration:
         assert results[-1].success is True
         assert results[-1].name == "opencode config"
         assert "re-injected" in results[-1].details
+
+    def test_fix_sandbox_logs_broken_profile_during_reinjection(self, caplog: pytest.LogCaptureFixture) -> None:
+        """A non-FileNotFoundError profile load is logged, not silently ignored."""
+        cfg = _make_config()
+        health_report = MagicMock(healthy=True)
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=health_report),
+            patch("sandboxctl.create._refresh_opencode_configuration") as mock_refresh,
+            patch("sandboxctl.profile.load_profile", side_effect=ValueError("bad fragment")),
+            caplog.at_level(logging.WARNING, logger="sandboxctl.doctor"),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[])
+
+        assert "bad fragment" in caplog.text
+        assert "mybox" in caplog.text
+        # Re-injection still proceeds with the generated (fragment-free) config.
+        mock_refresh.assert_called_once()
+        assert results[-1].name == "opencode config"
+        assert results[-1].success is True
 
 
 # =========================================================================

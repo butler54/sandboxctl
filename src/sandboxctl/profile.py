@@ -35,6 +35,9 @@ def load_profile(name: str, config: SandboxctlConfig) -> Profile:
     extensions = Extensions(**data.get("extensions", {}))
     opencode = OpencodeProfileConfig(**data.get("opencode", {}))
     mlflow: bool = data.get("mlflow", False)
+    # Coding agent (#247): a profile key overrides the host [defaults].agent
+    # value; both are validated by the Profile model.
+    agent = data.get("agent") or config.defaults.agent
 
     if not sandbox.model:
         sandbox = sandbox.model_copy(update={"model": config.default_model})
@@ -50,6 +53,7 @@ def load_profile(name: str, config: SandboxctlConfig) -> Profile:
         extensions=extensions,
         opencode=opencode,
         mlflow=mlflow,
+        agent=agent,
     )
 
 
@@ -62,6 +66,10 @@ def list_profiles(config: SandboxctlConfig) -> list[str]:
 _SKELETON = """\
 # Sandbox profile: {name}
 # Usage: sandboxctl create --profile {name}
+
+# Coding agent launched by `sandboxctl open`: "opencode" (default) or "pi"
+# (EnMaaS-only; see docs/configuration/profiles.md).
+# agent = "opencode"
 
 [sandbox]
 # Build from a local Containerfile (default)

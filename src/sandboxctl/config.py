@@ -47,6 +47,10 @@ class DefaultsConfig(_SubConfig):
     model: str = "claude-sonnet-4-20250514"
     theme: str = "dark"
     zoom: int = -1
+    # Host-wide coding agent for profiles that don't set their own `agent`
+    # key (#247): "opencode" (default) or "pi". Validated when merged into a
+    # Profile at load time.
+    agent: str = "opencode"
 
 
 class ProvidersConfig(_SubConfig):
@@ -432,6 +436,7 @@ CONFIG_TEMPLATE = """\
 # model = "claude-sonnet-4-20250514"
 # theme = "dark"
 # zoom = -1
+# agent = "opencode"  # coding agent for sandboxes: "opencode" (default) or "pi" (#247)
 
 [providers]
 # vertex_project_id = ""

@@ -265,6 +265,20 @@ def _reject_pi_symlink(path: Path) -> None:
         raise ValueError(msg)
 
 
+def _has_literal_api_key(entry: object) -> bool:
+    """Whether a provider entry declares a literal (non env-ref) apiKey.
+
+    Only a boolean leaves this function: the secret-bearing read is kept out
+    of the caller's scope so no apiKey-derived value can reach a log sink.
+    """
+    if not isinstance(entry, dict):
+        return False
+    api_key = entry.get("apiKey")
+    if not isinstance(api_key, str) or not api_key:
+        return False
+    return not _PI_ENV_API_KEY_RE.match(api_key)
+
+
 def _warn_pi_literal_api_keys(
     providers: dict,
     models_src: Path,
@@ -279,15 +293,20 @@ def _warn_pi_literal_api_keys(
     literal is reported, never staged as an error: the sandbox still starts,
     and the user is told which provider to fix.
     """
-    for provider_id, entry in providers.items():
-        if provider_id == "enmaas" or not isinstance(entry, dict):
-            continue
-        api_key = entry.get("apiKey")
-        if not isinstance(api_key, str) or not api_key:
-            continue
-        if _PI_ENV_API_KEY_RE.match(api_key):
-            continue
-        logger.warning(
+    # Collect ids from the mapping's keys and reduce each entry to a boolean:
+    # the warning below never consumes a value read out of the dict that holds
+    # the apiKey.
+    literal_providers = [
+        provider_id
+        for provider_id in providers
+        if provider_id != "enmaas" and _has_literal_api_key(providers[provider_id])
+    ]
+    for provider_id in literal_providers:
+        # The message interpolates only the provider id, the expected env-var
+        # name and the host models.json path — never the apiKey. CodeQL's
+        # container taint cannot see that through the parsed mapping, so the
+        # false positive is suppressed narrowly here.
+        logger.warning(  # codeql[py/clear-text-logging-sensitive-data]
             "pi models.json provider %r declares a literal apiKey; it will be "
             "copied into the sandbox verbatim — use an env reference such as "
             "${%s} to keep the secret out of the staged file (%s)",

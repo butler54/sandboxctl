@@ -2,6 +2,108 @@
 
 <!-- version list -->
 
+## v1.34.0 (2026-11-30)
+
+### Bug Fixes
+
+- **config**: Stop nested config sections reading bare env vars
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+- **create**: Close brace group in config upsert; fail loud on injection errors
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+- **create**: Pi staging validation, image-settings merge, agent-agnostic MCP
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+- **create**: Preserve synced provider endpoint keys when policy is silent
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+- **credentials**: Upsert sandbox env secrets so rotated keys propagate
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+- **doctor**: Probe sandbox filesystem for the agent before re-push
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+- **open**: Agent-aware default mode and dependable PI_OFFLINE launches
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+- **pi**: Association-aware open defaults and pi hardening
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+- **pi**: Isolate literal-apiKey warning from secret-bearing entries
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+- **pi**: Keep api_key_env out of the literal-apiKey warning
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+- **pi**: Warn on literal apiKey in staged non-enmaas providers
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+- **policy**: Cover /usr/bin/pi launcher and narrow npm egress allowlist
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+### Documentation
+
+- Agent defaults, image-settings merge, and egress residual risk
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+- Pi coding agent as profile agent alternative
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+### Features
+
+- Pi coding agent as alternative to opencode via agent profile parameter
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+- **create**: Pi agent config staging and opencode injection gating
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+- **create**: Propagate opencode config to running sandboxes + model context limits
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+- **open**: Pi launch mode and --pi-only flag
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+- **policy**: Pi binary allowlist expansion
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+- **profile**: Agent parameter selecting the sandbox coding agent
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+- **profile**: Raw opencode config fragments via [opencode.config]
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+### Testing
+
+- Pi agent coverage ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+- **pi**: Assert --pi-only on ANSI-stripped help output
+  ([#248](https://github.com/butler54/sandboxctl/pull/248),
+  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
+
+
 ## v1.33.0 (2026-11-30)
 
 ### Bug Fixes

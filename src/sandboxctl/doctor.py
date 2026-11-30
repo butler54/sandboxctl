@@ -957,22 +957,40 @@ def fix_sandbox_credentials(
     agent: str | None = None
     try:
         from sandboxctl.create import _refresh_opencode_configuration, push_pi_configuration
+        from sandboxctl.policy import resolve_policy_profile
         from sandboxctl.profile import load_profile
 
+        # Resolve the profile the same way `open` does (#247): sandboxes
+        # created with --name/-n may be associated to a profile whose name
+        # differs from the sandbox name, so the association store is
+        # consulted first and the name-as-profile convention second
+        # (`policy.resolve_policy_profile`). Re-injecting without the
+        # profile would REPLACE the sandbox's OPENCODE_CONFIG_CONTENT with
+        # a host-config-only patch (the injection is an upsert), silently
+        # dropping the profile's [opencode.config] fragment and
+        # profile-level [opencode] settings — so a failed resolution must
+        # not fall through to a blind re-inject; the live value is left
+        # untouched and the failure is surfaced instead.
+        profile = None
+        profile_error: str | None = None
         try:
-            profile = load_profile(sandbox_name, config)
-        except FileNotFoundError:
-            profile = None
+            profile_name = resolve_policy_profile(sandbox_name, config)
         except Exception as exc:  # noqa: BLE001
-            # A broken profile must not silently drop the [opencode.config]
-            # fragment from the re-injected patch: surface it, then continue
-            # with the generated (fragment-free) configuration.
+            profile_name = None
+            profile_error = f"profile could not be resolved: {exc}"
+        if profile_name is not None:
+            try:
+                profile = load_profile(profile_name, config)
+            except Exception as exc:  # noqa: BLE001 — FileNotFoundError,
+                # ValidationError, TOMLDecodeError, ... — any load failure.
+                profile_error = f"profile {profile_name!r} could not be loaded: {exc}"
+                profile = None
+        if profile_error is not None:
             logger.warning(
-                "Could not load profile %r for opencode config re-injection: %s",
+                "Could not resolve profile for %r during config re-injection: %s",
                 sandbox_name,
-                exc,
+                profile_error,
             )
-            profile = None
 
         # Probe the sandbox as the primary agent signal (#247): the profile
         # may have been renamed, deleted, or edited to another agent after
@@ -1010,14 +1028,28 @@ def fix_sandbox_credentials(
                 )
             )
         else:
-            _refresh_opencode_configuration(sandbox_name, config, profile)
-            results.append(
-                FixResult(
-                    success=True,
-                    name="opencode config",
-                    details="OPENCODE_CONFIG_CONTENT re-injected",
+            if profile is None:
+                # Keep the existing OPENCODE_CONFIG_CONTENT untouched rather
+                # than replace it with a fragment-free patch (see above).
+                results.append(
+                    FixResult(
+                        success=False,
+                        name="opencode config",
+                        details=(
+                            "OPENCODE_CONFIG_CONTENT left untouched: "
+                            f"{profile_error or 'no profile is associated with this sandbox'}"
+                        ),
+                    )
                 )
-            )
+            else:
+                _refresh_opencode_configuration(sandbox_name, config, profile)
+                results.append(
+                    FixResult(
+                        success=True,
+                        name="opencode config",
+                        details="OPENCODE_CONFIG_CONTENT re-injected",
+                    )
+                )
     except Exception as exc:  # noqa: BLE001
         results.append(
             FixResult(

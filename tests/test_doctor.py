@@ -224,6 +224,49 @@ class TestGitLabPATCheck:
         assert chk.required_by(CredentialConfig(gitlab=True)) is True
         assert chk.required_by(CredentialConfig()) is False
 
+    def test_fix_injects_env_var(self) -> None:
+        cfg = _make_config()
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value="glpat-test"),
+            patch("sandboxctl.doctor.list_profiles", return_value=[]),
+            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+        ):
+            result = GitLabPATCheck().fix("mybox", cfg)
+        assert result.success is True
+        script = mock_pipe.call_args.args[1]
+        # Upsert semantics: an existing export is replaced, not skipped, so
+        # rotated tokens propagate to running sandboxes.
+        assert (
+            r"sed -i '/^[[:space:]]*export[[:space:]]\+GITLAB_TOKEN=/d'"
+            " /sandbox/.bashrc" in script
+        )
+        assert base64.b64encode(b"glpat-test").decode() in script
+        # The plaintext token never appears in the transport script.
+        assert "glpat-test" not in script
+
+    def test_fix_replaces_rotated_credential(self) -> None:
+        """A second fix with a rotated token must replace the stale export."""
+        cfg = _make_config()
+        with (
+            patch("sandboxctl.doctor.get_credential", side_effect=["glpat-old", "glpat-new"]),
+            patch("sandboxctl.doctor.list_profiles", return_value=[]),
+            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+        ):
+            first = GitLabPATCheck().fix("mybox", cfg)
+            second = GitLabPATCheck().fix("mybox", cfg)
+        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        assert first.success is True
+        assert second.success is True
+        assert len(scripts) == 2
+        assert base64.b64encode(b"glpat-old").decode() in scripts[0]
+        assert base64.b64encode(b"glpat-new").decode() in scripts[1]
+        # Both scripts replace rather than skip an existing export.
+        for script in scripts:
+            assert (
+                r"sed -i '/^[[:space:]]*export[[:space:]]\+GITLAB_TOKEN=/d'"
+                " /sandbox/.bashrc" in script
+            )
+
 
 # =========================================================================
 # TestGCloudADCCheck

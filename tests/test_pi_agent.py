@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -10,11 +11,11 @@ import pytest
 import yaml
 
 from sandboxctl.config import CustomProviderConfig, OpencodeConfig, SandboxctlConfig, load_config
-from sandboxctl.create import post_launch_setup, push_pi_configuration, stage_pi_config
+from sandboxctl.create import _PI_ABSENT_SENTINEL, post_launch_setup, push_pi_configuration, stage_pi_config
 from sandboxctl.models import Profile
-from sandboxctl.open_cmd import open_sandbox
-from sandboxctl.openshell import SandboxError
-from sandboxctl.policy import render_policy
+from sandboxctl.open_cmd import _get_default_repo, _resolve_default_mode, open_sandbox
+from sandboxctl.openshell import ExecOutcome, SandboxError
+from sandboxctl.policy import record_policy_association, render_policy
 from sandboxctl.profile import load_profile
 from sandboxctl.provider_profiles import custom_provider_profile
 
@@ -86,6 +87,51 @@ def _json_loads_b64(token: str) -> dict:
 def _b64_payload(script: str) -> str:
     """Extract the base64 payload from an `echo <b64> | base64 -d ...` script."""
     return script.split("echo ", 1)[1].split(" | base64", 1)[0]
+
+
+def _outcome(stdout: str = "", exit_code: int = 0, stderr: str = "") -> ExecOutcome:
+    return ExecOutcome(exit_code=exit_code, stdout=stdout, stderr=stderr)
+
+
+def _read_ok(data: dict) -> ExecOutcome:
+    """A successful pi settings-file read probe."""
+    return _outcome(stdout=json.dumps(data))
+
+
+def _read_absent() -> ExecOutcome:
+    """A pi settings-file read probe whose file does not exist."""
+    return _outcome(stdout=f"{_PI_ABSENT_SENTINEL}\n")
+
+
+def _pi_exec_result_fake(
+    image: ExecOutcome | Exception,
+    staged: ExecOutcome | Exception,
+    write: ExecOutcome | Exception | None = None,
+) -> Callable[[str, str], ExecOutcome]:
+    """sandbox_exec_pipe_result side_effect for the pi settings machinery.
+
+    Dispatches on script content: the image-settings.json read, the merge
+    write (base64 -d > settings.json), and the staged settings.json read.
+    Exception values raise, simulating exec-infrastructure failures.
+    """
+
+    def fake(name: str, script: str) -> ExecOutcome:
+        if "image-settings.json" in script:
+            if isinstance(image, Exception):
+                raise image
+            return image
+        if "base64 -d > /sandbox/.pi/agent/settings.json" in script:
+            outcome = write if write is not None else _outcome(stdout="merged\n")
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+        if "/sandbox/.pi/agent/settings.json" in script:
+            if isinstance(staged, Exception):
+                raise staged
+            return staged
+        return _outcome()
+
+    return fake
 
 
 # ---------------------------------------------------------------------------
@@ -205,7 +251,10 @@ class TestStagePiConfig:
         assert settings == {
             "defaultProvider": "enmaas",
             "defaultModel": "rits/zai-org/glm-5-3",
-            "enabledModels": list(ENMAAS_MODELS),
+            # enabledModels carry the enmaas/ qualifier (pi expects qualified
+            # ids there, as in a real host settings.json); defaultModel stays
+            # unqualified.
+            "enabledModels": [f"enmaas/{m}" for m in ENMAAS_MODELS],
             "extensions": ["-builtin:mcp"],
         }
 
@@ -234,7 +283,7 @@ class TestStagePiConfig:
             stage_pi_config(stage_dir, _pi_config(tmp_path))
 
         settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
-        assert settings["enabledModels"] == ["rits/zai-org/glm-5-3", "custom/other-model"]
+        assert settings["enabledModels"] == ["enmaas/rits/zai-org/glm-5-3", "enmaas/custom/other-model"]
         assert settings["defaultModel"] == "rits/zai-org/glm-5-3"
         assert settings["extensions"] == ["-builtin:mcp"]
 
@@ -260,7 +309,7 @@ class TestStagePiConfig:
 
         settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
         assert settings["defaultModel"] == "custom/other-model"
-        assert settings["enabledModels"] == ["custom/other-model"]
+        assert settings["enabledModels"] == ["enmaas/custom/other-model"]
 
     def test_minimal_settings_fall_back_to_default_models(self, tmp_path: Path) -> None:
         """Without an enmaas models list in models.json, the curated
@@ -283,9 +332,9 @@ class TestStagePiConfig:
 
         settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
         assert settings["enabledModels"] == [
-            "rits/zai-org/glm-5-3",
-            "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
-            "rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4",
+            "enmaas/rits/zai-org/glm-5-3",
+            "enmaas/rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "enmaas/rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4",
         ]
 
     def test_missing_models_json_fails_loud(self, tmp_path: Path) -> None:
@@ -637,6 +686,10 @@ class TestPostLaunchPiGating:
 
         offline_scripts = [s for s in scripts if "export PI_OFFLINE=" in s]
         assert len(offline_scripts) == 1
+        # Both offline and telemetry-off are exported in the shell profile,
+        # matching the inline `open` prefix (PI_OFFLINE=1 PI_TELEMETRY=0).
+        telemetry_scripts = [s for s in scripts if "export PI_TELEMETRY=" in s]
+        assert len(telemetry_scripts) == 1
 
     def test_opencode_default_still_injects(self, tmp_path: Path) -> None:
         """agent unset (default opencode): YOLO permission still exported."""
@@ -659,21 +712,14 @@ class TestPostLaunchPiGating:
         staged_settings = {"defaultProvider": "enmaas", "defaultModel": "rits/zai-org/glm-5-3"}
         config = _post_launch_config(tmp_path)
 
-        def fake_exec(name: str, script: str) -> str:
-            if "cat /sandbox/.pi/agent/image-settings.json" in script:
-                return json.dumps(image_settings)
-            if "cat /sandbox/.pi/agent/settings.json" in script:
-                return json.dumps(staged_settings)
-            return ""
-
         def credential_for(service: str, account: str) -> str | None:
             return "enmaas-secret" if service == "sandboxctl-enmaas-key" else None
 
         with (
-            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=""),
             patch(
                 "sandboxctl.openshell.sandbox_exec_pipe_result",
-                return_value=MagicMock(exit_code=0, stdout="merged\n", stderr=""),
+                side_effect=_pi_exec_result_fake(_read_ok(image_settings), _read_ok(staged_settings)),
             ) as mock_result,
             patch("sandboxctl.create.get_credential", side_effect=credential_for),
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
@@ -697,19 +743,15 @@ class TestPostLaunchPiGating:
         """F1: an absent image-settings.json is a loud warning, not a failure."""
         config = _post_launch_config(tmp_path)
 
-        def fake_exec(name: str, script: str) -> str:
-            if "cat /sandbox/.pi/agent/image-settings.json" in script:
-                return ""
-            if "cat /sandbox/.pi/agent/settings.json" in script:
-                return json.dumps({"defaultProvider": "enmaas"})
-            return ""
-
         def credential_for(service: str, account: str) -> str | None:
             return "enmaas-secret" if service == "sandboxctl-enmaas-key" else None
 
         with (
-            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
-            patch("sandboxctl.openshell.sandbox_exec_pipe_result") as mock_result,
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=""),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                side_effect=_pi_exec_result_fake(_read_absent(), _read_ok({"defaultProvider": "enmaas"})),
+            ) as mock_result,
             patch("sandboxctl.create.get_credential", side_effect=credential_for),
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
             patch("sandboxctl.context.restore_claude_context", return_value=False),
@@ -773,12 +815,19 @@ class TestPushPiConfiguration:
             patch("sandboxctl.create.Path.home", return_value=home),
             patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
             patch("sandboxctl.openshell.sandbox_upload") as mock_upload,
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                side_effect=_pi_exec_result_fake(_read_absent(), _read_ok({"defaultProvider": "enmaas"})),
+            ),
         ):
             push_pi_configuration("mybox", config)
 
         scripts = [call.args[1] for call in mock_pipe.call_args_list]
         assert any("mkdir -p /sandbox/.pi/agent" in s for s in scripts)
         assert any("export PI_OFFLINE=" in s for s in scripts)
+        # Both the offline and telemetry-off exports are re-asserted,
+        # matching the inline `open` prefix (PI_OFFLINE=1 PI_TELEMETRY=0).
+        assert any("export PI_TELEMETRY=" in s for s in scripts)
 
         uploaded = {call.args[2] for call in mock_upload.call_args_list}
         assert uploaded == {
@@ -810,20 +859,13 @@ class TestPushPiConfiguration:
         }
         staged_settings = {"defaultProvider": "enmaas"}
 
-        def fake_exec(name: str, script: str) -> str:
-            if "cat /sandbox/.pi/agent/image-settings.json" in script:
-                return json.dumps(image_settings)
-            if "cat /sandbox/.pi/agent/settings.json" in script:
-                return json.dumps(staged_settings)
-            return ""
-
         with (
             patch("sandboxctl.create.Path.home", return_value=home),
-            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
             patch("sandboxctl.openshell.sandbox_upload"),
             patch(
                 "sandboxctl.openshell.sandbox_exec_pipe_result",
-                return_value=MagicMock(exit_code=0, stdout="merged\n", stderr=""),
+                side_effect=_pi_exec_result_fake(_read_ok(image_settings), _read_ok(staged_settings)),
             ) as mock_result,
         ):
             push_pi_configuration("mybox", config)
@@ -843,18 +885,14 @@ class TestPushPiConfiguration:
         home = _write_pi_host(tmp_path, settings={"defaultProvider": "enmaas"})
         config = _pi_config(tmp_path)
 
-        def fake_exec(name: str, script: str) -> str:
-            if "cat /sandbox/.pi/agent/image-settings.json" in script:
-                return ""
-            if "cat /sandbox/.pi/agent/settings.json" in script:
-                return json.dumps({"defaultProvider": "enmaas"})
-            return ""
-
         with (
             patch("sandboxctl.create.Path.home", return_value=home),
-            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
             patch("sandboxctl.openshell.sandbox_upload"),
-            patch("sandboxctl.openshell.sandbox_exec_pipe_result") as mock_result,
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                side_effect=_pi_exec_result_fake(_read_absent(), _read_ok({"defaultProvider": "enmaas"})),
+            ) as mock_result,
         ):
             push_pi_configuration("mybox", config)
 
@@ -868,25 +906,96 @@ class TestPushPiConfiguration:
         """A failed merge write is an operational error, not image age."""
         home = _write_pi_host(tmp_path, settings={"defaultProvider": "enmaas"})
         config = _pi_config(tmp_path)
-
-        def fake_exec(name: str, script: str) -> str:
-            if "cat /sandbox/.pi/agent/image-settings.json" in script:
-                return json.dumps({"packages": ["npm:pi-web-access"]})
-            if "cat /sandbox/.pi/agent/settings.json" in script:
-                return json.dumps({"defaultProvider": "enmaas"})
-            return ""
+        image_settings = {"packages": ["npm:pi-web-access"]}
 
         with (
             patch("sandboxctl.create.Path.home", return_value=home),
-            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
             patch("sandboxctl.openshell.sandbox_upload"),
             patch(
                 "sandboxctl.openshell.sandbox_exec_pipe_result",
-                return_value=MagicMock(exit_code=1, stdout="", stderr="disk full"),
+                side_effect=_pi_exec_result_fake(
+                    _read_ok(image_settings),
+                    _read_ok({"defaultProvider": "enmaas"}),
+                    write=_outcome(exit_code=1, stderr="disk full"),
+                ),
             ),
             pytest.raises(SandboxError, match="merge failed"),
         ):
             push_pi_configuration("mybox", config)
+
+    def test_repush_read_exec_failure_fails_loud(self, tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+        """A failed sandbox exec during the image-settings read is an
+        operational error with its own message — NOT the rebuild-the-image
+        warning (absence and exec failure must not share a message)."""
+        home = _write_pi_host(tmp_path, settings={"defaultProvider": "enmaas"})
+        config = _pi_config(tmp_path)
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.openshell.sandbox_upload"),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                side_effect=_pi_exec_result_fake(
+                    SandboxError("sandbox unreachable"),
+                    _read_ok({"defaultProvider": "enmaas"}),
+                ),
+            ),
+            pytest.raises(SandboxError, match=r"exec failed.*sandbox unreachable"),
+        ):
+            push_pi_configuration("mybox", config)
+
+        out = capsys.readouterr().out
+        assert "rebuild" not in out
+
+    def test_repush_read_nonzero_exit_fails_loud(self, tmp_path: Path) -> None:
+        """A non-zero exit code from the read probe (exec infrastructure
+        failure — the probe script itself exits 0 for a missing file) fails
+        loud with the exec-failure message, not the rebuild warning."""
+        home = _write_pi_host(tmp_path, settings={"defaultProvider": "enmaas"})
+        config = _pi_config(tmp_path)
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.openshell.sandbox_upload"),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                side_effect=_pi_exec_result_fake(
+                    _outcome(exit_code=1, stderr="gateway refused connection"),
+                    _read_ok({"defaultProvider": "enmaas"}),
+                ),
+            ),
+            pytest.raises(SandboxError, match=r"exec failed.*gateway refused"),
+        ):
+            push_pi_configuration("mybox", config)
+
+    def test_repush_registers_codebase_memory_mcp(self, tmp_path: Path) -> None:
+        """doctor --fix parity: the pi re-push re-registers /sandbox/.mcp.json
+        (pi-mcp-adapter reads it) when the image ships the binary, matching
+        the opencode path's MCP re-push."""
+        home = _write_pi_host(tmp_path, settings={"defaultProvider": "enmaas"})
+        config = _pi_config(tmp_path)
+
+        def fake_exec(name: str, script: str) -> str:
+            if "codebase-memory-mcp" in script and "test -x" in script:
+                return "present"
+            return ""
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec) as mock_pipe,
+            patch("sandboxctl.openshell.sandbox_upload"),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                side_effect=_pi_exec_result_fake(_read_absent(), _read_ok({"defaultProvider": "enmaas"})),
+            ),
+        ):
+            push_pi_configuration("mybox", config)
+
+        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        assert any(".mcp.json" in s and "codebase-memory" in s for s in scripts)
 
 
 # ---------------------------------------------------------------------------
@@ -947,6 +1056,7 @@ class TestOpenPiMode:
 
         with (
             patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
             patch("sandboxctl.profile.load_profile", return_value=profile),
             patch("sandboxctl.open_cmd.osh.sandbox_exec_interactive", return_value=0) as mock_exec,
         ):
@@ -988,6 +1098,7 @@ class TestOpenDefaultMode:
 
         with (
             patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
             patch("sandboxctl.profile.load_profile", return_value=profile),
             patch("sandboxctl.open_cmd.osh.sandbox_exec_interactive", return_value=0) as mock_exec,
         ):
@@ -1091,6 +1202,99 @@ class TestOpenDefaultMode:
 
 
 # ---------------------------------------------------------------------------
+# Sandbox → profile association resolution (M1)
+# ---------------------------------------------------------------------------
+
+
+class TestOpenDefaultModeAssociation:
+    """M1: `open` resolves the profile through the recorded sandbox →
+    profile association, so `create -p piagent -n mybox` sandboxes open pi
+    (and use piagent's default_repo), instead of falling back to opencode
+    because no profile named "mybox" exists."""
+
+    def _config_with_profile(
+        self,
+        tmp_path: Path,
+        *,
+        profile_name: str = "piagent",
+        agent: str = "pi",
+        default_repo: str = "",
+    ) -> SandboxctlConfig:
+        profiles_dir = tmp_path / "profiles"
+        profiles_dir.mkdir(exist_ok=True)
+        (profiles_dir / f"{profile_name}.toml").write_text(
+            f'agent = "{agent}"\n\n[sandbox]\ndefault_repo = "{default_repo}"\n'
+        )
+        return load_config(config_dir=tmp_path)
+
+    def test_association_resolves_agent_for_named_sandbox(self, tmp_path: Path) -> None:
+        """`-n mybox` + piagent profile (recorded association) ⇒ pi."""
+        config = self._config_with_profile(tmp_path)
+        record_policy_association(config, "mybox", "piagent")
+
+        assert _resolve_default_mode("mybox", config) == "pi"
+
+    def test_no_association_and_no_matching_profile_is_opencode(self, tmp_path: Path) -> None:
+        """No association and no profile named after the sandbox ⇒ the
+        historical opencode default (the pre-association behavior)."""
+        config = self._config_with_profile(tmp_path)
+
+        assert _resolve_default_mode("mybox", config) == "opencode"
+
+    def test_association_resolves_default_repo(self, tmp_path: Path) -> None:
+        """default_repo comes from the SAME association-resolved profile as
+        the launch mode (not from a profile loaded by sandbox name)."""
+        config = self._config_with_profile(tmp_path, default_repo="my-project")
+        record_policy_association(config, "mybox", "piagent")
+
+        assert _get_default_repo("mybox", config) == "my-project"
+        assert _resolve_default_mode("mybox", config) == "pi"
+
+    def test_association_wins_over_profile_named_like_sandbox(self, tmp_path: Path) -> None:
+        """The recorded association is authoritative even when a profile
+        with the sandbox's name also exists (association first, name second)."""
+        config = self._config_with_profile(tmp_path, profile_name="piagent", agent="pi")
+        profiles_dir = tmp_path / "profiles"
+        (profiles_dir / "mybox.toml").write_text('agent = "opencode"\n\n[sandbox]\n')
+        record_policy_association(config, "mybox", "piagent")
+
+        assert _resolve_default_mode("mybox", config) == "pi"
+
+    def test_open_launches_pi_via_association(self, tmp_path: Path) -> None:
+        """End to end: `sandboxctl open mybox` on a `-n mybox` pi sandbox
+        launches pi (with the associated profile's default_repo)."""
+        config = self._config_with_profile(tmp_path, default_repo="my-project")
+        record_policy_association(config, "mybox", "piagent")
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_interactive", return_value=0) as mock_exec,
+        ):
+            open_sandbox("mybox", config)  # no mode arg
+
+        mock_exec.assert_called_once_with(
+            "mybox", "cd /sandbox/workspace/my-project && PI_OFFLINE=1 PI_TELEMETRY=0 pi --continue"
+        )
+
+    def test_renamed_profile_falls_back_to_opencode(self, tmp_path: Path) -> None:
+        """A stale association (the profile was renamed away after create)
+        degrades to opencode instead of tracebacking."""
+        config = self._config_with_profile(tmp_path, profile_name="piagent-v2")
+        record_policy_association(config, "mybox", "piagent")  # piagent.toml no longer exists
+
+        assert _resolve_default_mode("mybox", config) == "opencode"
+
+    def test_invalid_agent_value_falls_back_to_opencode(self, tmp_path: Path) -> None:
+        """An invalid agent value in the profile raises pydantic
+        ValidationError at load time; `open` falls back to opencode instead
+        of surfacing a traceback."""
+        config = self._config_with_profile(tmp_path, agent="cursor")
+        record_policy_association(config, "mybox", "piagent")
+
+        assert _resolve_default_mode("mybox", config) == "opencode"
+
+
+# ---------------------------------------------------------------------------
 # doctor agent-aware re-push
 # ---------------------------------------------------------------------------
 
@@ -1163,6 +1367,36 @@ class TestDoctorAgentAwarePush:
 
         mock_refresh.assert_called_once()
         mock_push.assert_not_called()
+        assert results[-1].name == "opencode config"
+
+    def test_probe_substring_does_not_match_pi(self) -> None:
+        """A probe line like "pip 24.3" must NOT read as the pi agent — the
+        probe matches the last non-empty stdout line exactly."""
+        cfg = MagicMock()
+        results, mock_push, mock_refresh = self._run_fix(cfg, probe="pip 24.3", profile=None)
+
+        mock_push.assert_not_called()
+        mock_refresh.assert_called_once()
+        assert results[-1].name == "opencode config"
+
+    def test_probe_with_motd_noise_still_matches(self) -> None:
+        """Leading MOTD/noise lines don't defeat the probe: the last
+        non-empty line is the agent signal."""
+        cfg = MagicMock()
+        noisy_probe = "Welcome to the sandbox\nLast login: yesterday\npi"
+        results, mock_push, mock_refresh = self._run_fix(cfg, probe=noisy_probe, profile=None)
+
+        mock_push.assert_called_once_with("mybox", cfg)
+        mock_refresh.assert_not_called()
+        assert results[-1].name == "pi config"
+
+    def test_probe_noisy_opencode_line_wins_over_earlier_pi(self) -> None:
+        """An earlier "pi" line is noise; only the final line counts."""
+        cfg = MagicMock()
+        results, mock_push, mock_refresh = self._run_fix(cfg, probe="spinning up\npi\nopencode", profile=None)
+
+        mock_push.assert_not_called()
+        mock_refresh.assert_called_once()
         assert results[-1].name == "opencode config"
 
     def test_pi_push_failure_is_reported(self) -> None:
@@ -1330,6 +1564,7 @@ class TestCliPiOnly:
         profile.sandbox.default_repo = ""
         with (
             patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
             patch("sandboxctl.profile.load_profile", return_value=profile),
             patch("sandboxctl.open_cmd.osh.sandbox_exec_interactive", return_value=0) as mock_exec,
             patch("sandboxctl.cli.load_config", return_value=MagicMock()),

@@ -964,10 +964,13 @@ def fix_sandbox_credentials(
         # Probe the sandbox as the primary agent signal (#247): the profile
         # may have been renamed, deleted, or edited to another agent after
         # creation, while the sandbox filesystem still holds the staged agent
-        # config. /sandbox/.pi/agent/models.json exists ⇒ pi. An
-        # inconclusive probe (exec failure, unexpected output) falls back to
-        # the profile's agent — opencode when there is no profile either.
-        # Nothing new is persisted; the probe runs on every fix.
+        # config. /sandbox/.pi/agent/models.json exists ⇒ pi. The probe is
+        # matched on the LAST non-empty stdout line exactly — a substring
+        # match would misread "pip", MOTD noise, or any other output
+        # containing "pi" as the pi agent. An inconclusive probe (exec
+        # failure, unexpected output) falls back to the profile's agent —
+        # opencode when there is no profile either. Nothing new is
+        # persisted; the probe runs on every fix.
         try:
             probe = osh.sandbox_exec_pipe(
                 sandbox_name,
@@ -975,9 +978,11 @@ def fix_sandbox_credentials(
             )
         except Exception:  # noqa: BLE001 — exec failure reads as "unknown"
             probe = ""
-        if "pi" in probe:
+        probe_lines = [line.strip() for line in probe.splitlines() if line.strip()]
+        probe_result = probe_lines[-1] if probe_lines else ""
+        if probe_result == "pi":
             agent = "pi"
-        elif "opencode" in probe:
+        elif probe_result == "opencode":
             agent = "opencode"
         if agent is None:
             agent = profile.agent if profile is not None else "opencode"

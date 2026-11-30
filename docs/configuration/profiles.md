@@ -207,6 +207,26 @@ profile's agent. `--pi-only` forces it explicitly (see
     root-owned image content; the pi agent directory is the one deliberate
     exception.
 
+!!! warning "pi config files must not be symlinks"
+    Staging rejects symlinked pi config files outright — dangling or valid
+    alike — for `models.json`, `settings.json`, `advisor.json`, and
+    `APPEND_SYSTEM.md`. This is a deliberate divergence from the opencode
+    staging paths, which follow symlinks: pi's config feeds a strict
+    validation path that must fail loud on surprises, and a dangling symlink
+    must not be mistaken for an absent file (which would silently fall back
+    to the minimal settings and mask the host's broken state). Create fails
+    with a clear error instead of staging the wrong thing.
+
+!!! warning "Merge-snapshot residual risk"
+    `/sandbox/.pi/agent/image-settings.json` is sandbox-writable, so a
+    process already running inside the sandbox could rewrite the image's
+    package declarations; the next staging push (`create`, `doctor --fix`)
+    would merge those into `settings.json`. The exposure is bounded: pi runs
+    with `PI_OFFLINE=1 PI_TELEMETRY=0` (no phone-homes for catalog or
+    package data), and the merge only affects pi settings inside the sandbox
+    trust boundary — an in-sandbox process could equally edit
+    `settings.json` directly.
+
 ### Shared Policy Fragments
 
 Policies may reuse YAML maps with a `!include` tag. Include paths are relative

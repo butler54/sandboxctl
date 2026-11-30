@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+from typing import TYPE_CHECKING
 
 import typer
 
@@ -11,16 +12,48 @@ from sandboxctl.config import SandboxctlConfig, find_vscode_bin
 from sandboxctl.extensions import classify_remote_extensions, install_extensions
 from sandboxctl.health import diagnose, resolve_ssh_host
 
+if TYPE_CHECKING:
+    from sandboxctl.models import Profile
 
-def _get_default_repo(name: str, config: SandboxctlConfig) -> str:
-    """Return profile.sandbox.default_repo, or empty string if no profile."""
+
+def _resolve_sandbox_profile(name: str, config: SandboxctlConfig) -> Profile | None:
+    """Resolve the profile a sandbox was created from (#247).
+
+    Sandboxes created with ``--name``/``-n`` record their profile in the
+    association store, so the recorded association is consulted first and
+    the sandbox-name-as-profile-name convention second
+    (``policy.resolve_policy_profile``). Returns None when no profile
+    resolves or the resolved profile cannot be loaded (no association,
+    deleted or renamed profiles, invalid values, unreadable TOML) — callers
+    fall back to their historical defaults instead of tracebacking.
+    """
+    try:
+        from sandboxctl.policy import resolve_policy_profile
+
+        profile_name = resolve_policy_profile(name, config)
+    except Exception:  # noqa: BLE001 — profile resolution must never break `open`
+        return None
+    if profile_name is None:
+        return None
     try:
         from sandboxctl.profile import load_profile
 
-        profile = load_profile(name, config)
-        return profile.sandbox.default_repo
-    except FileNotFoundError:
-        return ""
+        return load_profile(profile_name, config)
+    except Exception:  # noqa: BLE001 — FileNotFoundError, ValidationError (invalid
+        # agent value), TOMLDecodeError, ... — any profile-load failure degrades
+        # to the historical defaults.
+        return None
+
+
+def _get_default_repo(name: str, config: SandboxctlConfig) -> str:
+    """Return profile.sandbox.default_repo, or empty string if no profile.
+
+    Resolves through the same association-first name resolution as
+    _resolve_default_mode, so the launch mode and the default repo always
+    come from the SAME profile (#247).
+    """
+    profile = _resolve_sandbox_profile(name, config)
+    return profile.sandbox.default_repo if profile is not None else ""
 
 
 def _warn_policy_drift(name: str, config: SandboxctlConfig) -> None:
@@ -49,23 +82,20 @@ def _warn_policy_drift(name: str, config: SandboxctlConfig) -> None:
 def _resolve_default_mode(name: str, config: SandboxctlConfig) -> str:
     """Resolve the default open mode from the sandbox's profile agent (#247).
 
-    The profile's ``agent`` key selects the coding agent a sandbox was built
-    for; ``open`` with no explicit mode flag launches that agent. A profile
-    that cannot be loaded (custom ``--name`` sandboxes, deleted or renamed
-    profiles) and unsupported agent values fall back to opencode — the
-    historical default.
+    The profile is resolved through the recorded sandbox → profile
+    association first (``--name`` sandboxes), the
+    sandbox-name-as-profile-name convention second. The profile's
+    ``agent`` key selects the coding agent a sandbox was built for;
+    ``open`` with no explicit mode flag launches that agent. A profile
+    that cannot be resolved or loaded (custom ``--name`` sandboxes without
+    an association, deleted or renamed profiles, invalid agent values —
+    pydantic ``ValidationError`` at load time) falls back to opencode, the
+    historical default; the Profile model validates ``agent`` against
+    SUPPORTED_AGENTS, so a successfully loaded profile's agent is always
+    supported.
     """
-    from sandboxctl.models import SUPPORTED_AGENTS
-
-    try:
-        from sandboxctl.profile import load_profile
-
-        profile = load_profile(name, config)
-    except FileNotFoundError:
-        return "opencode"
-    if profile.agent in SUPPORTED_AGENTS:
-        return profile.agent
-    return "opencode"
+    profile = _resolve_sandbox_profile(name, config)
+    return profile.agent if profile is not None else "opencode"
 
 
 def open_sandbox(

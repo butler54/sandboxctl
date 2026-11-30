@@ -51,6 +51,13 @@ _PI_DEFAULT_MODELS = (
     "rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4",
 )
 
+# In-band marker the pi settings read helper echoes when a sandbox file does
+# not exist. Keeping the probe script exit-0 in every branch (see
+# _read_pi_settings_file) makes a non-zero exec outcome unambiguously an
+# exec-infrastructure failure, never "file absent" — the two previously
+# shared the empty-stdout signature.
+_PI_ABSENT_SENTINEL = "__sandboxctl_pi_file_absent__"
+
 
 def _validate_repo_ref(value: str) -> str:
     """Validate a server or repo reference for safe shell interpolation."""
@@ -217,16 +224,19 @@ def _pi_minimal_settings(models_data: object) -> dict:
     pi sandboxes are EnMaaS-only by design (#247). defaultModel/enabledModels
     follow the enmaas provider's models list in the staged models.json (what
     pi actually reads) when it declares one, falling back to the curated
-    free-tier defaults. ``extensions`` disables pi's builtin MCP client — the
-    sandbox image ships pi-mcp-adapter, which reads the standard
-    /sandbox/.mcp.json written by post-launch setup instead.
+    free-tier defaults. ``enabledModels`` entries carry the ``enmaas/``
+    provider qualifier (pi expects qualified ids there, matching a real
+    host settings.json), while ``defaultModel`` stays unqualified — pi reads
+    it against the default provider. ``extensions`` disables pi's builtin
+    MCP client — the sandbox image ships pi-mcp-adapter, which reads the
+    standard /sandbox/.mcp.json written by post-launch setup instead.
     """
     enabled = _pi_enmaas_model_ids(models_data) or list(_PI_DEFAULT_MODELS)
     default = "rits/zai-org/glm-5-3" if "rits/zai-org/glm-5-3" in enabled else enabled[0]
     return {
         "defaultProvider": "enmaas",
         "defaultModel": default,
-        "enabledModels": enabled,
+        "enabledModels": [f"enmaas/{model_id}" for model_id in enabled],
         "extensions": ["-builtin:mcp"],
     }
 
@@ -965,14 +975,18 @@ def _refresh_opencode_configuration(name: str, config: SandboxctlConfig, profile
 
 
 def _export_pi_offline(name: str) -> None:
-    """Export PI_OFFLINE=1 in the sandbox shell profile (#247).
+    """Export PI_OFFLINE=1 and PI_TELEMETRY=0 in the sandbox shell profile (#247).
 
     pi's startup otherwise phones home (model catalogs, changelogs, extension
-    updates); the sandbox image owns pi and its packages, so updates happen
-    only via the container lifecycle. PI_OFFLINE=1 is pi's documented offline
-    switch (same as its --offline flag).
+    updates, telemetry); the sandbox image owns pi and its packages, so
+    updates happen only via the container lifecycle. PI_OFFLINE=1 is pi's
+    documented offline switch (same as its --offline flag); PI_TELEMETRY=0
+    disables telemetry explicitly. Both are also set inline on every `open`
+    launch (see open_cmd) because the exec machinery may not source
+    .bashrc.
     """
     upsert_bashrc_export(name, "PI_OFFLINE", "1")
+    upsert_bashrc_export(name, "PI_TELEMETRY", "0")
 
 
 def _parse_pi_json(raw: object) -> dict | None:
@@ -984,6 +998,43 @@ def _parse_pi_json(raw: object) -> dict | None:
     except json.JSONDecodeError:
         return None
     return data if isinstance(data, dict) else None
+
+
+def _read_pi_settings_file(name: str, path: str) -> tuple[str, object]:
+    """Read a JSON settings file from a sandbox, distinguishing exec failure from absence.
+
+    Returns ``(status, payload)`` where status is one of:
+
+    - ``"ok"`` — payload is the parsed JSON object.
+    - ``"absent"`` — the file does not exist in the sandbox (payload None).
+    - ``"invalid"`` — the file exists but is not a JSON object (payload is
+      the raw stdout).
+    - ``"exec-failed"`` — the sandbox exec itself failed (payload holds the
+      failure details). The probe script exits 0 in every branch (it echoes
+      ``_PI_ABSENT_SENTINEL`` for a missing file), so a raised exception or
+      a non-zero exit code can only mean the exec infrastructure failed —
+      never that the file is merely absent, which used to be
+      indistinguishable from an exec failure by empty stdout.
+    """
+    script = f"if [ -f {path} ]; then cat {path}; else echo {_PI_ABSENT_SENTINEL}; fi"
+    try:
+        outcome = osh.sandbox_exec_pipe_result(name, script)
+    except Exception as exc:  # noqa: BLE001 — any exec failure is reported, not image age
+        return "exec-failed", str(exc)
+    if outcome.exit_code != 0:
+        details = outcome.stderr.strip() or outcome.stdout.strip()
+        message = f"exit {outcome.exit_code}"
+        if details:
+            message = f"{message}: {details[:200]}"
+        return "exec-failed", message
+    lines = [line.strip() for line in outcome.stdout.splitlines() if line.strip()]
+    if lines and lines[-1] == _PI_ABSENT_SENTINEL:
+        return "absent", None
+    raw = outcome.stdout.strip()
+    parsed = _parse_pi_json(raw)
+    if parsed is None:
+        return "invalid", raw
+    return "ok", parsed
 
 
 def _merge_pi_image_settings(name: str) -> None:
@@ -1000,18 +1051,27 @@ def _merge_pi_image_settings(name: str) -> None:
 
     A missing or unreadable image-settings.json is a loud warning, not a hard
     failure: sandboxes on older images keep working, but pi packages are
-    unavailable there until the image is rebuilt.
+    unavailable there until the image is rebuilt. A failed sandbox exec, by
+    contrast, is an operational error (the sandbox is unreachable or the exec
+    machinery failed) and fails loud with a distinct message — it is not
+    image age, and telling the user to rebuild the image would be wrong.
     """
-    raw_image = osh.sandbox_exec_pipe(name, "cat /sandbox/.pi/agent/image-settings.json 2>/dev/null")
-    image_settings = _parse_pi_json(raw_image)
-    if image_settings is None:
+    status, image_settings = _read_pi_settings_file(name, "/sandbox/.pi/agent/image-settings.json")
+    if status == "exec-failed":
+        msg = f"could not read /sandbox/.pi/agent/image-settings.json (sandbox exec failed: {image_settings})"
+        raise SandboxError(msg)
+    if status != "ok":
+        # absent or present-but-invalid: older (or corrupt) image content.
         typer.echo(
             "  WARNING: /sandbox/.pi/agent/image-settings.json is missing or unreadable — "
             "pi packages are unavailable in this sandbox; rebuild the sandbox image to restore them"
         )
         return
-    staged_settings = _parse_pi_json(osh.sandbox_exec_pipe(name, "cat /sandbox/.pi/agent/settings.json 2>/dev/null"))
-    if staged_settings is None:
+    staged_status, staged_settings = _read_pi_settings_file(name, "/sandbox/.pi/agent/settings.json")
+    if staged_status == "exec-failed":
+        msg = f"could not read /sandbox/.pi/agent/settings.json (sandbox exec failed: {staged_settings})"
+        raise SandboxError(msg)
+    if staged_status != "ok":
         typer.echo(
             "  WARNING: could not read /sandbox/.pi/agent/settings.json — image pi package declarations were not merged"
         )
@@ -1045,7 +1105,9 @@ def push_pi_configuration(name: str, config: SandboxctlConfig) -> None:
     /sandbox/.pi/agent staging over the live filesystem so config edits (new
     models, changed defaults) reach running pi sandboxes without recreation,
     re-merges the image's package declarations into the freshly staged
-    settings.json, and re-asserts PI_OFFLINE.
+    settings.json, re-asserts PI_OFFLINE/PI_TELEMETRY, and re-registers
+    /sandbox/.mcp.json (no opencode config — pi reads it through
+    pi-mcp-adapter), matching the opencode path's MCP re-push.
     """
     with tempfile.TemporaryDirectory() as stage_root:
         stage_dir = Path(stage_root) / "sandbox"
@@ -1057,6 +1119,11 @@ def push_pi_configuration(name: str, config: SandboxctlConfig) -> None:
             osh.sandbox_upload(name, item, f"/sandbox/.pi/agent/{item.name}")
     _merge_pi_image_settings(name)
     _export_pi_offline(name)
+    # doctor --fix parity with the opencode path (#123): re-register the
+    # agent-agnostic /sandbox/.mcp.json so pi sandboxes get the codebase-
+    # memory MCP re-push too. No opencode config is passed — the opencode
+    # mcp patch entry only applies to opencode sandboxes.
+    _register_codebase_memory_mcp(name)
 
 
 def post_launch_setup(

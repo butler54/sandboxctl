@@ -46,10 +46,32 @@ def _warn_policy_drift(name: str, config: SandboxctlConfig) -> None:
         pass
 
 
+def _resolve_default_mode(name: str, config: SandboxctlConfig) -> str:
+    """Resolve the default open mode from the sandbox's profile agent (#247).
+
+    The profile's ``agent`` key selects the coding agent a sandbox was built
+    for; ``open`` with no explicit mode flag launches that agent. A profile
+    that cannot be loaded (custom ``--name`` sandboxes, deleted or renamed
+    profiles) and unsupported agent values fall back to opencode — the
+    historical default.
+    """
+    from sandboxctl.models import SUPPORTED_AGENTS
+
+    try:
+        from sandboxctl.profile import load_profile
+
+        profile = load_profile(name, config)
+    except FileNotFoundError:
+        return "opencode"
+    if profile.agent in SUPPORTED_AGENTS:
+        return profile.agent
+    return "opencode"
+
+
 def open_sandbox(
     name: str,
     config: SandboxctlConfig,
-    mode: str = "opencode",
+    mode: str | None = None,
     new_session: bool = False,
 ) -> None:
     # VSCODE-04 Layer 2: Container-death recovery
@@ -65,6 +87,13 @@ def open_sandbox(
 
     # VSCODE-04 Layer 1: SSH keepalive for network-blip resilience
     osh.ensure_ssh_keepalive()
+
+    # Agent-aware default (#247): with no explicit mode flag, launch the
+    # profile's coding agent — pi profiles open pi, not opencode. Explicit
+    # flags (--pi-only, --claude-only, --shell, ...) resolve before this and
+    # never consult the profile.
+    if mode is None:
+        mode = _resolve_default_mode(name, config)
 
     if mode == "shell":
         osh.sandbox_connect(name)
@@ -138,18 +167,23 @@ def open_sandbox(
         default_repo = _get_default_repo(name, config)
         base_dir = f"/sandbox/workspace/{default_repo}" if default_repo else "/sandbox"
 
+        # Inline PI_OFFLINE/PI_TELEMETRY (#247): the exec machinery runs
+        # `bash -lc`, which may not source .bashrc — the inline assignment
+        # makes the offline/telemetry-off guarantees hold for every launch,
+        # while the .bashrc export keeps covering interactive shells.
+        launch = f"cd {base_dir} && PI_OFFLINE=1 PI_TELEMETRY=0 pi"
         if new_session:
             typer.echo(f"Launching pi (new session) in: {base_dir}")
-            result = osh.sandbox_exec_interactive(name, f"cd {base_dir} && pi")
+            result = osh.sandbox_exec_interactive(name, launch)
         else:
             # Mirror the opencode branch: pi --continue resumes the most
             # recent session for the current directory; fall back to a fresh
             # session when there is nothing to resume.
-            typer.echo(f"Resuming pi session in: {base_dir}")
-            result = osh.sandbox_exec_interactive(name, f"cd {base_dir} && pi --continue")
+            typer.echo(f"Attempting to resume pi session in: {base_dir}")
+            result = osh.sandbox_exec_interactive(name, f"{launch} --continue")
             if result != 0:
                 typer.echo("Starting new pi session...")
-                result = osh.sandbox_exec_interactive(name, f"cd {base_dir} && pi")
+                result = osh.sandbox_exec_interactive(name, launch)
 
         if result != 0:
             typer.echo("\nCould not start pi. Connecting via shell.")

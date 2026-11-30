@@ -418,7 +418,8 @@ class TestOpenPiMode:
         ):
             open_sandbox("mybox", config, mode="pi")
 
-        mock_exec.assert_called_once_with("mybox", "cd /sandbox && pi --continue")
+        # F11: inline PI_OFFLINE/PI_TELEMETRY — bash -lc may not source .bashrc.
+        mock_exec.assert_called_once_with("mybox", "cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi --continue")
 
     def test_falls_back_to_fresh_when_continue_fails(self) -> None:
         report = MagicMock(healthy=True)
@@ -434,8 +435,8 @@ class TestOpenPiMode:
         assert mock_exec.call_count == 2
         first_cmd = mock_exec.call_args_list[0][0][1]
         second_cmd = mock_exec.call_args_list[1][0][1]
-        assert first_cmd == "cd /sandbox && pi --continue"
-        assert second_cmd == "cd /sandbox && pi"
+        assert first_cmd == "cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi --continue"
+        assert second_cmd == "cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi"
 
     def test_new_session_skips_continue_flag(self) -> None:
         report = MagicMock(healthy=True)
@@ -448,7 +449,7 @@ class TestOpenPiMode:
         ):
             open_sandbox("mybox", config, mode="pi", new_session=True)
 
-        mock_exec.assert_called_once_with("mybox", "cd /sandbox && pi")
+        mock_exec.assert_called_once_with("mybox", "cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi")
 
     def test_uses_default_repo_when_set(self) -> None:
         report = MagicMock(healthy=True)
@@ -466,6 +467,7 @@ class TestOpenPiMode:
         cmd = mock_exec.call_args[0][1]
         assert "my-project" in cmd
         assert "pi --continue" in cmd
+        assert "PI_OFFLINE=1 PI_TELEMETRY=0" in cmd
 
     def test_falls_back_to_shell_on_failure(self) -> None:
         report = MagicMock(healthy=True)
@@ -480,6 +482,124 @@ class TestOpenPiMode:
             open_sandbox("mybox", config, mode="pi")
 
         mock_connect.assert_called_once_with("mybox")
+
+
+# ---------------------------------------------------------------------------
+# Agent-aware default open mode (F3)
+# ---------------------------------------------------------------------------
+
+
+class TestOpenDefaultMode:
+    def test_default_mode_resolves_pi_for_pi_profile(self) -> None:
+        """F3: `open` with no mode flag launches the profile's agent."""
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        profile = MagicMock()
+        profile.agent = "pi"
+        profile.sandbox.default_repo = ""
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_interactive", return_value=0) as mock_exec,
+        ):
+            open_sandbox("mybox", config)  # no mode arg
+
+        mock_exec.assert_called_once_with("mybox", "cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi --continue")
+
+    def test_default_mode_resolves_opencode_when_profile_missing(self) -> None:
+        """F3: no profile to consult → historical opencode default."""
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.profile.load_profile", side_effect=FileNotFoundError),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_interactive", return_value=0) as mock_exec,
+        ):
+            open_sandbox("mybox", config)  # no mode arg
+
+        cmd = mock_exec.call_args[0][1]
+        assert "opencode -c" in cmd
+
+    def test_default_mode_resolves_opencode_for_opencode_profile(self) -> None:
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        profile = MagicMock()
+        profile.agent = "opencode"
+        profile.sandbox.default_repo = ""
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_interactive", return_value=0) as mock_exec,
+        ):
+            open_sandbox("mybox", config)
+
+        cmd = mock_exec.call_args[0][1]
+        assert "opencode -c" in cmd
+
+    def test_explicit_mode_overrides_profile_agent(self) -> None:
+        """Explicit flags never consult the profile's agent."""
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        profile = MagicMock()
+        profile.agent = "pi"
+        profile.sandbox.default_repo = ""
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_interactive", return_value=0) as mock_exec,
+        ):
+            open_sandbox("mybox", config, mode="claude")
+
+        cmd = mock_exec.call_args[0][1]
+        assert "claude --continue" in cmd
+
+    def test_auto_open_after_create_launches_pi(self, tmp_path: Path) -> None:
+        """F3: create's auto-open resolves the profile's agent — a pi
+        profile's sandbox auto-opens pi, not opencode."""
+        from sandboxctl.create import create_sandbox
+        from sandboxctl.models import SandboxConfig
+
+        profile = Profile(name="test", agent="pi", sandbox=SandboxConfig(image="ghcr.io/org/img:v1"), mlflow=False)
+        policy_dir = tmp_path / "profiles" / "test"
+        policy_dir.mkdir(parents=True)
+        (policy_dir / "policy.yaml").write_text("network: {}")
+
+        open_profile = MagicMock()
+        open_profile.agent = "pi"
+        open_profile.sandbox.default_repo = ""
+
+        config = MagicMock(
+            default_model="claude-sonnet-4-20250514",
+            default_theme="dark",
+            ssh_key=MagicMock(exists=MagicMock(return_value=False)),
+            vertex_project_id="",
+            keychain_github="svc",
+            keychain_gitlab="svc",
+            profiles_dir=tmp_path / "profiles",
+            config_dir=tmp_path,
+        )
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.create.stage_pi_config", return_value=2),
+            patch("sandboxctl.create.setup_providers", return_value=[]),
+            patch("sandboxctl.create.osh.sandbox_create"),
+            patch("sandboxctl.create.osh.update_local_ssh_config"),
+            patch("sandboxctl.create.osh.policy_set"),
+            patch("sandboxctl.create.post_launch_setup"),
+            patch("sandboxctl.create.clone_repos", return_value=[]),
+            patch("sandboxctl.create.generate_workspace"),
+            patch("sandboxctl.open_cmd.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.profile.load_profile", return_value=open_profile),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_interactive", return_value=0) as mock_exec,
+        ):
+            create_sandbox(profile, config, open_editor=True)
+
+        mock_exec.assert_called_once_with("test", "cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi --continue")
 
 
 # ---------------------------------------------------------------------------
@@ -681,4 +801,45 @@ class TestCliPiOnly:
             result = runner.invoke(app, ["open", "mybox", "--pi-only"])
 
         assert result.exit_code == 0
-        mock_exec.assert_called_once_with("mybox", "cd /sandbox && pi --continue")
+        mock_exec.assert_called_once_with("mybox", "cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi --continue")
+
+    def test_open_default_resolves_pi_for_pi_profile(self) -> None:
+        """F3: bare `sandboxctl open NAME` launches the profile's agent."""
+        from typer.testing import CliRunner
+
+        from sandboxctl.cli import app
+
+        runner = CliRunner()
+        report = MagicMock(healthy=True)
+        profile = MagicMock()
+        profile.agent = "pi"
+        profile.sandbox.default_repo = ""
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_interactive", return_value=0) as mock_exec,
+            patch("sandboxctl.cli.load_config", return_value=MagicMock()),
+        ):
+            result = runner.invoke(app, ["open", "mybox"])
+
+        assert result.exit_code == 0
+        mock_exec.assert_called_once_with("mybox", "cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi --continue")
+
+    def test_open_default_resolves_opencode_without_profile(self) -> None:
+        from typer.testing import CliRunner
+
+        from sandboxctl.cli import app
+
+        runner = CliRunner()
+        report = MagicMock(healthy=True)
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.profile.load_profile", side_effect=FileNotFoundError),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_interactive", return_value=0) as mock_exec,
+            patch("sandboxctl.cli.load_config", return_value=MagicMock()),
+        ):
+            result = runner.invoke(app, ["open", "mybox"])
+
+        assert result.exit_code == 0
+        cmd = mock_exec.call_args[0][1]
+        assert "opencode -c" in cmd

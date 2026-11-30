@@ -343,7 +343,7 @@ def open_cmd(
         help="Start a fresh agent session instead of resuming the most recent one.",
     ),
 ) -> None:
-    """Open a sandbox (default: OpenCode interactive, resuming the most recent session)."""
+    """Open a sandbox (default: the profile's coding agent, resuming the most recent session)."""
     from sandboxctl.open_cmd import open_sandbox
 
     cfg = load_config()
@@ -361,7 +361,10 @@ def open_cmd(
     elif opencode_server:
         mode = "opencode-server"
     else:
-        mode = "opencode"
+        # Agent-aware default (#247): no explicit flag — open_sandbox
+        # resolves the profile's agent (pi profiles open pi, others
+        # opencode).
+        mode = None
 
     open_sandbox(name, cfg, mode=mode, new_session=new_session)
 

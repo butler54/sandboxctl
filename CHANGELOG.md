@@ -2,6 +2,29 @@
 
 <!-- version list -->
 
+## v1.34.1 (2026-11-30)
+
+### Bug Fixes
+
+- **doctor**: Resolve profile associations when re-injecting opencode config
+  ([#251](https://github.com/butler54/sandboxctl/pull/251),
+  [`7b3190d`](https://github.com/butler54/sandboxctl/commit/7b3190d018f70039cd6a98c0a7390cc5c7349580))
+
+### Chores
+
+- Bump astral-sh/setup-uv from 10.3.0 to 10.4.0
+  ([#245](https://github.com/butler54/sandboxctl/pull/245),
+  [`83f4397`](https://github.com/butler54/sandboxctl/commit/83f4397ef019d780ab1f97346203060697f8361b))
+
+- Bump step-security/harden-runner from 2.22.2 to 2.23.0
+  ([#246](https://github.com/butler54/sandboxctl/pull/246),
+  [`6a34e14`](https://github.com/butler54/sandboxctl/commit/6a34e14b2286ddb9ac9758ee055110778b3290c8))
+
+- **ci**: Run dependabot daily with grouped updates
+  ([#249](https://github.com/butler54/sandboxctl/pull/249),
+  [`67ce31f`](https://github.com/butler54/sandboxctl/commit/67ce31ff88cabc3534f42c4862b8d394609fdf1e))
+
+
 ## v1.34.0 (2026-11-30)
 
 ### Bug Fixes

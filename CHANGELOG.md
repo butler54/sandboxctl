@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v1.34.3 (2026-11-30)
+
+### Bug Fixes
+
+- **create**: Merge opencode auth.json instead of overwriting it
+  ([#253](https://github.com/butler54/sandboxctl/pull/253),
+  [`c20ce2a`](https://github.com/butler54/sandboxctl/commit/c20ce2a62af280811739f6247c1bbe1afdabb69d))
+
+
 ## v1.34.2 (2026-11-30)
 
 ### Bug Fixes

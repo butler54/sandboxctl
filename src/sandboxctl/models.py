@@ -6,6 +6,9 @@ from typing import Any
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+# Coding agents selectable via a profile's `agent` key (#247).
+SUPPORTED_AGENTS = ("opencode", "pi")
+
 
 class SandboxConfig(BaseModel):
     """Per-sandbox settings within a profile."""
@@ -160,10 +163,22 @@ class Profile(BaseModel):
     mlflow: bool = False
     gsd: GsdConfig = Field(default_factory=GsdConfig)
     opencode: OpencodeProfileConfig = Field(default_factory=OpencodeProfileConfig)
+    # Coding agent for this profile (#247): "opencode" (default) or "pi".
+    # The host [defaults].agent value applies when the profile is silent
+    # (merged in load_profile).
+    agent: str = "opencode"
     # Per-profile staging allowlists (empty = stage all, preserving default behavior).
     # Entries are directory/file names under ~/.claude/skills and ~/.claude/agents.
     skills: list[str] = Field(default_factory=list)
     agents: list[str] = Field(default_factory=list)
+
+    @field_validator("agent")
+    @classmethod
+    def _validate_agent(cls, value: str) -> str:
+        if value not in SUPPORTED_AGENTS:
+            msg = f"agent must be one of {', '.join(repr(a) for a in SUPPORTED_AGENTS)}, got {value!r}"
+            raise ValueError(msg)
+        return value
 
 
 class ClaudePermissions(BaseModel):

@@ -47,6 +47,7 @@ Full template with all available options:
 # model = "claude-sonnet-4-20250514"
 # theme = "dark"
 # zoom = -1
+# agent = "opencode"                     # coding agent: "opencode" (default) or "pi"
 
 [providers]
 # provider = "anthropic"                  # "anthropic" (default) or "vertex"
@@ -72,6 +73,7 @@ Full template with all available options:
 | `[defaults]` | `model` | `"claude-sonnet-4-20250514"` | Claude model for new sandboxes |
 | | `theme` | `"dark"` | VS Code color theme |
 | | `zoom` | `-1` | VS Code zoom level |
+| | `agent` | `"opencode"` | Default coding agent for profiles that don't set their own `agent` key (`"opencode"` or `"pi"`) |
 | `[providers]` | `provider` | `"anthropic"` | Claude API provider (`anthropic` or `vertex`) |
 | | `anthropic_api_key` | `""` | API key for direct Anthropic access |
 | | `vertex_project_id` | `""` | Google Cloud project (vertex only) |

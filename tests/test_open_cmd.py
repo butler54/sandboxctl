@@ -107,6 +107,7 @@ class TestOpenClaudeMode:
 
         with (
             patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
             patch("sandboxctl.profile.load_profile", return_value=profile),
             patch("sandboxctl.open_cmd.osh.sandbox_exec_interactive", return_value=0) as mock_exec,
         ):
@@ -483,6 +484,7 @@ class TestOpenOpenCodeMode:
 
         with (
             patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
             patch("sandboxctl.profile.load_profile", return_value=profile),
             patch("sandboxctl.open_cmd.osh.sandbox_exec_interactive", return_value=0) as mock_exec,
         ):

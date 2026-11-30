@@ -29,7 +29,7 @@ from sandboxctl.policy import _binary_path
 # Launchers probed inside the sandbox to build the executable inventory. The
 # kernel resolves symlinks, so the allowlist identity is readlink -f output,
 # not the PATH entry (see policy.py's _OPENCODE_COMPILED_BINARIES rationale).
-_LAUNCHERS = ("opencode", "npm", "node", "git", "gh", "curl", "claude")
+_LAUNCHERS = ("opencode", "npm", "node", "git", "gh", "curl", "claude", "pi")
 
 _RESOLVE_SCRIPT = (
     "for tool in " + " ".join(_LAUNCHERS) + "; do "

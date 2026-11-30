@@ -9,7 +9,7 @@ import shutil
 from pathlib import Path
 from typing import Any, ClassVar
 
-from pydantic import Field, model_validator
+from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict, TomlConfigSettingsSource
 
 
@@ -20,7 +20,17 @@ def _default_config_dir() -> Path:
     return Path.home() / ".config" / "sandboxctl"
 
 
-class _SubConfig(BaseSettings):
+class _SubConfig(BaseModel):
+    """Base for nested config sections.
+
+    Deliberately a plain BaseModel, not BaseSettings: nested sections are data
+    populated by the TOML source and the parent's documented
+    ``SANDBOXCTL_<SECTION>__<FIELD>`` env interface. As BaseSettings they
+    additionally read *bare* env vars matching field names — an unrelated
+    ``AGENT=1`` exported by a coding-agent harness leaked into
+    ``[defaults].agent`` and broke every profile load (#247).
+    """
+
     model_config = SettingsConfigDict(extra="ignore")
 
 
@@ -47,6 +57,10 @@ class DefaultsConfig(_SubConfig):
     model: str = "claude-sonnet-4-20250514"
     theme: str = "dark"
     zoom: int = -1
+    # Host-wide coding agent for profiles that don't set their own `agent`
+    # key (#247): "opencode" (default) or "pi". Validated when merged into a
+    # Profile at load time.
+    agent: str = "opencode"
 
 
 class ProvidersConfig(_SubConfig):
@@ -432,6 +446,7 @@ CONFIG_TEMPLATE = """\
 # model = "claude-sonnet-4-20250514"
 # theme = "dark"
 # zoom = -1
+# agent = "opencode"  # coding agent for sandboxes: "opencode" (default) or "pi" (#247)
 
 [providers]
 # vertex_project_id = ""

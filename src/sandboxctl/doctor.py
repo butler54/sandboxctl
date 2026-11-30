@@ -949,12 +949,14 @@ def fix_sandbox_credentials(
                 )
             )
 
-    # Re-push the generated opencode configuration (OPENCODE_CONFIG_CONTENT).
-    # Credential fixes above refresh secrets; this refreshes the config patch
-    # itself so model-list additions and provider changes reach running
-    # sandboxes without recreation (the injection upserts).
+    # Re-push the sandbox's agent configuration (#247): the regenerated
+    # OPENCODE_CONFIG_CONTENT patch for opencode sandboxes, the staged pi
+    # config files for pi sandboxes. Credential fixes above refresh secrets;
+    # this refreshes the config itself so model-list additions and provider
+    # changes reach running sandboxes without recreation (both upsert).
+    agent: str | None = None
     try:
-        from sandboxctl.create import _refresh_opencode_configuration
+        from sandboxctl.create import _refresh_opencode_configuration, push_pi_configuration
         from sandboxctl.profile import load_profile
 
         try:
@@ -971,19 +973,56 @@ def fix_sandbox_credentials(
                 exc,
             )
             profile = None
-        _refresh_opencode_configuration(sandbox_name, config, profile)
-        results.append(
-            FixResult(
-                success=True,
-                name="opencode config",
-                details="OPENCODE_CONFIG_CONTENT re-injected",
+
+        # Probe the sandbox as the primary agent signal (#247): the profile
+        # may have been renamed, deleted, or edited to another agent after
+        # creation, while the sandbox filesystem still holds the staged agent
+        # config. /sandbox/.pi/agent/models.json exists ⇒ pi. The probe is
+        # matched on the LAST non-empty stdout line exactly — a substring
+        # match would misread "pip", MOTD noise, or any other output
+        # containing "pi" as the pi agent. An inconclusive probe (exec
+        # failure, unexpected output) falls back to the profile's agent —
+        # opencode when there is no profile either. Nothing new is
+        # persisted; the probe runs on every fix.
+        try:
+            probe = osh.sandbox_exec_pipe(
+                sandbox_name,
+                "test -f /sandbox/.pi/agent/models.json && echo pi || echo opencode",
             )
-        )
+        except Exception:  # noqa: BLE001 — exec failure reads as "unknown"
+            probe = ""
+        probe_lines = [line.strip() for line in probe.splitlines() if line.strip()]
+        probe_result = probe_lines[-1] if probe_lines else ""
+        if probe_result == "pi":
+            agent = "pi"
+        elif probe_result == "opencode":
+            agent = "opencode"
+        if agent is None:
+            agent = profile.agent if profile is not None else "opencode"
+
+        if agent == "pi":
+            push_pi_configuration(sandbox_name, config)
+            results.append(
+                FixResult(
+                    success=True,
+                    name="pi config",
+                    details="pi agent config re-staged",
+                )
+            )
+        else:
+            _refresh_opencode_configuration(sandbox_name, config, profile)
+            results.append(
+                FixResult(
+                    success=True,
+                    name="opencode config",
+                    details="OPENCODE_CONFIG_CONTENT re-injected",
+                )
+            )
     except Exception as exc:  # noqa: BLE001
         results.append(
             FixResult(
                 success=False,
-                name="opencode config",
+                name=f"{agent or 'opencode'} config",
                 details=f"Re-injection failed: {exc}",
             )
         )

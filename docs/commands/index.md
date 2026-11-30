@@ -6,8 +6,8 @@ Complete reference for all sandboxctl commands.
 
 | Command | Description | Status |
 |---------|-------------|--------|
-| [create](create.md) | Create a sandbox from a profile | Planned |
-| [open](open.md) | Open a sandbox in VS Code | Planned |
+| [create](create.md) | Create a sandbox from a profile | Implemented |
+| [open](open.md) | Open a sandbox (coding agent, VS Code, or shell) | Implemented |
 | [delete](delete.md) | Delete a sandbox | Implemented |
 | [restart](restart.md) | Restart a sandbox | Planned |
 

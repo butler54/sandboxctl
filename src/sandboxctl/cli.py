@@ -334,6 +334,7 @@ def open_cmd(
     shell: bool = typer.Option(False, "--shell", help="Open interactive shell."),
     code_only: bool = typer.Option(False, "--code-only", help="Open VS Code only."),
     claude_only: bool = typer.Option(False, "--claude-only", help="Open Claude Code (legacy)."),
+    pi_only: bool = typer.Option(False, "--pi-only", help="Open the pi coding agent."),
     code: bool = typer.Option(False, "--code", help="Open both VS Code and OpenCode."),
     opencode_server: bool = typer.Option(False, "--opencode-server", help="OpenCode server + SSH port-forward."),
     new_session: bool = typer.Option(
@@ -342,7 +343,7 @@ def open_cmd(
         help="Start a fresh agent session instead of resuming the most recent one.",
     ),
 ) -> None:
-    """Open a sandbox (default: OpenCode interactive, resuming the most recent session)."""
+    """Open a sandbox (default: the profile's coding agent, resuming the most recent session)."""
     from sandboxctl.open_cmd import open_sandbox
 
     cfg = load_config()
@@ -353,12 +354,17 @@ def open_cmd(
         mode = "code"
     elif claude_only:
         mode = "claude"
+    elif pi_only:
+        mode = "pi"
     elif code:
         mode = "both"
     elif opencode_server:
         mode = "opencode-server"
     else:
-        mode = "opencode"
+        # Agent-aware default (#247): no explicit flag — open_sandbox
+        # resolves the profile's agent (pi profiles open pi, others
+        # opencode).
+        mode = None
 
     open_sandbox(name, cfg, mode=mode, new_session=new_session)
 

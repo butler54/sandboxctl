@@ -133,6 +133,30 @@ def open_sandbox(
             osh.sandbox_connect(name)
         return
 
+    # ── pi coding agent (interactive) ────────────────────────────────────────
+    if mode == "pi":
+        default_repo = _get_default_repo(name, config)
+        base_dir = f"/sandbox/workspace/{default_repo}" if default_repo else "/sandbox"
+
+        if new_session:
+            typer.echo(f"Launching pi (new session) in: {base_dir}")
+            result = osh.sandbox_exec_interactive(name, f"cd {base_dir} && pi")
+        else:
+            # Mirror the opencode branch: pi --continue resumes the most
+            # recent session for the current directory; fall back to a fresh
+            # session when there is nothing to resume.
+            typer.echo(f"Resuming pi session in: {base_dir}")
+            result = osh.sandbox_exec_interactive(name, f"cd {base_dir} && pi --continue")
+            if result != 0:
+                typer.echo("Starting new pi session...")
+                result = osh.sandbox_exec_interactive(name, f"cd {base_dir} && pi")
+
+        if result != 0:
+            typer.echo("\nCould not start pi. Connecting via shell.")
+            typer.echo(f"  Run inside sandbox: cd {base_dir} && pi")
+            osh.sandbox_connect(name)
+        return
+
     # ── OpenCode server mode ──────────────────────────────────────────────────
     if mode == "opencode-server":
         port = 4096

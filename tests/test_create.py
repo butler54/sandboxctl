@@ -446,6 +446,140 @@ network_policies:
         assert carried["allow_uninspected_credentials"] is True
         assert carried["enforcement"] == "enforce"
 
+    def test_provider_profile_merges_carried_and_declared_keys(self, tmp_path: Path) -> None:
+        """A partially-silent policy must not drop previously synced keys.
+
+        Regression: when the policy declared the endpoint but set only one
+        key (e.g. enforcement), the carry-over was skipped entirely and
+        previously synced tls/allow_uninspected_credentials were reset to
+        template defaults — reintroducing the endpoint-ambiguity gateway
+        crash loop #241 fixed. Declared keys must win; silent keys carry.
+        """
+        from sandboxctl.create import _ensure_provider_yaml
+
+        provider_yaml = """\
+id: matilda
+description: Custom OpenAI-compatible provider (sandboxctl-managed)
+endpoints:
+  - host: matilda.maincode.com
+    port: 443
+    protocol: rest
+    access: read-write
+    enforcement: enforce
+"""
+        tls_policy = tmp_path / "policy-tls.yaml"
+        tls_policy.write_text(
+            """\
+network_policies:
+  matilda:
+    endpoints:
+      - host: matilda.maincode.com
+        port: 443
+        enforcement: enforce
+        tls: skip
+        allow_uninspected_credentials: true
+"""
+        )
+        partial_policy = tmp_path / "policy-partial.yaml"
+        partial_policy.write_text(
+            """\
+network_policies:
+  matilda:
+    endpoints:
+      - host: matilda.maincode.com
+        port: 443
+        enforcement: audit
+"""
+        )
+
+        # First create: syncs tls/allow_uninspected_credentials into the profile.
+        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, tls_policy)
+        synced = yaml.safe_load(path.read_text())["endpoints"][0]
+        assert synced["tls"] == "skip"
+        assert synced["allow_uninspected_credentials"] is True
+
+        # Second create: policy declares the endpoint but only sets enforcement.
+        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, partial_policy)
+        merged = yaml.safe_load(path.read_text())["endpoints"][0]
+        assert merged["enforcement"] == "audit", "declared key must win"
+        assert merged["tls"] == "skip", "silent key must carry over"
+        assert merged["allow_uninspected_credentials"] is True
+
+    def test_provider_profile_declared_tls_overrides_carried_tls(self, tmp_path: Path) -> None:
+        """When policy declares tls, its value wins over the carried one."""
+        from sandboxctl.create import _ensure_provider_yaml
+
+        provider_yaml = """\
+id: matilda
+description: Custom OpenAI-compatible provider (sandboxctl-managed)
+endpoints:
+  - host: matilda.maincode.com
+    port: 443
+    protocol: rest
+    access: read-write
+    enforcement: enforce
+"""
+        tls_policy = tmp_path / "policy-tls.yaml"
+        tls_policy.write_text(
+            """\
+network_policies:
+  matilda:
+    endpoints:
+      - host: matilda.maincode.com
+        port: 443
+        enforcement: enforce
+        tls: skip
+"""
+        )
+        tls_flip_policy = tmp_path / "policy-flip.yaml"
+        tls_flip_policy.write_text(
+            """\
+network_policies:
+  matilda:
+    endpoints:
+      - host: matilda.maincode.com
+        port: 443
+        tls: strict
+"""
+        )
+
+        _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, tls_policy)
+        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, tls_flip_policy)
+        merged = yaml.safe_load(path.read_text())["endpoints"][0]
+        assert merged["tls"] == "strict", "declared tls must override carried tls"
+
+    def test_provider_profile_without_existing_profile_uses_policy_only(self, tmp_path: Path) -> None:
+        """No existing provider profile to carry from: policy settings apply as before."""
+        from sandboxctl.create import _ensure_provider_yaml
+
+        provider_yaml = """\
+id: matilda
+description: Custom OpenAI-compatible provider (sandboxctl-managed)
+endpoints:
+  - host: matilda.maincode.com
+    port: 443
+    protocol: rest
+    access: read-write
+    enforcement: enforce
+"""
+        policy = tmp_path / "policy.yaml"
+        policy.write_text(
+            """\
+network_policies:
+  matilda:
+    endpoints:
+      - host: matilda.maincode.com
+        port: 443
+        enforcement: audit
+"""
+        )
+
+        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, policy)
+        endpoint = yaml.safe_load(path.read_text())["endpoints"][0]
+        assert endpoint["enforcement"] == "audit"
+        assert "tls" not in endpoint
+        assert "allow_uninspected_credentials" not in endpoint
+
     def test_github_provider_skipped_without_keychain_token(self, tmp_path: Path) -> None:
         config = MagicMock(vertex_project_id="", keychain_github="sandboxctl-github-token", config_dir=tmp_path)
         with (

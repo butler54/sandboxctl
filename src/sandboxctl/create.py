@@ -34,6 +34,20 @@ _OPENAI_CURATED_MODELS = (
     "gpt-5.6-luna",
 )
 
+# pi settings.json keys owned by the sandbox image (#247): the image installs
+# pi's npm packages, so the staged settings must not carry the host's package
+# list or changelog bookkeeping — pi would otherwise try to (re)install or
+# update them at runtime.
+_PI_SETTINGS_IMAGE_OWNED_KEYS = ("packages", "lastChangelogVersion", "extensionChangelogVersions")
+
+# Default EnMaaS model ids for the minimal pi settings fallback (#247) —
+# used only when the host's enmaas custom provider declares no models list.
+_PI_DEFAULT_MODELS = (
+    "rits/zai-org/glm-5-3",
+    "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4",
+)
+
 
 def _validate_repo_ref(value: str) -> str:
     """Validate a server or repo reference for safe shell interpolation."""
@@ -170,6 +184,98 @@ def stage_opencode_commands(stage_dir: Path) -> int:
         shutil.copytree(commands_src, commands_dst, symlinks=False, dirs_exist_ok=True)
         count += len(list(commands_dst.rglob("*.md")))
     return count
+
+
+def _pi_minimal_settings(config: SandboxctlConfig) -> dict:
+    """Minimal pi settings staged when the host has no ~/.pi/agent/settings.json.
+
+    Model selection only — the sandbox image owns package installation, and
+    pi sandboxes are EnMaaS-only by design (#247). enabledModels follows the
+    host's enmaas custom-provider declaration when it lists models.
+    """
+    enmaas = resolved_custom_providers(config.opencode)["enmaas"]
+    enabled = list(enmaas.models) or list(_PI_DEFAULT_MODELS)
+    default = "rits/zai-org/glm-5-3" if "rits/zai-org/glm-5-3" in enabled else enabled[0]
+    return {
+        "defaultProvider": "enmaas",
+        "defaultModel": default,
+        "enabledModels": enabled,
+    }
+
+
+def stage_pi_config(stage_dir: Path, config: SandboxctlConfig) -> int:
+    """Stage host pi agent config into the sandbox (#247).
+
+    Copies ~/.pi/agent/{models.json,settings.json,advisor.json,APPEND_SYSTEM.md}
+    into /sandbox/.pi/agent/. models.json is required — pi cannot reach any
+    model without it — and advisor.json / APPEND_SYSTEM.md are optional (skipped
+    silently when absent). settings.json is copied with the image-owned keys
+    (packages, changelog bookkeeping) stripped; when the host has none, a
+    minimal EnMaaS-only one is written. The pi binary, its npm packages, and
+    the extensions/ tree are owned by the sandbox image and are never staged.
+
+    Pi is EnMaaS-only: its models.json consumes the ENMAAS_KEY env var injected
+    by the shared custom-provider machinery, so a host without the enmaas
+    custom provider fails loud instead of staging config that can never
+    authenticate. Returns the number of staged files.
+    """
+    if "enmaas" not in resolved_custom_providers(config.opencode):
+        msg = (
+            "agent = 'pi' requires the 'enmaas' custom provider "
+            "([opencode.custom_providers.enmaas] in config.toml) — pi sandboxes "
+            "are EnMaaS-only (#247)"
+        )
+        raise ValueError(msg)
+
+    pi_src = Path.home() / ".pi" / "agent"
+    dest = stage_dir / ".pi" / "agent"
+    staged = 0
+
+    models_src = pi_src / "models.json"
+    if not models_src.exists():
+        msg = (
+            f"pi agent requires a host models.json at {models_src} — pi cannot "
+            "reach any model without it (see butler54/settings docs/pi.md)"
+        )
+        raise FileNotFoundError(msg)
+    if models_src.is_symlink():
+        msg = f"pi config file is a symlink: {models_src}"
+        raise ValueError(msg)
+    dest.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(models_src, dest / "models.json")
+    staged += 1
+
+    settings_src = pi_src / "settings.json"
+    if settings_src.exists():
+        if settings_src.is_symlink():
+            msg = f"pi config file is a symlink: {settings_src}"
+            raise ValueError(msg)
+        try:
+            settings = json.loads(settings_src.read_text())
+        except json.JSONDecodeError as exc:
+            msg = f"Host pi settings.json is not valid JSON: {settings_src}"
+            raise ValueError(msg) from exc
+        if not isinstance(settings, dict):
+            msg = f"Host pi settings.json must be a JSON object: {settings_src}"
+            raise ValueError(msg)
+        for key in _PI_SETTINGS_IMAGE_OWNED_KEYS:
+            settings.pop(key, None)
+        (dest / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
+    else:
+        (dest / "settings.json").write_text(json.dumps(_pi_minimal_settings(config), indent=2) + "\n")
+    staged += 1
+
+    for filename in ("advisor.json", "APPEND_SYSTEM.md"):
+        optional_src = pi_src / filename
+        if not optional_src.exists():
+            continue
+        if optional_src.is_symlink():
+            msg = f"pi config file is a symlink: {optional_src}"
+            raise ValueError(msg)
+        shutil.copy2(optional_src, dest / filename)
+        staged += 1
+
+    return staged
 
 
 def _inject_opencode_config_content(name: str, patch: dict) -> None:
@@ -629,6 +735,44 @@ def setup_providers(
     return providers
 
 
+def _inject_custom_provider_secrets(name: str, config: SandboxctlConfig) -> dict[str, dict]:
+    """Inject API keys for configured custom OpenAI-compatible providers (#178, #205).
+
+    Agent-agnostic (#247): opencode consumes the keys through the provider
+    blocks in the OPENCODE_CONFIG_CONTENT patch, pi through its staged
+    models.json (``"apiKey": "${ENMAAS_KEY}"``). Returns the opencode provider
+    blocks keyed by provider id for the patch (empty when none are configured).
+    Missing credentials fail closed — a configured-but-unprovisioned provider
+    must not silently degrade (#205). The legacy ``matilda = true`` flag
+    resolves to the built-in matilda declaration (config.resolved_custom_providers).
+    """
+    account_user = os.environ.get("USER", "sandboxctl")
+    opencode_providers: dict[str, dict] = {}
+    for provider_id, provider in resolved_custom_providers(config.opencode).items():
+        key = get_credential(provider.keychain_service, account_user)
+        if not key:
+            raise RuntimeError(_missing_credential_message(provider_id, provider.keychain_service))
+        _inject_env_secret(name, provider.api_key_env, key)
+        typer.echo(f"  {provider.display_name}: {provider.api_key_env} configured")
+        # apiKey uses opencode's {env:VAR} interpolation so the secret stays in
+        # the env var and never lands in the injected config text.
+        opencode_providers[provider_id] = {
+            "npm": "@ai-sdk/openai-compatible",
+            "name": provider.display_name,
+            "options": {"baseURL": provider.base_url, "apiKey": f"{{env:{provider.api_key_env}}}"},
+            "models": {
+                # Explicit context limits where configured: opencode's fallback
+                # for unknown models assumes 200k, truncating large-context
+                # models (EnMaaS free tier is 1M).
+                model: (
+                    {"limit": {"context": provider.context_windows[model]}} if model in provider.context_windows else {}
+                )
+                for model in provider.models
+            },
+        }
+    return opencode_providers
+
+
 def _refresh_opencode_configuration(name: str, config: SandboxctlConfig, profile: Profile | None) -> None:
     """Inject the sandbox's opencode credentials, providers, and config patch.
 
@@ -679,34 +823,9 @@ def _refresh_opencode_configuration(name: str, config: SandboxctlConfig, profile
         else:
             typer.echo("  OpenCode Go: no keychain entry, skipped")
 
-    # Custom OpenAI-compatible providers (#178, #205): each resolved provider has
-    # its API key injected and becomes a selectable opencode provider via the
-    # OPENCODE_CONFIG_CONTENT patch below. The legacy `matilda = true` flag
-    # resolves to the built-in matilda declaration (config.resolved_custom_providers).
-    # Missing credentials fail closed — a configured-but-unprovisioned provider
-    # must not silently degrade (#205).
-    for provider_id, provider in resolved_custom_providers(config.opencode).items():
-        key = get_credential(provider.keychain_service, account_user)
-        if not key:
-            raise RuntimeError(_missing_credential_message(provider_id, provider.keychain_service))
-        _inject_env_secret(name, provider.api_key_env, key)
-        typer.echo(f"  {provider.display_name}: {provider.api_key_env} configured")
-        # apiKey uses opencode's {env:VAR} interpolation so the secret stays in
-        # the env var and never lands in the injected config text.
-        opencode_providers[provider_id] = {
-            "npm": "@ai-sdk/openai-compatible",
-            "name": provider.display_name,
-            "options": {"baseURL": provider.base_url, "apiKey": f"{{env:{provider.api_key_env}}}"},
-            "models": {
-                # Explicit context limits where configured: opencode's fallback
-                # for unknown models assumes 200k, truncating large-context
-                # models (EnMaaS free tier is 1M).
-                model: (
-                    {"limit": {"context": provider.context_windows[model]}} if model in provider.context_windows else {}
-                )
-                for model in provider.models
-            },
-        }
+    # Custom OpenAI-compatible providers (#178, #205): shared, agent-agnostic
+    # API-key injection plus the opencode provider blocks for the patch below.
+    opencode_providers.update(_inject_custom_provider_secrets(name, config))
 
     # Accumulate all generated opencode config into a single patch so it is injected once
     # (OPENCODE_CONFIG_CONTENT holds one JSON value). Providers (#129) and the MCP server
@@ -748,6 +867,36 @@ def _refresh_opencode_configuration(name: str, config: SandboxctlConfig, profile
     # server are available without editing opencode.jsonc (#123, #129).
     if opencode_config:
         _inject_opencode_config_content(name, opencode_config)
+
+
+def _export_pi_offline(name: str) -> None:
+    """Export PI_OFFLINE=1 in the sandbox shell profile (#247).
+
+    pi's startup otherwise phones home (model catalogs, changelogs, extension
+    updates); the sandbox image owns pi and its packages, so updates happen
+    only via the container lifecycle. PI_OFFLINE=1 is pi's documented offline
+    switch (same as its --offline flag).
+    """
+    upsert_bashrc_export(name, "PI_OFFLINE", "1")
+
+
+def push_pi_configuration(name: str, config: SandboxctlConfig) -> None:
+    """Re-push staged pi config into a running sandbox (doctor --fix, #247).
+
+    Mirrors the opencode OPENCODE_CONFIG_CONTENT re-push: re-runs the host →
+    /sandbox/.pi/agent staging over the live filesystem so config edits (new
+    models, changed defaults) reach running pi sandboxes without recreation,
+    and re-asserts PI_OFFLINE.
+    """
+    with tempfile.TemporaryDirectory() as stage_root:
+        stage_dir = Path(stage_root) / "sandbox"
+        stage_dir.mkdir()
+        stage_pi_config(stage_dir, config)
+        osh.sandbox_exec_pipe(name, "mkdir -p /sandbox/.pi/agent")
+        staged_dir = stage_dir / ".pi" / "agent"
+        for item in sorted(staged_dir.iterdir()):
+            osh.sandbox_upload(name, item, f"/sandbox/.pi/agent/{item.name}")
+    _export_pi_offline(name)
 
 
 def post_launch_setup(
@@ -831,20 +980,29 @@ def post_launch_setup(
             'echo "Vertex AI env: configured"',
         )
 
-    # OpenCode autonomous ("YOLO") mode (#128): auto-approve all tool actions inside
-    # the isolated sandbox. opencode reads OPENCODE_PERMISSION as JSON; "*" applies to
-    # every tool. Mirrors Claude Code's staged defaultMode=bypassPermissions.
-    osh.sandbox_exec_pipe(
-        name,
-        "grep -q OPENCODE_PERMISSION /sandbox/.bashrc 2>/dev/null || "
-        'echo "export OPENCODE_PERMISSION=\'{\\"*\\":\\"allow\\"}\'" >> /sandbox/.bashrc; '
-        'echo "OpenCode YOLO: configured"',
-    )
+    # Coding-agent-specific configuration (#247). opencode (default): the YOLO
+    # permission export plus the generated credentials/config patch. pi: its
+    # config was staged at create time (stage_pi_config) and it runs offline —
+    # only the shared custom-provider API keys (ENMAAS_KEY) are injected here.
+    # Claude Code staging above stays unconditional for both agents.
+    if profile.agent == "pi":
+        _inject_custom_provider_secrets(name, config)
+        _export_pi_offline(name)
+    else:
+        # OpenCode autonomous ("YOLO") mode (#128): auto-approve all tool actions inside
+        # the isolated sandbox. opencode reads OPENCODE_PERMISSION as JSON; "*" applies to
+        # every tool. Mirrors Claude Code's staged defaultMode=bypassPermissions.
+        osh.sandbox_exec_pipe(
+            name,
+            "grep -q OPENCODE_PERMISSION /sandbox/.bashrc 2>/dev/null || "
+            'echo "export OPENCODE_PERMISSION=\'{\\"*\\":\\"allow\\"}\'" >> /sandbox/.bashrc; '
+            'echo "OpenCode YOLO: configured"',
+        )
 
-    # OpenCode provider/model configuration: credentials, provider blocks,
-    # and the OPENCODE_CONFIG_CONTENT patch. Extracted so doctor --fix can
-    # re-push a regenerated patch into running sandboxes.
-    _refresh_opencode_configuration(name, config, profile)
+        # OpenCode provider/model configuration: credentials, provider blocks,
+        # and the OPENCODE_CONFIG_CONTENT patch. Extracted so doctor --fix can
+        # re-push a regenerated patch into running sandboxes.
+        _refresh_opencode_configuration(name, config, profile)
 
     if profile.ssh:
         typer.echo("Configuring SSH proxy hosts...")
@@ -1120,17 +1278,23 @@ def create_sandbox(
         stage_claude_state(stage_dir)
         typer.echo("  Claude state: staged (skip onboarding)")
 
-        if stage_opencode_config(stage_dir, config):
-            typer.echo("  OpenCode config: staged")
-        n_oc_plugins = stage_opencode_plugins(stage_dir)
-        if n_oc_plugins:
-            typer.echo(f"  OpenCode plugins: {n_oc_plugins} staged")
-        n_oc_agents = stage_opencode_agents(stage_dir)
-        if n_oc_agents:
-            typer.echo(f"  OpenCode agents: {n_oc_agents} staged")
-        n_oc_commands = stage_opencode_commands(stage_dir)
-        if n_oc_commands:
-            typer.echo(f"  OpenCode commands: {n_oc_commands} staged")
+        if profile.agent == "pi":
+            # pi (#247): stage the host pi agent config; the sandbox image
+            # owns the pi binary, npm packages, and extensions.
+            n_pi_files = stage_pi_config(stage_dir, config)
+            typer.echo(f"  pi agent config: {n_pi_files} staged")
+        else:
+            if stage_opencode_config(stage_dir, config):
+                typer.echo("  OpenCode config: staged")
+            n_oc_plugins = stage_opencode_plugins(stage_dir)
+            if n_oc_plugins:
+                typer.echo(f"  OpenCode plugins: {n_oc_plugins} staged")
+            n_oc_agents = stage_opencode_agents(stage_dir)
+            if n_oc_agents:
+                typer.echo(f"  OpenCode agents: {n_oc_agents} staged")
+            n_oc_commands = stage_opencode_commands(stage_dir)
+            if n_oc_commands:
+                typer.echo(f"  OpenCode commands: {n_oc_commands} staged")
 
         creds = stage_credentials(stage_dir, config)
         for c in creds:

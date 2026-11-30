@@ -576,8 +576,12 @@ class TestCustomProvidersCheck:
         assert "MY_LLM_API_KEY" in result.details
         script = mock_pipe.call_args.args[1]
         # Upsert semantics: an existing export is replaced, not skipped, so
-        # rotated credentials propagate to running sandboxes.
-        assert "sed -i '/^export MY_LLM_API_KEY=/d' /sandbox/.bashrc" in script
+        # rotated credentials propagate to running sandboxes. Indented and
+        # legacy double-quoted forms are matched too.
+        assert (
+            r"sed -i '/^[[:space:]]*export[[:space:]]\+MY_LLM_API_KEY=/d'"
+            " /sandbox/.bashrc" in script
+        )
         assert base64.b64encode(b"sk-x").decode() in script
         # The plaintext secret never appears in the transport script.
         assert "sk-x" not in script
@@ -603,7 +607,10 @@ class TestCustomProvidersCheck:
         assert base64.b64encode(b"sk-new").decode() in scripts[1]
         # Both scripts replace rather than skip an existing export.
         for script in scripts:
-            assert "sed -i '/^export MY_LLM_API_KEY=/d' /sandbox/.bashrc" in script
+            assert (
+                r"sed -i '/^[[:space:]]*export[[:space:]]\+MY_LLM_API_KEY=/d'"
+                " /sandbox/.bashrc" in script
+            )
 
     def test_fix_missing_credential_fails(self, tmp_path: Path) -> None:
         config = SandboxctlConfig(

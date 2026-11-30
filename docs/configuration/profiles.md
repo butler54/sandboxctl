@@ -223,7 +223,10 @@ pi sandboxes are **EnMaaS-only**: creation fails loudly unless the `enmaas`
 custom provider is configured in `config.toml`, and the host `models.json`'s
 `providers.enmaas.apiKey` must read exactly `${ENMAAS_KEY}` (or
 `${ENMAAS_API_KEY}` when `api_key_env` is unset) so pi consumes the same
-credential injection as opencode. `sandboxctl create` stages the host's
+credential injection as opencode. Providers other than `enmaas` in that file
+are staged verbatim; any of them declaring a literal (`${VAR}`-free) `apiKey`
+triggers a non-fatal warning naming the provider, since the value would be
+copied into the sandbox. `sandboxctl create` stages the host's
 `~/.pi/agent/{models.json,settings.json,advisor.json,APPEND_SYSTEM.md}` into
 `/sandbox/.pi/agent/` — the sandbox image owns the pi binary, its npm
 packages, and extensions, so those are never staged. The image-owned

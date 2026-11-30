@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import re
 import shutil
@@ -23,7 +24,14 @@ from sandboxctl.openshell import SandboxError
 from sandboxctl.policy import prepare_policy_for_apply, record_policy_association
 from sandboxctl.provider_profiles import GITHUB_PROFILE, GOOGLE_VERTEX_AI_PROFILE, custom_provider_profile
 
+logger = logging.getLogger(__name__)
+
 _REPO_RE = re.compile(r"^[a-zA-Z0-9._/-]+$")
+
+# pi's models.json apiKey forms that keep secrets out of the staged file: an
+# env-var reference such as ${ENMAAS_KEY} is resolved by pi from the sandbox
+# environment; anything else is a literal copied verbatim into the sandbox.
+_PI_ENV_API_KEY_RE = re.compile(r"^\$\{[^}]+\}$")
 
 # Backward-compatible model IDs used when no account-specific list is configured.
 # Newer models should be added through [opencode.openai_models] in config.toml.
@@ -257,6 +265,38 @@ def _reject_pi_symlink(path: Path) -> None:
         raise ValueError(msg)
 
 
+def _warn_pi_literal_api_keys(
+    providers: dict,
+    models_src: Path,
+    enmaas_env: str,
+) -> None:
+    """Warn (non-fatally) about literal apiKey values in non-enmaas providers.
+
+    Staging copies the host models.json verbatim, so any provider declaring a
+    literal apiKey (not an env-var reference such as ``${ENMAAS_KEY}``) carries
+    that secret into the sandbox. The enmaas entry is validated separately and
+    must already be an env reference. This is the user's own host file, so a
+    literal is reported, never staged as an error: the sandbox still starts,
+    and the user is told which provider to fix.
+    """
+    for provider_id, entry in providers.items():
+        if provider_id == "enmaas" or not isinstance(entry, dict):
+            continue
+        api_key = entry.get("apiKey")
+        if not isinstance(api_key, str) or not api_key:
+            continue
+        if _PI_ENV_API_KEY_RE.match(api_key):
+            continue
+        logger.warning(
+            "pi models.json provider %r declares a literal apiKey; it will be "
+            "copied into the sandbox verbatim — use an env reference such as "
+            "${%s} to keep the secret out of the staged file (%s)",
+            provider_id,
+            enmaas_env,
+            models_src,
+        )
+
+
 def stage_pi_config(stage_dir: Path, config: SandboxctlConfig) -> int:
     """Stage host pi agent config into the sandbox (#247).
 
@@ -279,7 +319,10 @@ def stage_pi_config(stage_dir: Path, config: SandboxctlConfig) -> int:
     Pi is EnMaaS-only: its models.json consumes the ENMAAS_KEY env var injected
     by the shared custom-provider machinery, so a host without the enmaas
     custom provider fails loud instead of staging config that can never
-    authenticate. Returns the number of staged files.
+    authenticate. Other providers in the file are copied as-is, but a literal
+    (non ``${VAR}``) apiKey there is reported with a non-fatal warning since
+    that secret would otherwise land in the sandbox. Returns the number of
+    staged files.
     """
     custom_providers = resolved_custom_providers(config.opencode)
     if "enmaas" not in custom_providers:
@@ -324,6 +367,7 @@ def stage_pi_config(stage_dir: Path, config: SandboxctlConfig) -> int:
             f"credential, got {enmaas_entry.get('apiKey')!r}: {models_src}"
         )
         raise ValueError(msg)
+    _warn_pi_literal_api_keys(providers, models_src, enmaas_env)
     dest.mkdir(parents=True, exist_ok=True)
     shutil.copy2(models_src, dest / "models.json")
     staged += 1

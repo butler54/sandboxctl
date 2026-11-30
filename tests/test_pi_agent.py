@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -212,6 +213,59 @@ class TestStagePiConfig:
         assert json.loads((dest / "settings.json").read_text()) == {"defaultProvider": "enmaas"}
         assert (dest / "advisor.json").read_text() == '{"enabled": true}'
         assert (dest / "APPEND_SYSTEM.md").read_text() == "# extra system prompt"
+
+    def test_warns_on_literal_api_key_in_non_enmaas_provider(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A literal apiKey on another provider is copied verbatim, so staging
+        warns without aborting (the host file is the user's own)."""
+        models = json.dumps(
+            {
+                "providers": {
+                    "enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_KEY}"},
+                    "openai": {"apiKey": "sk-hardcoded-secret"},
+                }
+            }
+        )
+        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "enmaas"})
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            caplog.at_level(logging.WARNING, logger="sandboxctl.create"),
+        ):
+            staged = stage_pi_config(stage_dir, _pi_config(tmp_path))
+
+        # Non-fatal: staging completes and still copies the file verbatim.
+        assert staged == 4
+        assert "literal apiKey" in caplog.text
+        assert "'openai'" in caplog.text or "openai" in caplog.text
+
+    def test_no_warning_on_env_ref_api_key_in_non_enmaas_provider(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An env-var reference keeps the secret out of the staged file → no warning."""
+        models = json.dumps(
+            {
+                "providers": {
+                    "enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_KEY}"},
+                    "openai": {"apiKey": "${OPENAI_API_KEY}"},
+                }
+            }
+        )
+        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "enmaas"})
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            caplog.at_level(logging.WARNING, logger="sandboxctl.create"),
+        ):
+            staged = stage_pi_config(stage_dir, _pi_config(tmp_path))
+
+        assert staged == 4
+        assert "literal apiKey" not in caplog.text
 
     def test_settings_strips_host_image_owned_keys(self, tmp_path: Path) -> None:
         """Staging strips the host's image-owned keys; the image's own

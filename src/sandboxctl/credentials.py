@@ -188,22 +188,29 @@ def upsert_bashrc_export(sandbox_name: str, variable: str, value: str) -> None:
     """Idempotently create or replace an export line in a sandbox's .bashrc.
 
     Unlike an append-only "skip if present" guard, any existing
-    ``export VARIABLE=`` line is removed first so that rotating a credential
-    in the host store propagates to running sandboxes (e.g. via
-    ``sandboxctl doctor --fix``). The value is base64-encoded for transport
-    and single-quoted in the profile so arbitrary characters survive the
-    shell round-trip and sourcing without expansion.
+    ``export VARIABLE=`` line (including indented or legacy double-quoted
+    forms) is removed first so that rotating a credential in the host store
+    propagates to running sandboxes (e.g. via ``sandboxctl doctor --fix``).
+
+    The secret value itself is never written to the profile. Only its
+    base64 transport encoding appears, and the export line decodes it at
+    source time (``export VAR="$(printf %s '<base64>' | base64 -d)"``).
+    The base64 alphabet is shell-safe, so a value containing quotes,
+    ``$``, or backticks cannot terminate the quoting and inject commands
+    when the profile is sourced.
     """
     if not _ENV_VAR_PATTERN.fullmatch(variable):
         msg = f"Invalid environment variable name: {variable!r}"
         raise ValueError(msg)
+    # Deferred import to avoid a circular import: openshell (indirectly)
+    # imports this module, and tests patch ``sandboxctl.openshell``.
     from sandboxctl import openshell as osh
 
     encoded = base64.b64encode(value.encode()).decode()
     script = (
-        f"sed -i '/^export {variable}=/d' /sandbox/.bashrc 2>/dev/null; "
-        f'printf "export {variable}=\'" >> /sandbox/.bashrc && '
-        f"echo {encoded} | base64 -d >> /sandbox/.bashrc && "
-        f'printf "\'\\n" >> /sandbox/.bashrc'
+        f"sed -i '/^[[:space:]]*export[[:space:]]\\+{variable}=/d' "
+        f"/sandbox/.bashrc 2>/dev/null; "
+        f"printf 'export {variable}=\"$(printf %%s {encoded} | base64 -d)\"\\n' "
+        f">> /sandbox/.bashrc"
     )
     osh.sandbox_exec_pipe(sandbox_name, script)

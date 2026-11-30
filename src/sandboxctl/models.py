@@ -101,6 +101,51 @@ class OpencodeProfileConfig(BaseModel):
 
     model_config = {"extra": "ignore"}
 
+    @field_validator("config", mode="before")
+    @classmethod
+    def _validate_config_fragment(cls, value: Any) -> Any:
+        """Reject a non-table ``[opencode.config]`` fragment early.
+
+        The fragment is merged into the generated opencode config and injected
+        as JSON, so a scalar/array (``config = "..."``) can never be valid.
+        Catch that at profile-load time with a clear message instead of
+        failing later inside the sandbox. Keys/values must also be
+        JSON-compatible (TOML datetime/date/time values are not), but this is
+        deliberately not a full opencode schema check: unknown but
+        JSON-compatible keys still fail only when opencode loads the config.
+        """
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            msg = (
+                "[opencode.config] must be a TOML table (mapping), e.g. "
+                "add 'config' as a table with sub-keys — not a scalar or array"
+            )
+            raise ValueError(msg)
+
+        def _check_json_compatible(node: Any, path: str) -> None:
+            if isinstance(node, dict):
+                for key, item in node.items():
+                    if not isinstance(key, str):
+                        msg = f"[opencode.config] key at {path} must be a string, got {type(key).__name__}"
+                        raise ValueError(msg)
+                    _check_json_compatible(item, f"{path}.{key}")
+            elif isinstance(node, list):
+                for index, item in enumerate(node):
+                    _check_json_compatible(item, f"{path}[{index}]")
+            elif node is None or isinstance(node, str | int | float | bool):
+                return
+            else:
+                msg = (
+                    f"[opencode.config] value at {path} has unsupported type "
+                    f"{type(node).__name__}; use strings, numbers, booleans, "
+                    "arrays, or tables"
+                )
+                raise ValueError(msg)
+
+        _check_json_compatible(value, "opencode.config")
+        return value
+
 
 class Profile(BaseModel):
     """Sandbox profile loaded from TOML."""

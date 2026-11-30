@@ -1282,15 +1282,10 @@ def post_launch_setup(
 
     gitlab_token = get_credential(config.keychain_gitlab, os.environ.get("USER", "sandboxctl"))
     if gitlab_token:
-        encoded_token = base64.b64encode(gitlab_token.encode()).decode()
-        osh.sandbox_exec_pipe(
-            name,
-            "grep -q GITLAB_TOKEN /sandbox/.bashrc 2>/dev/null || "
-            "{ printf 'export GITLAB_TOKEN=' >> /sandbox/.bashrc && "
-            f"echo {encoded_token} | base64 -d >> /sandbox/.bashrc && "
-            "echo >> /sandbox/.bashrc; }; "
-            'echo "GitLab token: configured"',
-        )
+        # Upsert (rather than append-if-missing) so rotated tokens propagate on
+        # create/re-attach; the helper also keeps the plaintext out of .bashrc.
+        upsert_bashrc_export(name, "GITLAB_TOKEN", gitlab_token)
+        osh.sandbox_exec_pipe(name, 'echo "GitLab token: configured"')
         gitlab_servers = list(profile.credentials.gitlab_servers)
         if not gitlab_servers:
             gitlab_servers = [s for s in profile.repos if s != "github"]

@@ -2,6 +2,89 @@
 
 <!-- version list -->
 
+## v1.33.0 (2026-11-30)
+
+### Bug Fixes
+
+- **create**: Close brace group in config upsert; fail loud on injection errors
+  ([#241](https://github.com/butler54/sandboxctl/pull/241),
+  [`ab1bf94`](https://github.com/butler54/sandboxctl/commit/ab1bf947c02d695392b5b488b3326544fb3f2df5))
+
+- **create**: Preserve synced provider endpoint keys when policy is silent
+  ([#241](https://github.com/butler54/sandboxctl/pull/241),
+  [`ab1bf94`](https://github.com/butler54/sandboxctl/commit/ab1bf947c02d695392b5b488b3326544fb3f2df5))
+
+- **credentials**: Upsert sandbox env secrets so rotated keys propagate
+  ([#241](https://github.com/butler54/sandboxctl/pull/241),
+  [`ab1bf94`](https://github.com/butler54/sandboxctl/commit/ab1bf947c02d695392b5b488b3326544fb3f2df5))
+
+- **doctor**: Log profile load failures during config re-injection
+  ([#241](https://github.com/butler54/sandboxctl/pull/241),
+  [`ab1bf94`](https://github.com/butler54/sandboxctl/commit/ab1bf947c02d695392b5b488b3326544fb3f2df5))
+
+- **profile**: Validate raw [opencode.config] fragment early
+  ([#241](https://github.com/butler54/sandboxctl/pull/241),
+  [`ab1bf94`](https://github.com/butler54/sandboxctl/commit/ab1bf947c02d695392b5b488b3326544fb3f2df5))
+
+### Documentation
+
+- **profile**: Document raw config precedence and auth.json injection
+  ([#241](https://github.com/butler54/sandboxctl/pull/241),
+  [`ab1bf94`](https://github.com/butler54/sandboxctl/commit/ab1bf947c02d695392b5b488b3326544fb3f2df5))
+
+### Features
+
+- **create**: Propagate opencode config to running sandboxes + model context limits
+  ([#241](https://github.com/butler54/sandboxctl/pull/241),
+  [`ab1bf94`](https://github.com/butler54/sandboxctl/commit/ab1bf947c02d695392b5b488b3326544fb3f2df5))
+
+- **profile**: Raw opencode config fragments via [opencode.config]
+  ([#241](https://github.com/butler54/sandboxctl/pull/241),
+  [`ab1bf94`](https://github.com/butler54/sandboxctl/commit/ab1bf947c02d695392b5b488b3326544fb3f2df5))
+
+### Testing
+
+- **profile**: Prove [opencode.config] overrides generated provider block
+  ([#241](https://github.com/butler54/sandboxctl/pull/241),
+  [`ab1bf94`](https://github.com/butler54/sandboxctl/commit/ab1bf947c02d695392b5b488b3326544fb3f2df5))
+
+
+## v1.32.4 (2026-11-30)
+
+### Bug Fixes
+
+- **create**: Upsert GitLab token export on create
+  ([#238](https://github.com/butler54/sandboxctl/pull/238),
+  [`e862bca`](https://github.com/butler54/sandboxctl/commit/e862bcab77233e86cbec5942e6ef8fd01914a725))
+
+- **credentials**: Decode sandbox rc secrets at source
+  ([#238](https://github.com/butler54/sandboxctl/pull/238),
+  [`e862bca`](https://github.com/butler54/sandboxctl/commit/e862bcab77233e86cbec5942e6ef8fd01914a725))
+
+- **credentials**: Upsert sandbox env secrets so rotated keys propagate
+  ([#238](https://github.com/butler54/sandboxctl/pull/238),
+  [`e862bca`](https://github.com/butler54/sandboxctl/commit/e862bcab77233e86cbec5942e6ef8fd01914a725))
+
+### Chores
+
+- Bump actions/create-github-app-token from 3.3.0 to 3.4.0
+  ([#244](https://github.com/butler54/sandboxctl/pull/244),
+  [`31ce596`](https://github.com/butler54/sandboxctl/commit/31ce59609cb797e67d30f94d062da129cb620729))
+
+- Bump actions/setup-python from 7.0.0 to 7.1.0
+  ([#228](https://github.com/butler54/sandboxctl/pull/228),
+  [`6db1450`](https://github.com/butler54/sandboxctl/commit/6db14503d3a04f8a3c6e97931d6231a4b2be5071))
+
+- Bump the codeql-action group across 1 directory with 3 updates
+  ([#227](https://github.com/butler54/sandboxctl/pull/227),
+  [`8fc6b45`](https://github.com/butler54/sandboxctl/commit/8fc6b45726194832a1141a79d08e61fedbd836d4))
+
+### Testing
+
+- Add Python 3.14 to the hatch test matrix
+  ([`ee956d8`](https://github.com/butler54/sandboxctl/commit/ee956d858b228c06cefbc94f1b9e944e00808eb2))
+
+
 ## v1.32.3 (2026-11-08)
 
 ### Bug Fixes

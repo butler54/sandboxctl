@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from sandboxctl.config import load_config
 from sandboxctl.profile import init_profile, list_profiles, load_profile
@@ -43,6 +44,34 @@ def test_load_profile_opencode_settings(tmp_path: Path) -> None:
     profile = load_profile("test", load_config(config_dir=tmp_path))
     assert profile.opencode.enabled_providers == ["openai"]
     assert profile.opencode.model == "openai/gpt-5.6"
+
+
+def test_load_profile_opencode_config_fragment(tmp_path: Path) -> None:
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+    (profiles_dir / "test.toml").write_text(
+        '[opencode]\n\n[opencode.config]\n\n[opencode.config.agent.reviewer]\nmode = "subagent"\n'
+    )
+    profile = load_profile("test", load_config(config_dir=tmp_path))
+    assert profile.opencode.config["agent"]["reviewer"]["mode"] == "subagent"
+
+
+def test_load_profile_opencode_config_rejects_non_mapping(tmp_path: Path) -> None:
+    """A scalar/array [opencode.config] fragment is rejected at load time."""
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+    (profiles_dir / "test.toml").write_text('[opencode]\nconfig = "not-a-table"\n')
+    with pytest.raises(ValidationError, match=r"\[opencode\.config\] must be a TOML table"):
+        load_profile("test", load_config(config_dir=tmp_path))
+
+
+def test_load_profile_opencode_config_rejects_non_json_value(tmp_path: Path) -> None:
+    """TOML datetime values cannot be injected as JSON, so fail early."""
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+    (profiles_dir / "test.toml").write_text("[opencode.config]\nwhen = 2020-01-01T00:00:00Z\n")
+    with pytest.raises(ValidationError, match="unsupported type"):
+        load_profile("test", load_config(config_dir=tmp_path))
 
 
 def test_list_profiles(tmp_path: Path) -> None:

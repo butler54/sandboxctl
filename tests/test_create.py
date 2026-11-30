@@ -543,6 +543,62 @@ class TestOpencodeConfigInjection:
         assert models["m-1m"] == {"limit": {"context": 1000000}}
         assert models["m-std"] == {}
 
+    def test_profile_fragment_overrides_generated_provider_block(self) -> None:
+        """Profile [opencode.config] wins over the generated provider block.
+
+        The fragment is deep-merged after the generated keys, so a profile can
+        override e.g. a provider's apiKey while generated models are preserved.
+        """
+        from sandboxctl.models import OpencodeProfileConfig
+
+        provider = CustomProviderConfig(
+            base_url="https://api.example.com/v1",
+            display_name="Example",
+            models=["m-1m"],
+            api_key_env="EXAMPLE_KEY",
+        )
+        config = MagicMock()
+        config.opencode.openai_accounts = []
+        config.opencode.go = False
+        profile = Profile(
+            name="test",
+            mlflow=False,
+            opencode=OpencodeProfileConfig(
+                config={
+                    "provider": {
+                        "example": {
+                            "name": "Profile Override",
+                            "options": {"apiKey": "{env:PROFILE_OVERRIDE_KEY}"},
+                        }
+                    }
+                }
+            ),
+        )
+        ok = MagicMock(exit_code=0, stdout="configured\n", stderr="")
+        with (
+            patch("sandboxctl.create.resolved_custom_providers", return_value={"example": provider}),
+            patch("sandboxctl.create.get_credential", return_value="sk-test"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+        ):
+            _refresh_opencode_configuration("mybox", config, profile)
+
+        config_scripts = [
+            call.args[1] for call in mock_exec.call_args_list if "OPENCODE_CONFIG_CONTENT" in call.args[1]
+        ]
+        assert config_scripts, "OPENCODE_CONFIG_CONTENT was not injected"
+        import re as _re
+
+        b64 = _re.search(r"echo ([A-Za-z0-9+/=]+) \| base64 -d", config_scripts[0]).group(1)
+        block = json.loads(base64.b64decode(b64))["provider"]["example"]
+        # Profile fragment wins over the generated name/apiKey...
+        assert block["name"] == "Profile Override"
+        assert block["options"]["apiKey"] == "{env:PROFILE_OVERRIDE_KEY}"
+        # ...while untouched generated keys survive the deep merge.
+        assert block["npm"] == "@ai-sdk/openai-compatible"
+        assert block["options"]["baseURL"] == "https://api.example.com/v1"
+        assert "m-1m" in block["models"]
+
 
 class TestPostLaunchSetup:
     def _make_config(self, tmp_path: Path, vertex: bool = False, gitlab: bool = False) -> MagicMock:

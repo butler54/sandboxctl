@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -578,7 +579,10 @@ class TestOpencodeConfigInjection:
     def test_auth_content_writes_auth_json(self) -> None:
         """opencode reads ~/.local/share/opencode/auth.json, not an env var."""
         ok = MagicMock(exit_code=0, stdout="OpenCode authentication: configured\n", stderr="")
-        with patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec:
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=""),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+        ):
             _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": "k"}})
         script = mock_exec.call_args[0][1]
         self._assert_valid_bash(script)
@@ -586,6 +590,93 @@ class TestOpencodeConfigInjection:
         assert "chmod 600" in script
         # Legacy dead env-var export from older sandboxctl versions is removed.
         assert "sed -i '/^export OPENCODE_AUTH_CONTENT=/d'" in script
+
+    @staticmethod
+    def _decoded_auth_payload(script: str) -> dict:
+        """Extract the JSON payload from the base64 transport in the script."""
+        match = re.search(r"echo ([A-Za-z0-9+/=]+) \| base64 -d >", script)
+        assert match, f"no base64 auth payload found in script: {script[:200]}"
+        return json.loads(base64.b64decode(match.group(1)))
+
+    def test_auth_content_preserves_existing_providers(self) -> None:
+        """A user's `opencode auth login` entries must survive re-injection.
+
+        auth.json is the sandbox's real opencode credential store; overwriting
+        it on every `doctor --fix` silently dropped credentials the user added
+        for other providers.
+        """
+        ok = MagicMock(exit_code=0, stdout="OpenCode authentication: configured\n", stderr="")
+        existing = json.dumps({"other-provider": {"type": "api", "key": "x"}})
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=existing),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+        ):
+            _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": "k"}})
+        script = mock_exec.call_args[0][1]
+        self._assert_valid_bash(script)
+        assert self._decoded_auth_payload(script) == {
+            "opencode-go": {"type": "api", "key": "k"},
+            "other-provider": {"type": "api", "key": "x"},
+        }
+
+    def test_auth_content_new_value_wins_on_conflict(self) -> None:
+        """Conflicting providers are replaced; other keys survive."""
+        ok = MagicMock(exit_code=0, stdout="OpenCode authentication: configured\n", stderr="")
+        existing = json.dumps(
+            {
+                "opencode-go": {"type": "api", "key": "stale"},
+                "other-provider": {"type": "api", "key": "x"},
+            }
+        )
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=existing),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+        ):
+            _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": "fresh"}})
+        assert self._decoded_auth_payload(mock_exec.call_args[0][1]) == {
+            "opencode-go": {"type": "api", "key": "fresh"},
+            "other-provider": {"type": "api", "key": "x"},
+        }
+
+    @pytest.mark.parametrize(
+        "existing",
+        ["", "not json at all ", '["a", "list"]'],
+        ids=["absent", "invalid", "non-object"],
+    )
+    def test_auth_content_falls_back_when_existing_unusable(self, existing: str) -> None:
+        """Absent/unreadable/invalid existing file: write only the new dict."""
+        ok = MagicMock(exit_code=0, stdout="OpenCode authentication: configured\n", stderr="")
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=existing),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+        ):
+            _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": "k"}})
+        assert self._decoded_auth_payload(mock_exec.call_args[0][1]) == {"opencode-go": {"type": "api", "key": "k"}}
+
+    def test_auth_content_read_failure_is_swallowed(self) -> None:
+        """An exec failure while reading must not crash the injection path."""
+        ok = MagicMock(exit_code=0, stdout="OpenCode authentication: configured\n", stderr="")
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=RuntimeError("boom")),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+        ):
+            _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": "k"}})
+        assert self._decoded_auth_payload(mock_exec.call_args[0][1]) == {"opencode-go": {"type": "api", "key": "k"}}
+
+    def test_auth_content_secrets_not_in_transport_script(self) -> None:
+        """Plaintext credentials must never appear in the script (base64 only)."""
+        ok = MagicMock(exit_code=0, stdout="OpenCode authentication: configured\n", stderr="")
+        secret = "sk-super-secret-value"
+        existing = json.dumps({"other-provider": {"type": "api", "key": "another-secret"}})
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=existing),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+        ):
+            _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": secret}})
+        script = mock_exec.call_args[0][1]
+        assert secret not in script
+        assert "another-secret" not in script
+        assert json.dumps({"opencode-go": {"type": "api", "key": secret}}) not in script
 
     def test_custom_provider_models_carry_context_limits(self) -> None:
         """Configured context_windows land as per-model limits in the patch."""

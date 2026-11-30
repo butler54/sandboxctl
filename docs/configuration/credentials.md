@@ -175,9 +175,12 @@ provider is listed in both settings. Leave either list empty to omit that filter
 ### OpenCode Go Key
 
 Set `go = true` and store your OpenCode Go API key under the
-`sandboxctl-opencode-go` service. At sandbox creation, sandboxctl injects only
-that key into OpenCode's `OPENCODE_AUTH_CONTENT` runtime configuration; it does
-not copy the host's full `auth.json` file or its unrelated provider credentials.
+`sandboxctl-opencode-go` service. At sandbox creation, sandboxctl writes only
+that key to the sandbox's `~/.local/share/opencode/auth.json` (mode `600`),
+where OpenCode reads credentials; it does not copy the host's full `auth.json`
+file or its unrelated provider credentials. Older releases exported an
+`OPENCODE_AUTH_CONTENT` shell variable, which OpenCode never read; sandboxctl
+now removes that stale export when it re-injects credentials.
 
 ```toml
 [opencode]

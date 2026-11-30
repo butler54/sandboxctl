@@ -161,6 +161,50 @@ plan_model = "openai-work/gpt-6.1-sol"
 `enabled_providers` and `disabled_providers` follow the same precedence rule.
 An empty list inherits the corresponding host list.
 
+#### `[opencode.config]`
+
+Raw OpenCode configuration can be declared as TOML tables under
+`[opencode.config]`. sandboxctl folds the fragment into the generated
+`OPENCODE_CONFIG_CONTENT` patch, merged over (after) the configuration it
+generates — so a profile can add agents, MCP servers, model variants, or refine
+a generated provider block without maintaining a separate `opencode.json`.
+
+```toml
+[opencode.config]
+
+[opencode.config.agent.reviewer]
+mode = "subagent"
+model = "openai-work/gpt-6-luna"
+
+[opencode.config.mcp.atlassian]
+type = "remote"
+url = "https://mcp.atlassian.com/mcp"
+enabled = true
+
+# Refine a provider sandboxctl generated for a custom provider.
+[opencode.config.provider.my-llm.options]
+apiKey = "{env:MY_LLM_API_KEY}"
+```
+
+Merge semantics:
+
+- Nested tables merge key-by-key. Sibling keys sandboxctl generated are
+  preserved unless the fragment sets the same key.
+- Arrays and scalar values replace the generated value wholesale.
+- **The profile fragment wins over generated configuration on conflict**,
+  including generated provider blocks and their `options.apiKey`. Only set
+  provider keys here when you intend to override what sandboxctl injects.
+- Prefer `{env:VAR}` interpolation over literal secrets. The merged config is
+  written to `/sandbox/.bashrc`, and OpenCode resolves `{env:VAR}` from the
+  sandbox environment, keeping the secret out of the config text.
+
+Validation is intentionally limited to shape: the fragment must be a TOML
+table (mapping) containing JSON-compatible values — strings, numbers, booleans,
+arrays, and nested tables. TOML dates/times are rejected because the fragment
+is injected as JSON. sandboxctl does **not** validate OpenCode's own schema:
+an unknown or malformed OpenCode key is passed through and fails when OpenCode
+loads the configuration inside the sandbox.
+
 ### Shared Policy Fragments
 
 Policies may reuse YAML maps with a `!include` tag. Include paths are relative

@@ -471,6 +471,26 @@ def _inject_opencode_config_content(name: str, patch: dict) -> None:
         raise SandboxError(msg)
 
 
+def _read_existing_opencode_auth(name: str) -> dict:
+    """Best-effort read of the sandbox's current opencode auth.json.
+
+    Returns {} when the file is absent, unreadable, or not a JSON object —
+    reading credentials must never crash the create/doctor --fix path, and
+    the contents are never surfaced in logs or error messages.
+    """
+    try:
+        raw = osh.sandbox_exec_pipe(name, "cat /sandbox/.local/share/opencode/auth.json 2>/dev/null")
+    except Exception:  # noqa: BLE001 - best-effort: exec failure means "no existing file"
+        return {}
+    if not isinstance(raw, str):
+        return {}
+    try:
+        existing = json.loads(raw)
+    except ValueError:
+        return {}
+    return existing if isinstance(existing, dict) else {}
+
+
 def _inject_opencode_auth_content(name: str, auth: dict) -> None:
     """Inject OpenCode auth without copying unrelated host-provider credentials.
 
@@ -478,8 +498,15 @@ def _inject_opencode_auth_content(name: str, auth: dict) -> None:
     an env var (OPENCODE_AUTH_CONTENT exists nowhere in @opencode/cli) — write
     the file directly, mode 600. Any legacy dead OPENCODE_AUTH_CONTENT export
     from older sandboxctl versions is removed from the shell profile.
+
+    The file is the sandbox's real opencode credential store: a user may have
+    run `opencode auth login` for other providers inside a long-lived sandbox.
+    Existing entries are therefore merged (new keys win on conflict) instead
+    of being silently overwritten by `doctor --fix` re-runs.
     """
-    encoded = base64.b64encode(json.dumps(auth).encode()).decode()
+    existing = _read_existing_opencode_auth(name)
+    merged = {**existing, **auth}
+    encoded = base64.b64encode(json.dumps(merged).encode()).decode()
     script = (
         "sed -i '/^export OPENCODE_AUTH_CONTENT=/d' /sandbox/.bashrc 2>/dev/null; "
         "mkdir -p /sandbox/.local/share/opencode && "

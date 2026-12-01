@@ -701,7 +701,7 @@ class TestOrchestration:
         assert results[1].success is False
         assert "injection error" in results[1].details
 
-    def _capture_reinjected_patch(self) -> tuple[dict | None, list[str], list[FixResult]]:
+    def _capture_reinjected_patch(self, tmp_dir: Path, sandbox: str) -> tuple[dict | None, list[str], list[FixResult]]:
         """Run the real re-injection path and decode the injected patch.
 
         Returns the decoded OPENCODE_CONFIG_CONTENT JSON object (None when
@@ -710,7 +710,7 @@ class TestOrchestration:
         """
         ok = MagicMock(exit_code=0, stdout="configured\n", stderr="")
         health_report = MagicMock(healthy=True)
-        cfg = load_config(config_dir=self._tmp_dir)
+        cfg = load_config(config_dir=tmp_dir)
         cfg.opencode.model = "anthropic/claude-x"
         with (
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
@@ -718,7 +718,7 @@ class TestOrchestration:
             patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
             patch("sandboxctl.create.get_credential", return_value=None),
         ):
-            results = fix_sandbox_credentials(self._sandbox, cfg, checks=[])
+            results = fix_sandbox_credentials(sandbox, cfg, checks=[])
 
         scripts = [call.args[1] for call in mock_exec.call_args_list]
         config_scripts = [s for s in scripts if "OPENCODE_CONFIG_CONTENT" in s]
@@ -735,12 +735,10 @@ class TestOrchestration:
         convention), so the profile's [opencode.config] fragment and the
         host-configured model must both land in the re-injected patch.
         """
-        self._tmp_dir = tmp_path
-        self._sandbox = "mybox"
         profiles_dir = tmp_path / "profiles"
         profiles_dir.mkdir()
         (profiles_dir / "mybox.toml").write_text('[opencode.config.agent.reviewer]\nmode = "subagent"\n')
-        patch_obj, _, results = self._capture_reinjected_patch()
+        patch_obj, _, results = self._capture_reinjected_patch(tmp_path, "mybox")
 
         assert results[-1].success is True
         assert results[-1].name == "opencode config"
@@ -759,15 +757,13 @@ class TestOrchestration:
         """
         from sandboxctl.policy import record_policy_association
 
-        self._tmp_dir = tmp_path
-        self._sandbox = "box1"
         profiles_dir = tmp_path / "profiles"
         profiles_dir.mkdir()
         (profiles_dir / "proj.toml").write_text('[opencode.config.agent.reviewer]\nmode = "subagent"\n')
         cfg = load_config(config_dir=tmp_path)
         record_policy_association(cfg, "box1", "proj")
 
-        patch_obj, _, results = self._capture_reinjected_patch()
+        patch_obj, _, results = self._capture_reinjected_patch(tmp_path, "box1")
 
         assert results[-1].success is True
         assert results[-1].name == "opencode config"
@@ -778,12 +774,10 @@ class TestOrchestration:
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
         """No resolvable profile ⇒ the live config is never clobbered."""
-        self._tmp_dir = tmp_path
-        self._sandbox = "orphan"
         (tmp_path / "profiles").mkdir()
 
         with caplog.at_level(logging.WARNING, logger="sandboxctl.doctor"):
-            patch_obj, scripts, results = self._capture_reinjected_patch()
+            patch_obj, scripts, results = self._capture_reinjected_patch(tmp_path, "orphan")
 
         # Nothing was re-injected: the live OPENCODE_CONFIG_CONTENT is intact.
         assert patch_obj is None
@@ -817,6 +811,29 @@ class TestOrchestration:
         assert results[-1].name == "opencode config"
         assert results[-1].success is False
         assert "left untouched" in results[-1].details
+
+    def test_fix_sandbox_profile_resolution_error_fails_safe(self, tmp_path: Path) -> None:
+        """An exception while resolving the profile is surfaced, never clobbered."""
+        cfg = load_config(config_dir=tmp_path)
+        cfg.opencode.model = "anthropic/claude-x"
+        health_report = MagicMock(healthy=True)
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=health_report),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="opencode"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result") as mock_exec,
+            patch("sandboxctl.create.get_credential", return_value=None),
+            patch("sandboxctl.policy.resolve_policy_profile", side_effect=RuntimeError("association store unreadable")),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[])
+
+        # Nothing was re-injected: the live OPENCODE_CONFIG_CONTENT is intact.
+        scripts = [call.args[1] for call in mock_exec.call_args_list]
+        assert not any("OPENCODE_CONFIG_CONTENT" in s for s in scripts)
+        result = results[-1]
+        assert result.name == "opencode config"
+        assert result.success is False
+        assert "could not be resolved" in result.details
+        assert "left untouched" in result.details
 
 
 # =========================================================================

@@ -42,11 +42,31 @@ jobs:
         with:
           python-version: '3.12'
 
+      # Two pushes to main in quick succession start two release runs. The
+      # older one would fail with "Upstream branch 'origin/main' has changed"
+      # after semantic-release re-fetches mid-run (observed on run 46559399054).
+      # A run whose commit is no longer the tip is superseded: skip it and let
+      # the run for the newer commit release everything. This narrows the race
+      # window to the seconds between this check and semantic-release's own
+      # upstream check.
+      - name: Skip if main has advanced
+        id: freshness
+        run: |
+          git fetch origin main --quiet
+          if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+            echo "stale=true" >> "$GITHUB_OUTPUT"
+            echo "A newer commit is on main; the run for that commit will release."
+          else
+            echo "stale=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install build tools
+        if: steps.freshness.outputs.stale != 'true'
         run: pip install build
 
       - name: Python Semantic Release
         id: release
+        if: steps.freshness.outputs.stale != 'true'
         uses: python-semantic-release/python-semantic-release@b700dbeb1f431a0fcc30a79f3f0869407fe07278  # v10.7.0
         with:
           github_token: ${{ steps.app-token.outputs.token }}

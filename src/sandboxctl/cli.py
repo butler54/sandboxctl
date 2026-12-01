@@ -335,7 +335,9 @@ def open_cmd(
     code_only: bool = typer.Option(False, "--code-only", help="Open VS Code only."),
     claude_only: bool = typer.Option(False, "--claude-only", help="Open Claude Code (legacy)."),
     pi_only: bool = typer.Option(False, "--pi-only", help="Open the pi coding agent."),
-    code: bool = typer.Option(False, "--code", help="Open both VS Code and OpenCode."),
+    code: bool = typer.Option(
+        False, "--code", help="Open VS Code and the profile's coding agent (OpenCode by default)."
+    ),
     opencode_server: bool = typer.Option(False, "--opencode-server", help="OpenCode server + SSH port-forward."),
     new_session: bool = typer.Option(
         False,

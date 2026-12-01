@@ -15,6 +15,16 @@ _BACKUP_PATHS = (
     ".claude/CLAUDE.md",
     ".claude/.credentials.json",
     ".claude-mem",
+    ".pi/agent",
+)
+
+# The pi npm package tree under .pi/agent/npm is owned by the sandbox image
+# (installed at build time, see #247): it must never be backed up (bloats the
+# tarball with image-owned files) nor restored (would clobber the image's
+# packages with possibly stale copies from an older image).
+_PI_NPM_EXCLUDES = (
+    "--exclude='.pi/agent/npm'",
+    "--exclude='.pi/agent/npm/**'",
 )
 
 _MAX_BACKUPS = 10
@@ -46,20 +56,24 @@ def _rotate_backups(backup_path: Path) -> None:
 
 
 def backup_claude_context(name: str, config: SandboxctlConfig) -> Path | None:
-    """Back up Claude memory and settings from a running sandbox.
+    """Back up Claude memory and settings, plus pi agent state, from a running sandbox.
 
     Uses openshell download to transfer the tarball, avoiding base64 shell
     argument limits that silently fail on large backups (>8MB).
+    The image-owned pi package tree (.pi/agent/npm) is excluded so it is
+    never clobbered on restore.
     Rotates existing backups, keeping up to 10 copies.
     Returns the backup path, or None if the sandbox has no Claude context.
     """
     all_paths = list(_BACKUP_PATHS) + list(config.backup_extra_paths)
     paths = " ".join(all_paths)
+    excludes = " ".join(_PI_NPM_EXCLUDES)
     remote_tar = "/sandbox/claude-context-backup.tar.gz"  # noqa: S108
 
     osh.sandbox_exec_pipe(
         name,
-        f"cd /sandbox && tar czf {remote_tar} {paths} 2>/dev/null; test -s {remote_tar} && echo 'ok' || echo 'empty'",
+        f"cd /sandbox && tar czf {remote_tar} {excludes} {paths} 2>/dev/null; "
+        f"test -s {remote_tar} && echo 'ok' || echo 'empty'",
     )
 
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -84,7 +98,7 @@ def backup_claude_context(name: str, config: SandboxctlConfig) -> Path | None:
 
 
 def restore_claude_context(name: str, config: SandboxctlConfig) -> bool:
-    """Restore Claude memory and settings into a running sandbox.
+    """Restore Claude memory and settings, plus pi agent state, into a running sandbox.
 
     Uses openshell upload to transfer the tarball, avoiding base64 shell
     argument limits that silently fail on large backups (>8MB).
@@ -99,7 +113,9 @@ def restore_claude_context(name: str, config: SandboxctlConfig) -> bool:
     osh.sandbox_upload(name, tarball, remote_tar)
     # Exclude freshly staged files and the whole OpenCode state directory. Older
     # backups may contain plugins or node_modules whose configuration no longer
-    # matches the current image or host configuration.
+    # matches the current image or host configuration. The image-owned pi
+    # package tree (.pi/agent/npm) is likewise never restored.
+    pi_excludes = " ".join(_PI_NPM_EXCLUDES)
     osh.sandbox_exec_pipe(
         name,
         f"tar xzf {remote_tar} -C /sandbox "
@@ -107,6 +123,7 @@ def restore_claude_context(name: str, config: SandboxctlConfig) -> bool:
         "--exclude='.claude/.claude.json' "
         "--exclude='.config/opencode' "
         "--exclude='.config/opencode/**' "
+        f"{pi_excludes} "
         f"&& rm -f {remote_tar}",
     )
     return True

@@ -26,7 +26,7 @@ sandboxctl open NAME [--new] [--shell | --code-only | --claude-only | --pi-only 
 | `--code-only` | Open VS Code only |
 | `--claude-only` | Open Claude Code (legacy) |
 | `--pi-only` | Open the pi coding agent |
-| `--code` | Open both VS Code and OpenCode |
+| `--code` | Open VS Code and the profile's coding agent (OpenCode by default; pi for `agent = "pi"` profiles) |
 | `--opencode-server` | Start the OpenCode server and set up an SSH port-forward |
 
 ## Session behavior
@@ -38,6 +38,11 @@ sandboxctl open NAME [--new] [--shell | --code-only | --claude-only | --pi-only 
   sandbox), a new session starts automatically. Claude Code mode behaves the
   same way (`claude --continue`, falling back to a fresh session), and so
   does pi mode (`pi --continue`, falling back to a fresh session).
+- **`--code`** (`sandboxctl open NAME --code`): opens VS Code and then the
+  profile's coding agent in the current terminal — OpenCode by default, pi
+  for profiles with `agent = "pi"`. Explicit agent flags (`--pi-only`,
+  `--claude-only`) override the profile default and launch only that agent;
+  `--code-only` launches VS Code alone.
 - **`--new`** (`sandboxctl open NAME --new`): a fresh session starts and the
   most recent session is left untouched for later resumption. With
   `--claude-only` or `--pi-only` this skips the resume attempt; with the other

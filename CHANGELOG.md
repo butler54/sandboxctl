@@ -2,6 +2,20 @@
 
 <!-- version list -->
 
+## v1.34.6 (2026-12-01)
+
+### Bug Fixes
+
+- **create**: Harden opencode injectors (printf escaping, failure propagation, auth read safety)
+  ([`a940cd8`](https://github.com/butler54/sandboxctl/commit/a940cd8b75164c89a975bda40d7196857ab86598))
+
+### Chores
+
+- Bump the github-actions group with 4 updates
+  ([#250](https://github.com/butler54/sandboxctl/pull/250),
+  [`d060744`](https://github.com/butler54/sandboxctl/commit/d060744f42e3ff95070b6b5a904fc01331a4e372))
+
+
 ## v1.34.5 (2026-11-30)
 
 ### Bug Fixes

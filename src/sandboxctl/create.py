@@ -446,7 +446,9 @@ def _inject_opencode_config_content(name: str, patch: dict) -> None:
 
     The export line uses the hardened decode-at-source form from
     ``credentials.upsert_bashrc_export``:
-    ``export OPENCODE_CONFIG_CONTENT="$(printf %s <base64> | base64 -d)"``.
+    ``export OPENCODE_CONFIG_CONTENT="$(printf %s <base64> | base64 -d)"``
+    (the transport script escapes the placeholder as ``%%s`` so the outer
+    printf writes a literal ``%s`` into the rc line instead of consuming it).
     The old form appended the decoded JSON between single quotes, so any
     single quote in the payload (e.g. a profile fragment like
     ``description = "Reviewer — don't nitpick"``) terminated the quoting
@@ -455,15 +457,18 @@ def _inject_opencode_config_content(name: str, patch: dict) -> None:
     silently skipped. Only the base64 alphabet — which cannot contain
     quotes, ``$`` or backticks — is written literally.
 
-    Failure-loud: the outcome is checked (004 FR-002 pattern) because the
-    stdout-only exec helper silently discards shell syntax errors.
+    Failure-loud: the append is chained with ``&&`` so a failed write to
+    .bashrc fails the whole script (the success echo never runs) and the
+    outcome is checked (004 FR-002 pattern), because the stdout-only exec
+    helper silently discards shell syntax errors. The sed cleanup keeps
+    missing-file tolerance via ``2>/dev/null || true``.
     """
     encoded = base64.b64encode(json.dumps(patch).encode()).decode()
     script = (
         "sed -i '/^[[:space:]]*export[[:space:]]\\+OPENCODE_CONFIG_CONTENT=/d' "
-        "/sandbox/.bashrc 2>/dev/null; "
-        f"printf 'export OPENCODE_CONFIG_CONTENT=\"$(printf %s {encoded} | base64 -d)\"\\n' "
-        ">> /sandbox/.bashrc; "
+        "/sandbox/.bashrc 2>/dev/null || true; "
+        f"printf 'export OPENCODE_CONFIG_CONTENT=\"$(printf %%s {encoded} | base64 -d)\"\\n' "
+        ">> /sandbox/.bashrc && "
         'echo "OpenCode config content: configured"'
     )
     outcome = osh.sandbox_exec_pipe_result(name, script)
@@ -476,23 +481,40 @@ def _inject_opencode_config_content(name: str, patch: dict) -> None:
 
 
 def _read_existing_opencode_auth(name: str) -> dict:
-    """Best-effort read of the sandbox's current opencode auth.json.
+    """Read the sandbox's current opencode auth.json without ever losing it.
 
-    Returns {} when the file is absent, unreadable, or not a JSON object —
-    reading credentials must never crash the create/doctor --fix path, and
-    the contents are never surfaced in logs or error messages.
+    Distinguishes "no existing file" (``cat`` exits non-zero with empty
+    output) from "could not read it safely": a transport/exec error or
+    non-empty output that is not a JSON object raises instead of returning
+    ``{}``, because ``_inject_opencode_auth_content`` would then overwrite
+    the on-disk credential store — a transient read failure must never
+    destroy credentials the user added via ``opencode auth login``.
+
+    Secret contents are never surfaced in logs or error messages.
     """
+    read_script = "cat /sandbox/.local/share/opencode/auth.json 2>/dev/null"
     try:
-        raw = osh.sandbox_exec_pipe(name, "cat /sandbox/.local/share/opencode/auth.json 2>/dev/null")
-    except Exception:  # noqa: BLE001 - best-effort: exec failure means "no existing file"
-        return {}
-    if not isinstance(raw, str):
+        outcome = osh.sandbox_exec_pipe_result(name, read_script)
+    except Exception as exc:  # noqa: BLE001 - any transport/exec failure
+        raise SandboxError(
+            f"could not read existing opencode auth.json in sandbox '{name}' "
+            "(exec/transport error); refusing to overwrite it"
+        ) from exc
+    raw = (outcome.stdout or "").strip()
+    if not raw:
+        # cat rc != 0 with empty stdout: the file is simply absent.
         return {}
     try:
         existing = json.loads(raw)
-    except ValueError:
-        return {}
-    return existing if isinstance(existing, dict) else {}
+    except ValueError as exc:
+        raise SandboxError(
+            f"existing opencode auth.json in sandbox '{name}' is not valid JSON; refusing to overwrite it"
+        ) from exc
+    if not isinstance(existing, dict):
+        raise SandboxError(
+            f"existing opencode auth.json in sandbox '{name}' is not a JSON object; refusing to overwrite it"
+        )
+    return existing
 
 
 def _inject_opencode_auth_content(name: str, auth: dict) -> None:
@@ -506,7 +528,10 @@ def _inject_opencode_auth_content(name: str, auth: dict) -> None:
     The file is the sandbox's real opencode credential store: a user may have
     run `opencode auth login` for other providers inside a long-lived sandbox.
     Existing entries are therefore merged (new keys win on conflict) instead
-    of being silently overwritten by `doctor --fix` re-runs.
+    of being silently overwritten by `doctor --fix` re-runs. When the existing
+    file cannot be read safely (transport error or unparseable content), the
+    write is refused outright rather than clobbering it with only the new
+    entries — see ``_read_existing_opencode_auth``.
     """
     existing = _read_existing_opencode_auth(name)
     merged = {**existing, **auth}

@@ -114,7 +114,15 @@ def test_runtime_config_ignores_partial_mock_attributes() -> None:
 
 def test_go_auth_uses_opencode_runtime_auth_override() -> None:
     ok = MagicMock(exit_code=0, stdout="OpenCode authentication: configured\n", stderr="")
-    with patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as sandbox_exec:
+    absent = MagicMock(exit_code=1, stdout="", stderr="")
+
+    def _exec(name: str, script: str, **kwargs: object) -> MagicMock:
+        # The read call (cat auth.json) reports no existing file.
+        if "cat /sandbox/.local/share/opencode/auth.json" in script:
+            return absent
+        return ok
+
+    with patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=_exec) as sandbox_exec:
         _inject_opencode_auth_content("test", {"opencode-go": {"type": "api", "key": "secret"}})
 
     script = sandbox_exec.call_args.args[1]

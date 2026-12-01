@@ -6,6 +6,7 @@ import base64
 import json
 import re
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -624,6 +625,10 @@ class TestOpencodeConfigInjection:
         assert r"sed -i '/^[[:space:]]*export[[:space:]]\+OPENCODE_CONFIG_CONTENT=/d'" in script
         assert "grep -q OPENCODE_CONFIG_CONTENT" not in script
         assert "OPENCODE_CONFIG_CONTENT" in script
+        # The %s placeholder survives the outer printf: the transport uses
+        # %%s so the written rc line is `printf %s <b64> | base64 -d`.
+        assert "printf %%s" in script
+        assert "printf %s " not in script
 
     def test_config_content_injection_failure_is_loud(self) -> None:
         """A failing injection must raise, not silently do nothing."""
@@ -631,6 +636,37 @@ class TestOpencodeConfigInjection:
         with patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=bad):
             with pytest.raises(SandboxError, match="injection failed"):
                 _inject_opencode_config_content("mybox", {"model": "x"})
+
+    def test_config_content_append_failure_not_masked(self, tmp_path: Path) -> None:
+        """A failed append to .bashrc must fail the script (no masking echo).
+
+        The old form chained with `;` and ended in a success echo, so only
+        the echo's status was observed and a failed `printf >> .bashrc`
+        reported success. The `&&` chain now skips the echo on failure.
+        """
+        ok = MagicMock(exit_code=0, stdout="OpenCode config content: configured\n", stderr="")
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec:
+            _inject_opencode_config_content("mybox", {"model": "x"})
+        script = mock_exec.call_args[0][1]
+
+        # Missing .bashrc is tolerated: sed failure does not fail the script.
+        rc_path = tmp_path / ".bashrc"
+        localized = script.replace("/sandbox/.bashrc", str(rc_path))
+        result = subprocess.run(["bash", "-c", localized], capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        assert rc_path.read_text().startswith("export OPENCODE_CONFIG_CONTENT=")
+        # The rc line round-trips with a literal `printf %s` placeholder.
+        assert "printf %s " in rc_path.read_text()
+
+        # An unwritable target (append fails) must fail the whole script.
+        blocked = tmp_path / "blocked"
+        blocked.mkdir()
+        blocked_rc = blocked / ".bashrc"
+        blocked_rc.mkdir()  # a directory: `>>` cannot append to it
+        failing = script.replace("/sandbox/.bashrc", str(blocked_rc))
+        result = subprocess.run(["bash", "-c", failing], capture_output=True, text=True)
+        assert result.returncode != 0
+        assert "configured" not in result.stdout
 
     def test_config_content_round_trips_hostile_json(self, tmp_path: Path) -> None:
         """JSON with quotes/metachars must source cleanly and round-trip exactly.
@@ -713,10 +749,9 @@ class TestOpencodeConfigInjection:
     def test_auth_content_writes_auth_json(self) -> None:
         """opencode reads ~/.local/share/opencode/auth.json, not an env var."""
         ok = MagicMock(exit_code=0, stdout="OpenCode authentication: configured\n", stderr="")
-        with (
-            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=""),
-            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
-        ):
+        absent = MagicMock(exit_code=1, stdout="", stderr="")
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result") as mock_exec:
+            mock_exec.side_effect = self._auth_exec_side_effect(absent, ok)
             _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": "k"}})
         script = mock_exec.call_args[0][1]
         self._assert_valid_bash(script)
@@ -724,6 +759,22 @@ class TestOpencodeConfigInjection:
         assert "chmod 600" in script
         # Legacy dead env-var export from older sandboxctl versions is removed.
         assert "sed -i '/^export OPENCODE_AUTH_CONTENT=/d'" in script
+
+    @staticmethod
+    def _auth_exec_side_effect(
+        read_outcome: MagicMock, write_outcome: MagicMock, read_error: Exception | None = None
+    ) -> Callable:
+        """Route the auth.json read vs write exec calls to different outcomes."""
+        read_marker = "cat /sandbox/.local/share/opencode/auth.json"
+
+        def _exec(name: str, script: str, **kwargs: object) -> MagicMock:
+            if read_marker in script:
+                if read_error is not None:
+                    raise read_error
+                return read_outcome
+            return write_outcome
+
+        return _exec
 
     @staticmethod
     def _decoded_auth_payload(script: str) -> dict:
@@ -741,10 +792,9 @@ class TestOpencodeConfigInjection:
         """
         ok = MagicMock(exit_code=0, stdout="OpenCode authentication: configured\n", stderr="")
         existing = json.dumps({"other-provider": {"type": "api", "key": "x"}})
-        with (
-            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=existing),
-            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
-        ):
+        read = MagicMock(exit_code=0, stdout=existing, stderr="")
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result") as mock_exec:
+            mock_exec.side_effect = self._auth_exec_side_effect(read, ok)
             _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": "k"}})
         script = mock_exec.call_args[0][1]
         self._assert_valid_bash(script)
@@ -762,50 +812,66 @@ class TestOpencodeConfigInjection:
                 "other-provider": {"type": "api", "key": "x"},
             }
         )
-        with (
-            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=existing),
-            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
-        ):
+        read = MagicMock(exit_code=0, stdout=existing, stderr="")
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result") as mock_exec:
+            mock_exec.side_effect = self._auth_exec_side_effect(read, ok)
             _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": "fresh"}})
         assert self._decoded_auth_payload(mock_exec.call_args[0][1]) == {
             "opencode-go": {"type": "api", "key": "fresh"},
             "other-provider": {"type": "api", "key": "x"},
         }
 
-    @pytest.mark.parametrize(
-        "existing",
-        ["", "not json at all ", '["a", "list"]'],
-        ids=["absent", "invalid", "non-object"],
-    )
-    def test_auth_content_falls_back_when_existing_unusable(self, existing: str) -> None:
-        """Absent/unreadable/invalid existing file: write only the new dict."""
+    def test_auth_content_absent_file_writes_new_dict(self) -> None:
+        """cat rc != 0 with empty stdout: no existing file, write the new dict."""
         ok = MagicMock(exit_code=0, stdout="OpenCode authentication: configured\n", stderr="")
-        with (
-            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=existing),
-            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
-        ):
+        absent = MagicMock(exit_code=1, stdout="", stderr="")
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result") as mock_exec:
+            mock_exec.side_effect = self._auth_exec_side_effect(absent, ok)
             _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": "k"}})
         assert self._decoded_auth_payload(mock_exec.call_args[0][1]) == {"opencode-go": {"type": "api", "key": "k"}}
 
-    def test_auth_content_read_failure_is_swallowed(self) -> None:
-        """An exec failure while reading must not crash the injection path."""
+    @pytest.mark.parametrize(
+        "existing",
+        ["not json at all ", '["a", "list"]'],
+        ids=["invalid", "non-object"],
+    )
+    def test_auth_content_refuses_overwrite_when_existing_unreadable(self, existing: str) -> None:
+        """Unparseable/non-object existing auth.json: refuse to overwrite it.
+
+        The old best-effort read swallowed every failure to {}, after which
+        the injection overwrote auth.json with only the new entries — a
+        transient read failure destroyed the user's stored credentials.
+        """
         ok = MagicMock(exit_code=0, stdout="OpenCode authentication: configured\n", stderr="")
-        with (
-            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=RuntimeError("boom")),
-            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
-        ):
-            _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": "k"}})
-        assert self._decoded_auth_payload(mock_exec.call_args[0][1]) == {"opencode-go": {"type": "api", "key": "k"}}
+        read = MagicMock(exit_code=0, stdout=existing, stderr="")
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result") as mock_exec:
+            mock_exec.side_effect = self._auth_exec_side_effect(read, ok)
+            with pytest.raises(SandboxError, match="refusing to overwrite"):
+                _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": "k"}})
+        # No write script was executed: only the read call happened.
+        assert mock_exec.call_count == 1
+        assert "cat /sandbox/.local/share/opencode/auth.json" in mock_exec.call_args[0][1]
+        # The unusable content is never echoed into the error path.
+        assert existing.strip() not in str(mock_exec.call_args)
+
+    def test_auth_content_read_failure_preserves_file(self) -> None:
+        """An exec/transport failure while reading must not clobber auth.json."""
+        ok = MagicMock(exit_code=0, stdout="OpenCode authentication: configured\n", stderr="")
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result") as mock_exec:
+            mock_exec.side_effect = self._auth_exec_side_effect(MagicMock(), ok, read_error=RuntimeError("boom"))
+            with pytest.raises(SandboxError, match="refusing to overwrite"):
+                _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": "k"}})
+        assert mock_exec.call_count == 1
+        assert "cat /sandbox/.local/share/opencode/auth.json" in mock_exec.call_args[0][1]
 
     def test_auth_content_secrets_not_in_transport_script(self) -> None:
         """Plaintext credentials must never appear in the script (base64 only)."""
         ok = MagicMock(exit_code=0, stdout="OpenCode authentication: configured\n", stderr="")
         secret = "sk-super-secret-value"
         existing = json.dumps({"other-provider": {"type": "api", "key": "another-secret"}})
-        with (
-            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=existing),
-            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
-        ):
+        read = MagicMock(exit_code=0, stdout=existing, stderr="")
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result") as mock_exec:
+            mock_exec.side_effect = self._auth_exec_side_effect(read, ok)
             _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": secret}})
         script = mock_exec.call_args[0][1]
         assert secret not in script
@@ -840,7 +906,7 @@ class TestOpencodeConfigInjection:
         assert config_scripts, "OPENCODE_CONFIG_CONTENT was not injected"
         import re as _re
 
-        b64 = _re.search(r"printf %s ([A-Za-z0-9+/=]+) \| base64 -d", config_scripts[0]).group(1)
+        b64 = _re.search(r"printf %%s ([A-Za-z0-9+/=]+) \| base64 -d", config_scripts[0]).group(1)
         patch_dict = json.loads(base64.b64decode(b64))
         models = patch_dict["provider"]["example"]["models"]
         assert models["m-1m"] == {"limit": {"context": 1000000}}
@@ -892,7 +958,7 @@ class TestOpencodeConfigInjection:
         assert config_scripts, "OPENCODE_CONFIG_CONTENT was not injected"
         import re as _re
 
-        b64 = _re.search(r"printf %s ([A-Za-z0-9+/=]+) \| base64 -d", config_scripts[0]).group(1)
+        b64 = _re.search(r"printf %%s ([A-Za-z0-9+/=]+) \| base64 -d", config_scripts[0]).group(1)
         block = json.loads(base64.b64decode(b64))["provider"]["example"]
         # Profile fragment wins over the generated name/apiKey...
         assert block["name"] == "Profile Override"
@@ -1047,6 +1113,7 @@ class TestPostLaunchSetup:
                 "work": ["gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"],
                 "personal": ["gpt-5.6-sol"],
             },
+            go=False,
         )
         profile = Profile(name="test", mlflow=False)
 
@@ -1165,7 +1232,7 @@ class TestPostLaunchSetup:
         import json as _json
 
         config = self._make_config(tmp_path)
-        config.opencode = MagicMock(openai_accounts=["work"], openai_models={})
+        config.opencode = MagicMock(openai_accounts=["work"], openai_models={}, go=False)
         profile = Profile(name="test", mlflow=False)
 
         with (

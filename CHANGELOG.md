@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v1.34.7 (2026-12-01)
+
+### Bug Fixes
+
+- **doctor**: Association-aware guidance, coverage, and changelog cleanup
+  ([`4593415`](https://github.com/butler54/sandboxctl/commit/4593415e6803606774e5e789641a7f0af109020e))
+
+
 ## v1.34.6 (2026-12-01)
 
 ### Bug Fixes

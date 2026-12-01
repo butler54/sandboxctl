@@ -1,3 +1,3 @@
 """Sandboxctl — OpenShell sandbox management CLI."""
 
-__version__ = "1.34.6"
+__version__ = "1.34.7"

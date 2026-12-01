@@ -1038,6 +1038,8 @@ def fix_sandbox_credentials(
                         details=(
                             "OPENCODE_CONFIG_CONTENT left untouched: "
                             f"{profile_error or 'no profile is associated with this sandbox'}"
+                            f". Run `sandboxctl policy sync {sandbox_name} --profile <profile>`"
+                            " (or recreate the sandbox) to associate a profile."
                         ),
                     )
                 )

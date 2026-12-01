@@ -506,6 +506,106 @@ network_policies:
         assert merged["tls"] == "skip", "silent key must carry over"
         assert merged["allow_uninspected_credentials"] is True
 
+    def test_provider_profile_silent_policy_keeps_carried_audit_enforcement(self, tmp_path: Path) -> None:
+        """A silent policy must not force enforcement back to the template default.
+
+        ``enforcement`` is deliberately in the carry set (gateway-ambiguity
+        preflight, #241): if an earlier create synced ``enforcement: audit``
+        into the managed profile, a later create whose policy is silent about
+        the endpoint keeps ``audit`` rather than resetting to the template's
+        ``enforce``. This is a fail-weaker default shift by design — pinned
+        here so any change to it is a conscious decision, not drift.
+        """
+        from sandboxctl.create import _ensure_provider_yaml
+
+        provider_yaml = """\
+id: matilda
+description: Custom OpenAI-compatible provider (sandboxctl-managed)
+endpoints:
+  - host: matilda.maincode.com
+    port: 443
+    protocol: rest
+    access: read-write
+    enforcement: enforce
+"""
+        audit_policy = tmp_path / "policy-audit.yaml"
+        audit_policy.write_text(
+            """\
+network_policies:
+  matilda:
+    endpoints:
+      - host: matilda.maincode.com
+        port: 443
+        enforcement: audit
+"""
+        )
+        silent_policy = tmp_path / "policy-silent.yaml"
+        silent_policy.write_text(
+            "network_policies:\n  unifi:\n    endpoints:\n      - host: unifi.ui.com\n        port: 443\n"
+        )
+
+        # First create: policy declares enforcement: audit for the endpoint.
+        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, audit_policy)
+        synced = yaml.safe_load(path.read_text())["endpoints"][0]
+        assert synced["enforcement"] == "audit"
+
+        # Second create: policy silent about the endpoint — carried audit persists.
+        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, silent_policy)
+        carried = yaml.safe_load(path.read_text())["endpoints"][0]
+        assert carried["enforcement"] == "audit", "silent policy must keep carried audit"
+
+    def test_provider_profile_declared_enforce_overrides_carried_audit(self, tmp_path: Path) -> None:
+        """An explicit policy declaration must win over a carried weaker value.
+
+        Carried settings only fill in for keys the policy is silent about;
+        when the policy declares ``enforcement: enforce`` the declared value
+        overrides a previously carried ``audit``.
+        """
+        from sandboxctl.create import _ensure_provider_yaml
+
+        provider_yaml = """\
+id: matilda
+description: Custom OpenAI-compatible provider (sandboxctl-managed)
+endpoints:
+  - host: matilda.maincode.com
+    port: 443
+    protocol: rest
+    access: read-write
+    enforcement: enforce
+"""
+        audit_policy = tmp_path / "policy-audit.yaml"
+        audit_policy.write_text(
+            """\
+network_policies:
+  matilda:
+    endpoints:
+      - host: matilda.maincode.com
+        port: 443
+        enforcement: audit
+"""
+        )
+        enforce_policy = tmp_path / "policy-enforce.yaml"
+        enforce_policy.write_text(
+            """\
+network_policies:
+  matilda:
+    endpoints:
+      - host: matilda.maincode.com
+        port: 443
+        enforcement: enforce
+"""
+        )
+
+        # First create: policy declares enforcement: audit.
+        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, audit_policy)
+        synced = yaml.safe_load(path.read_text())["endpoints"][0]
+        assert synced["enforcement"] == "audit"
+
+        # Second create: policy explicitly declares enforce — declared wins.
+        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, enforce_policy)
+        merged = yaml.safe_load(path.read_text())["endpoints"][0]
+        assert merged["enforcement"] == "enforce", "declared enforcement must override carried audit"
+
     def test_provider_profile_declared_tls_overrides_carried_tls(self, tmp_path: Path) -> None:
         """When policy declares tls, its value wins over the carried one."""
         from sandboxctl.create import _ensure_provider_yaml

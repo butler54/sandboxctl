@@ -847,7 +847,17 @@ def _ensure_provider_yaml(
     content: str,
     policy_path: Path | None = None,
 ) -> Path:
-    """Write a sandboxctl-managed OpenShell provider profile."""
+    """Write a sandboxctl-managed OpenShell provider profile.
+
+    Endpoint settings are merged per key with explicit precedence:
+    settings carried from an existing provider profile (synced by an
+    earlier create) are preserved for any key the policy is silent
+    about, and policy-declared keys override carried keys per key.
+    This includes ``enforcement`` — a policy silent about an endpoint
+    does not force the template's ``enforcement: enforce`` back over a
+    carried value (e.g. ``audit``); only an explicit policy declaration
+    overrides it.
+    """
     providers_dir = config_dir / "providers"
     providers_dir.mkdir(parents=True, exist_ok=True)
     yaml_path = providers_dir / f"{profile_id}.yaml"

@@ -883,8 +883,47 @@ def check_host_credentials(config: SandboxctlConfig) -> list[CheckResult]:
     return results
 
 
+def _pi_readiness_markers(config: SandboxctlConfig) -> list[str]:
+    """Pi host-config readiness markers for a profile with agent = "pi".
+
+    Mirrors stage_pi_config's validation through the shared helper
+    (sandboxctl.create.validate_pi_models_json) so `doctor` flags a pi
+    profile whose host configuration would make create fail loudly at
+    staging. Returns marker names only — an apiKey value (e.g. a literal
+    pasted key instead of the expected ``${ENMAAS_KEY}`` reference) is
+    never read or echoed here; the helper reports the failure class, not
+    the value.
+    """
+    from sandboxctl.create import validate_pi_models_json
+
+    custom_providers = resolved_custom_providers(config.opencode)
+    enmaas = custom_providers.get("enmaas")
+    if enmaas is None:
+        # stage_pi_config fails before even reading models.json without
+        # the enmaas custom provider (pi sandboxes are EnMaaS-only).
+        return ["pi-enmaas-provider"]
+    models_src = Path.home() / ".pi" / "agent" / "models.json"
+    try:
+        validate_pi_models_json(models_src, enmaas.api_key_env)
+    except FileNotFoundError:
+        return ["pi-models-json"]
+    except OSError:
+        # Unreadable (e.g. permissions) reads the same as broken: the file
+        # cannot be staged.
+        return ["pi-models-json"]
+    except ValueError as exc:
+        return [getattr(exc, "readiness_marker", "pi-models-json")]
+    return []
+
+
 def check_profile_readiness(config: SandboxctlConfig) -> dict[str, list[str]]:
     """Check which credentials each profile requires and flag missing ones.
+
+    Profiles with ``agent = "pi"`` are additionally probed for the host pi
+    configuration they need at create time (models.json + the enmaas
+    ``${<api_key_env>}`` reference); see ``_pi_readiness_markers``. A pi
+    profile setting ``[opencode.config]`` (ignored by pi) logs a warning
+    but does not fail readiness.
 
     Returns a dict mapping profile name to a list of failing check names.
     """
@@ -902,6 +941,20 @@ def check_profile_readiness(config: SandboxctlConfig) -> dict[str, list[str]]:
                 result = chk.check(config)
                 if not result.passed:
                     missing.append(chk.check_name)
+        if profile.agent == "pi":
+            missing.extend(_pi_readiness_markers(config))
+            if profile.opencode.config:
+                # Non-fatal: pi reads its own staged ~/.pi/agent config, so
+                # the profile's [opencode.config] fragment is silently
+                # ignored — warn so the user notices instead of wondering
+                # why the settings never apply.
+                logger.warning(
+                    "profile %r sets [opencode.config], which is ignored for "
+                    "pi profiles — pi reads its staged ~/.pi/agent "
+                    "configuration instead; move the settings into the host "
+                    "~/.pi/agent files",
+                    profile_name,
+                )
         readiness[profile_name] = missing
     return readiness
 

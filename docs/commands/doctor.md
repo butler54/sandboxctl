@@ -26,6 +26,16 @@ sandboxctl doctor NAME [OPTIONS]
 exports in the sandbox profile, so rotated credentials are refreshed without
 recreating the sandbox.
 
+For profiles with `agent = "pi"`, the profile readiness section also validates
+the host pi configuration that `create` needs at staging time: a readable,
+valid-JSON `~/.pi/agent/models.json` declaring a `providers.enmaas` entry
+whose `apiKey` is exactly the expected env-var reference (e.g.
+`${ENMAAS_KEY}`). A missing/broken file, a missing enmaas provider, or a
+literal (non env-var) apiKey is reported with a `pi-*` marker instead of
+failing later during `sandboxctl create`. `doctor` also logs a warning for a
+pi profile that sets `[opencode.config]` — pi reads its own staged
+`~/.pi/agent` configuration, so that fragment is silently ignored.
+
 Config refresh is profile-association-aware: the profile is resolved exactly
 like `open` does (association store first, sandbox-name-as-profile second).
 When no profile resolves, the existing `OPENCODE_CONFIG_CONTENT` is left

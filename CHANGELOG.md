@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v1.35.0 (2026-12-01)
+
+### Features
+
+- **config**: Validate and document per-model context windows
+  ([`b80449f`](https://github.com/butler54/sandboxctl/commit/b80449fbe407acac65b7447de075d671d89d35cd))
+
+### Testing
+
+- **provider**: Pin enforcement precedence for silent policies
+  ([`4c5331c`](https://github.com/butler54/sandboxctl/commit/4c5331c54d8fad7c09e0e3ecc895cea74deb57f2))
+
+
 ## v1.34.7 (2026-12-01)
 
 ### Bug Fixes

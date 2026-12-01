@@ -379,14 +379,14 @@ def stage_pi_config(stage_dir: Path, config: SandboxctlConfig) -> int:
         raise ValueError(msg)
     expected_api_key = f"${{{enmaas_env}}}"
     if enmaas_entry.get("apiKey") != expected_api_key:
-        # Never interpolate the configured value here: the mismatch case is
-        # exactly the user pasting a real key instead of the env reference,
-        # and echoing it would leak the secret to the terminal and CI logs.
+        # Never interpolate the configured value here: the mismatch may be
+        # a real pasted key, and echoing it would leak the secret to the
+        # terminal and CI logs.
         msg = (
             "Host pi models.json providers.enmaas.apiKey must be exactly "
             f"'{expected_api_key}' so pi consumes the injected {enmaas_env} "
-            f"credential, but it is not an env-var reference (a literal "
-            f"value was found): {models_src}"
+            f"credential, but it is not the expected env-var reference "
+            f"({expected_api_key}): {models_src}"
         )
         raise ValueError(msg)
     _warn_pi_literal_api_keys(providers, models_src)

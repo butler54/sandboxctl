@@ -724,7 +724,7 @@ class TestOrchestration:
         config_scripts = [s for s in scripts if "OPENCODE_CONFIG_CONTENT" in s]
         if not config_scripts:
             return None, scripts, results
-        b64 = re.search(r"printf %s ([A-Za-z0-9+/=]+) \| base64 -d", config_scripts[0]).group(1)
+        b64 = re.search(r"printf %%s ([A-Za-z0-9+/=]+) \| base64 -d", config_scripts[0]).group(1)
         patch_obj = json.loads(base64.b64decode(b64))
         return patch_obj, scripts, results
 

@@ -26,6 +26,13 @@ sandboxctl doctor NAME [OPTIONS]
 exports in the sandbox profile, so rotated credentials are refreshed without
 recreating the sandbox.
 
+Config refresh is profile-association-aware: the profile is resolved exactly
+like `open` does (association store first, sandbox-name-as-profile second).
+When no profile resolves, the existing `OPENCODE_CONFIG_CONTENT` is left
+untouched — a fragment-free patch would silently drop profile-level
+`[opencode.config]` settings — and the fix reports failure with the command
+to associate a profile (`sandboxctl policy sync <name> --profile <profile>`).
+
 ## Policy Drift
 
 For a sandbox whose name matches a profile, doctor compares the running base

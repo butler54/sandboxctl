@@ -147,6 +147,59 @@ class TestCustomProviderConfig:
                 }
             )
 
+    def test_zero_context_window_rejected(self) -> None:
+        with pytest.raises(ValueError, match=r"context_windows\.llm-1.*positive integer"):
+            OpencodeConfig(
+                custom_providers={
+                    "my-llm": CustomProviderConfig(base_url="https://host.example.com/v1", context_windows={"llm-1": 0})
+                }
+            )
+
+    def test_negative_context_window_rejected(self) -> None:
+        with pytest.raises(ValueError, match=r"context_windows\.llm-1.*positive integer"):
+            OpencodeConfig(
+                custom_providers={
+                    "my-llm": CustomProviderConfig(
+                        base_url="https://host.example.com/v1", context_windows={"llm-1": -1000000}
+                    )
+                }
+            )
+
+    def test_context_window_key_not_in_models_rejected(self) -> None:
+        with pytest.raises(ValueError, match="not listed in.*models: llm-9"):
+            OpencodeConfig(
+                custom_providers={
+                    "my-llm": CustomProviderConfig(
+                        base_url="https://host.example.com/v1",
+                        models=["llm-1"],
+                        context_windows={"llm-9": 1000000},
+                    )
+                }
+            )
+
+    def test_context_window_arbitrary_key_valid_without_models(self) -> None:
+        oc = OpencodeConfig(
+            custom_providers={
+                "my-llm": CustomProviderConfig(
+                    base_url="https://host.example.com/v1", context_windows={"any-model": 1000000}
+                )
+            }
+        )
+        assert oc.custom_providers["my-llm"].context_windows == {"any-model": 1000000}
+
+    def test_context_window_valid_subset_accepted(self) -> None:
+        oc = OpencodeConfig(
+            custom_providers={
+                "my-llm": CustomProviderConfig(
+                    base_url="https://host.example.com/v1",
+                    models=["llm-1", "llm-2"],
+                    context_windows={"llm-1": 1000000},
+                )
+            }
+        )
+        provider = resolved_custom_providers(oc)["my-llm"]
+        assert provider.context_windows == {"llm-1": 1000000}
+
     def test_model_dump_round_trip(self) -> None:
         oc = OpencodeConfig(
             matilda=True,

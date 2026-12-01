@@ -244,3 +244,42 @@ def test_backup_paths_exclude_opencode() -> None:
     from sandboxctl.context import _BACKUP_PATHS
 
     assert ".config/opencode" not in _BACKUP_PATHS
+
+
+def test_backup_includes_pi_agent_state(tmp_path: Path) -> None:
+    """pi agent/session state is backed up so restarts keep pi session history."""
+    config = MagicMock(config_dir=tmp_path, backup_extra_paths=[])
+    fake_tar = _make_fake_tar()
+
+    def fake_download(_name: str, _remote: str, local: Path) -> None:
+        local.write_bytes(fake_tar)
+
+    with (
+        patch("sandboxctl.context.osh.sandbox_exec_pipe", return_value="ok") as mock_pipe,
+        patch("sandboxctl.context.osh.sandbox_download", side_effect=fake_download),
+    ):
+        backup_claude_context("mybox", config)
+
+    script = mock_pipe.call_args_list[0][0][1]
+    assert ".pi/agent" in script
+    # the image-owned package tree must never be backed up
+    assert "--exclude='.pi/agent/npm'" in script
+    assert "--exclude='.pi/agent/npm/**'" in script
+
+
+def test_restore_excludes_pi_npm_tree(tmp_path: Path) -> None:
+    """restore never clobbers the image-owned pi package tree."""
+    backup_dir = tmp_path / "backups" / "mybox"
+    backup_dir.mkdir(parents=True)
+    (backup_dir / "claude-context.tar.gz").write_bytes(b"fake")
+    config = MagicMock(config_dir=tmp_path)
+
+    with (
+        patch("sandboxctl.context.osh.sandbox_upload"),
+        patch("sandboxctl.context.osh.sandbox_exec_pipe") as mock_pipe,
+    ):
+        restore_claude_context("mybox", config)
+
+    script = mock_pipe.call_args[0][1]
+    assert "--exclude='.pi/agent/npm'" in script
+    assert "--exclude='.pi/agent/npm/**'" in script

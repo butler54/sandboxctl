@@ -52,7 +52,9 @@ _PI_SETTINGS_IMAGE_OWNED_KEYS = ("packages", "lastChangelogVersion", "extensionC
 
 # Default EnMaaS model ids for the minimal pi settings fallback (#247) —
 # used only when the staged models.json's enmaas provider declares no
-# models list.
+# models list. Curated fallback only: the EnMaaS catalog (queried at
+# create time, see _pi_enmaas_model_ids) is the source of truth — refresh
+# this list when the catalog's default set changes.
 _PI_DEFAULT_MODELS = (
     "rits/zai-org/glm-5-3",
     "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",

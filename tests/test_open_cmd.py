@@ -320,6 +320,104 @@ class TestBothMode:
         assert "opencode" in cmd
         assert "opencode -c" not in cmd
 
+    def test_both_mode_pi_profile_launches_pi_not_opencode(self) -> None:
+        """Mode 'both' on a pi profile launches VS Code + pi, not OpenCode (#247)."""
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        profile = MagicMock()
+        profile.agent = "pi"
+        profile.sandbox.default_repo = ""
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.find_vscode_bin", return_value="/usr/bin/code"),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", return_value="yes"),
+            patch("sandboxctl.open_cmd.subprocess.run") as mock_run,
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_interactive", return_value=0) as mock_exec,
+        ):
+            open_sandbox("mybox", config, mode="both")
+
+        # VS Code launched via subprocess
+        vscode_calls = [c for c in mock_run.call_args_list if "--remote" in str(c)]
+        assert len(vscode_calls) >= 1
+        # pi (not OpenCode) launched inline
+        mock_exec.assert_called_once()
+        cmd = mock_exec.call_args[0][1]
+        assert "pi" in cmd
+        assert "opencode" not in cmd
+
+    def test_both_mode_pi_profile_resumes_by_default(self) -> None:
+        """Mode 'both' pi half resumes via 'pi --continue' by default."""
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        profile = MagicMock()
+        profile.agent = "pi"
+        profile.sandbox.default_repo = ""
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.find_vscode_bin", return_value="/usr/bin/code"),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", return_value="yes"),
+            patch("sandboxctl.open_cmd.subprocess.run"),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_interactive", return_value=0) as mock_exec,
+        ):
+            open_sandbox("mybox", config, mode="both")
+
+        mock_exec.assert_called_once()
+        cmd = mock_exec.call_args[0][1]
+        assert "--continue" in cmd
+        assert "PI_OFFLINE=1 PI_TELEMETRY=0 pi" in cmd
+
+
+class TestShellQuoting:
+    """default_repo is interpolated into `cd ... && agent` — must be shell-quoted."""
+
+    def _run_mode(self, mode: str, default_repo: str) -> str:
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        profile = MagicMock()
+        profile.sandbox.default_repo = default_repo
+        if mode == "both":
+            profile.agent = "pi"
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.find_vscode_bin", return_value="/usr/bin/code"),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", return_value="yes"),
+            patch("sandboxctl.open_cmd.subprocess.run"),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_interactive", return_value=0) as mock_exec,
+        ):
+            open_sandbox("mybox", config, mode=mode)
+
+        return mock_exec.call_args[0][1]
+
+    def test_opencode_quotes_repo_with_space(self) -> None:
+        cmd = self._run_mode("opencode", "my project")
+        assert "cd '/sandbox/workspace/my project' && opencode -c" in cmd
+
+    def test_pi_quotes_repo_with_metachar(self) -> None:
+        cmd = self._run_mode("pi", "weird;rm -rf")
+        assert "cd '/sandbox/workspace/weird;rm -rf' &&" in cmd
+        assert "&& PI_OFFLINE=1 PI_TELEMETRY=0 pi" in cmd
+
+    def test_claude_quotes_repo_with_space(self) -> None:
+        cmd = self._run_mode("claude", "my project")
+        assert "cd '/sandbox/workspace/my project' && claude --continue" in cmd
+
+    def test_both_pi_quotes_repo_with_space(self) -> None:
+        cmd = self._run_mode("both", "my project")
+        assert "cd '/sandbox/workspace/my project' && PI_OFFLINE=1 PI_TELEMETRY=0 pi" in cmd
+
+    def test_plain_repo_path_renders_unquoted(self) -> None:
+        cmd = self._run_mode("opencode", "my-project")
+        assert "cd /sandbox/workspace/my-project && opencode -c" in cmd
+
 
 class TestExtensionInstallHook:
     """Tests for extension installation in open_sandbox() before GUI launch (Task 1 - Phase 20)."""

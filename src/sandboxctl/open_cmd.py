@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 from typing import TYPE_CHECKING
 
@@ -121,9 +122,15 @@ def open_sandbox(
     # Agent-aware default (#247): with no explicit mode flag, launch the
     # profile's coding agent — pi profiles open pi, not opencode. Explicit
     # flags (--pi-only, --claude-only, --shell, ...) resolve before this and
-    # never consult the profile.
+    # never consult the profile. Mode "both" (--code) also consults the
+    # profile: it launches VS Code plus the profile's agent (pi profiles
+    # have no staged OpenCode config), falling back to the historical
+    # OpenCode default for any other or unresolved profile.
+    agent = "opencode"
+    if mode is None or mode == "both":
+        agent = _resolve_default_mode(name, config)
     if mode is None:
-        mode = _resolve_default_mode(name, config)
+        mode = agent
 
     if mode == "shell":
         osh.sandbox_connect(name)
@@ -169,26 +176,33 @@ def open_sandbox(
                 osh.sandbox_connect(name, editor="vscode")
 
     # ── OpenCode (interactive) ────────────────────────────────────────────────
-    if mode in ("both", "opencode"):
+    # "both" (--code): after VS Code, launch the profile's coding agent —
+    # pi for pi profiles (they have no staged OpenCode config), OpenCode
+    # for every other (or unresolved) profile.
+    if mode == "both":
+        mode = "pi" if agent == "pi" else "opencode"
+
+    if mode == "opencode":
         default_repo = _get_default_repo(name, config)
         base_dir = f"/sandbox/workspace/{default_repo}" if default_repo else "/sandbox"
+        quoted_dir = shlex.quote(base_dir)
 
         if new_session:
             typer.echo(f"Launching OpenCode (new session) in: {base_dir}")
-            result = osh.sandbox_exec_interactive(name, f"cd {base_dir} && opencode")
+            result = osh.sandbox_exec_interactive(name, f"cd {quoted_dir} && opencode")
         else:
             # 003-opencode-open-continue: resume the most recent session by
             # default (FR-001); fall back to a fresh session when there is
             # nothing to resume (FR-003), mirroring the claude-mode pattern.
             typer.echo(f"Resuming OpenCode session in: {base_dir}")
-            result = osh.sandbox_exec_interactive(name, f"cd {base_dir} && opencode -c")
+            result = osh.sandbox_exec_interactive(name, f"cd {quoted_dir} && opencode -c")
             if result != 0:
                 typer.echo("Starting new OpenCode session...")
-                result = osh.sandbox_exec_interactive(name, f"cd {base_dir} && opencode")
+                result = osh.sandbox_exec_interactive(name, f"cd {quoted_dir} && opencode")
 
         if result != 0:
             typer.echo("\nCould not start OpenCode. Connecting via shell.")
-            typer.echo(f"  Run inside sandbox: cd {base_dir} && opencode")
+            typer.echo(f"  Run inside sandbox: cd {quoted_dir} && opencode")
             osh.sandbox_connect(name)
         return
 
@@ -196,12 +210,13 @@ def open_sandbox(
     if mode == "pi":
         default_repo = _get_default_repo(name, config)
         base_dir = f"/sandbox/workspace/{default_repo}" if default_repo else "/sandbox"
+        quoted_dir = shlex.quote(base_dir)
 
         # Inline PI_OFFLINE/PI_TELEMETRY (#247): the exec machinery runs
         # `bash -lc`, which may not source .bashrc — the inline assignment
         # makes the offline/telemetry-off guarantees hold for every launch,
         # while the .bashrc export keeps covering interactive shells.
-        launch = f"cd {base_dir} && PI_OFFLINE=1 PI_TELEMETRY=0 pi"
+        launch = f"cd {quoted_dir} && PI_OFFLINE=1 PI_TELEMETRY=0 pi"
         if new_session:
             typer.echo(f"Launching pi (new session) in: {base_dir}")
             result = osh.sandbox_exec_interactive(name, launch)
@@ -217,7 +232,7 @@ def open_sandbox(
 
         if result != 0:
             typer.echo("\nCould not start pi. Connecting via shell.")
-            typer.echo(f"  Run inside sandbox: cd {base_dir} && pi")
+            typer.echo(f"  Run inside sandbox: cd {quoted_dir} && pi")
             osh.sandbox_connect(name)
         return
 
@@ -246,24 +261,25 @@ def open_sandbox(
     if mode == "claude":
         default_repo = _get_default_repo(name, config)
         base_dir = f"/sandbox/workspace/{default_repo}" if default_repo else "/sandbox"
+        quoted_dir = shlex.quote(base_dir)
 
         if new_session:
             # 003-opencode-open-continue (FR-005): --new skips the resume attempt.
             typer.echo(f"Starting new Claude Code session in: {base_dir}")
-            result = osh.sandbox_exec_interactive(name, f"cd {base_dir} && claude")
+            result = osh.sandbox_exec_interactive(name, f"cd {quoted_dir} && claude")
         else:
             typer.echo(f"Resuming Claude Code session in: {base_dir}")
-            resume_cmd = f"cd {base_dir} && claude --continue"
+            resume_cmd = f"cd {quoted_dir} && claude --continue"
             result = osh.sandbox_exec_interactive(name, resume_cmd)
 
             if result == 0:
                 return
 
             typer.echo("Starting new Claude Code session...")
-            fresh_cmd = f"cd {base_dir} && claude"
+            fresh_cmd = f"cd {quoted_dir} && claude"
             result = osh.sandbox_exec_interactive(name, fresh_cmd)
 
         if result != 0:
             typer.echo("\nExisting session may be running. Reconnecting via shell.")
-            typer.echo(f"  Resume with: cd {base_dir} && claude --continue")
+            typer.echo(f"  Resume with: cd {quoted_dir} && claude --continue")
             osh.sandbox_connect(name)

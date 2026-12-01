@@ -243,6 +243,19 @@ class OpencodeConfig(_SubConfig):
                 )
             if provider.keychain_service and not service_pattern.fullmatch(provider.keychain_service):
                 raise ValueError(f"Invalid keychain_service for custom provider '{pid}': {provider.keychain_service}")
+            for model, window in provider.context_windows.items():
+                if window <= 0:
+                    raise ValueError(
+                        f"opencode.custom_providers.{pid}.context_windows.{model} must be a positive integer "
+                        f"(tokens), got {window!r}"
+                    )
+            if provider.models:
+                unknown = sorted(set(provider.context_windows) - set(provider.models))
+                if unknown:
+                    raise ValueError(
+                        f"opencode.custom_providers.{pid}.context_windows contains model(s) not listed in "
+                        f"opencode.custom_providers.{pid}.models: {', '.join(unknown)}"
+                    )
         return self
 
 
@@ -484,6 +497,8 @@ CONFIG_TEMPLATE = """\
 # models = ["model-id"]          # optional allowlist for model selection
 # api_key_env = "MY_LLM_API_KEY" # optional, defaults to MY_LLM_API_KEY style
 # keychain_service = "sandboxctl-my-llm-api-key"  # optional credential-store name
+# [opencode.custom_providers.my-llm.context_windows]
+# "model-id" = 1000000  # per-model context window in tokens
 
 # [mlflow]
 # MLflow tracking server configuration

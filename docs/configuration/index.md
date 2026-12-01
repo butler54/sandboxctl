@@ -196,6 +196,21 @@ keychain_service = "sandboxctl-my-llm-api-key" # optional, default shown
 | `api_key_env` | `<ID>_API_KEY` (uppercased id, symbols → `_`) | Env var exported into the sandbox holding the API key |
 | `keychain_service` | `sandboxctl-<id>-api-key` | Credential-store service name |
 
+**Per-model context windows.** The optional `context_windows` table declares a
+context window size (in tokens) per model ID:
+
+```toml
+[opencode.custom_providers.my-llm.context_windows]
+"model-id" = 1000000  # context window in tokens
+```
+
+Without an entry, OpenCode assumes roughly 200k tokens for unknown models —
+large-context models get silently truncated, so declare a window for them.
+When the provider's `models` allowlist is set, every `context_windows` key
+must appear in it (configuration is rejected otherwise); with an empty
+allowlist any model ID may be used, since the provider exposes the catalog.
+Values must be positive integers.
+
 **Credential storage.** The API key is read from the host credential store
 (macOS Keychain; `secret-tool` on Linux) before sandbox creation. Store it
 with the corresponding CLI, for example on Linux:

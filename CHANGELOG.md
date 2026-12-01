@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v1.36.0 (2026-12-01)
+
+### Bug Fixes
+
+- **open**: Agent-aware --code and pi state backup
+  ([`dc913d2`](https://github.com/butler54/sandboxctl/commit/dc913d289bc7ec2af41446c5f1fd90ad6693a9bd))
+
+### Features
+
+- **doctor**: Validate pi host config readiness
+  ([`af8299d`](https://github.com/butler54/sandboxctl/commit/af8299d2d7def8620c53d35303f6eba2eb7b5522))
+
+
 ## v1.35.0 (2026-12-01)
 
 ### Features

@@ -616,7 +616,7 @@ class TestStagePiConfigModelsValidation:
             stage_pi_config(stage_dir, _pi_config(tmp_path))
         message = str(excinfo.value)
         assert "must be exactly '${ENMAAS_KEY}'" in message
-        assert "not an env-var reference" in message
+        assert "not the expected env-var reference" in message
         # The literal value (a sentinel for a real pasted key) must never
         # reach the exception message.
         assert "sk-CANARY-123" not in message
@@ -639,7 +639,7 @@ class TestStagePiConfigModelsValidation:
 
         with (
             patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match=r"ENMAAS_API_KEY.*not an env-var reference"),
+            pytest.raises(ValueError, match=r"ENMAAS_API_KEY.*not the expected env-var reference"),
         ):
             stage_pi_config(stage_dir, config)
 

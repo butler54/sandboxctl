@@ -83,19 +83,7 @@
   ([#248](https://github.com/butler54/sandboxctl/pull/248),
   [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
 
-- **create**: Close brace group in config upsert; fail loud on injection errors
-  ([#248](https://github.com/butler54/sandboxctl/pull/248),
-  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
-
 - **create**: Pi staging validation, image-settings merge, agent-agnostic MCP
-  ([#248](https://github.com/butler54/sandboxctl/pull/248),
-  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
-
-- **create**: Preserve synced provider endpoint keys when policy is silent
-  ([#248](https://github.com/butler54/sandboxctl/pull/248),
-  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
-
-- **credentials**: Upsert sandbox env secrets so rotated keys propagate
   ([#248](https://github.com/butler54/sandboxctl/pull/248),
   [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
 
@@ -147,10 +135,6 @@
   ([#248](https://github.com/butler54/sandboxctl/pull/248),
   [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
 
-- **create**: Propagate opencode config to running sandboxes + model context limits
-  ([#248](https://github.com/butler54/sandboxctl/pull/248),
-  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
-
 - **open**: Pi launch mode and --pi-only flag
   ([#248](https://github.com/butler54/sandboxctl/pull/248),
   [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
@@ -160,10 +144,6 @@
   [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
 
 - **profile**: Agent parameter selecting the sandbox coding agent
-  ([#248](https://github.com/butler54/sandboxctl/pull/248),
-  [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
-
-- **profile**: Raw opencode config fragments via [opencode.config]
   ([#248](https://github.com/butler54/sandboxctl/pull/248),
   [`50386ac`](https://github.com/butler54/sandboxctl/commit/50386ac9beb75095e3a9a29d787691ed81e0224d))
 
@@ -186,10 +166,6 @@
   [`ab1bf94`](https://github.com/butler54/sandboxctl/commit/ab1bf947c02d695392b5b488b3326544fb3f2df5))
 
 - **create**: Preserve synced provider endpoint keys when policy is silent
-  ([#241](https://github.com/butler54/sandboxctl/pull/241),
-  [`ab1bf94`](https://github.com/butler54/sandboxctl/commit/ab1bf947c02d695392b5b488b3326544fb3f2df5))
-
-- **credentials**: Upsert sandbox env secrets so rotated keys propagate
   ([#241](https://github.com/butler54/sandboxctl/pull/241),
   [`ab1bf94`](https://github.com/butler54/sandboxctl/commit/ab1bf947c02d695392b5b488b3326544fb3f2df5))
 

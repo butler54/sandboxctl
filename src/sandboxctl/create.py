@@ -315,6 +315,85 @@ def _warn_pi_literal_api_keys(
         )
 
 
+class PiModelsJsonError(ValueError):
+    """models.json missing, unreadable, not valid JSON, or not an object.
+
+    Carries the doctor readiness marker ``pi-models-json`` so the doctor
+    probe can report the failure class without string-matching messages.
+    """
+
+    readiness_marker = "pi-models-json"
+
+
+class PiEnmaasProviderError(ValueError):
+    """models.json lacks a usable providers.enmaas entry.
+
+    Carries the doctor readiness marker ``pi-enmaas-provider``.
+    """
+
+    readiness_marker = "pi-enmaas-provider"
+
+
+class PiEnmaasApiKeyError(ValueError):
+    """providers.enmaas.apiKey is not the expected env-var reference.
+
+    Carries the doctor readiness marker ``pi-enmaas-apikey``.
+    """
+
+    readiness_marker = "pi-enmaas-apikey"
+
+
+def validate_pi_models_json(models_src: Path, enmaas_env: str) -> dict:
+    """Parse and validate the host pi models.json (#247).
+
+    Shared by ``stage_pi_config`` (the staging path, which lets the
+    exceptions propagate so create fails loud) and doctor's profile
+    readiness probe (which maps each failure to a marker via the exception
+    subclasses' ``readiness_marker``) — one validation, no drift between
+    the two callers.
+
+    Requires ``models_src`` to exist, be valid JSON, be a JSON object, and
+    declare a ``providers.enmaas`` entry whose ``apiKey`` is exactly
+    ``${<enmaas_env>}``. Returns the parsed models dict. Raises
+    FileNotFoundError (missing file), PiModelsJsonError (bad JSON / not an
+    object), PiEnmaasProviderError (no providers.enmaas), or
+    PiEnmaasApiKeyError (wrong apiKey). The apiKey value is never echoed:
+    the mismatch may be a real pasted key.
+    """
+    if not models_src.exists():
+        msg = (
+            f"pi agent requires a host models.json at {models_src} — pi cannot "
+            "reach any model without it (see butler54/settings docs/pi.md)"
+        )
+        raise FileNotFoundError(msg)
+    try:
+        models_data = json.loads(models_src.read_text())
+    except json.JSONDecodeError as exc:
+        msg = f"Host pi models.json is not valid JSON: {models_src}"
+        raise PiModelsJsonError(msg) from exc
+    if not isinstance(models_data, dict):
+        msg = f"Host pi models.json must be a JSON object: {models_src}"
+        raise PiModelsJsonError(msg)
+    providers = models_data.get("providers")
+    enmaas_entry = providers.get("enmaas") if isinstance(providers, dict) else None
+    if not isinstance(enmaas_entry, dict):
+        msg = f"Host pi models.json has no providers.enmaas entry: {models_src} — pi sandboxes are EnMaaS-only (#247)"
+        raise PiEnmaasProviderError(msg)
+    expected_api_key = f"${{{enmaas_env}}}"
+    if enmaas_entry.get("apiKey") != expected_api_key:
+        # Never interpolate the configured value here: the mismatch may be
+        # a real pasted key, and echoing it would leak the secret to the
+        # terminal and CI logs.
+        msg = (
+            "Host pi models.json providers.enmaas.apiKey must be exactly "
+            f"'{expected_api_key}' so pi consumes the injected {enmaas_env} "
+            f"credential, but it is not the expected env-var reference "
+            f"({expected_api_key}): {models_src}"
+        )
+        raise PiEnmaasApiKeyError(msg)
+    return models_data
+
+
 def stage_pi_config(stage_dir: Path, config: SandboxctlConfig) -> int:
     """Stage host pi agent config into the sandbox (#247).
 
@@ -358,37 +437,8 @@ def stage_pi_config(stage_dir: Path, config: SandboxctlConfig) -> int:
 
     models_src = pi_src / "models.json"
     _reject_pi_symlink(models_src)
-    if not models_src.exists():
-        msg = (
-            f"pi agent requires a host models.json at {models_src} — pi cannot "
-            "reach any model without it (see butler54/settings docs/pi.md)"
-        )
-        raise FileNotFoundError(msg)
-    try:
-        models_data = json.loads(models_src.read_text())
-    except json.JSONDecodeError as exc:
-        msg = f"Host pi models.json is not valid JSON: {models_src}"
-        raise ValueError(msg) from exc
-    if not isinstance(models_data, dict):
-        msg = f"Host pi models.json must be a JSON object: {models_src}"
-        raise ValueError(msg)
-    providers = models_data.get("providers")
-    enmaas_entry = providers.get("enmaas") if isinstance(providers, dict) else None
-    if not isinstance(enmaas_entry, dict):
-        msg = f"Host pi models.json has no providers.enmaas entry: {models_src} — pi sandboxes are EnMaaS-only (#247)"
-        raise ValueError(msg)
-    expected_api_key = f"${{{enmaas_env}}}"
-    if enmaas_entry.get("apiKey") != expected_api_key:
-        # Never interpolate the configured value here: the mismatch may be
-        # a real pasted key, and echoing it would leak the secret to the
-        # terminal and CI logs.
-        msg = (
-            "Host pi models.json providers.enmaas.apiKey must be exactly "
-            f"'{expected_api_key}' so pi consumes the injected {enmaas_env} "
-            f"credential, but it is not the expected env-var reference "
-            f"({expected_api_key}): {models_src}"
-        )
-        raise ValueError(msg)
+    models_data = validate_pi_models_json(models_src, enmaas_env)
+    providers = models_data["providers"]
     _warn_pi_literal_api_keys(providers, models_src)
     dest.mkdir(parents=True, exist_ok=True)
     shutil.copy2(models_src, dest / "models.json")

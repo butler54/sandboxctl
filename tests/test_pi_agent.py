@@ -13,7 +13,16 @@ import pytest
 import yaml
 
 from sandboxctl.config import CustomProviderConfig, OpencodeConfig, SandboxctlConfig, load_config
-from sandboxctl.create import _PI_ABSENT_SENTINEL, post_launch_setup, push_pi_configuration, stage_pi_config
+from sandboxctl.create import (
+    _PI_ABSENT_SENTINEL,
+    PiEnmaasApiKeyError,
+    PiEnmaasProviderError,
+    PiModelsJsonError,
+    post_launch_setup,
+    push_pi_configuration,
+    stage_pi_config,
+    validate_pi_models_json,
+)
 from sandboxctl.models import Profile
 from sandboxctl.open_cmd import _get_default_repo, _resolve_default_mode, open_sandbox
 from sandboxctl.openshell import ExecOutcome, SandboxError
@@ -1682,3 +1691,43 @@ class TestCliPiOnly:
         assert result.exit_code == 0
         cmd = mock_exec.call_args[0][1]
         assert "opencode -c" in cmd
+
+
+class TestValidatePiModelsJson:
+    """The shared models.json validator used by staging and doctor (#247)."""
+
+    def test_valid_returns_parsed_models(self, tmp_path: Path) -> None:
+        models_src = tmp_path / "models.json"
+        models_src.write_text(ENMAAS_MODELS_JSON)
+
+        data = validate_pi_models_json(models_src, "ENMAAS_KEY")
+
+        assert data["providers"]["enmaas"]["apiKey"] == "${ENMAAS_KEY}"
+
+    def test_missing_file_raises_filenotfound(self, tmp_path: Path) -> None:
+        with pytest.raises(FileNotFoundError, match="models.json"):
+            validate_pi_models_json(tmp_path / "models.json", "ENMAAS_KEY")
+
+    def test_errors_are_value_errors_with_readiness_markers(self, tmp_path: Path) -> None:
+        """Each failure class is a ValueError (staging's historical contract)
+        carrying the marker doctor reports."""
+        cases = [
+            ("{not json", PiModelsJsonError, "pi-models-json"),
+            ("[]", PiModelsJsonError, "pi-models-json"),
+            ('{"providers": {}}', PiEnmaasProviderError, "pi-enmaas-provider"),
+            (
+                json.dumps({"providers": {"enmaas": {"apiKey": "sk-CANARY-123"}}}),
+                PiEnmaasApiKeyError,
+                "pi-enmaas-apikey",
+            ),
+        ]
+        for content, exc_type, marker in cases:
+            models_src = tmp_path / "models.json"
+            models_src.write_text(content)
+            with pytest.raises(ValueError) as excinfo:
+                validate_pi_models_json(models_src, "ENMAAS_KEY")
+            assert isinstance(excinfo.value, exc_type)
+            assert exc_type.readiness_marker == marker
+            # The literal key value must never reach the error message.
+            assert "sk-CANARY-123" not in str(excinfo.value)
+            models_src.unlink()

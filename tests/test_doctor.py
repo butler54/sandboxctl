@@ -13,7 +13,7 @@ import pytest
 from typer.testing import CliRunner
 
 from sandboxctl.cli import app
-from sandboxctl.config import load_config
+from sandboxctl.config import CustomProviderConfig, OpencodeConfig, SandboxctlConfig, load_config
 from sandboxctl.doctor import (
     ALL_CHECKS,
     CABundleCheck,
@@ -26,6 +26,7 @@ from sandboxctl.doctor import (
     MCPOAuthCheck,
     SSHKeyCheck,
     check_host_credentials,
+    check_profile_readiness,
     fix_sandbox_credentials,
 )
 from sandboxctl.models import CredentialConfig
@@ -944,3 +945,157 @@ class TestDoctorCLI:
         assert "ready" in result.output
         assert "prod" in result.output
         assert "GitHub PAT" in result.output
+
+
+# =========================================================================
+# Profile readiness: pi host config (#247)
+# =========================================================================
+
+
+_PI_ENMAAS_PROVIDER = CustomProviderConfig(
+    base_url="https://api.enmaas.devshift.net/v1",
+    display_name="EnMaaS Gateway",
+    api_key_env="ENMAAS_KEY",
+)
+
+_PI_VALID_MODELS_JSON = json.dumps(
+    {
+        "providers": {
+            "enmaas": {
+                "baseUrl": "https://api.enmaas.devshift.net/v1",
+                "api": "openai-completions",
+                "apiKey": "${ENMAAS_KEY}",
+            }
+        }
+    }
+)
+
+
+def _pi_readiness_config(tmp_path: Path) -> SandboxctlConfig:
+    """Config whose resolved enmaas custom provider expects ${ENMAAS_KEY}."""
+    return SandboxctlConfig(
+        config_dir=tmp_path,
+        opencode=OpencodeConfig(custom_providers={"enmaas": _PI_ENMAAS_PROVIDER}),
+    )
+
+
+def _write_readiness_profile(tmp_path: Path, name: str, body: str) -> None:
+    profiles = tmp_path / "profiles"
+    profiles.mkdir(exist_ok=True)
+    (profiles / f"{name}.toml").write_text(body)
+
+
+def _fake_pi_home(tmp_path: Path, models_json: str | None) -> Path:
+    """Create a fake HOME with (or without) ~/.pi/agent/models.json."""
+    home = tmp_path / "home"
+    if models_json is not None:
+        pi_dir = home / ".pi" / "agent"
+        pi_dir.mkdir(parents=True)
+        (pi_dir / "models.json").write_text(models_json)
+    return home
+
+
+class TestProfileReadinessPi:
+    def test_missing_models_json_flagged(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        home = _fake_pi_home(tmp_path, None)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(tmp_path, "dev", 'agent = "pi"\n\n[sandbox]\n')
+
+        readiness = check_profile_readiness(_pi_readiness_config(tmp_path))
+
+        assert readiness["dev"] == ["pi-models-json"]
+
+    def test_valid_models_json_ready(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        home = _fake_pi_home(tmp_path, _PI_VALID_MODELS_JSON)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(tmp_path, "dev", 'agent = "pi"\n\n[sandbox]\n')
+
+        readiness = check_profile_readiness(_pi_readiness_config(tmp_path))
+
+        assert readiness["dev"] == []
+
+    def test_literal_api_key_flagged_without_leaking_value(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        models = json.dumps(
+            {"providers": {"enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "sk-CANARY-123"}}}
+        )
+        home = _fake_pi_home(tmp_path, models)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(tmp_path, "dev", 'agent = "pi"\n\n[sandbox]\n')
+
+        readiness = check_profile_readiness(_pi_readiness_config(tmp_path))
+
+        assert readiness["dev"] == ["pi-enmaas-apikey"]
+        # The literal value (a sentinel for a real pasted key) must never
+        # reach the readiness output.
+        assert "sk-CANARY-123" not in str(readiness)
+
+    def test_missing_enmaas_provider_in_models_json_flagged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        home = _fake_pi_home(tmp_path, json.dumps({"providers": {"openai": {"apiKey": "${OPENAI_KEY}"}}}))
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(tmp_path, "dev", 'agent = "pi"\n\n[sandbox]\n')
+
+        readiness = check_profile_readiness(_pi_readiness_config(tmp_path))
+
+        assert readiness["dev"] == ["pi-enmaas-provider"]
+
+    def test_missing_enmaas_custom_provider_flagged(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        home = _fake_pi_home(tmp_path, _PI_VALID_MODELS_JSON)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(tmp_path, "dev", 'agent = "pi"\n\n[sandbox]\n')
+        config = SandboxctlConfig(config_dir=tmp_path)
+
+        readiness = check_profile_readiness(config)
+
+        assert readiness["dev"] == ["pi-enmaas-provider"]
+
+    def test_invalid_models_json_flagged(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        home = _fake_pi_home(tmp_path, "{not json")
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(tmp_path, "dev", 'agent = "pi"\n\n[sandbox]\n')
+
+        readiness = check_profile_readiness(_pi_readiness_config(tmp_path))
+
+        assert readiness["dev"] == ["pi-models-json"]
+
+    def test_opencode_config_on_pi_warns_but_stays_ready(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        home = _fake_pi_home(tmp_path, _PI_VALID_MODELS_JSON)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(
+            tmp_path,
+            "dev",
+            'agent = "pi"\n\n[sandbox]\n\n[opencode.config]\ntheme = "dark"\n',
+        )
+
+        with caplog.at_level(logging.WARNING, logger="sandboxctl.doctor"):
+            readiness = check_profile_readiness(_pi_readiness_config(tmp_path))
+
+        # The ignored fragment is a warning, not a readiness failure.
+        assert readiness["dev"] == []
+        assert any(
+            "dev" in record.message and "[opencode.config]" in record.message and "ignored" in record.message
+            for record in caplog.records
+        )
+
+    def test_opencode_profile_has_no_pi_markers(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Broken pi host config must not affect an opencode profile.
+        home = _fake_pi_home(tmp_path, None)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(tmp_path, "dev", 'agent = "opencode"\n\n[sandbox]\n')
+
+        readiness = check_profile_readiness(_pi_readiness_config(tmp_path))
+
+        assert readiness["dev"] == []

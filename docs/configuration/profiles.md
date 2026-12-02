@@ -216,6 +216,14 @@ enabled = true
 apiKey = "{env:MY_LLM_API_KEY}"
 ```
 
+For custom providers, the model list itself comes from the host OpenCode
+config (`~/.config/opencode`) whenever it declares the provider — see
+*Single source for model lists* in the
+[configuration reference](index.md#custom-openai-compatible-providers). A
+profile fragment refining `provider.<id>.models` wins over both (fragments
+are merged last), but prefer keeping model lists in the host OpenCode config
+so there is exactly one place to edit them.
+
 Merge semantics:
 
 - Nested tables merge key-by-key. Sibling keys sandboxctl generated are

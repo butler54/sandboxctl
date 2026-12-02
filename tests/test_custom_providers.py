@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -656,3 +657,269 @@ class TestCustomProvidersCheck:
         from sandboxctl.models import CredentialConfig
 
         assert CustomProvidersCheck().required_by(CredentialConfig()) is True
+
+
+# ---------------------------------------------------------------------------
+# Host opencode config as the single source for model lists (#231)
+# ---------------------------------------------------------------------------
+
+
+def _write_host_config(home: Path, text: str, filename: str = "opencode.jsonc") -> None:
+    config_dir = home / ".config" / "opencode"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    config_dir.joinpath(filename).write_text(text)
+
+
+_HOST_CONFIG_RICH_METADATA = """{
+  // ocode-managed host config
+  "provider": {
+    "my-llm": {
+      "models": {
+        "llm-1": {
+          "name": "LLM 1",
+          "limit": { "context": 1048576, "output": 131072 },
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+        },
+      },
+    },
+  },
+}
+"""
+
+
+def _injected_provider_block(home: Path | None) -> dict:
+    """Run the custom-provider injection with a controlled HOME and return the patch."""
+    from sandboxctl.create import _inject_custom_provider_secrets
+
+    config = SandboxctlConfig(
+        config_dir=Path("/tmp/sandboxctl-unused"),
+        opencode=OpencodeConfig(custom_providers={"my-llm": MY_LLM}),
+    )
+    context = patch("sandboxctl.create.Path.home", return_value=home) if home else nullcontext()
+    with (
+        context,
+        patch("sandboxctl.create.get_credential", return_value="sk-test"),
+        patch("sandboxctl.create._inject_env_secret"),
+        patch("sandboxctl.create.typer.echo"),
+    ):
+        providers = _inject_custom_provider_secrets("mybox", config)
+    return providers["my-llm"]
+
+
+class TestHostConfigModelPrecedence:
+    def test_host_config_models_and_metadata_preserved(self, tmp_path: Path) -> None:
+        """Host-declared models with limit/capabilities are injected verbatim (#231)."""
+        home = tmp_path / "home"
+        _write_host_config(home, _HOST_CONFIG_RICH_METADATA)
+        block = _injected_provider_block(home)
+        assert block["models"] == {
+            "llm-1": {
+                "name": "LLM 1",
+                "limit": {"context": 1048576, "output": 131072},
+                "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
+            }
+        }
+        # Credential wiring still comes from config.toml.
+        assert block["options"]["baseURL"] == MY_LLM.base_url
+
+    def test_host_config_providers_key_plural_accepted(self, tmp_path: Path) -> None:
+        """ocode-managed host configs use the plural ``providers`` key."""
+        home = tmp_path / "home"
+        _write_host_config(home, '{"providers": {"my-llm": {"models": {"llm-9": {}}}}}')
+        block = _injected_provider_block(home)
+        assert set(block["models"]) == {"llm-9"}
+
+    def test_no_host_config_falls_back_to_config_toml(self, tmp_path: Path) -> None:
+        """Without a host config, config.toml models + context_windows apply."""
+        config = SandboxctlConfig(
+            config_dir=Path("/tmp/sandboxctl-unused"),
+            opencode=OpencodeConfig(
+                custom_providers={
+                    "my-llm": CustomProviderConfig(
+                        base_url=MY_LLM.base_url,
+                        display_name="My LLM",
+                        models=["llm-1", "llm-2"],
+                        context_windows={"llm-1": 1000000},
+                    )
+                }
+            ),
+        )
+        from sandboxctl.create import _inject_custom_provider_secrets
+
+        home = tmp_path / "home"  # exists but has no opencode config
+        home.mkdir()
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            patch("sandboxctl.create.get_credential", return_value="sk-test"),
+            patch("sandboxctl.create._inject_env_secret"),
+        ):
+            providers = _inject_custom_provider_secrets("mybox", config)
+        assert providers["my-llm"]["models"] == {
+            "llm-1": {"limit": {"context": 1000000}},
+            "llm-2": {},
+        }
+
+    def test_differing_lists_warn_and_host_wins(self, tmp_path: Path) -> None:
+        """Drift between config.toml and the host config warns; host models win."""
+        from sandboxctl.create import _inject_custom_provider_secrets
+
+        home = tmp_path / "home"
+        _write_host_config(home, '{"provider": {"my-llm": {"models": {"llm-host": {"limit": {"context": 500000}}}}}}')
+        config = SandboxctlConfig(
+            config_dir=Path("/tmp/sandboxctl-unused"),
+            opencode=OpencodeConfig(custom_providers={"my-llm": MY_LLM}),
+        )
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            patch("sandboxctl.create.get_credential", return_value="sk-test"),
+            patch("sandboxctl.create._inject_env_secret"),
+            patch("sandboxctl.create.typer.echo") as mock_echo,
+        ):
+            providers = _inject_custom_provider_secrets("mybox", config)
+        assert set(providers["my-llm"]["models"]) == {"llm-host"}
+        warnings = [str(call.args[0]) for call in mock_echo.call_args_list if "Warning" in str(call.args)]
+        assert any("my-llm" in warning and "host opencode config wins" in warning for warning in warnings)
+
+    def test_jsonc_comments_tolerated(self, tmp_path: Path) -> None:
+        """A JSONC host config (comments, trailing commas) is parsed."""
+        home = tmp_path / "home"
+        _write_host_config(home, _HOST_CONFIG_RICH_METADATA)
+        block = _injected_provider_block(home)
+        assert set(block["models"]) == {"llm-1"}
+
+    def test_invalid_host_config_warns_and_falls_back(self, tmp_path: Path) -> None:
+        """An unparseable host config warns and falls back to config.toml models."""
+        from sandboxctl.create import _inject_custom_provider_secrets
+
+        home = tmp_path / "home"
+        _write_host_config(home, "{ not json at all")
+        config = SandboxctlConfig(
+            config_dir=Path("/tmp/sandboxctl-unused"),
+            opencode=OpencodeConfig(
+                custom_providers={
+                    "my-llm": CustomProviderConfig(
+                        base_url=MY_LLM.base_url,
+                        models=["llm-1"],
+                        context_windows={"llm-1": 1000000},
+                    )
+                }
+            ),
+        )
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            patch("sandboxctl.create.get_credential", return_value="sk-test"),
+            patch("sandboxctl.create._inject_env_secret"),
+            patch("sandboxctl.create.typer.echo") as mock_echo,
+        ):
+            providers = _inject_custom_provider_secrets("mybox", config)
+        assert providers["my-llm"]["models"] == {"llm-1": {"limit": {"context": 1000000}}}
+        warnings = [str(call.args[0]) for call in mock_echo.call_args_list if "Warning" in str(call.args)]
+        assert any("could not parse host opencode config" in warning for warning in warnings)
+
+    def test_strip_jsonc_preserves_slashes_in_strings(self) -> None:
+        from sandboxctl.create import _strip_jsonc
+
+        text = (
+            '{\n  // comment\n  "url": "https://host.example.com/v1", // trailing\n  "a": ["x", /* inline */ "y",],\n}'
+        )
+        assert json.loads(_strip_jsonc(text)) == {"url": "https://host.example.com/v1", "a": ["x", "y"]}
+
+
+class TestHostConfigModelValidation:
+    """_opencode_runtime_config allowlist follows the same precedence (#231)."""
+
+    def test_host_list_gates_validation(self, tmp_path: Path) -> None:
+        home = tmp_path / "home"
+        _write_host_config(home, '{"provider": {"my-llm": {"models": {"llm-host": {}}}}}')
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                custom_providers={"my-llm": MY_LLM},
+                model="my-llm/llm-host",
+            ),
+        )
+        with patch("sandboxctl.create.Path.home", return_value=home):
+            # llm-host is not in the config.toml list, but the host config
+            # declares it — the host list is authoritative.
+            assert _opencode_runtime_config(config)["model"] == "my-llm/llm-host"
+
+    def test_host_list_rejects_unknown_model(self, tmp_path: Path) -> None:
+        home = tmp_path / "home"
+        _write_host_config(home, '{"provider": {"my-llm": {"models": {"llm-host": {}}}}}')
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                custom_providers={"my-llm": MY_LLM},
+                model="my-llm/llm-typo",
+            ),
+        )
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            pytest.raises(ValueError, match="not listed in the host opencode config"),
+        ):
+            _opencode_runtime_config(config)
+
+
+# ---------------------------------------------------------------------------
+# doctor drift check (#231)
+# ---------------------------------------------------------------------------
+
+
+class TestProviderModelDriftCheck:
+    def test_no_providers_passes(self, tmp_path: Path) -> None:
+        from sandboxctl.doctor import ProviderModelDriftCheck
+
+        config = SandboxctlConfig(config_dir=tmp_path)
+        result = ProviderModelDriftCheck().check(config)
+        assert result.passed is True
+        assert "No custom providers" in result.details
+
+    def test_no_host_config_passes(self, tmp_path: Path) -> None:
+        from sandboxctl.doctor import ProviderModelDriftCheck
+
+        home = tmp_path / "home"
+        home.mkdir()
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"my-llm": MY_LLM}),
+        )
+        with patch("sandboxctl.create.Path.home", return_value=home):
+            result = ProviderModelDriftCheck().check(config)
+        assert result.passed is True
+        assert "config.toml model lists are authoritative" in result.details
+
+    def test_identical_lists_pass(self, tmp_path: Path) -> None:
+        from sandboxctl.doctor import ProviderModelDriftCheck
+
+        home = tmp_path / "home"
+        _write_host_config(home, '{"provider": {"my-llm": {"models": {"llm-1": {}, "llm-2": {}}}}}')
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"my-llm": MY_LLM}),
+        )
+        with patch("sandboxctl.create.Path.home", return_value=home):
+            result = ProviderModelDriftCheck().check(config)
+        assert result.passed is True
+        assert "agree" in result.details
+
+    def test_differing_lists_flagged_without_failing(self, tmp_path: Path) -> None:
+        from sandboxctl.doctor import ProviderModelDriftCheck
+
+        home = tmp_path / "home"
+        _write_host_config(home, '{"provider": {"my-llm": {"models": {"llm-host": {}}}}}')
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"my-llm": MY_LLM}),
+        )
+        with patch("sandboxctl.create.Path.home", return_value=home):
+            result = ProviderModelDriftCheck().check(config)
+        assert result.passed is True
+        assert "my-llm" in result.details
+        assert "host opencode config wins" in result.details
+
+    def test_fix_is_informational(self, tmp_path: Path) -> None:
+        from sandboxctl.doctor import ProviderModelDriftCheck
+
+        result = ProviderModelDriftCheck().fix("mybox", SandboxctlConfig(config_dir=tmp_path))
+        assert result.success is True
+        assert "No automated fix" in result.details

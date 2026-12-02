@@ -860,6 +860,74 @@ class CustomProvidersCheck(CredentialCheck):
         return True
 
 
+class ProviderModelDriftCheck(CredentialCheck):
+    """Warn when custom provider model lists drift between config.toml and the host opencode config (#231).
+
+    The host opencode config (``~/.config/opencode``) is the single source of
+    truth for a declared provider's model list and per-model metadata; the
+    config.toml ``models`` allowlist is only a fallback. Drift between the two
+    is surfaced here so it can be reconciled — the check never fails, because
+    create-time behavior is well-defined (the host config wins, with a
+    create-time warning of its own).
+    """
+
+    @property
+    def check_name(self) -> str:
+        return "Provider model drift"
+
+    def check(self, config: SandboxctlConfig) -> CheckResult:
+        from sandboxctl.create import host_provider_model_entries, load_host_opencode_config
+
+        providers = resolved_custom_providers(config.opencode)
+        if not providers:
+            return CheckResult(
+                passed=True,
+                name=self.check_name,
+                details="No custom providers configured",
+            )
+        host_models = host_provider_model_entries(load_host_opencode_config())
+        if not host_models:
+            return CheckResult(
+                passed=True,
+                name=self.check_name,
+                details="No host opencode config model lists — config.toml model lists are authoritative",
+            )
+        drifted = [
+            provider_id
+            for provider_id, provider in providers.items()
+            if provider_id in host_models and provider.models and set(provider.models) != set(host_models[provider_id])
+        ]
+        if drifted:
+            return CheckResult(
+                passed=True,
+                name=self.check_name,
+                details=(
+                    "Model lists differ from the host opencode config for: "
+                    f"{', '.join(drifted)} — the host opencode config wins at create time"
+                ),
+                fix_hint="Align [opencode.custom_providers] models with the host opencode config",
+            )
+        return CheckResult(
+            passed=True,
+            name=self.check_name,
+            details="Custom provider model lists agree with the host opencode config",
+        )
+
+    def fix(self, sandbox_name: str, config: SandboxctlConfig) -> FixResult:
+        # Informational only: drift is resolved by editing the host config or
+        # config.toml, never by an automated sandbox mutation.
+        return FixResult(
+            success=True,
+            name=self.check_name,
+            details="No automated fix — align the model lists in config.toml or the host opencode config",
+        )
+
+    def required_by(self, cred_config: CredentialConfig) -> bool:
+        # Mirrors CustomProvidersCheck: custom providers come from opencode
+        # config, not profile credentials.
+        return True
+
+
 class MlflowCheck(CredentialCheck):
     """Validate the MLflow tracking server when any profile opts in (#194).
 
@@ -957,6 +1025,7 @@ ALL_CHECKS: list[CredentialCheck] = [
     CABundleCheck(),
     MCPOAuthCheck(),
     CustomProvidersCheck(),
+    ProviderModelDriftCheck(),
     MlflowCheck(),
 ]
 

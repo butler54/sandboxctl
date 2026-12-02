@@ -1343,6 +1343,86 @@ class TestPostLaunchSetup:
         assert patch_obj["mcp"]["atlassian"]["type"] == "remote"
         assert patch_obj["mcp"]["atlassian"]["url"] == "https://mcp.atlassian.com/mcp"
 
+    def test_profile_fragment_cannot_override_provider_scope(self, tmp_path: Path) -> None:
+        """[opencode.config] may not replace the computed enabled/disabled filters (#240)."""
+        import base64 as _b64
+        import json as _json
+
+        from sandboxctl.models import OpencodeProfileConfig
+
+        config = self._make_config(tmp_path)
+        config.opencode.enabled_providers = ["enmaas"]
+        config.opencode.disabled_providers = []
+        profile = Profile(
+            name="test",
+            mlflow=False,
+            opencode=OpencodeProfileConfig(
+                config={
+                    "enabled_providers": ["ghost"],
+                    "disabled_providers": ["enmaas"],
+                    "model": "enmaas/rits/zai-org/glm-5-3",
+                },
+            ),
+        )
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="configured\n", stderr=""),
+            ) as mock_result,
+            patch("sandboxctl.create.get_credential", return_value=None),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        cfg_calls = [c for c in mock_result.call_args_list if "OPENCODE_CONFIG_CONTENT" in str(c)]
+        assert len(cfg_calls) == 1
+        script = cfg_calls[0][0][1]
+        b64 = next(tok for tok in script.split() if tok.startswith("eyJ"))
+        patch_obj = _json.loads(_b64.b64decode(b64).decode())
+        # The computed filters win; the fragment cannot disable enmaas or
+        # introduce an unpermitted allowlist entry.
+        assert patch_obj["enabled_providers"] == ["enmaas"]
+        assert "disabled_providers" not in patch_obj
+        # The rest of the fragment still merges normally.
+        assert patch_obj["model"] == "enmaas/rits/zai-org/glm-5-3"
+
+    def test_profile_fragment_cannot_introduce_allowlist_when_none_computed(self, tmp_path: Path) -> None:
+        """Reserved filters are stripped when the host/profile compute no scope."""
+        import base64 as _b64
+        import json as _json
+
+        from sandboxctl.models import OpencodeProfileConfig
+
+        config = self._make_config(tmp_path)
+        config.opencode.enabled_providers = []
+        config.opencode.disabled_providers = []
+        profile = Profile(
+            name="test",
+            mlflow=False,
+            opencode=OpencodeProfileConfig(config={"enabled_providers": ["ghost"], "model": "ghost/model"}),
+        )
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="configured\n", stderr=""),
+            ) as mock_result,
+            patch("sandboxctl.create.get_credential", return_value=None),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        cfg_script = next(c.args[1] for c in mock_result.call_args_list if "OPENCODE_CONFIG_CONTENT" in str(c))
+        encoded = next(tok for tok in cfg_script.split() if tok.startswith("eyJ"))
+        patch_obj = _json.loads(_b64.b64decode(encoded).decode())
+        assert "enabled_providers" not in patch_obj
+        assert "disabled_providers" not in patch_obj
+
     def test_deep_merge_config_merges_dicts_and_replaces_scalars(self) -> None:
         """Nested dicts merge key-by-key; lists and scalars replace wholesale."""
         from sandboxctl.create import _deep_merge_config
@@ -1886,6 +1966,38 @@ class TestCreateSandbox:
 
         mock_create.assert_not_called()
         mock_providers.assert_not_called()
+
+    def test_disjoint_provider_allowlist_fails_before_provisioning(self, tmp_path: Path) -> None:
+        """#240: an unhonorable scope fails before registration or sandbox creation."""
+        from sandboxctl.config import OpencodeConfig
+        from sandboxctl.models import OpencodeProfileConfig
+
+        profile = Profile(
+            name="test",
+            sandbox=SandboxConfig(image="img:v1"),
+            opencode=OpencodeProfileConfig(enabled_providers=["openai"]),
+        )
+        config = MagicMock(
+            default_model="m",
+            default_theme="d",
+            ssh_key=MagicMock(exists=MagicMock(return_value=False)),
+            vertex_project_id="",
+            profiles_dir=tmp_path / "profiles",
+            config_dir=tmp_path,
+        )
+        config.opencode = OpencodeConfig(enabled_providers=["vertex"])
+
+        with (
+            patch("sandboxctl.create.setup_providers") as mock_providers,
+            patch("sandboxctl.create.osh.sandbox_create") as mock_create,
+            patch("sandboxctl.create.osh.gateway_status") as mock_gateway,
+            pytest.raises(ValueError, match="no providers permitted"),
+        ):
+            create_sandbox(profile, config, open_editor=False)
+
+        mock_providers.assert_not_called()
+        mock_create.assert_not_called()
+        mock_gateway.assert_not_called()
 
     def test_happy_path(self, tmp_path: Path) -> None:
         profile = Profile(name="test", sandbox=SandboxConfig(image="ghcr.io/org/img:v1"))

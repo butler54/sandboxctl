@@ -247,6 +247,162 @@ class TestUpdateLocalSshConfig:
         config_path = tmp_path / ".config" / "openshell" / "ssh_config"
         assert not config_path.exists()
 
+    def test_replaces_stale_managed_block_and_preserves_others(self, tmp_path: Path) -> None:
+        """A stale managed block is replaced exactly; unrelated entries survive."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        config_path.write_text(
+            "Host openshell-other\n"
+            "  HostName 127.0.0.9\n"
+            "\n"
+            "Host openshell-test\n"
+            "  HostName 127.0.0.1\n"
+            "  Port 2222\n"
+            "\n"
+            "# keep this comment for the next entry\n"
+            "Host another\n"
+            "  HostName 127.0.0.3\n"
+        )
+        new_block = "Host openshell-test\n  HostName 127.0.0.2\n  Port 3333\n"
+
+        with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=new_block),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+        ):
+            update_local_ssh_config("test")
+
+        content = config_path.read_text()
+        assert "Port 2222" not in content
+        assert "HostName 127.0.0.2" in content
+        assert "Port 3333" in content
+        assert content.count("Host openshell-test") == 1
+        # Unrelated blocks and the comment that introduces the next one remain.
+        assert "Host openshell-other" in content
+        assert "HostName 127.0.0.9" in content
+        assert "Host another" in content
+        assert "HostName 127.0.0.3" in content
+        assert "# keep this comment for the next entry" in content
+
+    def test_replaces_workspace_scoped_stale_block(self, tmp_path: Path) -> None:
+        """Workspace-scoped aliases (openshell-<name>.<workspace>) are refreshed too."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        config_path.write_text(
+            "Host openshell-test.default\n  HostName 127.0.0.1\n  Port 1111\n\nHost keepme\n  HostName 10.0.0.1\n"
+        )
+        new_block = "Host openshell-test.default\n  HostName 127.0.0.1\n  Port 2222\n"
+
+        with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=new_block),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+        ):
+            update_local_ssh_config("test")
+
+        content = config_path.read_text()
+        assert "Port 1111" not in content
+        assert "Port 2222" in content
+        assert content.count("Host openshell-test.default") == 1
+        assert "Host keepme" in content
+
+    def test_does_not_match_other_sandbox_prefix(self, tmp_path: Path) -> None:
+        """A sandbox whose name starts with this one is never treated as managed."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        original = "Host openshell-test-extra\n  HostName 127.0.0.8\n"
+        config_path.write_text(original)
+        new_block = "Host openshell-test\n  HostName 127.0.0.2\n"
+
+        with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=new_block),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+        ):
+            update_local_ssh_config("test")
+
+        content = config_path.read_text()
+        assert "Host openshell-test-extra" in content
+        assert "HostName 127.0.0.8" in content
+        assert "Host openshell-test\n" in content
+
+    def test_duplicate_managed_blocks_warn_and_leave_file_untouched(self, tmp_path: Path) -> None:
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        original = "Host openshell-test\n  HostName 127.0.0.1\n\nHost openshell-test\n  HostName 127.0.0.2\n"
+        config_path.write_text(original)
+
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-test\n  HostName 127.0.0.3\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            pytest.warns(UserWarning, match="multiple managed Host blocks"),
+        ):
+            update_local_ssh_config("test")
+
+        assert config_path.read_text() == original
+
+    def test_ambiguous_host_line_warns_and_leaves_file_untouched(self, tmp_path: Path) -> None:
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        original = "Host openshell-test otherhost\n  HostName 127.0.0.1\n"
+        config_path.write_text(original)
+
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-test\n  HostName 127.0.0.2\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            pytest.warns(UserWarning, match="unrelated patterns"),
+        ):
+            update_local_ssh_config("test")
+
+        assert config_path.read_text() == original
+
+    def test_unparsable_managed_host_line_warns_and_leaves_file_untouched(self, tmp_path: Path) -> None:
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        # An unparsable Host directive that still mentions the managed alias.
+        original = 'Host="openshell-test\n  HostName 127.0.0.1\n'
+        config_path.write_text(original)
+
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-test\n  HostName 127.0.0.2\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            pytest.warns(UserWarning, match="unparsable Host line"),
+        ):
+            update_local_ssh_config("test")
+
+        assert config_path.read_text() == original
+
+    def test_unrelated_gateway_snippet_warns_and_leaves_file_untouched(self, tmp_path: Path) -> None:
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        original = "Host openshell-other\n  HostName 127.0.0.8\n"
+        config_path.write_text(original)
+
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-other\n  HostName 127.0.0.9\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            pytest.warns(UserWarning, match="does not contain a recognizable managed Host block"),
+        ):
+            update_local_ssh_config("test")
+
+        assert config_path.read_text() == original
+
 
 class TestEnsureSshKeepalive:
     """Tests for SSH keepalive idempotent config write."""

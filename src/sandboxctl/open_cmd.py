@@ -17,7 +17,15 @@ from sandboxctl import openshell as osh
 from sandboxctl.config import SandboxctlConfig, find_vscode_bin
 from sandboxctl.credentials import upsert_bashrc_export
 from sandboxctl.extensions import classify_remote_extensions, install_extensions
-from sandboxctl.health import diagnose, resolve_ssh_host
+from sandboxctl.health import (
+    ComputeState,
+    ContainerState,
+    GatewayApiState,
+    GatewayState,
+    HealthReport,
+    diagnose,
+    resolve_ssh_host,
+)
 
 if TYPE_CHECKING:
     from sandboxctl.models import Profile
@@ -173,6 +181,39 @@ def _resolve_default_mode(name: str, config: SandboxctlConfig) -> str:
     """
     profile = _resolve_sandbox_profile(name, config)
     return profile.agent if profile is not None else "opencode"
+
+
+def _ssh_only_unreachable(report: HealthReport) -> bool:
+    """Return True when SSH is the only failing health dimension.
+
+    Container/gateway failures need recovery, not an SSH re-sync; only a
+    running sandbox whose alias probe failed is eligible for a local
+    ``ssh_config`` refresh.
+    """
+    return (
+        report.container_state == ContainerState.RUNNING
+        and report.compute_state == ComputeState.RUNNING
+        and report.gateway_state == GatewayState.RUNNING
+        and report.gateway_api_state == GatewayApiState.RUNNING
+        and not report.ssh_reachable
+    )
+
+
+def _resync_ssh_alias(name: str) -> bool:
+    """Re-sync the managed SSH block + keepalive, then re-probe the alias.
+
+    Returns True only when an alias resolves after the idempotent update.
+    """
+    try:
+        osh.update_local_ssh_config(name)
+    except Exception as exc:  # noqa: BLE001 — resync is best-effort
+        typer.echo(f"WARNING: SSH config re-sync for sandbox '{name}' failed: {exc}")
+        return False
+    try:
+        osh.ensure_ssh_keepalive()
+    except Exception as exc:  # noqa: BLE001 — keepalive is best-effort
+        typer.echo(f"WARNING: SSH keepalive update failed: {exc}")
+    return resolve_ssh_host(name) is not None
 
 
 def _resolve_ssh_host_with_resync(name: str) -> str:
@@ -451,7 +492,19 @@ def open_sandbox(
 ) -> None:
     # VSCODE-04 Layer 2: Container-death recovery
     report = diagnose(name, auto_recover=True)
-    if not report.healthy:
+    ssh_repaired = False
+    if not report.healthy and _ssh_only_unreachable(report):
+        # The alias health probe runs inside diagnose(), before the later
+        # _resolve_ssh_host_with_resync() path. Repair a missing or stale
+        # managed block and re-probe before treating the sandbox as fatal.
+        typer.echo(f"SSH alias for sandbox '{name}' is unreachable; re-syncing local SSH config...")
+        if _resync_ssh_alias(name):
+            report.ssh_reachable = True
+            ssh_repaired = True
+            typer.echo("SSH alias repaired after re-sync.")
+        else:
+            typer.echo("SSH alias is still unreachable after re-sync.")
+    if not report.healthy and not ssh_repaired:
         for detail in report.details:
             typer.echo(f"  {detail}")
         # Unknown vs deleted sandbox (#236): a name that never existed is a

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 import time
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -549,23 +551,177 @@ def sandbox_ssh_config(name: str, *, gateway: str | None = None) -> str:
     return result.stdout
 
 
+_SSH_BLOCK_START_RE = re.compile(r"^\s*(Host|Match)(?=\s|=|$)", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class _SshConfigBlock:
+    """One Host/Match block in an OpenSSH config file."""
+
+    start: int
+    end: int
+    patterns: tuple[str, ...] | None
+    unparsable: bool = False
+
+
+def _is_managed_ssh_pattern(pattern: str, name: str) -> bool:
+    """True for either OpenShell alias shape belonging to ``name``.
+
+    Matches the bare alias exactly and the workspace-scoped form
+    (``openshell-<name>.<workspace>``), never a different sandbox whose
+    name merely starts with ``name``.
+    """
+    bare = f"openshell-{name}"
+    return pattern == bare or pattern.startswith(f"{bare}.")
+
+
+def _mentions_managed_alias(line: str, name: str) -> bool:
+    """Best-effort alias mention for an otherwise unparsable Host line."""
+    bare = re.escape(f"openshell-{name}")
+    return re.search(rf"(?<![\w.-]){bare}(?![\w-])", line) is not None
+
+
+def _parse_ssh_config_blocks(lines: list[str]) -> list[_SshConfigBlock]:
+    """Split a config into Host/Match blocks using OpenSSH block semantics.
+
+    A block starts at a ``Host``/``Match`` keyword and ends before the next
+    one. Parsing never mutates anything; callers decide whether a block is
+    safe to replace. ``patterns`` is None for ``Match`` blocks and for
+    unparsable ``Host`` lines.
+    """
+    starts: list[tuple[int, str]] = []
+    for index, line in enumerate(lines):
+        match = _SSH_BLOCK_START_RE.match(line)
+        if match:
+            starts.append((index, match.group(1).lower()))
+
+    blocks: list[_SshConfigBlock] = []
+    for position, (start, keyword) in enumerate(starts):
+        end = starts[position + 1][0] if position + 1 < len(starts) else len(lines)
+        if keyword != "host":
+            blocks.append(_SshConfigBlock(start, end, None))
+            continue
+
+        line = lines[start]
+        match = _SSH_BLOCK_START_RE.match(line)
+        if match is None:  # pragma: no cover — start came from the same regex
+            blocks.append(_SshConfigBlock(start, end, None, unparsable=True))
+            continue
+        remainder = line[match.end() :].partition("#")[0]
+        if remainder.lstrip().startswith("="):
+            blocks.append(_SshConfigBlock(start, end, None, unparsable=True))
+            continue
+        try:
+            patterns = tuple(shlex.split(remainder))
+        except ValueError:
+            blocks.append(_SshConfigBlock(start, end, None, unparsable=True))
+            continue
+        blocks.append(_SshConfigBlock(start, end, patterns, unparsable=not patterns))
+    return blocks
+
+
+def _new_ssh_block_is_safe(new_block: str, name: str) -> bool:
+    """True when the gateway snippet only manages host blocks for this sandbox."""
+    lines = new_block.splitlines(keepends=True)
+    blocks = _parse_ssh_config_blocks(lines)
+    if not blocks:
+        return False
+    # Global directives outside any Host block would leak to every host.
+    preamble = lines[: blocks[0].start]
+    if any(line.strip() and not line.lstrip().startswith("#") for line in preamble):
+        return False
+    host_blocks = [block for block in blocks if block.patterns is not None]
+    if not host_blocks or len(host_blocks) != len(blocks):
+        return False
+    return all(
+        not block.unparsable and all(_is_managed_ssh_pattern(pattern, name) for pattern in block.patterns)
+        for block in host_blocks
+    )
+
+
+def _warn_ssh_config(message: str) -> None:
+    """Warn without touching the config (parse/ambiguous safety path)."""
+    warnings.warn(message, UserWarning, stacklevel=3)
+
+
 def update_local_ssh_config(name: str, *, gateway: str | None = None) -> None:
+    """Add or refresh the OpenShell-managed SSH block for ``name``.
+
+    Replaces the exact managed Host block for the sandbox when one exists
+    (both alias shapes are recognised), appends it when absent, and leaves
+    unrelated entries untouched. If the config cannot be parsed safely — an
+    unparsable managed Host line, a block that mixes this sandbox's alias
+    with unrelated patterns, or duplicate managed blocks — a warning is
+    emitted and the file is left unchanged rather than corrupted.
+    """
     ssh_config_dir = Path.home() / ".config" / "openshell"
     ssh_config_dir.mkdir(parents=True, exist_ok=True)
     ssh_config_path = ssh_config_dir / "ssh_config"
 
     new_block = sandbox_ssh_config(name, gateway=gateway)
-    if not new_block.strip():
+    if not isinstance(new_block, str) or not new_block.strip():
+        return
+    if not new_block.endswith("\n"):
+        new_block = f"{new_block}\n"
+    if not _new_ssh_block_is_safe(new_block, name):
+        _warn_ssh_config(
+            f"Refusing to update ~/.config/openshell/ssh_config: gateway snippet for sandbox '{name}' "
+            "does not contain a recognizable managed Host block"
+        )
         return
 
     existing = ssh_config_path.read_text() if ssh_config_path.exists() else ""
-    if f"openshell-{name}" in existing:
+    if not existing.strip():
+        ssh_config_path.write_text(new_block)
         return
 
-    with ssh_config_path.open("a") as f:
-        if existing and not existing.endswith("\n"):
-            f.write("\n")
-        f.write(new_block)
+    lines = existing.splitlines(keepends=True)
+    managed: list[_SshConfigBlock] = []
+    for block in _parse_ssh_config_blocks(lines):
+        if block.patterns is None:
+            if block.unparsable and _mentions_managed_alias(lines[block.start], name):
+                _warn_ssh_config(
+                    f"Refusing to update ~/.config/openshell/ssh_config: unparsable Host line for sandbox '{name}'"
+                )
+                return
+            continue
+        matched = [pattern for pattern in block.patterns if _is_managed_ssh_pattern(pattern, name)]
+        if not matched:
+            continue
+        unrelated = [pattern for pattern in block.patterns if not _is_managed_ssh_pattern(pattern, name)]
+        if unrelated:
+            _warn_ssh_config(
+                f"Refusing to update ~/.config/openshell/ssh_config: Host block for sandbox '{name}' "
+                f"also contains unrelated patterns ({', '.join(unrelated)})"
+            )
+            return
+        managed.append(block)
+
+    if not managed:
+        with ssh_config_path.open("a") as f:
+            if existing and not existing.endswith("\n"):
+                f.write("\n")
+            f.write(new_block)
+        return
+
+    if len(managed) > 1:
+        _warn_ssh_config(
+            f"Refusing to update ~/.config/openshell/ssh_config: multiple managed Host blocks found "
+            f"for sandbox '{name}'"
+        )
+        return
+
+    block = managed[0]
+    # Keep trailing blank lines/comments that precede the next block — they
+    # are separators or comments for whatever follows, not part of the managed
+    # directives we replace.
+    remove_end = block.end
+    while remove_end > block.start + 1 and (
+        not lines[remove_end - 1].strip() or lines[remove_end - 1].lstrip().startswith("#")
+    ):
+        remove_end -= 1
+
+    ssh_config_path.write_text("".join([*lines[: block.start], new_block, *lines[remove_end:]]))
 
 
 def ensure_ssh_keepalive() -> None:

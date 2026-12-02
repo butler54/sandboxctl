@@ -174,8 +174,8 @@ def extract_callback_port(log_text: str) -> int | None:
     return None
 
 
-def _redact_line(line: str) -> str:
-    """Redact credential values from a log line (M2).
+def _redact_log_text(log_text: str) -> str:
+    """Redact credential values from a complete auth log (M2).
 
     Delegates to the shared JSON-aware redactor: any credential-looking key's
     *full* value (including quoted spaces and escapes), Authorization
@@ -183,13 +183,22 @@ def _redact_line(line: str) -> str:
     parameters, and CLI flags are removed. Over-redaction is preferred to a
     leak.
     """
-    return redact_text(line, placeholder="<redacted>")
+    return redact_text(log_text, placeholder="<redacted>")
 
 
 def sanitize_log_tail(log_text: str, max_lines: int = LOG_TAIL_LINES) -> list[str]:
-    """Return the last non-empty log lines with token-like values redacted."""
-    lines = [line for line in log_text.splitlines() if line.strip()]
-    return [_redact_line(line) for line in lines[-max_lines:]]
+    """Return the last non-empty log lines with token-like values redacted.
+
+    The COMPLETE log is redacted before the tail is selected. Redaction is
+    JSON-aware, and a credential object split across lines (pretty-printed
+    multiline JSON) can only be recognised and removed while it is intact.
+    Tailing first would leave continuation lines such as a nested generic
+    ``"value": "..."`` visible, because they carry no credential-looking key
+    of their own.
+    """
+    redacted = _redact_log_text(log_text)
+    lines = [line for line in redacted.splitlines() if line.strip()]
+    return lines[-max_lines:]
 
 
 def _list_line_columns(line: str) -> list[str]:

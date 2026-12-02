@@ -126,21 +126,26 @@ on a running sandbox is refused before publishing — including a provider that
 was disabled at create: its block may already be declared in the live
 `OPENCODE_CONFIG_CONTENT`, but there is no gateway attachment or egress rule
 behind it. For a sandbox with no recorded attachment set (created before this
-record existed), the declared provider blocks alone are not attachment
-evidence; doctor filters them through the provider scope published with the
-live config (a provider disabled at create was never attached) and requires
-recreation for any change. An absent, unreadable, or scope-less live config is
-**unknown**, not a first push, and also requires recreation. Before injecting
-any provider key, doctor also compares the live provider mapping: reusing a
-variable that a different live provider/endpoint owns is refused, because a
-later config-push failure could otherwise hand the new key to the old endpoint.
+record existed), the live provider *scope* is not creation-time evidence: an
+older `doctor --fix` may have rewritten it without the gateway attaching
+anything. Doctor never infers attachments from that scope. Instead it compares
+the live declared provider identities with the identities a recreate would
+declare; an add, removal, endpoint change, or credential-reference change
+requires recreation, while an identical set (same-endpoint key rotation)
+remains a live operation. An absent or unreadable live config is **unknown**,
+not a first push, and also requires recreation. Before injecting any provider
+key, doctor also compares the live provider mapping: reusing a variable that a
+different live provider/endpoint owns is refused, because a later config-push
+failure could otherwise hand the new key to the old endpoint.
 
 The profile's `[opencode.config]` fragment is deep-merged after the generated
-provider blocks, so doctor validates the merged identity before injecting a
-key. A fragment may rotate a provider's own credential reference or refine its
-own endpoint, but borrowing another provider's `baseURL` or `apiKey` variable
-is refused: that would route one provider's traffic to another provider's
-endpoint or send another provider's key.
+provider blocks, so doctor validates the managed identity before injecting a
+key. A managed provider's `baseURL` and `apiKey` are sandboxctl-owned: a
+fragment may change model metadata/limits, but an endpoint or
+credential-reference change (including borrowing another provider's or an
+OpenAI account's credential, or a trailing-slash alias of another endpoint) is
+refused. A new provider block may not alias a managed endpoint/credential
+either.
 
 Agent identity comes from the agent persisted in the sandbox association at
 creation. Only an explicit `policy sync --profile <profile> --repair-agent`

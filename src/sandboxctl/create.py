@@ -460,6 +460,17 @@ def _opencode_env_from_api_key(value: object) -> str | None:
     return match.group(1) or match.group(2)
 
 
+def _canonical_opencode_endpoint(base_url: str | None) -> str | None:
+    """Return the endpoint identity without a redundant trailing slash.
+
+    ``https://host/v1`` and ``https://host/v1/`` reach the same endpoint and
+    must compare equal; a different host, port, or path still differs.
+    """
+    if base_url is None:
+        return None
+    return base_url.rstrip("/")
+
+
 def _normalize_pi_endpoint(base_url: str) -> str:
     """Return a stable endpoint identity for credential-name derivation.
 
@@ -3284,6 +3295,13 @@ def _refresh_opencode_configuration(
     if profile_opencode_raw:
         _deep_merge_config(opencode_config, profile_opencode_raw)
 
+    # A managed provider's endpoint/credential reference is sandboxctl-owned.
+    # The validation above rejected a fragment that changes it; pin the merged
+    # block to the declared identity as well so publication, injection, and
+    # the recorded gateway attachment cannot diverge (a canonical-equal
+    # override such as a trailing-slash variant is safe but normalized here).
+    _enforce_opencode_managed_provider_identity(opencode_config, config)
+
     # Provider filters are reserved (#240): a raw fragment may not replace or
     # weaken the allowlist/denylist computed from the host + profile settings,
     # otherwise the runtime filters could disagree with the credential scope
@@ -3733,6 +3751,35 @@ def _assert_pi_live_transition_safe(name: str, staged_models: object) -> None:
     _assert_pi_credential_transition_safe(name, live_models, staged_models)
 
 
+def _opencode_managed_provider_identities(
+    config: SandboxctlConfig,
+) -> dict[str, tuple[str | None, str | None]]:
+    """Provider id -> (baseURL, api-key env var) that sandboxctl owns.
+
+    Covers every custom-provider block generated for the sandbox and the
+    OpenAI account blocks injected from the host credential store (including
+    the built-in ``openai`` alias backed by the first account). These
+    identities drive gateway registration, secret injection, and the
+    attachment record, so a profile fragment may not change them.
+    """
+    managed: dict[str, tuple[str | None, str | None]] = {
+        provider_id: (provider.base_url, provider.api_key_env)
+        for provider_id, provider in resolved_custom_providers(config.opencode).items()
+    }
+    accounts = getattr(config.opencode, "openai_accounts", None)
+    if isinstance(accounts, list):
+        for index, account in enumerate(accounts):
+            if not isinstance(account, str):
+                continue
+            provider_id = re.sub(r"[^a-z0-9-]", "-", f"openai-{account.lower()}")
+            env_suffix = re.sub(r"[^A-Z0-9]", "_", account.upper())
+            managed.setdefault(provider_id, (None, f"OPENAI_API_KEY_{env_suffix}"))
+            if index == 0:
+                # The first account also backs OpenCode's built-in provider.
+                managed.setdefault("openai", (None, "OPENAI_API_KEY"))
+    return managed
+
+
 def _planned_opencode_provider_identity(
     config: SandboxctlConfig,
     profile: Profile | None,
@@ -3741,12 +3788,16 @@ def _planned_opencode_provider_identity(
 
     Custom providers are emitted for every configured id (the profile scope
     only controls secret injection/visibility), so this is the *declared*
-    identity set, not the gateway-attached set. A profile
-    ``[opencode.config]`` fragment may refine a provider block (it is
-    deep-merged last), so mirror those overrides here: the merged identity is
-    what actually reaches the sandbox. Endpoint-bearing built-in/account
-    providers are not gateway-attached and are intentionally excluded.
+    identity set, not the gateway-attached set.
+
+    A managed provider's endpoint and credential reference are sandboxctl-owned:
+    ``_assert_opencode_merged_provider_ownership`` rejects a fragment that
+    changes them and the merged block is pinned to the declared identity.
+    Non-managed provider blocks a fragment adds are mirrored here. Endpoint-
+    bearing built-in/account providers are not gateway-attached and are
+    intentionally excluded from the returned set.
     """
+    managed = _opencode_managed_provider_identities(config)
     planned: dict[str, tuple[str | None, str | None]] = {
         provider_id: (provider.base_url, provider.api_key_env)
         for provider_id, provider in resolved_custom_providers(config.opencode).items()
@@ -3755,19 +3806,24 @@ def _planned_opencode_provider_identity(
     fragment_providers = fragment.get("provider") if isinstance(fragment, dict) else None
     if not isinstance(fragment_providers, dict):
         return planned
-    for provider_id, entry in fragment_providers.items():
+    for raw_provider_id, entry in fragment_providers.items():
+        provider_id = str(raw_provider_id)
+        if provider_id in managed:
+            # Identity is validation-locked and pinned after the deep merge;
+            # never let an override influence the attachment comparison.
+            continue
         if not isinstance(entry, dict):
             continue
         options = entry.get("options")
         if not isinstance(options, dict):
             continue
-        base_url, env_var = planned.get(str(provider_id), (None, None))
+        base_url, env_var = planned.get(provider_id, (None, None))
         if "baseURL" in options:
             base_url = options["baseURL"] if isinstance(options["baseURL"], str) else None
         if "apiKey" in options:
             env_var = _opencode_env_from_api_key(options["apiKey"])
         if base_url is not None or env_var is not None:
-            planned[str(provider_id)] = (base_url, env_var)
+            planned[provider_id] = (base_url, env_var)
     return planned
 
 
@@ -3776,67 +3832,164 @@ def _assert_opencode_merged_provider_ownership(
     config: SandboxctlConfig,
     profile: Profile | None,
 ) -> None:
-    """Refuse a profile override that moves a credential/endpoint between providers.
+    """Refuse any profile override of a managed provider's identity.
 
     A ``[opencode.config]`` fragment is deep-merged after the generated provider
     blocks, so it can rewrite ``options.baseURL`` and ``options.apiKey``. Those
-    two fields *are* the provider identity: a fragment may refine its own
-    provider (including rotating to a new credential reference), but assigning
-    another declared provider's endpoint or credential variable would make one
-    provider use another's key or route its key to another endpoint. Validate
-    the merged block before any secret is injected and fail closed; this cannot
-    be repaired on a running sandbox, so recreation is required.
+    two fields *are* the provider identity owned by sandboxctl: registration,
+    credential injection, and the recorded gateway attachment all use the
+    declared values. A fragment may still add model metadata/limits or other
+    non-identity settings, but an endpoint or credential-reference change is
+    rejected before provisioning/injection. Even a same-provider move would
+    leave registration/attachment pointing at the old endpoint, and borrowing
+    another provider's (or an OpenAI account's) credential or a trailing-slash
+    variant of its endpoint would bypass ownership separation entirely.
     """
-    declared = {
-        provider_id: (provider.base_url, provider.api_key_env)
-        for provider_id, provider in resolved_custom_providers(config.opencode).items()
-    }
-    if not declared:
+    managed = _opencode_managed_provider_identities(config)
+    if not managed:
         return
-    merged = _planned_opencode_provider_identity(config, profile)
+    fragment = profile.opencode.config if profile is not None and profile.opencode else {}
+    if not isinstance(fragment, dict):
+        return
+    fragment_providers = fragment.get("provider")
+    if fragment_providers is None:
+        return
+    if not isinstance(fragment_providers, dict):
+        msg = (
+            f"sandbox '{name}': the profile [opencode.config] 'provider' override must be a table. "
+            "No credentials or config were written. Remove the malformed provider override, then "
+            "retry."
+        )
+        raise SandboxError(msg)
 
-    declared_endpoints: dict[str, set[str]] = {}
-    declared_refs: dict[str, set[str]] = {}
-    for provider_id, (base_url, env_var) in declared.items():
+    # Managed endpoint/credential owners, canonicalized so a trailing-slash
+    # variant cannot hide a cross-owner reference from a *new* provider block.
+    endpoint_owners: dict[str, set[str]] = {}
+    ref_owners: dict[str, set[str]] = {}
+    for provider_id, (base_url, env_var) in managed.items():
         if base_url is not None:
-            declared_endpoints.setdefault(base_url, set()).add(provider_id)
+            endpoint_owners.setdefault(_canonical_opencode_endpoint(base_url) or "", set()).add(provider_id)
         if env_var is not None:
-            declared_refs.setdefault(env_var, set()).add(provider_id)
-    merged_endpoints: dict[str, set[str]] = {}
-    merged_refs: dict[str, set[str]] = {}
-    for provider_id, (base_url, env_var) in merged.items():
-        if base_url is not None:
-            merged_endpoints.setdefault(base_url, set()).add(provider_id)
-        if env_var is not None:
-            merged_refs.setdefault(env_var, set()).add(provider_id)
+            ref_owners.setdefault(env_var, set()).add(provider_id)
 
-    for provider_id in sorted(merged):
-        own_url, own_ref = declared.get(provider_id, (None, None))
-        new_url, new_ref = merged[provider_id]
-        if new_url is not None and new_url != own_url:
-            owners = (declared_endpoints.get(new_url, set()) | merged_endpoints.get(new_url, set())) - {provider_id}
-            if owners:
+    for raw_provider_id, entry in fragment_providers.items():
+        provider_id = str(raw_provider_id)
+        if not isinstance(entry, dict):
+            if provider_id in managed:
                 msg = (
-                    f"sandbox '{name}': the profile [opencode.config] override reassigns "
-                    f"OpenCode provider '{provider_id}' to endpoint {new_url!r}, which belongs to "
-                    f"provider(s) {', '.join(sorted(owners))!r}. That would route one provider's "
-                    "traffic to another provider's endpoint. No credentials or config were written. "
-                    "Remove the cross-provider override; recreate the sandbox if the endpoint must "
-                    "change."
+                    f"sandbox '{name}': the profile [opencode.config] override for managed OpenCode "
+                    f"provider '{provider_id}' must be a table. No credentials or config were written. "
+                    "Remove the override; recreate the sandbox if the provider identity must change."
                 )
                 raise SandboxError(msg)
-        if new_ref is not None and new_ref != own_ref:
-            owners = (declared_refs.get(new_ref, set()) | merged_refs.get(new_ref, set())) - {provider_id}
-            if owners:
+            continue
+        options = entry.get("options")
+        if options is None:
+            continue
+        if not isinstance(options, dict):
+            if provider_id in managed:
                 msg = (
-                    f"sandbox '{name}': the profile [opencode.config] override reassigns "
-                    f"OpenCode provider '{provider_id}' to credential variable {new_ref!r}, which "
-                    f"belongs to provider(s) {', '.join(sorted(owners))!r}. That would send another "
-                    "provider's key to this provider. No credentials or config were written. Remove "
-                    "the cross-provider override; recreate the sandbox if the provider identity must "
-                    "change."
+                    f"sandbox '{name}': the profile [opencode.config] override for managed OpenCode "
+                    f"provider '{provider_id}' must expose 'options' as a table. No credentials or "
+                    "config were written. Remove the override; recreate the sandbox if the provider "
+                    "identity must change."
                 )
                 raise SandboxError(msg)
+            continue
+        if provider_id in managed:
+            declared_url, declared_ref = managed[provider_id]
+            if "baseURL" in options:
+                value = options["baseURL"]
+                if (
+                    declared_url is None
+                    or not isinstance(value, str)
+                    or _canonical_opencode_endpoint(value) != _canonical_opencode_endpoint(declared_url)
+                ):
+                    msg = (
+                        f"sandbox '{name}': the profile [opencode.config] override changes the "
+                        f"baseURL/endpoint of managed OpenCode provider '{provider_id}' "
+                        f"({declared_url!r} -> {value!r}). sandboxctl owns that provider's identity, "
+                        "and gateway registration/attachment use the declared endpoint. No credentials "
+                        "or config were written. Remove the baseURL override; recreate the sandbox if "
+                        "the endpoint must change."
+                    )
+                    raise SandboxError(msg)
+            if "apiKey" in options:
+                value = options["apiKey"]
+                env_var = _opencode_env_from_api_key(value)
+                if declared_ref is None or env_var != declared_ref:
+                    shown = f"{{env:{env_var}}}" if env_var is not None else "<non-reference value>"
+                    msg = (
+                        f"sandbox '{name}': the profile [opencode.config] override changes the "
+                        f"apiKey/credential reference of managed OpenCode provider '{provider_id}' "
+                        f"({declared_ref!r} -> {shown}). sandboxctl owns that provider's identity, so "
+                        "an override cannot borrow another provider's or account's credential. No "
+                        "credentials or config were written. Remove the apiKey override; recreate the "
+                        "sandbox if the credential reference must change."
+                    )
+                    raise SandboxError(msg)
+            continue
+
+        # A fragment may add a new provider, but it may not alias a managed
+        # provider's endpoint or credential: that would reuse the managed
+        # gateway attachment/egress rule or send a managed key elsewhere.
+        if "baseURL" in options and isinstance(options["baseURL"], str):
+            canonical = _canonical_opencode_endpoint(options["baseURL"]) or ""
+            owners = endpoint_owners.get(canonical, set()) - {provider_id}
+            if owners:
+                msg = (
+                    f"sandbox '{name}': the profile [opencode.config] provider '{provider_id}' uses "
+                    f"the endpoint of managed provider(s) {', '.join(sorted(owners))!r}. A new "
+                    "provider block may not alias a sandboxctl-managed endpoint. No credentials or "
+                    "config were written. Remove the override; recreate the sandbox if the provider "
+                    "identity must change."
+                )
+                raise SandboxError(msg)
+        if "apiKey" in options:
+            env_var = _opencode_env_from_api_key(options["apiKey"])
+            if env_var is not None:
+                owners = ref_owners.get(env_var, set()) - {provider_id}
+                if owners:
+                    msg = (
+                        f"sandbox '{name}': the profile [opencode.config] provider '{provider_id}' "
+                        f"uses the credential reference of managed provider(s) "
+                        f"{', '.join(sorted(owners))!r}. A new provider block may not borrow a "
+                        "sandboxctl-managed credential. No credentials or config were written. "
+                        "Remove the override; recreate the sandbox if the provider identity must "
+                        "change."
+                    )
+                    raise SandboxError(msg)
+
+
+def _enforce_opencode_managed_provider_identity(
+    opencode_config: dict,
+    config: SandboxctlConfig,
+) -> None:
+    """Pin managed provider blocks to the identity sandboxctl registered.
+
+    Runs after the profile fragment merge so a canonical-equal override (for
+    example a redundant trailing slash) cannot leave the published block
+    textually different from the endpoint recorded for the gateway
+    attachment. Non-identity settings remain whatever the fragment declared.
+    """
+    providers = opencode_config.get("provider")
+    if not isinstance(providers, dict):
+        return
+    for provider_id, (base_url, env_var) in _opencode_managed_provider_identities(config).items():
+        entry = providers.get(provider_id)
+        if not isinstance(entry, dict):
+            continue
+        options = entry.get("options")
+        if not isinstance(options, dict):
+            continue
+        if base_url is None:
+            options.pop("baseURL", None)
+        else:
+            options["baseURL"] = base_url
+        if env_var is None:
+            options.pop("apiKey", None)
+        else:
+            options["apiKey"] = f"{{env:{env_var}}}"
 
 
 def _planned_opencode_attachment_identity(
@@ -3852,10 +4005,12 @@ def _planned_opencode_attachment_identity(
     nothing about the gateway attachment. This set is what create persists and
     what a live re-push must compare against.
 
-    Values come from the *merged* provider identity, not the declared
-    ``config.toml`` block: a profile ``[opencode.config]`` fragment is what the
-    sandbox actually receives, so storing or comparing the declared endpoint
-    would miss a fragment that retargets the provider.
+    Values are the *declared* managed identity. A profile
+    ``[opencode.config]`` fragment cannot change a managed provider's endpoint
+    or credential reference (``_assert_opencode_merged_provider_ownership``),
+    and the published block is pinned to the declared values, so registration,
+    injection, and this attachment record all agree. (A pre-fix fragment that
+    retargeted a provider is rejected before it can be recorded.)
     """
     allowlist, disabled = _provider_credential_scope(config, profile)
     declared_ids = set(resolved_custom_providers(config.opencode))
@@ -3903,7 +4058,7 @@ def _assert_opencode_provider_transition_safe(
     for provider_id in sorted(attached_endpoints):
         attached_url, attached_ref = attached_endpoints[provider_id]
         new_url, new_ref = desired_endpoints[provider_id]
-        if attached_url != new_url:
+        if _canonical_opencode_endpoint(attached_url) != _canonical_opencode_endpoint(new_url):
             msg = (
                 f"sandbox '{name}': OpenCode provider '{provider_id}' changes endpoint "
                 f"({attached_url!r} -> {new_url!r}) on a running sandbox. The gateway provider's "
@@ -3935,19 +4090,15 @@ def _assert_opencode_live_transition_safe(
     enabled after create has no gateway attachment/egress rule even though the
     OpenCode patch declares its block, so enabling it live must not pass.
 
-    When no set was persisted (a pre-upgrade sandbox) the live patch is the
-    only evidence available, but its declared provider blocks are *not* proof
-    of attachment: every configured provider is declared even when the profile
-    disabled it at create. The same patch therefore also carries the runtime
-    provider scope that was published at create; filtering the live providers
-    through that scope yields the set that could have been attached. Any
-    difference from the desired set (including enabling a provider that was
-    outside the recorded scope) is a provider change and requires recreation.
-    An absent, unreadable, or scope-less live patch is *unknown*, not a first
-    push, and also requires recreation. OpenShell 0.1 has no per-sandbox
-    attachment listing (``provider list`` is gateway-wide), so this published
-    scope is the only per-sandbox evidence available; nothing is inferred from
-    the declared blocks alone.
+    When no set was persisted (a pre-upgrade sandbox), the live runtime scope
+    is *not* creation-time evidence: an older ``doctor --fix`` may have
+    rewritten that scope without the gateway attaching anything, so it cannot
+    prove which providers exist. Never infer attachments from it. Instead
+    compare the live declared provider identities with the identities a
+    recreate would declare: any add/remove/endpoint/credential-reference
+    change requires recreation. An identical set is a same-endpoint secret
+    rotation and remains a live operation. An absent or unreadable live patch
+    is *unknown*, not a first push, and also requires recreation.
     """
     desired = _planned_opencode_attachment_identity(config, profile)
     try:
@@ -3965,13 +4116,15 @@ def _assert_opencode_live_transition_safe(
         _assert_opencode_provider_transition_safe(name, attachments, desired)
         return
 
-    # No persisted attachment state (legacy sandbox). Never infer attachment
-    # from the declared provider blocks alone; use the live scope as the only
-    # creation-time evidence, and treat any uncertainty as recreate.
-    live_status, live_identity, live_scope = _read_opencode_provider_identity(name)
+    # No persisted creation-time attachment set (legacy sandbox). The live
+    # provider scope is mutable evidence, not an attachment record, so ignore
+    # it. Compare the live declared identities with the declared identities
+    # the next push would publish; only an unchanged identity set is safe.
+    declared = _planned_opencode_provider_identity(config, profile)
+    live_status, live_identity, _live_scope = _read_opencode_provider_identity(name)
     if live_status != "ok":
-        if not desired:
-            # Nothing endpoint-bearing would be attached, so there is no
+        if not declared:
+            # Nothing endpoint-bearing would be published, so there is no
             # attachment transition to prove.
             return
         reason = "absent (no OPENCODE_CONFIG_CONTENT)" if live_status == "absent" else f"unreadable ({live_status})"
@@ -3983,33 +4136,21 @@ def _assert_opencode_live_transition_safe(
             "re-run."
         )
         raise SandboxError(msg)
-    if live_scope is None:
-        if not desired:
-            return
-        msg = (
-            f"sandbox '{name}': the OpenCode provider attachment state is unknown (the live "
-            "config predates provider-scope recording). The gateway's attached providers and "
-            "egress rules cannot be verified, so a live re-push could report success while a "
-            "provider has no attachment. No config was written. Recreate the sandbox, then "
-            "re-run."
-        )
-        raise SandboxError(msg)
 
-    live_allowlist, live_disabled = live_scope
     # Provider blocks generated for OpenAI accounts authenticate with plain
     # sandbox environment variables, not a gateway attachment; exclude them so
-    # they are not read as attached custom providers. Everything else in the
-    # live patch is a possible custom-provider attachment, including one that
-    # has since been removed from config (a removal is still a provider change).
+    # they are not read as custom-provider attachments. Everything else in the
+    # live patch is a possible custom provider, including one that has since
+    # been removed from config (a removal is still a provider change).
     non_attachment_ids: set[str] = set()
     for index, account in enumerate(getattr(config.opencode, "openai_accounts", []) or []):
         non_attachment_ids.update(_openai_account_provider_ids(account, index))
-    live_attached = {
+    live_declared = {
         provider_id: identity
         for provider_id, identity in live_identity.items()
-        if provider_id not in non_attachment_ids and _in_scope({provider_id}, live_allowlist, live_disabled)
+        if provider_id not in non_attachment_ids
     }
-    _assert_opencode_provider_transition_safe(name, live_attached, desired)
+    _assert_opencode_provider_transition_safe(name, live_declared, declared)
 
 
 def _live_provider_env_owners(
@@ -4102,7 +4243,9 @@ def _assert_live_provider_env_ownership(
         if owner is None:
             continue
         owner_id, owner_url = owner
-        if owner_id == provider_id and owner_url == provider.base_url:
+        if owner_id == provider_id and _canonical_opencode_endpoint(owner_url) == _canonical_opencode_endpoint(
+            provider.base_url
+        ):
             continue
         if owner_id == provider_id:
             msg = (
@@ -4811,6 +4954,14 @@ def create_sandbox(
     # Only this profile's effective providers are injected into this sandbox,
     # so a provider isolated in another profile is not a collision here.
     _validate_provider_env_collisions(config, _effective_custom_providers(config, profile))
+
+    # A profile [opencode.config] fragment must not rewrite a managed
+    # provider's endpoint/credential reference. Validate the merged identity
+    # here, before provider registration or sandbox creation mutates shared
+    # state; a partially provisioned sandbox would otherwise exist before
+    # post-launch setup discovers the override. pi ignores this fragment.
+    if profile.agent != "pi":
+        _assert_opencode_merged_provider_ownership(name, config, profile)
 
     if profile.agent == "pi":
         # pi's generated models.json can include a scoped built-in openai

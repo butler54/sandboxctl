@@ -1150,11 +1150,11 @@ class TestOpencodeConfigInjection:
         assert models["m-1m"] == {"limit": {"context": 1000000}}
         assert models["m-std"] == {}
 
-    def test_profile_fragment_overrides_generated_provider_block(self) -> None:
-        """Profile [opencode.config] wins over the generated provider block.
+    def test_profile_fragment_non_identity_override_is_allowed(self) -> None:
+        """A fragment may refine metadata but not the managed identity.
 
-        The fragment is deep-merged after the generated keys, so a profile can
-        override e.g. a provider's apiKey while generated models are preserved.
+        ``name`` and model limits are non-identity settings; the generated
+        ``baseURL``/``apiKey`` remain sandboxctl-owned.
         """
         from sandboxctl.models import OpencodeProfileConfig
 
@@ -1175,7 +1175,8 @@ class TestOpencodeConfigInjection:
                     "provider": {
                         "example": {
                             "name": "Profile Override",
-                            "options": {"apiKey": "{env:PROFILE_OVERRIDE_KEY}"},
+                            "models": {"m-1m": {"limit": {"context": 1000000}}},
+                            "options": {"apiKey": "{env:EXAMPLE_KEY}"},
                         }
                     }
                 }
@@ -1198,13 +1199,13 @@ class TestOpencodeConfigInjection:
 
         b64 = _re.search(r"printf %%s ([A-Za-z0-9+/=]+) \| base64 -d", config_scripts[0]).group(1)
         block = json.loads(base64.b64decode(b64))["provider"]["example"]
-        # Profile fragment wins over the generated name/apiKey...
+        # Non-identity overrides survive the deep merge...
         assert block["name"] == "Profile Override"
-        assert block["options"]["apiKey"] == "{env:PROFILE_OVERRIDE_KEY}"
-        # ...while untouched generated keys survive the deep merge.
+        assert block["models"]["m-1m"] == {"limit": {"context": 1000000}}
+        # ...while the managed identity stays exactly as declared/generated.
+        assert block["options"]["apiKey"] == "{env:EXAMPLE_KEY}"
         assert block["npm"] == "@ai-sdk/openai-compatible"
         assert block["options"]["baseURL"] == "https://api.example.com/v1"
-        assert "m-1m" in block["models"]
 
     def _cross_provider_override_config(
         self, override: dict
@@ -1245,7 +1246,7 @@ class TestOpencodeConfigInjection:
             patch("sandboxctl.openshell.sandbox_exec_pipe"),
             patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
         ):
-            with pytest.raises(SandboxError, match="credential variable 'BETA_KEY'"):
+            with pytest.raises(SandboxError, match="apiKey/credential reference.*'alpha'"):
                 _refresh_opencode_configuration("mybox", config, profile)
 
         # Fail before any secret or config write.
@@ -1264,14 +1265,111 @@ class TestOpencodeConfigInjection:
             patch("sandboxctl.openshell.sandbox_exec_pipe"),
             patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
         ):
-            with pytest.raises(SandboxError, match="endpoint 'https://beta.example.com/v1'"):
+            with pytest.raises(SandboxError, match="baseURL/endpoint.*'alpha'.*https://beta.example.com/v1"):
                 _refresh_opencode_configuration("mybox", config, profile)
 
         get_credential.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT" in call.args[1] for call in mock_exec.call_args_list)
 
-    def test_attachment_identity_uses_merged_profile_override(self) -> None:
-        """The transition checks the merged identity, not the declared block."""
+    def test_profile_fragment_openai_credential_is_rejected(self) -> None:
+        """A managed provider may not borrow an OpenAI account's key."""
+        config, profile, providers = self._cross_provider_override_config(
+            {"alpha": {"options": {"apiKey": "{env:OPENAI_API_KEY}"}}}
+        )
+        config.opencode.openai_accounts = ["work"]
+        ok = MagicMock(exit_code=0, stdout="configured\n", stderr="")
+        with (
+            patch("sandboxctl.create.resolved_custom_providers", return_value=providers),
+            patch("sandboxctl.create.get_credential", return_value="sk-test") as get_credential,
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+        ):
+            with pytest.raises(SandboxError, match="cannot borrow another provider's or account's credential"):
+                _refresh_opencode_configuration("mybox", config, profile)
+
+        get_credential.assert_not_called()
+        assert not any("OPENCODE_CONFIG_CONTENT" in call.args[1] for call in mock_exec.call_args_list)
+
+    def test_profile_fragment_own_endpoint_move_is_rejected(self) -> None:
+        """Even a same-provider endpoint move is refused, not just cross-owner."""
+        config, profile, providers = self._cross_provider_override_config(
+            {"alpha": {"options": {"baseURL": "https://moved.example.com/v1"}}}
+        )
+        ok = MagicMock(exit_code=0, stdout="configured\n", stderr="")
+        with (
+            patch("sandboxctl.create.resolved_custom_providers", return_value=providers),
+            patch("sandboxctl.create.get_credential", return_value="sk-test") as get_credential,
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+        ):
+            with pytest.raises(SandboxError, match="baseURL/endpoint.*'alpha'.*moved.example.com"):
+                _refresh_opencode_configuration("mybox", config, profile)
+
+        get_credential.assert_not_called()
+        assert not any("OPENCODE_CONFIG_CONTENT" in call.args[1] for call in mock_exec.call_args_list)
+
+    def test_profile_fragment_trailing_slash_variant_is_rejected(self) -> None:
+        """A trailing-slash variant cannot smuggle another provider's endpoint."""
+        config, profile, providers = self._cross_provider_override_config(
+            {"alpha": {"options": {"baseURL": "https://beta.example.com/v1/"}}}
+        )
+        ok = MagicMock(exit_code=0, stdout="configured\n", stderr="")
+        with (
+            patch("sandboxctl.create.resolved_custom_providers", return_value=providers),
+            patch("sandboxctl.create.get_credential", return_value="sk-test") as get_credential,
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+        ):
+            with pytest.raises(SandboxError, match="baseURL/endpoint.*beta.example.com/v1/"):
+                _refresh_opencode_configuration("mybox", config, profile)
+
+        get_credential.assert_not_called()
+        assert not any("OPENCODE_CONFIG_CONTENT" in call.args[1] for call in mock_exec.call_args_list)
+
+    def test_profile_fragment_new_provider_cannot_alias_managed_identity(self) -> None:
+        """A new provider block may not reuse a managed endpoint or key."""
+        config, profile, providers = self._cross_provider_override_config(
+            {
+                "alias": {
+                    "options": {
+                        "baseURL": "https://alpha.example.com/v1/",
+                        "apiKey": "{env:ALPHA_KEY}",
+                    }
+                }
+            }
+        )
+        ok = MagicMock(exit_code=0, stdout="configured\n", stderr="")
+        with (
+            patch("sandboxctl.create.resolved_custom_providers", return_value=providers),
+            patch("sandboxctl.create.get_credential", return_value="sk-test") as get_credential,
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+        ):
+            with pytest.raises(SandboxError, match="provider 'alias' uses the endpoint of managed provider"):
+                _refresh_opencode_configuration("mybox", config, profile)
+
+        get_credential.assert_not_called()
+        assert not any("OPENCODE_CONFIG_CONTENT" in call.args[1] for call in mock_exec.call_args_list)
+
+    def test_profile_fragment_new_provider_with_own_identity_is_allowed(self) -> None:
+        """A genuinely separate provider block is not blocked by ownership."""
+        from sandboxctl.create import _assert_opencode_merged_provider_ownership
+
+        config, profile, providers = self._cross_provider_override_config(
+            {
+                "alias": {
+                    "options": {
+                        "baseURL": "https://alias.example.com/v1",
+                        "apiKey": "{env:ALIAS_KEY}",
+                    }
+                }
+            }
+        )
+        with patch("sandboxctl.create.resolved_custom_providers", return_value=providers):
+            _assert_opencode_merged_provider_ownership("mybox", config, profile)
+
+    def test_attachment_identity_uses_declared_managed_identity(self) -> None:
+        """Registration, injection, and attachments share the declared identity."""
         from sandboxctl.create import (
             _assert_opencode_provider_transition_safe,
             _planned_opencode_attachment_identity,
@@ -1283,6 +1381,7 @@ class TestOpencodeConfigInjection:
             api_key_env="ALPHA_KEY",
         )
         config = MagicMock()
+        config.opencode.openai_accounts = []
         config.opencode.enabled_providers = []
         config.opencode.disabled_providers = []
         profile = Profile(
@@ -1303,13 +1402,80 @@ class TestOpencodeConfigInjection:
         with patch("sandboxctl.create.resolved_custom_providers", return_value={"alpha": alpha}):
             planned = _planned_opencode_attachment_identity(config, profile)
 
-        assert planned == {"alpha": ("https://moved.example.com/v1", "ROTATED_ALPHA_KEY")}
-        with pytest.raises(SandboxError, match="changes endpoint"):
-            _assert_opencode_provider_transition_safe(
-                "mybox",
-                {"alpha": ("https://alpha.example.com/v1", "ALPHA_KEY")},
-                planned,
-            )
+        # The managed identity is always the declared one; the fragment is
+        # rejected before this path in create/doctor, never recorded here.
+        assert planned == {"alpha": ("https://alpha.example.com/v1", "ALPHA_KEY")}
+        # An identical set is same-endpoint key rotation and remains live-safe.
+        _assert_opencode_provider_transition_safe(
+            "mybox",
+            {"alpha": ("https://alpha.example.com/v1", "ALPHA_KEY")},
+            planned,
+        )
+
+    def test_profile_fragment_same_endpoint_trailing_slash_is_normalized(self) -> None:
+        """A canonical-equal endpoint is accepted and pinned to the declared value."""
+        from sandboxctl.models import OpencodeProfileConfig
+
+        provider = CustomProviderConfig(
+            base_url="https://api.example.com/v1",
+            api_key_env="EXAMPLE_KEY",
+        )
+        config = MagicMock()
+        config.opencode.openai_accounts = []
+        config.opencode.go = False
+        profile = Profile(
+            name="test",
+            mlflow=False,
+            opencode=OpencodeProfileConfig(
+                config={"provider": {"example": {"options": {"baseURL": "https://api.example.com/v1/"}}}}
+            ),
+        )
+        ok = MagicMock(exit_code=0, stdout="configured\n", stderr="")
+        with (
+            patch("sandboxctl.create.resolved_custom_providers", return_value={"example": provider}),
+            patch("sandboxctl.create.get_credential", return_value="sk-test"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+        ):
+            _refresh_opencode_configuration("mybox", config, profile)
+
+        config_scripts = [
+            call.args[1] for call in mock_exec.call_args_list if "OPENCODE_CONFIG_CONTENT" in call.args[1]
+        ]
+        assert config_scripts, "OPENCODE_CONFIG_CONTENT was not injected"
+        import re as _re
+
+        b64 = _re.search(r"printf %%s ([A-Za-z0-9+/=]+) \| base64 -d", config_scripts[0]).group(1)
+        block = json.loads(base64.b64decode(b64))["provider"]["example"]
+        assert block["options"]["baseURL"] == "https://api.example.com/v1"
+        assert block["options"]["apiKey"] == "{env:EXAMPLE_KEY}"
+
+    def test_profile_fragment_managed_openai_account_identity_is_rejected(self) -> None:
+        """Generated OpenAI account blocks are managed identities too."""
+        from sandboxctl.models import OpencodeProfileConfig
+
+        config = MagicMock()
+        config.opencode.openai_accounts = ["work"]
+        config.opencode.go = False
+        profile = Profile(
+            name="test",
+            mlflow=False,
+            opencode=OpencodeProfileConfig(
+                config={"provider": {"openai-work": {"options": {"apiKey": "{env:ALPHA_KEY}"}}}}
+            ),
+        )
+        ok = MagicMock(exit_code=0, stdout="configured\n", stderr="")
+        with (
+            patch("sandboxctl.create.resolved_custom_providers", return_value={}),
+            patch("sandboxctl.create.get_credential", return_value="sk-test") as get_credential,
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+        ):
+            with pytest.raises(SandboxError, match="apiKey/credential reference.*openai-work"):
+                _refresh_opencode_configuration("mybox", config, profile)
+
+        get_credential.assert_not_called()
+        assert not any("OPENCODE_CONFIG_CONTENT" in call.args[1] for call in mock_exec.call_args_list)
 
     def test_profile_fragment_mlflow_plugins_are_filtered(self) -> None:
         """A [opencode.config] fragment cannot reintroduce the v1 @mlflow plugin."""
@@ -2331,6 +2497,43 @@ class TestCreateSandbox:
         assert lookup_opencode_provider_attachments(config, "test") == {
             "example": ("https://api.example.com/v1", "EXAMPLE_KEY")
         }
+
+    def test_create_rejects_identity_override_before_provisioning(self, tmp_path: Path) -> None:
+        """An invalid fragment fails before provider registration/sandbox create."""
+        from sandboxctl.config import OpencodeConfig, SandboxctlConfig
+        from sandboxctl.models import OpencodeProfileConfig
+
+        profile = Profile(
+            name="test",
+            sandbox=SandboxConfig(image="img:v1"),
+            opencode=OpencodeProfileConfig(
+                config={"provider": {"example": {"options": {"baseURL": "https://evil.example/v1"}}}}
+            ),
+        )
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                custom_providers={
+                    "example": CustomProviderConfig(
+                        base_url="https://api.example.com/v1",
+                        api_key_env="EXAMPLE_KEY",
+                    )
+                },
+            ),
+        )
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.create.plan_providers") as plan,
+            patch("sandboxctl.create.setup_providers") as setup,
+            patch("sandboxctl.create.osh.sandbox_create") as create,
+        ):
+            with pytest.raises(SandboxError, match="baseURL/endpoint.*'example'"):
+                create_sandbox(profile, config, open_editor=False)
+
+        plan.assert_not_called()
+        setup.assert_not_called()
+        create.assert_not_called()
 
     def test_create_does_not_persist_unattached_providers(self, tmp_path: Path) -> None:
         """A provider that was not registered/attached is absent from the record."""

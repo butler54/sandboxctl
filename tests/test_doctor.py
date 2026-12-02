@@ -1564,13 +1564,19 @@ def _write_readiness_profile(tmp_path: Path, name: str, body: str) -> None:
     (profiles / f"{name}.toml").write_text(body)
 
 
-def _fake_pi_home(tmp_path: Path, models_json: str | None) -> Path:
-    """Create a fake HOME with (or without) ~/.pi/agent/models.json."""
+def _fake_pi_home(
+    tmp_path: Path,
+    models_json: str | None,
+    settings: dict | None = None,
+) -> Path:
+    """Create a fake HOME with (or without) ~/.pi/agent config files."""
     home = tmp_path / "home"
     if models_json is not None:
         pi_dir = home / ".pi" / "agent"
         pi_dir.mkdir(parents=True)
         (pi_dir / "models.json").write_text(models_json)
+        if settings is not None:
+            (pi_dir / "settings.json").write_text(json.dumps(settings))
     return home
 
 
@@ -1642,7 +1648,17 @@ class TestProfileReadinessPi:
             base_url="https://acme.example/v1",
             api_key_env="ACME_KEY",
         )
-        models = json.dumps({"providers": {"acme": {"baseUrl": "https://acme.example/v1", "apiKey": "${ACME_KEY}"}}})
+        models = json.dumps(
+            {
+                "providers": {
+                    "acme": {
+                        "baseUrl": "https://acme.example/v1",
+                        "apiKey": "${ACME_KEY}",
+                        "models": [{"id": "turbo", "name": "Turbo"}],
+                    }
+                }
+            }
+        )
         home = _fake_pi_home(tmp_path, models)
         monkeypatch.setenv("HOME", str(home))
         monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
@@ -1651,6 +1667,83 @@ class TestProfileReadinessPi:
         readiness = check_profile_readiness(_pi_readiness_config(tmp_path, {"acme": acme}))
 
         assert readiness["dev"] == []
+
+    def test_profile_narrowing_rewrites_host_default_and_stays_ready(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A host default removed by profile scope is replaced, not failed —
+        doctor must agree with create's staging plan."""
+        acme = CustomProviderConfig(
+            base_url="https://acme.example/v1",
+            api_key_env="ACME_KEY",
+        )
+        models = json.dumps(
+            {
+                "providers": {
+                    "acme": {
+                        "baseUrl": "https://acme.example/v1",
+                        "apiKey": "${ACME_KEY}",
+                        "models": [{"id": "turbo", "name": "Turbo"}],
+                    },
+                    "enmaas": {
+                        "baseUrl": "https://api.enmaas.devshift.net/v1",
+                        "apiKey": "${ENMAAS_KEY}",
+                        "models": [{"id": "rits/zai-org/glm-5-3", "name": "GLM"}],
+                    },
+                }
+            }
+        )
+        home = _fake_pi_home(
+            tmp_path,
+            models,
+            settings={
+                "defaultProvider": "enmaas",
+                "defaultModel": "rits/zai-org/glm-5-3",
+                "enabledModels": ["enmaas/rits/zai-org/glm-5-3"],
+            },
+        )
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(
+            tmp_path,
+            "dev",
+            'agent = "pi"\n\n[sandbox]\n\n[opencode]\nenabled_providers = ["acme"]\n',
+        )
+
+        readiness = check_profile_readiness(
+            _pi_readiness_config(tmp_path, {"acme": acme, "enmaas": _PI_ENMAAS_PROVIDER})
+        )
+
+        assert readiness["dev"] == []
+
+    def test_settings_default_provider_not_in_models_flagged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Doctor reports the same settings failure create would hit."""
+        home = _fake_pi_home(tmp_path, _PI_VALID_MODELS_JSON, settings={"defaultProvider": "ghost"})
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(tmp_path, "dev", 'agent = "pi"\n\n[sandbox]\n')
+
+        readiness = check_profile_readiness(_pi_readiness_config(tmp_path))
+
+        assert readiness["dev"] == ["pi-settings"]
+
+    def test_provider_without_models_not_ready(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A credential-matched provider with no usable models is not ready."""
+        acme = CustomProviderConfig(
+            base_url="https://acme.example/v1",
+            api_key_env="ACME_KEY",
+        )
+        models = json.dumps({"providers": {"acme": {"baseUrl": "https://acme.example/v1", "apiKey": "${ACME_KEY}"}}})
+        home = _fake_pi_home(tmp_path, models)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(tmp_path, "dev", 'agent = "pi"\n\n[sandbox]\n')
+
+        readiness = check_profile_readiness(_pi_readiness_config(tmp_path, {"acme": acme}))
+
+        assert readiness["dev"] == ["pi-models-acme"]
 
     def test_non_enmaas_provider_mismatch_flagged_per_provider(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

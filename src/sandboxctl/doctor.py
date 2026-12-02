@@ -1375,25 +1375,22 @@ def check_host_credentials(config: SandboxctlConfig) -> list[CheckResult]:
 def _pi_readiness_markers(config: SandboxctlConfig, profile: Profile | None) -> list[str]:
     """Pi host-config readiness markers for a profile with agent = "pi".
 
-    Mirrors stage_pi_config's validation through the shared helper
-    (sandboxctl.create.validate_pi_models_json) so `doctor` flags a pi
-    profile whose host configuration would make create fail loudly at
-    staging. Checks the profile's effective enabled custom providers (any
-    one of them present and valid in models.json is enough). Returns marker
+    Mirrors stage_pi_config's planning path through the shared helper
+    (sandboxctl.create._plan_pi_staging) so `doctor` reports exactly what
+    create would do: validated in-scope providers only, a host defaultProvider
+    replaced when its provider is dropped, and a failure when the host
+    settings name a provider models.json does not declare. Checks the
+    profile's effective enabled custom providers (any one of them present,
+    credential-matched, and with usable models is enough). Returns marker
     names only — an apiKey value (e.g. a literal pasted key instead of the
     expected ``${ENMAAS_KEY}`` reference) is never read or echoed here; the
     helper reports the failure class, not the value.
     """
-    from sandboxctl.create import _pi_enabled_custom_providers, validate_pi_models_json
+    from sandboxctl.create import _plan_pi_staging
 
-    custom_providers = _pi_enabled_custom_providers(config, profile)
-    if not custom_providers:
-        # stage_pi_config fails before even reading models.json without at
-        # least one enabled custom provider.
-        return ["pi-provider"]
-    models_src = Path.home() / ".pi" / "agent" / "models.json"
+    pi_src = Path.home() / ".pi" / "agent"
     try:
-        validate_pi_models_json(models_src, custom_providers)
+        _plan_pi_staging(pi_src, config, profile)
     except FileNotFoundError:
         return ["pi-models-json"]
     except OSError:
@@ -1404,7 +1401,7 @@ def _pi_readiness_markers(config: SandboxctlConfig, profile: Profile | None) -> 
         markers = getattr(exc, "markers", None)
         if markers:
             return list(markers)
-        return [getattr(exc, "readiness_marker", "pi-models-json")]
+        return [getattr(exc, "readiness_marker", "pi-settings")]
     return []
 
 

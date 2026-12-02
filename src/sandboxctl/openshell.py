@@ -204,13 +204,24 @@ def sandbox_exec_pipe(name: str, script: str, *, gateway: str | None = None) -> 
     return _exec_outcome(name, ["bash"], script, gateway=gateway).stdout.strip()
 
 
-def sandbox_exec_pipe_result(name: str, script: str, *, gateway: str | None = None) -> ExecOutcome:
+def sandbox_exec_pipe_result(
+    name: str,
+    script: str,
+    *,
+    gateway: str | None = None,
+    stdin_data: str | None = None,
+) -> ExecOutcome:
     """Like ``sandbox_exec_pipe`` but returns exit code and stderr too.
 
     Raw (unstripped) streams; use for sites that must detect failures the
-    stdout-only helper silently discards (004 FR-002).
+    stdout-only helper silently discards (004 FR-002). When ``stdin_data`` is
+    supplied the script is passed as ``bash -c`` argv and the data becomes the
+    shell's stdin, so callers can pass secrets without embedding them in the
+    script (or in any printed command line).
     """
-    return _exec_outcome(name, ["bash"], script, gateway=gateway)
+    if stdin_data is None:
+        return _exec_outcome(name, ["bash"], script, gateway=gateway)
+    return _exec_outcome(name, ["bash", "-c", script], stdin_data, gateway=gateway)
 
 
 def _exec_outcome(

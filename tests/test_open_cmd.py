@@ -8,7 +8,14 @@ from unittest.mock import MagicMock, patch
 import pytest
 import typer
 
-from sandboxctl.open_cmd import _OPENCODE_SERVER_BACKOFF, missing_sandbox_guidance, open_sandbox
+from sandboxctl.open_cmd import (
+    _OPENCODE_SERVER_BACKOFF,
+    _opencode_server_healthy,
+    _redact_server_log,
+    missing_sandbox_guidance,
+    open_sandbox,
+)
+from sandboxctl.openshell import ExecOutcome
 
 
 class TestOpenSandboxHealth:
@@ -960,6 +967,165 @@ class TestOpenCodeServerMode:
         out = capsys.readouterr().out
         assert secret not in out
         assert "OPENCODE_SERVER_PASSWORD" in out  # staged notice (name only)
+
+
+class TestOpenCodeServerReadiness:
+    """H4: readiness accepts 401/403, authenticates when configured, redacts."""
+
+    @pytest.mark.parametrize(
+        ("status", "expected"),
+        [
+            (200, True),
+            (204, True),
+            (401, True),  # OpenCode 2.x auth challenge still proves liveness
+            (403, True),
+            (404, False),
+            (500, False),
+        ],
+    )
+    def test_http_status_readiness(self, status: int, expected: bool) -> None:
+        """2xx/401/403 are ready; other HTTP statuses are not."""
+        with patch(
+            "sandboxctl.open_cmd.osh.sandbox_exec_pipe_result",
+            return_value=ExecOutcome(exit_code=0, stdout=f"{status}", stderr=""),
+        ):
+            assert _opencode_server_healthy("mybox") is expected
+
+    @pytest.mark.parametrize("exit_code", [7, 28])  # refused, timed out
+    def test_connection_failure_is_not_ready(self, exit_code: int) -> None:
+        """curl connection errors/timeouts (non-zero exit, 000) are failures."""
+        with patch(
+            "sandboxctl.open_cmd.osh.sandbox_exec_pipe_result",
+            return_value=ExecOutcome(exit_code=exit_code, stdout="000", stderr="curl: (7) refused"),
+        ):
+            assert _opencode_server_healthy("mybox") is False
+
+    def test_probe_uses_http_status_code(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The probe captures %{http_code} rather than relying on curl -f."""
+        monkeypatch.delenv("OPENCODE_SERVER_PASSWORD", raising=False)
+        result = MagicMock(return_value=ExecOutcome(exit_code=0, stdout="401", stderr=""))
+        with patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe_result", result):
+            assert _opencode_server_healthy("mybox") is True
+
+        script = result.call_args.args[1]
+        assert "%{http_code}" in script
+        assert "--max-time 5" in script
+        assert "-sf" not in script
+        assert "-u " not in script
+
+    def test_password_configured_probe_sends_auth(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Configured password → probe sends basic auth from the sandbox env,
+        without ever putting the secret in the script or on stdout."""
+        secret = "s3cret-hunter2"
+        monkeypatch.setenv("OPENCODE_SERVER_PASSWORD", secret)
+        result = MagicMock(return_value=ExecOutcome(exit_code=0, stdout="200", stderr=""))
+        with patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe_result", result):
+            assert _opencode_server_healthy("mybox") is True
+
+        script = result.call_args.args[1]
+        assert ' -u "opencode:$OPENCODE_SERVER_PASSWORD"' in script
+        assert ". /sandbox/.bashrc" in script
+        assert secret not in script
+        assert secret not in capsys.readouterr().out
+
+    def test_redact_server_log(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Bearer headers and token/password pairs are scrubbed from log tails."""
+        raw = (
+            "Authorization: Bearer abc.def.ghi\n"
+            '{"access_token": "tok-123", "refresh_token": "ref-456", "password": "hunter2"}\n'
+            "OPENCODE_SERVER_PASSWORD=env-secret\n"
+            "server password Generated-Pass_123\n"
+            "OPTIONS --password cli-secret\n"
+        )
+        redacted = _redact_server_log(raw)
+
+        for secret in (
+            "abc.def.ghi",
+            "tok-123",
+            "ref-456",
+            "hunter2",
+            "env-secret",
+            "Generated-Pass_123",
+            "cli-secret",
+        ):
+            assert secret not in redacted
+        assert "Authorization: Bearer [REDACTED]" in redacted
+        assert "server password [REDACTED]" in redacted
+        assert redacted.count("[REDACTED]") >= 7
+        assert capsys.readouterr().out == ""
+
+    def test_not_ready_stops_started_server_and_redacts(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Readiness failure kills the daemon this launch started and the log
+        tail is redacted — the generated/configured password never prints."""
+        secret = "s3cret-hunter2"
+        monkeypatch.setenv("OPENCODE_SERVER_PASSWORD", secret)
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        run_mock = MagicMock()
+
+        def fake_pipe(name: str, script: str) -> str:
+            if "tail" in script:
+                return (
+                    "server listening on 4096\n"
+                    "server password Generated-Pass_123\n"
+                    '  {"access_token": "tok-abc"}\n'
+                    f"OPENCODE_SERVER_PASSWORD={secret}\n"
+                    "FATAL: auth handshake failed\n"
+                )
+            if "nohup opencode serve" in script:
+                return "4242"
+            return ""
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch("sandboxctl.open_cmd._opencode_server_healthy", return_value=False),
+            patch("sandboxctl.open_cmd.upsert_bashrc_export"),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", side_effect=fake_pipe) as pipe_mock,
+            patch("sandboxctl.open_cmd.subprocess.run", run_mock),
+            patch("sandboxctl.open_cmd.time.sleep"),
+        ):
+            with pytest.raises(typer.Exit):
+                open_sandbox("mybox", config, mode="opencode-server")
+
+        scripts = [c.args[1] for c in pipe_mock.call_args_list]
+        assert any("kill 4242" in s for s in scripts), "started server must be stopped by PID"
+        assert not any("pkill -f" in s for s in scripts), "known PID should be used, not a pattern kill"
+        run_mock.assert_not_called()  # no tunnel for a dead server
+
+        out = capsys.readouterr().out
+        assert secret not in out
+        assert "tok-abc" not in out
+        assert "Generated-Pass_123" not in out
+        assert "FATAL: auth handshake failed" in out  # useful diagnostics survive
+        assert "[REDACTED]" in out
+
+    def test_tunnel_failure_stops_started_server(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """A tunnel failure after a cold start also stops the server we started."""
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        run_mock = MagicMock(return_value=MagicMock(returncode=255, stderr="bind failed", stdout=""))
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch("sandboxctl.open_cmd._opencode_server_healthy", side_effect=[False, True]),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe") as pipe_mock,
+            patch("sandboxctl.open_cmd.subprocess.run", run_mock),
+            patch("sandboxctl.open_cmd.time.sleep"),
+        ):
+            with pytest.raises(typer.Exit):
+                open_sandbox("mybox", config, mode="opencode-server")
+
+        scripts = [c.args[1] for c in pipe_mock.call_args_list if c.args]
+        assert any("pkill -f" in s and "opencode serve --port 4096" in s for s in scripts)
+        # The failed forward is cleaned up too.
+        assert any("pkill" in c.args[0] for c in run_mock.call_args_list)
+        assert "SSH port-forward failed" in capsys.readouterr().out
 
 
 class TestSshHostResync:

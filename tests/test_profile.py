@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -105,6 +106,31 @@ def test_init_profile(tmp_path: Path) -> None:
     path = init_profile("newprofile", cfg)
     assert path.exists()
     assert "sandboxctl" in path.read_text()
+
+
+def test_load_profile_skills_agents(tmp_path: Path) -> None:
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+    (profiles_dir / "test.toml").write_text('skills = ["general-purpose"]\nagents = []\n[sandbox]\n')
+    profile = load_profile("test", load_config(config_dir=tmp_path))
+    assert profile.skills == ["general-purpose"]
+    assert profile.agents == []
+
+
+def test_bundled_example_profiles_load(tmp_path: Path) -> None:
+    """Every shipped example profile must load through the real parser."""
+    examples_dir = Path(__file__).resolve().parent.parent / "examples" / "profiles"
+    assert examples_dir.is_dir()
+    example_files = sorted(examples_dir.glob("*.toml"))
+    assert example_files, "no example profiles found"
+
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+    cfg = load_config(config_dir=tmp_path)
+    for example in example_files:
+        shutil.copy(example, profiles_dir / example.name)
+        profile = load_profile(example.stem, cfg)
+        assert profile.name == example.stem
 
 
 def test_init_profile_already_exists(tmp_path: Path) -> None:

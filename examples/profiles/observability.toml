@@ -3,6 +3,14 @@
 # staging, and (via config.toml [opencode]) named OpenAI accounts.
 # Usage: sandboxctl create --profile observability
 
+# Wire this sandbox to MLflow tracking (default is false; shown for clarity).
+# Configure the server itself in config.toml's [mlflow] section.
+mlflow = true
+
+# Stage only the skills/agents this profile needs (empty = stage all).
+skills = ["general-purpose"]
+agents = []
+
 [sandbox]
 # default_repo = "my-project"
 
@@ -14,14 +22,6 @@ zoom = -1
 github = [
     # "owner/repo-name",
 ]
-
-# Wire this sandbox to MLflow tracking (default is false; shown for clarity).
-# Configure the server itself in config.toml's [mlflow] section.
-mlflow = true
-
-# Stage only the skills/agents this profile needs (empty = stage all).
-skills = ["general-purpose"]
-agents = []
 
 # Opt into the GSD runtime for this profile.
 [gsd]

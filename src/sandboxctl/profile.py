@@ -35,6 +35,8 @@ def load_profile(name: str, config: SandboxctlConfig) -> Profile:
     extensions = Extensions(**data.get("extensions", {}))
     opencode = OpencodeProfileConfig(**data.get("opencode", {}))
     mlflow: bool = data.get("mlflow", False)
+    skills: list[str] = data.get("skills", [])
+    agents: list[str] = data.get("agents", [])
     # Coding agent (#247): a profile key overrides the host [defaults].agent
     # value; both are validated by the Profile model.
     agent = data.get("agent") or config.defaults.agent
@@ -53,6 +55,8 @@ def load_profile(name: str, config: SandboxctlConfig) -> Profile:
         extensions=extensions,
         opencode=opencode,
         mlflow=mlflow,
+        skills=skills,
+        agents=agents,
         agent=agent,
     )
 

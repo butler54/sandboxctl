@@ -27,6 +27,7 @@ runner = CliRunner()
 
 _DRIFTED = json.dumps({"policy": {"network_policies": {}}})
 _CURRENT = json.dumps({"policy": {"network_policies": {"example": {"binaries": [{"path": "/usr/bin/curl"}]}}}})
+_EMPTY_FULL = json.dumps({"policy": {"network_policies": {}}})
 
 
 def _config_with_policy(tmp_path: Path) -> SandboxctlConfig:
@@ -137,6 +138,7 @@ class TestFixPolicyDrift:
         config = _config_with_policy(tmp_path)
         with (
             patch("sandboxctl.policy.osh.policy_get_base", side_effect=[_DRIFTED, _CURRENT]),
+            patch("sandboxctl.policy.osh.policy_get_full", return_value=_EMPTY_FULL),
             patch("sandboxctl.policy.osh.policy_set") as policy_set,
         ):
             result = fix_policy_drift("dev", config)
@@ -148,6 +150,7 @@ class TestFixPolicyDrift:
         config = _config_with_policy(tmp_path)
         with (
             patch("sandboxctl.policy.osh.policy_get_base", return_value=_DRIFTED),
+            patch("sandboxctl.policy.osh.policy_get_full", return_value=_EMPTY_FULL),
             patch("sandboxctl.policy.osh.policy_set") as policy_set,
         ):
             result = fix_policy_drift("dev", config)
@@ -220,6 +223,7 @@ class TestPolicySyncCommand:
         with (
             patch("sandboxctl.cli.load_config", return_value=config),
             patch("sandboxctl.policy.osh.policy_get_base", side_effect=[_DRIFTED, _DRIFTED, _CURRENT]),
+            patch("sandboxctl.policy.osh.policy_get_full", return_value=_EMPTY_FULL),
             patch("sandboxctl.policy.osh.policy_set") as policy_set,
         ):
             result = runner.invoke(app, ["policy", "sync", "dev", "--yes"])
@@ -466,15 +470,62 @@ class TestPolicySyncProviderOverlap:
         assert result.success
         policy_set.assert_called_once()
 
-    def test_sync_proceeds_when_effective_policy_unreadable(self, tmp_path: Path) -> None:
-        """Best effort: the gateway's own ambiguity validation still applies."""
+    @pytest.mark.parametrize(
+        "full_output",
+        ["", "   \n", "not json {", "{}", json.dumps({"policy": {}}), json.dumps({"policy": {"network_policies": []}})],
+    )
+    def test_sync_fails_closed_when_effective_policy_unreadable(self, tmp_path: Path, full_output: str) -> None:
+        """M3: an unreadable effective policy must refuse sync, not proceed empty."""
         config = _config_with_policy(tmp_path)
-        desired = json.dumps({"policy": {"network_policies": {"example": {"binaries": [{"path": "/usr/bin/curl"}]}}}})
         with (
-            patch("sandboxctl.policy.osh.policy_get_base", side_effect=[_DRIFTED, desired, desired]),
-            patch("sandboxctl.policy.osh.policy_get_full", return_value="not json {"),
+            patch("sandboxctl.policy.osh.policy_get_base", return_value=_DRIFTED),
+            patch("sandboxctl.policy.osh.policy_get_full", return_value=full_output),
             patch("sandboxctl.policy.osh.policy_set") as policy_set,
         ):
             result = fix_policy_drift("dev", config)
-        assert result.success
-        policy_set.assert_called_once()
+        assert not result.success
+        assert "refused" in result.details
+        assert "effective policy" in result.details
+        assert "policy get --full" in result.details
+        policy_set.assert_not_called()
+
+    def test_sync_command_fails_closed_when_effective_policy_unreadable(self, tmp_path: Path) -> None:
+        """M3: the CLI surfaces the actionable refusal and exits non-zero."""
+        config = _config_with_policy(tmp_path)
+        with (
+            patch("sandboxctl.cli.load_config", return_value=config),
+            patch("sandboxctl.policy.osh.policy_get_base", return_value=_DRIFTED),
+            patch("sandboxctl.policy.osh.policy_get_full", return_value=""),
+            patch("sandboxctl.policy.osh.policy_set") as policy_set,
+        ):
+            result = runner.invoke(app, ["policy", "sync", "dev", "--yes"])
+        assert result.exit_code == 1
+        assert "refused" in result.output
+        assert "policy get --full" in result.output
+        policy_set.assert_not_called()
+
+    def test_sync_rejects_hand_authored_rule_covered_by_wildcard_provider_host(self, tmp_path: Path) -> None:
+        """M3: composed provider glob hosts are matched, not compared as literals."""
+        config = _config_with_policy(tmp_path)
+        (tmp_path / "profiles" / "dev" / "policy.yaml").write_text(
+            "network_policies:\n  vertex: {host: us-central1-aiplatform.googleapis.com, port: 443}\n"
+        )
+        wildcard_full = json.dumps(
+            {
+                "policy": {
+                    "network_policies": {
+                        "_provider_vertex-claude": {"endpoints": [{"host": "*-aiplatform.googleapis.com", "port": 443}]}
+                    }
+                }
+            }
+        )
+        with (
+            patch("sandboxctl.policy.osh.policy_get_base", return_value=_DRIFTED),
+            patch("sandboxctl.policy.osh.policy_get_full", return_value=wildcard_full),
+            patch("sandboxctl.policy.osh.policy_set") as policy_set,
+        ):
+            result = fix_policy_drift("dev", config)
+        assert not result.success
+        assert "_provider_vertex-claude" in result.details
+        assert re.search(r"us-central1-aiplatform\.googleapis\.com:443", result.details)
+        policy_set.assert_not_called()

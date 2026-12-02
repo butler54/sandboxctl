@@ -10,6 +10,8 @@ import yaml
 from sandboxctl.config import SandboxctlConfig
 from sandboxctl.doctor import check_policy_drift, fix_policy_drift
 
+_EMPTY_FULL = json.dumps({"policy": {"network_policies": {}}})
+
 
 def _config_with_policy(tmp_path: Path) -> SandboxctlConfig:
     profiles = tmp_path / "profiles" / "dev"
@@ -58,6 +60,7 @@ def test_fix_policy_drift_reloads_network_only_changes(tmp_path: Path) -> None:
             "sandboxctl.doctor.osh.policy_get_base",
             side_effect=[json.dumps(drifted), json.dumps(current)],
         ),
+        patch("sandboxctl.doctor.osh.policy_get_full", return_value=_EMPTY_FULL),
         patch("sandboxctl.doctor.osh.policy_set") as policy_set,
     ):
         result = fix_policy_drift("dev", config)
@@ -71,6 +74,7 @@ def test_fix_policy_drift_fails_when_reload_verification_mismatches(tmp_path: Pa
     active = {"policy": {"network_policies": {}}}
     with (
         patch("sandboxctl.doctor.osh.policy_get_base", return_value=json.dumps(active)),
+        patch("sandboxctl.doctor.osh.policy_get_full", return_value=_EMPTY_FULL),
         patch("sandboxctl.doctor.osh.policy_set"),
     ):
         result = fix_policy_drift("dev", config)
@@ -98,6 +102,7 @@ def test_fix_policy_drift_reports_policy_set_failure(tmp_path: Path) -> None:
     active = {"policy": {"network_policies": {}}}
     with (
         patch("sandboxctl.doctor.osh.policy_get_base", return_value=json.dumps(active)),
+        patch("sandboxctl.doctor.osh.policy_get_full", return_value=_EMPTY_FULL),
         patch("sandboxctl.doctor.osh.policy_set", side_effect=subprocess.CalledProcessError(1, "openshell")),
     ):
         result = fix_policy_drift("dev", config)
@@ -125,6 +130,7 @@ def test_fix_policy_drift_renders_openshell_binary_objects(tmp_path: Path) -> No
 
     with (
         patch("sandboxctl.doctor.osh.policy_get_base", side_effect=get_base),
+        patch("sandboxctl.doctor.osh.policy_get_full", return_value=_EMPTY_FULL),
         patch("sandboxctl.doctor.osh.policy_set", side_effect=capture_policy),
     ):
         result = fix_policy_drift("dev", config)

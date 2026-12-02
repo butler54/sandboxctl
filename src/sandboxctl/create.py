@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import dataclasses
 import json
 import logging
 import os
@@ -1129,13 +1130,13 @@ def _existing_endpoint_settings(yaml_path: Path) -> dict[tuple[str, int, str], d
     return settings
 
 
-def _ensure_provider_yaml(
+def _render_provider_yaml(
     config_dir: Path,
     profile_id: str,
     content: str,
     policy_path: Path | None = None,
-) -> Path:
-    """Write a sandboxctl-managed OpenShell provider profile.
+) -> tuple[Path, str]:
+    """Render a sandboxctl-managed OpenShell provider profile without writing it.
 
     Endpoint settings are merged per key with explicit precedence:
     settings carried from an existing provider profile (synced by an
@@ -1145,9 +1146,12 @@ def _ensure_provider_yaml(
     does not force the template's ``enforcement: enforce`` back over a
     carried value (e.g. ``audit``); only an explicit policy declaration
     overrides it.
+
+    Pure with respect to shared state: the only I/O is reading the existing
+    profile. Callers can therefore validate the rendered endpoints (e.g. the
+    #218 provider-overlap guard) before any global profile is mutated.
     """
     providers_dir = config_dir / "providers"
-    providers_dir.mkdir(parents=True, exist_ok=True)
     yaml_path = providers_dir / f"{profile_id}.yaml"
     profile = yaml.safe_load(content)
     policy_settings = _policy_endpoint_settings(policy_path)
@@ -1168,7 +1172,23 @@ def _ensure_provider_yaml(
         merged = {**carried, **(matching or {})}
         for key, value in merged.items():
             endpoint[key] = value
-    yaml_path.write_text(yaml.safe_dump(profile, sort_keys=False))
+    return yaml_path, yaml.safe_dump(profile, sort_keys=False)
+
+
+def _write_provider_yaml(yaml_path: Path, rendered: str) -> None:
+    yaml_path.parent.mkdir(parents=True, exist_ok=True)
+    yaml_path.write_text(rendered)
+
+
+def _ensure_provider_yaml(
+    config_dir: Path,
+    profile_id: str,
+    content: str,
+    policy_path: Path | None = None,
+) -> Path:
+    """Write a sandboxctl-managed OpenShell provider profile."""
+    yaml_path, rendered = _render_provider_yaml(config_dir, profile_id, content, policy_path)
+    _write_provider_yaml(yaml_path, rendered)
     return yaml_path
 
 
@@ -1192,16 +1212,84 @@ _UNMANAGED_PROVIDER_NAMES = {"anthropic-direct"}
 _PROVIDER_PROFILE_FILES = {"vertex-claude": "google-vertex-ai.yaml"}
 
 
-def composed_provider_rules(config: SandboxctlConfig, providers: list[str]) -> dict[str, set[tuple[str, int]]]:
-    """Return composed ``_provider_<name>`` rules with their endpoint identities (#218).
+@dataclasses.dataclass(frozen=True)
+class ProviderPlan:
+    """A provider registration decided before any shared state is mutated.
 
-    OpenShell composes a ``_provider_<name>`` network policy rule for each
-    attached provider from the profile sandboxctl imported, so the endpoints
-    of the sandboxctl-managed profile files are the composed rule's
-    endpoints. Profiles are written by ``setup_providers`` just before this
-    runs on the create path.
+    ``profile_id`` is the OpenShell provider profile id to import; ``None``
+    means the provider type is an upstream profile sandboxctl does not manage
+    (e.g. ``anthropic-direct``). ``rendered`` is the policy-merged profile
+    YAML, kept in memory so callers can validate the composed endpoints before
+    the global profile file is written or imported. ``skip_message`` produces
+    a reported-but-unregistered entry.
     """
-    rules: dict[str, set[tuple[str, int]]] = {}
+
+    name: str
+    create_type: str | None = None
+    profile_id: str | None = None
+    yaml_path: Path | None = None
+    rendered: str | None = None
+    credential_service: str | None = None
+    credential_account: str | None = None
+    env_assignment: str | None = None
+    from_gcloud_adc: bool = False
+    enable_providers_v2: bool = False
+    # In-scope custom providers fail closed when their credential is absent;
+    # github/anthropic are optional and skipped instead.
+    credential_required: bool = False
+    skip_message: str | None = None
+
+
+def _plan_credential(service: object, account: str) -> str | None:
+    """Read a credential during planning, tolerating an unset config value."""
+    if not isinstance(service, str):
+        return None
+    return get_credential(service, account)
+
+
+def _profile_endpoint_identities(profile: object) -> set[tuple[str, int | str]]:
+    """Return the endpoint identities of a provider profile mapping."""
+    endpoints = profile.get("endpoints", []) if isinstance(profile, dict) else []
+    if not isinstance(endpoints, list):
+        return set()
+    identities: set[tuple[str, int | str]] = set()
+    for endpoint in endpoints:
+        if not isinstance(endpoint, dict):
+            continue
+        host, port = endpoint.get("host"), endpoint.get("port")
+        if isinstance(host, str) and (isinstance(port, int) or (isinstance(port, str) and port)):
+            identities.add((host, port))
+    return identities
+
+
+def composed_provider_rules_from_plans(
+    plans: list[ProviderPlan],
+) -> dict[str, set[tuple[str, int | str]]]:
+    """Return composed ``_provider_<name>`` endpoint identities from a plan.
+
+    Reads only the in-memory rendered profiles, so the #218 overlap guard can
+    run before ``setup_providers`` writes or imports any global profile.
+    """
+    rules: dict[str, set[tuple[str, int | str]]] = {}
+    for plan in plans:
+        if plan.skip_message or plan.name in _UNMANAGED_PROVIDER_NAMES or plan.rendered is None:
+            continue
+        try:
+            profile = yaml.safe_load(plan.rendered)
+        except yaml.YAMLError:
+            continue
+        rules[f"_provider_{plan.name}"] = _profile_endpoint_identities(profile)
+    return rules
+
+
+def composed_provider_rules(config: SandboxctlConfig, providers: list[str]) -> dict[str, set[tuple[str, int | str]]]:
+    """Return composed ``_provider_<name>`` rules from managed profile files (#218).
+
+    Compatibility helper for callers that only have provider names. The
+    create path validates via :func:`composed_provider_rules_from_plans`
+    instead, so it never depends on files written by ``setup_providers``.
+    """
+    rules: dict[str, set[tuple[str, int | str]]] = {}
     for name in providers:
         if name in _UNMANAGED_PROVIDER_NAMES:
             continue
@@ -1214,18 +1302,113 @@ def composed_provider_rules(config: SandboxctlConfig, providers: list[str]) -> d
             # Best effort: skip providers whose managed profile cannot be
             # read; the gateway's own ambiguity validation still applies.
             continue
-        endpoints = profile.get("endpoints", []) if isinstance(profile, dict) else []
-        if not isinstance(endpoints, list):
-            continue
-        identities: set[tuple[str, int]] = set()
-        for endpoint in endpoints:
-            if not isinstance(endpoint, dict):
-                continue
-            host, port = endpoint.get("host"), endpoint.get("port")
-            if isinstance(host, str) and isinstance(port, int):
-                identities.add((host, port))
-        rules[f"_provider_{name}"] = identities
+        rules[f"_provider_{name}"] = _profile_endpoint_identities(profile)
     return rules
+
+
+def plan_providers(
+    config: SandboxctlConfig,
+    policy_path: Path | None = None,
+    profile: Profile | None = None,
+) -> list[ProviderPlan]:
+    """Plan provider registrations without mutating any shared state.
+
+    Renders every sandboxctl-managed provider profile in memory and reads
+    credentials/scopes exactly as :func:`setup_providers` will, but writes no
+    files and calls no OpenShell command. The create path runs the #218
+    overlap guard against this plan and only then commits it, so a rejected
+    create leaves the global provider profiles untouched.
+    """
+    plans: list[ProviderPlan] = []
+    account_user = os.environ.get("USER", "sandboxctl")
+    github_service = config.keychain_github
+
+    github_token = _plan_credential(github_service, account_user)
+    if github_token:
+        yaml_path, rendered = _render_provider_yaml(config.config_dir, "github", GITHUB_PROFILE, policy_path)
+        plans.append(
+            ProviderPlan(
+                name="github",
+                create_type="github",
+                profile_id="github",
+                yaml_path=yaml_path,
+                rendered=rendered,
+                credential_service=github_service,
+                credential_account=account_user,
+                env_assignment="GITHUB_TOKEN",
+            )
+        )
+    else:
+        plans.append(ProviderPlan(name="github", skip_message="  GitHub provider: no keychain entry, skipped"))
+
+    if config.vertex_project_id:
+        yaml_path, rendered = _render_provider_yaml(
+            config.config_dir, "google-vertex-ai", GOOGLE_VERTEX_AI_PROFILE, policy_path
+        )
+        # Provider type must be a real OpenShell provider profile id
+        # ("google-vertex-ai"), not the provider *name* — see setup_providers
+        # history. Project ID is exported in post_launch_setup instead.
+        plans.append(
+            ProviderPlan(
+                name="vertex-claude",
+                create_type="google-vertex-ai",
+                profile_id="google-vertex-ai",
+                yaml_path=yaml_path,
+                rendered=rendered,
+                from_gcloud_adc=True,
+                enable_providers_v2=True,
+            )
+        )
+    else:
+        api_key = _plan_credential(github_service, "anthropic-api-key")
+        if api_key:
+            plans.append(
+                ProviderPlan(
+                    name="anthropic-direct",
+                    create_type="anthropic",
+                    credential_service=github_service,
+                    credential_account="anthropic-api-key",
+                    env_assignment="ANTHROPIC_API_KEY",
+                )
+            )
+
+    # Custom OpenAI-compatible providers (#178, #205): registered like the
+    # managed github/vertex profiles above — the profile must be imported
+    # before the provider is created from it (#181). Missing credentials fail
+    # closed so a selected provider is never silently absent. Registration is
+    # scoped (#240): out-of-scope providers are not registered/attached at
+    # all, so a missing key for one cannot abort creation for a
+    # least-privilege profile.
+    allowlist, disabled = _provider_credential_scope(config, profile)
+    for provider_id, provider in resolved_custom_providers(config.opencode).items():
+        if not _in_scope({provider_id}, allowlist, disabled):
+            plans.append(
+                ProviderPlan(
+                    name=provider_id,
+                    skip_message=(f"  {provider.display_name}: provider not enabled for this profile, not registered"),
+                )
+            )
+            continue
+        yaml_path, rendered = _render_provider_yaml(
+            config.config_dir,
+            provider_id,
+            custom_provider_profile(provider_id, provider.display_name, provider.base_url, provider.api_key_env),
+            policy_path,
+        )
+        plans.append(
+            ProviderPlan(
+                name=provider_id,
+                create_type=provider_id,
+                profile_id=provider_id,
+                yaml_path=yaml_path,
+                rendered=rendered,
+                credential_service=provider.keychain_service,
+                credential_account=account_user,
+                env_assignment=provider.api_key_env,
+                credential_required=True,
+            )
+        )
+    return plans
 
 
 def setup_providers(
@@ -1233,6 +1416,7 @@ def setup_providers(
     policy_path: Path | None = None,
     gateway: str | None = None,
     profile: Profile | None = None,
+    plans: list[ProviderPlan] | None = None,
 ) -> list[str]:
     """Register providers with OpenShell. Returns list of provider names to attach.
 
@@ -1244,65 +1428,38 @@ def setup_providers(
     are not imported, registered, or attached. Credential scoping happens
     before registration so an out-of-scope provider with no keychain entry
     cannot abort creation; an in-scope provider still fails closed.
+
+    ``plans`` lets the create path commit a set of profiles it already
+    validated; otherwise the plan is computed here.
     """
+    if plans is None:
+        plans = plan_providers(config, policy_path, profile=profile)
+
     providers: list[str] = []
-
-    github_token = get_credential(config.keychain_github, os.environ.get("USER", "sandboxctl"))
-    if github_token:
-        github_profile = _ensure_github_provider_yaml(config.config_dir, policy_path)
-        osh.provider_profile_import(github_profile, "github", gateway=gateway)
-        osh.provider_create("github", "github", f"GITHUB_TOKEN={github_token}", gateway=gateway)
-        providers.append("github")
-    else:
-        typer.echo("  GitHub provider: no keychain entry, skipped")
-
-    if config.vertex_project_id:
-        osh.settings_set("providers_v2_enabled", "true", gateway=gateway)
-        yaml_path = _ensure_vertex_provider_yaml(config.config_dir, policy_path)
-        # OpenShell 0.1 requires the profile to exist before a provider can be
-        # created from it. The helper updates our managed global profile when
-        # it was imported by an earlier sandboxctl run.
-        osh.provider_profile_import(yaml_path, "google-vertex-ai", gateway=gateway)
-        # Provider type must be a real OpenShell provider profile id ("google-vertex-ai"),
-        # not the provider *name* — the previous "vertex-claude" type made provider_create's
-        # upsert fail silently (delete succeeds, create is rejected: "unsupported provider
-        # type"), so the provider was never actually refreshed here. Project ID isn't a
-        # secret and isn't part of this profile's credential schema (token-only:
-        # service_account_key/service_account_token/gcloud_adc_token), so it's exported
-        # directly into the sandbox's .bashrc in post_launch_setup instead.
-        osh.provider_create("vertex-claude", "google-vertex-ai", from_gcloud_adc=True, gateway=gateway)
-        providers.append("vertex-claude")
-    else:
-        api_key = get_credential(config.keychain_github, "anthropic-api-key") or ""
-        if api_key:
-            osh.provider_create("anthropic-direct", "anthropic", f"ANTHROPIC_API_KEY={api_key}", gateway=gateway)
-            providers.append("anthropic-direct")
-
-    # Custom OpenAI-compatible providers (#178, #205): registered like the managed
-    # github/vertex profiles above — the profile must be imported before the
-    # provider is created from it (#181). Missing credentials fail closed so a
-    # selected provider is never silently absent. Registration is scoped
-    # (#240): out-of-scope providers are not registered/attached at all, so a
-    # missing key for one cannot abort creation for a least-privilege profile.
-    account_user = os.environ.get("USER", "sandboxctl")
-    allowlist, disabled = _provider_credential_scope(config, profile)
-    for provider_id, provider in resolved_custom_providers(config.opencode).items():
-        if not _in_scope({provider_id}, allowlist, disabled):
-            typer.echo(f"  {provider.display_name}: provider not enabled for this profile, not registered")
+    for plan in plans:
+        if plan.skip_message:
+            typer.echo(plan.skip_message)
             continue
-        yaml_path = _ensure_provider_yaml(
-            config.config_dir,
-            provider_id,
-            custom_provider_profile(provider_id, provider.display_name, provider.base_url, provider.api_key_env),
-            policy_path,
-        )
-        osh.provider_profile_import(yaml_path, provider_id, gateway=gateway)
-        credential = get_credential(provider.keychain_service, account_user)
-        if not credential:
-            raise RuntimeError(_missing_credential_message(provider_id, provider.keychain_service))
-        osh.provider_create(provider_id, provider_id, f"{provider.api_key_env}={credential}", gateway=gateway)
-        providers.append(provider_id)
-
+        if plan.enable_providers_v2:
+            # OpenShell 0.1 requires the managed profile to exist before a
+            # provider can be created from it.
+            osh.settings_set("providers_v2_enabled", "true", gateway=gateway)
+        if plan.yaml_path is not None and plan.rendered is not None and plan.profile_id is not None:
+            _write_provider_yaml(plan.yaml_path, plan.rendered)
+            osh.provider_profile_import(plan.yaml_path, plan.profile_id, gateway=gateway)
+        if plan.from_gcloud_adc:
+            osh.provider_create(plan.name, plan.create_type, from_gcloud_adc=True, gateway=gateway)
+        elif plan.credential_service is not None:
+            credential = get_credential(plan.credential_service, plan.credential_account or "")
+            if not credential:
+                if plan.credential_required:
+                    raise RuntimeError(_missing_credential_message(plan.name, plan.credential_service))
+                typer.echo(f"  {plan.name}: no keychain entry, skipped")
+                continue
+            osh.provider_create(plan.name, plan.create_type, f"{plan.env_assignment}={credential}", gateway=gateway)
+        else:
+            osh.provider_create(plan.name, plan.create_type, gateway=gateway)
+        providers.append(plan.name)
     return providers
 
 
@@ -2099,20 +2256,23 @@ def create_sandbox(
             typer.echo(f"  Gateway: {gateway_name}")
             osh.gateway_status(gateway_name)  # loud SandboxError on failure
 
-        providers = setup_providers(config, policy_path, gateway=gateway_name, profile=profile)
-        typer.echo(f"  Providers: {', '.join(providers)}")
-
-        # Fail closed before creating: a hand-authored rule overlapping a
-        # composed _provider_* rule passes the gateway's ambiguity validation
-        # when metadata differs subtly (L4 vs REST, absent vs present) yet
-        # breaks clients at runtime (#218).
+        # Fail closed before mutating shared state: a hand-authored rule
+        # overlapping a composed _provider_* rule passes the gateway's
+        # ambiguity validation when metadata differs subtly (L4 vs REST,
+        # absent vs present) yet breaks clients at runtime (#218). The plan
+        # renders the would-be provider profiles in memory, so a rejected
+        # create never writes or imports a global provider profile.
+        plans = plan_providers(config, policy_path, profile=profile)
         try:
             policy_data = yaml.safe_load(policy_path.read_text()) if policy_path.exists() else {}
         except (OSError, yaml.YAMLError):
             policy_data = {}
-        overlap = find_provider_overlap(policy_data, composed_provider_rules(config, providers))
+        overlap = find_provider_overlap(policy_data, composed_provider_rules_from_plans(plans))
         if overlap:
             raise SandboxError(f"policy rejected: {overlap}")
+
+        providers = setup_providers(config, policy_path, gateway=gateway_name, profile=profile, plans=plans)
+        typer.echo(f"  Providers: {', '.join(providers)}")
 
         typer.echo("\nCreating sandbox...")
         try:

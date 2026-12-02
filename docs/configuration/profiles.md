@@ -218,13 +218,18 @@ model = "openai-work/gpt-6-luna"
 
 [opencode.config.mcp.atlassian]
 type = "remote"
-url = "https://mcp.atlassian.com/mcp"
+url = "https://mcp.atlassian.com/v2/mcp"
 enabled = true
 
 # Refine a provider sandboxctl generated for a custom provider.
 [opencode.config.provider.my-llm.options]
 apiKey = "{env:MY_LLM_API_KEY}"
 ```
+
+Remote MCP servers like the Atlassian one above need a one-time OAuth
+handshake inside the sandbox — run
+[`sandboxctl mcp-auth <sandbox> atlassian`](../commands/mcp-auth.md) after
+creating it.
 
 For custom providers, the model list itself comes from the host OpenCode
 config (`~/.config/opencode`) whenever it declares the provider — see

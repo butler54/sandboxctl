@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import fnmatch
 import json
 import os
 import subprocess
@@ -59,35 +60,110 @@ class PolicyIncludeError(ValueError):
     """A policy fragment is invalid or outside the configured profiles directory."""
 
 
-def _rule_endpoint_identities(rule: dict) -> set[tuple[str, int]]:
+class PolicyReadError(RuntimeError):
+    """The sandbox's effective policy could not be read; callers must fail closed."""
+
+
+EndpointIdentity = tuple[str, int | str]
+_HOST_GLOB_CHARS = frozenset("*?[")
+
+
+def _is_glob(value: str) -> bool:
+    return any(char in value for char in _HOST_GLOB_CHARS)
+
+
+def _patterns_overlap(left: str, right: str) -> bool:
+    """Whether two endpoint host/port values can address the same destination.
+
+    OpenShell endpoint hosts may be glob patterns (the managed Vertex profile
+    uses ``*-aiplatform.googleapis.com``), so exact string equality is not
+    enough: a hand-authored ``aiplatform.googleapis.com`` rule overlaps that
+    composed pattern. Matching is case-insensitive (DNS names) and uses the
+    same ``fnmatch`` glob semantics as the gateway (``*`` spans separators).
+
+    When both sides are patterns, fall back to a fixed prefix/suffix check so
+    ``*-aiplatform.googleapis.com`` does not falsely overlap ``*.example.com``
+    while genuinely intersecting patterns are still rejected. Anything left
+    ambiguous is treated as an overlap (fail closed).
+    """
+    left, right = left.lower(), right.lower()
+    if left == right:
+        return True
+    left_glob, right_glob = _is_glob(left), _is_glob(right)
+    if not left_glob and not right_glob:
+        return False
+    if not left_glob:
+        return fnmatch.fnmatchcase(left, right)
+    if not right_glob:
+        return fnmatch.fnmatchcase(right, left)
+    # Both are patterns: their literal prefixes/suffixes must be compatible,
+    # otherwise the wildcard languages cannot intersect.
+    left_prefix, right_prefix = left.split("*", 1)[0], right.split("*", 1)[0]
+    if not (left_prefix.startswith(right_prefix) or right_prefix.startswith(left_prefix)):
+        return False
+    left_suffix, right_suffix = left.rsplit("*", 1)[-1], right.rsplit("*", 1)[-1]
+    return left_suffix.endswith(right_suffix) or right_suffix.endswith(left_suffix)
+
+
+def _endpoint_identity(endpoint: object) -> EndpointIdentity | None:
+    """Return an endpoint's (host, port) identity, preserving int/str port forms."""
+    if not isinstance(endpoint, dict):
+        return None
+    host, port = endpoint.get("host"), endpoint.get("port")
+    if not isinstance(host, str) or not host:
+        return None
+    if isinstance(port, int):
+        return (host, port)
+    if isinstance(port, str) and port:
+        return (host, port)
+    return None
+
+
+def _rule_endpoint_identities(rule: dict) -> set[EndpointIdentity]:
     """Return the (host, port) identities a network policy rule covers.
 
     A rule may carry its endpoint inline (L4 shorthand) and/or under an
     ``endpoints`` list; both shapes are collected, mirroring the endpoint
-    traversal used for enforcement/settings sync in create.py.
+    traversal used for enforcement/settings sync in create.py. Hosts and
+    ports may be glob patterns; callers matching them must use
+    :func:`_patterns_overlap`, not set intersection.
     """
     endpoints = [rule, *(rule.get("endpoints") if isinstance(rule.get("endpoints"), list) else [])]
-    identities: set[tuple[str, int]] = set()
+    identities: set[EndpointIdentity] = set()
     for endpoint in endpoints:
-        if not isinstance(endpoint, dict):
-            continue
-        host, port = endpoint.get("host"), endpoint.get("port")
-        if isinstance(host, str) and isinstance(port, int):
-            identities.add((host, port))
+        identity = _endpoint_identity(endpoint)
+        if identity is not None:
+            identities.add(identity)
     return identities
 
 
-def find_provider_overlap(policy_data: object, provider_rules: dict[str, set[tuple[str, int]]]) -> str | None:
-    """Detect host:port overlap between composed ``_provider_*`` rules and hand-authored rules (#218).
+def _identity_sort_key(identity: EndpointIdentity) -> tuple[str, str]:
+    host, port = identity
+    return (host.lower(), str(port))
+
+
+def _identities_overlap(left: EndpointIdentity, right: EndpointIdentity) -> bool:
+    (left_host, left_port) = left
+    (right_host, right_port) = right
+    return _patterns_overlap(left_host, right_host) and _patterns_overlap(str(left_port), str(right_port))
+
+
+def find_provider_overlap(policy_data: object, provider_rules: dict[str, set[EndpointIdentity]]) -> str | None:
+    """Detect endpoint overlap between composed ``_provider_*`` rules and hand-authored rules (#218).
 
     ``provider_rules`` maps composed rule names (``_provider_<id>``) to the
     (host, port) identities they cover — either composed locally at create
     time or read back from a sandbox's effective policy at sync time. Any
-    host:port shared with a non-``_provider_`` rule in ``policy_data`` is an
+    endpoint shared with a non-``_provider_`` rule in ``policy_data`` is an
     error regardless of whether explicit metadata values conflict: L4-vs-REST
     and absent-vs-present metadata differences pass the gateway's ambiguity
-    validation yet break clients at runtime (issue #218, incident 2). Returns
-    an actionable message, or None when no rule overlaps.
+    validation yet break clients at runtime (issue #218, incident 2).
+
+    Hosts and ports are matched as patterns: the gateway accepts glob hosts
+    (e.g. ``*-aiplatform.googleapis.com``), and an exact set intersection
+    would silently miss a hand-authored rule covered by such a pattern.
+
+    Returns an actionable message, or None when no rule overlaps.
     """
     network_policies = policy_data.get("network_policies", {}) if isinstance(policy_data, dict) else {}
     if not isinstance(network_policies, dict):
@@ -98,35 +174,73 @@ def find_provider_overlap(policy_data: object, provider_rules: dict[str, set[tup
         for name, rule in network_policies.items():
             if name.startswith("_provider_") or not isinstance(rule, dict):
                 continue
-            overlap = identities & _rule_endpoint_identities(rule)
-            if overlap:
-                host, port = sorted(overlap)[0]
+            for hand_identity in sorted(_rule_endpoint_identities(rule), key=_identity_sort_key):
+                if not any(_identities_overlap(provider_identity, hand_identity) for provider_identity in identities):
+                    continue
+                hand_host, hand_port = hand_identity
+                # Prefer the literal endpoint in the message; fall back to the
+                # provider pattern when the hand-authored side is the glob.
+                pattern = next(
+                    provider_identity
+                    for provider_identity in sorted(identities, key=_identity_sort_key)
+                    if _identities_overlap(provider_identity, hand_identity)
+                )
+                host, port = (hand_host, hand_port) if not _is_glob(hand_host) else pattern
+                detail = (
+                    ""
+                    if hand_host == host and str(hand_port) == str(port)
+                    else f" (provider pattern {pattern[0]}:{pattern[1]})"
+                )
                 return (
                     f"network policy rule '{name}' overlaps composed provider rule "
-                    f"'{provider_rule}' on {host}:{port}. Composed _provider_* rules are "
+                    f"'{provider_rule}' on {host}:{port}{detail}. Composed _provider_* rules are "
                     "authoritative for provider egress — remove the hand-authored "
                     f"'{name}' rule from the profile policy"
                 )
     return None
 
 
-def effective_provider_rules(sandbox_name: str) -> dict[str, set[tuple[str, int]]]:
+def effective_provider_rules(sandbox_name: str) -> dict[str, set[EndpointIdentity]]:
     """Return the composed ``_provider_*`` rules of a sandbox's effective policy.
 
-    Best effort: when the effective (provider-composed) policy cannot be
-    retrieved, returns empty — the gateway's own validation still applies.
+    Fails closed: when the provider-composed policy cannot be retrieved or
+    parsed, raises :class:`PolicyReadError` instead of returning an empty set.
+    Returning empty would let ``policy sync`` rewrite a policy without
+    checking it for provider overlap, defeating the #218 guard.
     """
     try:
         output = osh.policy_get_full(sandbox_name)
-    except OSError:
-        return {}
+    except OSError as exc:
+        msg = (
+            f"could not read the effective policy for sandbox '{sandbox_name}' "
+            f"(policy get --full failed: {exc}); refusing to sync without the "
+            "composed provider rules — retry, or run 'sandboxctl doctor'"
+        )
+        raise PolicyReadError(msg) from exc
+    if not isinstance(output, str) or not output.strip():
+        msg = (
+            f"could not read the effective policy for sandbox '{sandbox_name}' "
+            "(policy get --full returned no output); refusing to sync without the "
+            "composed provider rules — retry, or run 'sandboxctl doctor'"
+        )
+        raise PolicyReadError(msg)
     try:
         effective = json.loads(output)["policy"]
-    except (json.JSONDecodeError, KeyError, TypeError):
-        return {}
-    network_policies = effective.get("network_policies", {}) if isinstance(effective, dict) else {}
+    except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        msg = (
+            f"could not parse the effective policy for sandbox '{sandbox_name}' "
+            "(policy get --full returned invalid JSON); refusing to sync without "
+            "the composed provider rules — retry, or run 'sandboxctl doctor'"
+        )
+        raise PolicyReadError(msg) from exc
+    network_policies = effective.get("network_policies") if isinstance(effective, dict) else None
     if not isinstance(network_policies, dict):
-        return {}
+        msg = (
+            f"could not determine the composed provider rules from the effective policy "
+            f"for sandbox '{sandbox_name}' (policy get --full had no network_policies "
+            "mapping); refusing to sync — retry, or run 'sandboxctl doctor'"
+        )
+        raise PolicyReadError(msg)
     return {
         name: _rule_endpoint_identities(rule)
         for name, rule in network_policies.items()
@@ -471,7 +585,11 @@ def fix_policy_drift(sandbox_name: str, config: SandboxctlConfig) -> FixResult:
     # composed _provider_* rule passes the gateway's ambiguity validation when
     # the metadata differs subtly (L4 vs REST, absent vs present) yet breaks
     # clients at runtime (#218).
-    overlap = find_provider_overlap(desired, effective_provider_rules(sandbox_name))
+    try:
+        provider_rules = effective_provider_rules(sandbox_name)
+    except PolicyReadError as exc:
+        return FixResult(False, "Policy drift", f"policy reload refused: {exc}")
+    overlap = find_provider_overlap(desired, provider_rules)
     if overlap:
         return FixResult(False, "Policy drift", f"policy reload rejected: {overlap}")
     try:

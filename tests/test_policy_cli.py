@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -397,6 +398,34 @@ class TestPolicySyncCommand:
         assert store.read_bytes() == before
         assert lookup_policy_association(config, "custom") == "dev"
         assert gateways.lookup_gateway_association(config, "custom") == "local"
+
+    def test_sync_dry_run_quotes_rerun_command_when_gateway_key_has_spaces(self, tmp_path: Path) -> None:
+        """R8: the rerun hint must stay copy-pasteable when a gateway key has spaces."""
+        config = _config_with_policy(tmp_path)
+        config.gateways["k8s prod"] = GatewayEntry()
+        with (
+            patch("sandboxctl.cli.load_config", return_value=config),
+            patch("sandboxctl.policy.osh.policy_get_base", return_value=_DRIFTED),
+        ):
+            result = runner.invoke(
+                app,
+                ["policy", "sync", "dev", "--gateway", "k8s prod", "--dry-run"],
+            )
+
+        assert result.exit_code == 0
+        expected = "Run without --dry-run to apply: sandboxctl policy sync dev --gateway 'k8s prod'"
+        assert expected in result.output
+        # The suggested command must round-trip back to the same arguments.
+        hint = next(line for line in result.output.splitlines() if "Run without --dry-run" in line)
+        rerun = hint.split(":", 1)[1].strip()
+        assert shlex.split(rerun) == [
+            "sandboxctl",
+            "policy",
+            "sync",
+            "dev",
+            "--gateway",
+            "k8s prod",
+        ]
 
     def test_sync_with_gateway_restores_both_associations(self, tmp_path: Path) -> None:
         """R5: recovery must restore the gateway half, not just the profile."""

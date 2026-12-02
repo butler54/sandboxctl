@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import shutil
 import subprocess
 
@@ -223,11 +224,12 @@ def policy_sync(
         # Preserve the overrides in the preview: without them the rerun would
         # fall back to the recorded/active gateway and profile, which may point
         # at a same-named sandbox elsewhere.
-        rerun = f"sandboxctl policy sync {name}"
+        rerun_args = ["sandboxctl", "policy", "sync", name]
         if profile:
-            rerun += f" --profile {profile}"
+            rerun_args += ["--profile", profile]
         if gateway:
-            rerun += f" --gateway {gateway}"
+            rerun_args += ["--gateway", gateway]
+        rerun = shlex.join(rerun_args)
         typer.echo(f"Run without --dry-run to apply: {rerun}")
         return
 

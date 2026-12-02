@@ -501,4 +501,6 @@ image = "ghcr.io/..."
 - Omit the key to use the CLI's currently active gateway (the default).
 - The sandbox→gateway association is recorded at creation, so later
   operations (`open`, `delete`, `restart`, `status`, `doctor`) route to
-  that gateway automatically.
+  that gateway automatically. If `sandboxes.json` exists but cannot be
+  read or parsed, gateway resolution fails loudly instead of routing to
+  the active gateway; repair or remove the damaged store and retry.

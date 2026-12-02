@@ -65,8 +65,12 @@ usable server:
   protects `/api/info` and generates a server password by default, so an
   unauthenticated 401/403 means the server is *listening* but not usable.
   When `OPENCODE_SERVER_PASSWORD` is configured the probe sends basic auth
-  (`opencode` user) and a rejected auth challenge fails the command. With
-  no password configured, a 401/403 fails immediately with guidance to set
+  (`opencode` user) using the caller's host credential, read from stdin so
+  the secret never appears in the exec script or output. A rejected
+  credential fails the command with guidance (including when an existing
+  server was started with a different password) instead of trusting a
+  stale password cached in the sandbox `.bashrc`. With no password
+  configured, a 401/403 fails immediately with guidance to set
   `OPENCODE_SERVER_PASSWORD` and re-run. On timeout, the command stops the
   server it started, prints a redacted log tail, and exits non-zero.
 - **Idempotency**: if a server already answers `/api/info` with a usable
@@ -82,7 +86,10 @@ usable server:
   tunnel setup, and connect hint all run inside a `try/finally`. Any
   exception or non-zero exit stops the `opencode serve` process this
   launch started and kills any tunnel it established — no daemon or
-  forward is left behind.
+  forward is left behind. The launch records a per-launch id and PID in
+  `/sandbox/.opencode-server.pid`, so cleanup still finds the launched
+  server when the exec acknowledgement itself is lost, without pattern-
+  killing a pre-existing server.
 - **Version-aware connect hint**: the command detects the sandbox's
   `opencode --version` and prints `opencode attach http://localhost:<port>`
   for v1 or `opencode --server http://localhost:<port>` for v2+. If version

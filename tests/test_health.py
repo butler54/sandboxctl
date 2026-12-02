@@ -665,25 +665,60 @@ class TestRecoveryFunctions:
             ]
             mock_resolve.assert_not_called()
 
-    def test_recover_container_falls_back_to_podman_start(self) -> None:
-        """Older gateways / unreachable gateway: raw podman start with the resolved name."""
+    def test_recover_container_falls_back_to_podman_start_with_verified_identity(self) -> None:
+        """Older gateways: raw start only after the gateway verifies the container UUID."""
+        uuid = "8b9c3917-fcf7-4b3a-bb20-273c0b9ef1d3"
+        container = f"openshell-default--mybox-{uuid}"
+        cli_results = [
+            MagicMock(returncode=1, stderr="gateway rejected start", stdout=""),
+            # #236 Starting-wedge phase probe: unreadable → no wedge.
+            MagicMock(returncode=1, stderr="", stdout=""),
+            # Identity probe: the gateway reports the sandbox UUID.
+            MagicMock(returncode=0, stdout=f"Name: mybox\nID: {uuid}\n", stderr=""),
+        ]
         with (
-            patch("sandboxctl.health.resolve_container_name", return_value=f"{_CONTAINER_PREFIX}mybox"),
-            patch("sandboxctl.health._run") as mock,
+            patch("sandboxctl.health._container_candidates", return_value=[container]),
+            patch("sandboxctl.health._openshell_cli", side_effect=cli_results) as mock_cli,
+            patch("sandboxctl.health._run") as mock_run,
         ):
-            # First call: gateway start fails; second: the #236 Starting-wedge
-            # phase probe (get fails too — no wedge); third: podman start succeeds.
-            results = [
-                MagicMock(returncode=1, stderr="gateway unreachable", stdout=""),
-                MagicMock(returncode=1, stderr="", stdout=""),
-                MagicMock(returncode=0, stderr="", stdout=""),
-            ]
-            mock.side_effect = results
-            assert recover_container("mybox") is True
-            cmds = [call.args[0] for call in mock.call_args_list]
-            assert cmds[0] == ["openshell", "sandbox", "start", "mybox"]
-            assert cmds[1] == ["openshell", "sandbox", "get", "mybox"]
-            assert cmds[2] == ["podman", "start", f"{_CONTAINER_PREFIX}mybox"]
+            mock_run.return_value = MagicMock(returncode=0)
+            assert recover_container("mybox", env={}) is True
+
+        cli_cmds = [call.args[0] for call in mock_cli.call_args_list]
+        assert cli_cmds[0] == ["sandbox", "start", "mybox"]
+        assert ["sandbox", "get", "mybox"] in cli_cmds
+        start_cmds = [call.args[0] for call in mock_run.call_args_list if call.args[0][:2] == ["podman", "start"]]
+        assert start_cmds == [["podman", "start", container]]
+
+    def test_recover_container_unreachable_gateway_refuses_raw_start(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Unreachable gateway: no identity → refuse instead of starting the first name match."""
+        uuid = "8b9c3917-fcf7-4b3a-bb20-273c0b9ef1d3"
+        container = f"openshell-default--mybox-{uuid}"
+        cli_results = [
+            MagicMock(returncode=1, stderr="gateway unreachable", stdout=""),
+            # wedge probe
+            MagicMock(returncode=1, stderr="", stdout=""),
+            # identity probe: gateway still unreachable
+            MagicMock(returncode=1, stderr="gateway unreachable", stdout=""),
+        ]
+        with (
+            patch("sandboxctl.health._container_candidates", return_value=[container]),
+            patch("sandboxctl.health._openshell_cli", side_effect=cli_results),
+            patch("sandboxctl.health._run") as mock_run,
+        ):
+            mock_run.return_value = MagicMock(returncode=0)
+            assert recover_container("mybox", env={}) is False
+
+        # Never act on a sole local name match alone.
+        for call in mock_run.call_args_list:
+            cmd = call.args[0]
+            assert cmd[:2] not in (["podman", "start"], ["podman", "stop"])
+            assert "volume" not in " ".join(cmd)
+
+        err = capsys.readouterr().err
+        assert "refusing to start" in err
+        assert container in err
+        assert "openshell sandbox get mybox" in err
 
     def test_recover_container_failure(self) -> None:
         with (
@@ -829,6 +864,42 @@ class TestRecoverStartingWedge:
             cmd = call.args[0]
             assert cmd[:2] != ["podman", "stop"]
             assert "volume" not in " ".join(cmd)
+
+    def test_resolve_wedge_containers_requires_verified_gateway_identity(self) -> None:
+        """An unknown ID, a foreign ID, or an unreachable gateway never selects a sole local match."""
+        with (
+            patch("sandboxctl.health._container_candidates", return_value=[self.SANDBOX_CONTAINER]),
+            patch("sandboxctl.health._gateway_uuids", return_value=[]),
+        ):
+            assert resolve_wedge_containers("mybox", env={}) == []
+
+        with (
+            patch("sandboxctl.health._container_candidates", return_value=[self.SANDBOX_CONTAINER]),
+            patch("sandboxctl.health._gateway_uuids", return_value=[self.UUID_OTHER]),
+        ):
+            assert resolve_wedge_containers("mybox", env={}) == []
+
+    def test_wedge_unknown_gateway_refuses_sole_local_candidate(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """A sole local container is not stopped when the gateway cannot verify its ID."""
+        with (
+            patch("sandboxctl.health._container_candidates", return_value=[self.SANDBOX_CONTAINER]),
+            patch("sandboxctl.health._openshell_cli") as mock_cli,
+            patch("sandboxctl.health._run") as mock_run,
+        ):
+            mock_cli.side_effect = [
+                MagicMock(returncode=1, stderr="Podman sandbox is already running generation 3", stdout=""),
+                # sandbox get cannot name the sandbox on this gateway
+                MagicMock(returncode=1, stderr="sandbox not found on this gateway", stdout=""),
+            ]
+            mock_run.return_value = MagicMock(returncode=0)
+            assert recover_container("mybox", env={}) is False
+
+        for call in mock_run.call_args_list:
+            cmd = call.args[0]
+            assert cmd[:2] not in (["podman", "stop"], ["podman", "start"])
+        err = capsys.readouterr().err
+        assert "could not be verified" in err
+        assert self.SANDBOX_CONTAINER in err
 
     def test_wedge_podman_stop_failure_reports_actionable_error(self, capsys: pytest.CaptureFixture[str]) -> None:
         """podman stop fails: actionable error naming the containers, no false success."""

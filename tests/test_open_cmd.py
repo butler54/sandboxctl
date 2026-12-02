@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+import re
 import socket
+import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -13,9 +18,11 @@ from sandboxctl.health import (
     ContainerState,
     GatewayApiState,
     GatewayState,
+    HealthReport,
 )
 from sandboxctl.open_cmd import (
     _OPENCODE_SERVER_BACKOFF,
+    _opencode_probe_script,
     _opencode_server_healthy,
     _OpenCodeProbe,
     _redact_server_log,
@@ -1085,8 +1092,8 @@ class TestOpenCodeServerReadiness:
     def test_password_configured_probe_sends_auth(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        """Configured password → probe sends basic auth from the sandbox env,
-        without ever putting the secret in the script or on stdout."""
+        """Configured password → probe sends the CALLER credential via stdin,
+        never from the sandbox's cached .bashrc, and never in the script/output."""
         secret = "s3cret-hunter2"
         monkeypatch.setenv("OPENCODE_SERVER_PASSWORD", secret)
         result = MagicMock(return_value=ExecOutcome(exit_code=0, stdout="200", stderr=""))
@@ -1095,9 +1102,65 @@ class TestOpenCodeServerReadiness:
 
         script = result.call_args.args[1]
         assert ' -u "opencode:$OPENCODE_SERVER_PASSWORD"' in script
-        assert ". /sandbox/.bashrc" in script
+        assert "IFS= read -r OPENCODE_SERVER_PASSWORD" in script
+        assert ". /sandbox/.bashrc" not in script
+        assert result.call_args.kwargs["stdin_data"] == f"{secret}\n"
         assert secret not in script
         assert secret not in capsys.readouterr().out
+
+    def test_password_configured_probe_uses_host_credential_over_sandbox_cache(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A sandbox .bashrc password must not decide readiness for this caller."""
+        monkeypatch.setenv("OPENCODE_SERVER_PASSWORD", "caller-credential")
+        result = MagicMock(return_value=ExecOutcome(exit_code=0, stdout="401", stderr=""))
+        with patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe_result", result):
+            assert _opencode_server_healthy("mybox") is False
+
+        assert result.call_args.kwargs["stdin_data"] == "caller-credential\n"
+        assert "caller-credential" not in result.call_args.args[1]
+
+    def test_probe_script_matches_and_rejects_real_basic_auth(self) -> None:
+        """Exercise the generated probe script against a real HTTP endpoint:
+        matching caller credential → 200, mismatched credential → 401, and the
+        secret never appears in the script or process output."""
+        expected = "server-side-password"
+        encoded = base64.b64encode(f"opencode:{expected}".encode()).decode()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 — stdlib callback name
+                if self.path == "/api/info" and self.headers.get("Authorization") == f"Basic {encoded}":
+                    self.send_response(200)
+                else:
+                    self.send_response(401)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002, ANN401
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{server.server_port}/api/info"
+        try:
+            for credential, expected_status in ((expected, "200"), ("wrong-password", "401")):
+                script, stdin_data = _opencode_probe_script(url, credential)
+                result = subprocess.run(  # noqa: S603
+                    ["bash", "-c", script],
+                    input=stdin_data,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert result.returncode == 0
+                assert result.stdout.strip() == expected_status
+                assert credential not in script
+                assert credential not in result.stdout
+                assert credential not in result.stderr
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
     def test_redact_server_log(self, capsys: pytest.CaptureFixture[str]) -> None:
         """Bearer headers and token/password pairs are scrubbed from log tails."""
@@ -1198,7 +1261,12 @@ class TestOpenCodeServerReadiness:
                 open_sandbox("mybox", config, mode="opencode-server")
 
         scripts = [c.args[1] for c in pipe_mock.call_args_list if c.args]
-        assert any("pkill -f" in s and "opencode serve --port 4096" in s for s in scripts)
+        launch_script = next(s for s in scripts if "nohup opencode serve" in s)
+        launch_id = re.search(r"printf '%s %s\\n' ([^ ]+) ", launch_script)
+        assert launch_id is not None
+        # The acknowledgement never returned a PID, so cleanup reconciles via
+        # the per-launch identity in the PID file (never a broad pkill).
+        assert any(".opencode-server.pid" in s and launch_id.group(1) in s and "kill" in s for s in scripts)
         # The failed forward is cleaned up too.
         assert any("pkill" in c.args[0] for c in run_mock.call_args_list)
         assert "SSH port-forward failed" in capsys.readouterr().out
@@ -1415,6 +1483,40 @@ class TestOpenCodeServerLifecycleCleanup:
         assert any("kill 4242" in script for script in scripts)
         terminate_mock.assert_called_once_with(4096, 4096)
 
+    def test_launch_ack_failure_cleans_up_by_launch_identity(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The remote launch may run even when its acknowledgement is lost:
+        cleanup must consult the per-launch PID file and stop that server."""
+        monkeypatch.delenv("OPENCODE_SERVER_PASSWORD", raising=False)
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        run_mock = MagicMock()
+        scripts: list[str] = []
+
+        def fake_pipe(name: str, script: str) -> str:
+            scripts.append(script)
+            if "nohup opencode serve" in script:
+                raise RuntimeError("launch acknowledgement lost")
+            return ""
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch("sandboxctl.open_cmd._probe_opencode_server", return_value=_probe(None)),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", side_effect=fake_pipe),
+            patch("sandboxctl.open_cmd.subprocess.run", run_mock),
+        ):
+            with pytest.raises(RuntimeError, match="launch acknowledgement lost"):
+                open_sandbox("mybox", config, mode="opencode-server")
+
+        launch_script = next(s for s in scripts if "nohup opencode serve" in s)
+        launch_id = re.search(r"printf '%s %s\\n' ([^ ]+) ", launch_script)
+        assert launch_id is not None
+        assert any(".opencode-server.pid" in s and launch_id.group(1) in s and "kill" in s for s in scripts), (
+            "cleanup must target the launched server by its per-launch identity"
+        )
+        assert not any("pkill -f" in s for s in scripts), "no broad pattern kill when identity is known"
+        run_mock.assert_not_called()
+
     def test_success_does_not_clean_up(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """The finally block only cleans up failure paths, never a success."""
         monkeypatch.delenv("OPENCODE_SERVER_PASSWORD", raising=False)
@@ -1445,16 +1547,16 @@ class TestSshSelfHealAfterDiagnose:
     """An SSH-only health failure is repaired before being treated as fatal."""
 
     @staticmethod
-    def _ssh_unreachable_report() -> MagicMock:
-        return MagicMock(
-            healthy=False,
-            details=["SSH: unreachable"],
-            recovery_action="none",
+    def _ssh_unreachable_report() -> HealthReport:
+        return HealthReport(
+            sandbox_name="mybox",
             container_state=ContainerState.RUNNING,
             compute_state=ComputeState.RUNNING,
             gateway_state=GatewayState.RUNNING,
             gateway_api_state=GatewayApiState.RUNNING,
             ssh_reachable=False,
+            recovery_action="none",
+            details=["SSH: unreachable"],
         )
 
     def test_resync_repairs_alias_before_launch(self, capsys: pytest.CaptureFixture[str]) -> None:
@@ -1507,6 +1609,7 @@ class TestSshSelfHealAfterDiagnose:
             gateway_state=GatewayState.RUNNING,
             gateway_api_state=GatewayApiState.RUNNING,
             ssh_reachable=False,
+            wedge_recovery_failed=False,
         )
         config = MagicMock()
 
@@ -1520,6 +1623,56 @@ class TestSshSelfHealAfterDiagnose:
 
         mock_update.assert_not_called()
         mock_keepalive.assert_not_called()
+
+    def test_wedge_failure_is_not_eligible_for_ssh_repair(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """A failed Starting-phase wedge recovery stays fatal: an alias re-sync
+        must not be attempted (the supervisor is still disconnected)."""
+        report = self._ssh_unreachable_report()
+        report.recovery_action = "starting_wedge_recovery_failed"
+        report.details = ["Starting-phase wedge recovery failed; the supervisor is still disconnected."]
+        report.wedge_recovery_failed = True
+        config = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.osh.update_local_ssh_config") as mock_update,
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch("sandboxctl.open_cmd.osh.sandbox_connect") as mock_connect,
+            pytest.raises(typer.Exit),
+        ):
+            open_sandbox("mybox", config, mode="shell")
+
+        mock_update.assert_not_called()
+        mock_connect.assert_not_called()
+        out = capsys.readouterr().out
+        assert "starting_wedge_recovery_failed" in out
+        assert "not healthy" in out
+
+    def test_successful_resync_does_not_bypass_wedge_failure(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Even if an SSH re-sync succeeds, health is re-evaluated afterwards:
+        an independent wedge failure still blocks open."""
+        report = self._ssh_unreachable_report()
+        report.recovery_action = "starting_wedge_recovery_failed"
+        report.details = ["Starting-phase wedge recovery failed; the supervisor is still disconnected."]
+        report.wedge_recovery_failed = True
+        config = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            # Force the repair path to run so this test covers the post-resync
+            # health gate itself, not only eligibility.
+            patch("sandboxctl.open_cmd._ssh_only_unreachable", return_value=True),
+            patch("sandboxctl.open_cmd._resync_ssh_alias", return_value=True),
+            patch("sandboxctl.open_cmd.osh.sandbox_connect") as mock_connect,
+            pytest.raises(typer.Exit),
+        ):
+            open_sandbox("mybox", config, mode="shell")
+
+        mock_connect.assert_not_called()
+        out = capsys.readouterr().out
+        assert "SSH alias repaired after re-sync" in out
+        assert "starting_wedge_recovery_failed" in out
+        assert "not healthy" in out
 
     def test_resync_keepalive_failure_does_not_block_repair(self, capsys: pytest.CaptureFixture[str]) -> None:
         """Keepalive is best-effort once the alias itself resolves."""

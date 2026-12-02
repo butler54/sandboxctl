@@ -234,8 +234,13 @@ def _managed_export_line(variable: str, value: str) -> str:
 
 
 def _line_fingerprint(line: str) -> str:
-    """Hash an exact managed line; the registry never stores the secret."""
-    return hashlib.sha256(line.encode()).hexdigest()
+    """Hash an exact managed line; the registry never stores the secret.
+
+    This is a deterministic identity check for ownership, not password
+    storage: the sandbox user can already decode the line itself, and the
+    hash only answers "is this still the exact line sandboxctl wrote?".
+    """
+    return hashlib.sha256(line.encode(), usedforsecurity=False).hexdigest()
 
 
 def _checked_sandbox_exec(sandbox_name: str, script: str, *, action: str) -> ExecOutcome:

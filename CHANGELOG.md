@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.15 (2026-12-02)
+
+### Bug Fixes
+
+- **opencode**: Compare removals to desired attachments and scope alias checks
+  ([`29a35ab`](https://github.com/butler54/sandboxctl/commit/29a35ab227c045eb794631254fd74393339b188b))
+
+
 ## v2.8.14 (2026-12-02)
 
 ### Bug Fixes

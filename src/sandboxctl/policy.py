@@ -497,8 +497,19 @@ def resolve_policy_profile(sandbox_name: str, config: SandboxctlConfig) -> str |
 _FILESYSTEM_POLICY_KEYS = ("filesystem", "filesystem_policy", "landlock")
 
 
-def policy_drift_state(sandbox_name: str, profile_name: str, config: SandboxctlConfig) -> PolicyDriftState:
-    """Compare a sandbox's active base policy to the rendered profile policy."""
+def policy_drift_state(
+    sandbox_name: str,
+    profile_name: str,
+    config: SandboxctlConfig,
+    *,
+    gateway: str | None = None,
+) -> PolicyDriftState:
+    """Compare a sandbox's active base policy to the rendered profile policy.
+
+    ``gateway`` (an openshell gateway name) overrides the recorded routing for
+    this read only; it is used by ``policy sync --dry-run --gateway`` to
+    preview another gateway without persisting an association.
+    """
     try:
         profile = load_profile(profile_name, config)
     except Exception as exc:  # noqa: BLE001
@@ -513,7 +524,7 @@ def policy_drift_state(sandbox_name: str, profile_name: str, config: SandboxctlC
     except PolicyIncludeError as exc:
         return PolicyDriftState("unknown", str(exc))
 
-    output = osh.policy_get_base(sandbox_name)
+    output = osh.policy_get_base(sandbox_name, gateway=gateway)
     try:
         active = json.loads(output)["policy"]
     except (json.JSONDecodeError, KeyError, TypeError):

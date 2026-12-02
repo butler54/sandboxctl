@@ -96,7 +96,7 @@ def config_path() -> None:
     typer.echo(cfg.config_dir / "config.toml")
 
 
-def _network_drift_summary(name: str, rendered: str | None) -> str:
+def _network_drift_summary(name: str, rendered: str | None, gateway: str | None = None) -> str:
     """Best-effort added/removed/changed rule summary for a drifted network policy."""
     if not rendered:
         return ""
@@ -104,7 +104,7 @@ def _network_drift_summary(name: str, rendered: str | None) -> str:
     from sandboxctl.policy import summarize_network_drift
 
     try:
-        active = json.loads(osh.policy_get_base(name))["policy"]
+        active = json.loads(osh.policy_get_base(name, gateway=gateway))["policy"]
         desired = yaml.safe_load(rendered) or {}
     except Exception:  # noqa: BLE001
         return ""
@@ -172,11 +172,26 @@ def policy_sync(
     )
 
     cfg = load_config()
+    query_gateway: str | None = None
     if gateway:
-        from sandboxctl.gateways import record_gateway_association
+        from sandboxctl import gateways as gateway_routing
+        from sandboxctl.openshell import SandboxError
 
-        record_gateway_association(cfg, name, gateway)
-        typer.echo(f"{name}: gateway association recorded ({gateway})")
+        try:
+            query_gateway = gateway_routing.resolve_openshell_name(cfg, gateway)
+        except SandboxError as exc:
+            typer.echo(f"{name}: {exc}")
+            raise typer.Exit(1) from None
+        if dry_run:
+            # A dry run is read-only: preview the query on the requested
+            # gateway without recording it. Persisting an override here would
+            # silently reroute later operations (e.g. delete) to it.
+            typer.echo(f"{name}: gateway association would be recorded ({gateway})")
+        else:
+            from sandboxctl.gateways import record_gateway_association
+
+            record_gateway_association(cfg, name, gateway)
+            typer.echo(f"{name}: gateway association recorded ({gateway})")
     if profile:
         record_policy_association(cfg, name, profile)
     profile_name = profile or resolve_policy_profile(name, cfg)
@@ -184,7 +199,7 @@ def policy_sync(
         typer.echo(f"{name}: no associated profile. Pass --profile to reconcile.")
         raise typer.Exit(1)
 
-    state = policy_drift_state(name, profile_name, cfg)
+    state = policy_drift_state(name, profile_name, cfg, gateway=query_gateway)
     if state.status == "current":
         typer.echo(f"{name}: policy is current, nothing to do.")
         return
@@ -198,7 +213,7 @@ def policy_sync(
 
     if dry_run:
         typer.echo(f"{name}: network policy drift (dry run, no changes applied):")
-        summary = _network_drift_summary(name, state.rendered)
+        summary = _network_drift_summary(name, state.rendered, query_gateway)
         if summary:
             typer.echo(f"Rules:    {summary}")
         typer.echo(f"Run without --dry-run to apply: sandboxctl policy sync {name}")

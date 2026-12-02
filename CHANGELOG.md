@@ -2,6 +2,17 @@
 
 <!-- version list -->
 
+## v2.8.9 (2026-12-02)
+
+### Bug Fixes
+
+- **opencode**: Compare transitions against persisted gateway attachments
+  ([`65e617b`](https://github.com/butler54/sandboxctl/commit/65e617b438cb4542cf651842b3d475d0f2c9de84))
+
+- **pi**: Stage host ponytail config to prevent double ladder injection
+  ([`ef07f92`](https://github.com/butler54/sandboxctl/commit/ef07f92d078eadae1d2646c9cf776a4ba624ca66))
+
+
 ## v2.8.8 (2026-12-02)
 
 ### Bug Fixes

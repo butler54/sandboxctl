@@ -373,6 +373,22 @@ class TestFindProviderOverlap:
         rules = {"_provider_x": {("*-aiplatform.googleapis.com", 443)}}
         assert find_provider_overlap(policy, rules) is None
 
+    def test_question_mark_patterns_are_conservatively_an_overlap(self) -> None:
+        """Two patterns can intersect through `?`; the star-only heuristic cannot prove them disjoint."""
+        policy = {"network_policies": {"wild": {"host": "api?.example.com", "port": 443}}}
+        rules = {"_provider_x": {("api1*.example.com", 443)}}
+        assert find_provider_overlap(policy, rules) is not None
+
+    def test_question_mark_pattern_still_allows_a_disjoint_literal(self) -> None:
+        policy = {"network_policies": {"wild": {"host": "api?.example.com", "port": 443}}}
+        rules = {"_provider_x": {("other1.example.com", 443)}}
+        assert find_provider_overlap(policy, rules) is None
+
+    def test_character_class_patterns_are_conservatively_an_overlap(self) -> None:
+        policy = {"network_policies": {"wild": {"host": "api[0-9].example.com", "port": 443}}}
+        rules = {"_provider_x": {("api1*.example.com", 443)}}
+        assert find_provider_overlap(policy, rules) is not None
+
     def test_empty_provider_rules_and_malformed_policy(self) -> None:
         assert find_provider_overlap({}, {"_provider_x": set()}) is None
         assert find_provider_overlap("not a mapping", {"_provider_x": {("h", 1)}}) is None

@@ -378,6 +378,7 @@ class TestDoctorCommand:
             patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
             patch("sandboxctl.health.diagnose", return_value=report),
+            patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox.default"),
         ):
             result = runner.invoke(app, ["doctor", "mybox"])
             assert result.exit_code == 0
@@ -394,6 +395,7 @@ class TestDoctorCommand:
             patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
             patch("sandboxctl.health.diagnose", return_value=report),
+            patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox.default"),
         ):
             result = runner.invoke(app, ["doctor", "mybox"])
             assert result.exit_code == 0
@@ -406,6 +408,7 @@ class TestDoctorCommand:
             patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
             patch("sandboxctl.health.diagnose", return_value=report) as mock_diag,
+            patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox.default"),
         ):
             result = runner.invoke(app, ["doctor", "mybox", "--no-recover"])
             assert result.exit_code == 0

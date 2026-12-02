@@ -749,3 +749,102 @@ class TestOpenCodeServerMode:
         assert "ssh" in popen_args
         assert "-fNL" in popen_args
         assert "openshell-mybox" in popen_args
+
+
+class TestSshHostResync:
+    """Missing/stale SSH alias: one re-sync attempt, then an actionable warning."""
+
+    def test_missing_alias_resyncs_once_then_warns(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Unresolved alias triggers exactly one re-sync, then a warning with
+        actionable guidance before falling back to openshell-<name>."""
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value=None),
+            patch("sandboxctl.open_cmd.osh.update_local_ssh_config") as mock_resync,
+            patch("sandboxctl.open_cmd.find_vscode_bin", return_value="/usr/bin/code"),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", return_value="yes"),
+            patch("sandboxctl.profile.load_profile", side_effect=FileNotFoundError),
+            patch("sandboxctl.open_cmd.subprocess.run") as mock_run,
+        ):
+            open_sandbox("mybox", config, mode="code")
+
+        # Exactly one idempotent re-sync attempt
+        mock_resync.assert_called_once_with("mybox")
+
+        out = capsys.readouterr().out
+        assert "WARNING" in out
+        assert "openshell sandbox ssh-config mybox" in out
+        assert "~/.config/openshell/ssh_config" in out
+        assert "sandboxctl doctor mybox" in out
+
+        # Fallback alias is used for the VS Code launch
+        launch_args = mock_run.call_args[0][0]
+        assert "ssh-remote+openshell-mybox" in launch_args[2]
+
+    def test_resync_success_skips_warning(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Alias resolving after the re-sync proceeds without a warning."""
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch(
+                "sandboxctl.open_cmd.resolve_ssh_host",
+                side_effect=[None, "openshell-mybox.default"],
+            ),
+            patch("sandboxctl.open_cmd.osh.update_local_ssh_config") as mock_resync,
+            patch("sandboxctl.open_cmd.find_vscode_bin", return_value="/usr/bin/code"),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", return_value="yes"),
+            patch("sandboxctl.profile.load_profile", side_effect=FileNotFoundError),
+            patch("sandboxctl.open_cmd.subprocess.run") as mock_run,
+        ):
+            open_sandbox("mybox", config, mode="code")
+
+        mock_resync.assert_called_once_with("mybox")
+        assert "WARNING" not in capsys.readouterr().out
+        launch_args = mock_run.call_args[0][0]
+        assert "ssh-remote+openshell-mybox.default" in launch_args[2]
+
+    def test_resolved_alias_skips_resync(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """An alias resolving on the first probe never triggers a re-sync."""
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch("sandboxctl.open_cmd.osh.update_local_ssh_config") as mock_resync,
+            patch("sandboxctl.open_cmd.find_vscode_bin", return_value="/usr/bin/code"),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", return_value="yes"),
+            patch("sandboxctl.profile.load_profile", side_effect=FileNotFoundError),
+            patch("sandboxctl.open_cmd.subprocess.run"),
+        ):
+            open_sandbox("mybox", config, mode="code")
+
+        mock_resync.assert_not_called()
+        assert "WARNING" not in capsys.readouterr().out
+
+    def test_opencode_server_missing_alias_warns(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """opencode-server mode prints the same actionable warning and uses
+        the fallback alias for the SSH port-forward."""
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value=None),
+            patch("sandboxctl.open_cmd.osh.update_local_ssh_config"),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe"),
+            patch("sandboxctl.open_cmd.subprocess.Popen") as mock_popen,
+        ):
+            open_sandbox("mybox", config, mode="opencode-server")
+
+        out = capsys.readouterr().out
+        assert "WARNING" in out
+        assert "openshell sandbox ssh-config mybox" in out
+        assert "sandboxctl doctor mybox" in out
+        popen_args = mock_popen.call_args[0][0]
+        assert popen_args[-1] == "openshell-mybox"

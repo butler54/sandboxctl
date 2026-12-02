@@ -1,0 +1,114 @@
+# Troubleshooting Inbound SSH (VS Code Remote-SSH)
+
+When `sandboxctl open <name> --code-only` (or `--code`) cannot attach VS Code
+to a sandbox — or the connection drops after a network blip — the cause is
+almost always on the **host side**: the SSH alias for the sandbox is missing or
+stale, or the connection lacks keepalives. This guide explains how sandboxctl
+resolves inbound SSH aliases and how to diagnose and fix failures.
+
+## The alias chain
+
+Connecting to a sandbox over SSH relies on three pieces, in order:
+
+1. **`openshell sandbox ssh-config <name>`** — asks the OpenShell gateway for
+   the sandbox's SSH entry (host, port, key material) as an `ssh_config`
+   snippet.
+2. **`~/.config/openshell/ssh_config`** — sandboxctl appends those snippets
+   here (`openshell.update_local_ssh_config`). Your `~/.ssh/config` must
+   `Include` this file:
+   ```
+   Include ~/.config/openshell/ssh_config
+   ```
+   Without the Include, the aliases exist but `ssh` never reads them.
+3. **The alias itself** — OpenShell has used two shapes across versions:
+   - bare: `openshell-<name>`
+   - workspace-scoped: `openshell-<name>.<workspace>` (commonly
+     `openshell-<name>.default`)
+
+   `sandboxctl` probes both shapes (`health.resolve_ssh_host`) and uses
+   whichever is live.
+
+If the entry is missing or stale (for example after the gateway re-issued the
+sandbox's port), `open` attempts **one idempotent re-sync** of
+`~/.config/openshell/ssh_config` and re-probes. If the alias still does not
+resolve, it prints an actionable warning — naming `openshell sandbox
+ssh-config <name>`, the Include, and the doctor command — before falling back
+to the historical `openshell-<name>` alias.
+
+## Keepalives (VSCODE-04 layer 1)
+
+VS Code Remote-SSH connections die on network blips when nothing keeps the
+TCP stream alive (NAT/firewall idle timeouts). Before launching VS Code,
+`open` writes an idempotent keepalive block to
+`~/.config/openshell/ssh_config`:
+
+```
+Host openshell-* openshell-*.*
+  ServerAliveInterval 60
+  ServerAliveCountMax 3
+  TCPKeepAlive yes
+  ConnectTimeout 10
+```
+
+The `Host` line covers both alias shapes, so workspace-scoped aliases get the
+same protection as bare ones. Re-running never duplicates the block.
+
+## VS Code connection reuse
+
+VS Code launches attach with `code --remote ssh-remote+<alias> <workspace>`.
+Because VS Code reuses a single SSH **control connection** per host alias for
+all its channels (window, extensions, port-forwards), the alias resolving
+correctly matters more than any per-channel setting: a stale alias can make
+VS Code silently open a window that never finishes connecting. If a VS Code
+window is stuck on "Setting up SSH host", close it, re-run
+`sandboxctl open <name> --code-only`, and check the warning output — an
+unresolved alias is reported there, not hidden.
+
+## Diagnose and fix
+
+Run doctor on the sandbox:
+
+```bash
+sandboxctl doctor <name>
+```
+
+The **Inbound SSH** section reports which alias resolved:
+
+```
+--- Inbound SSH ---
+  ✓ my-project: SSH alias resolved: openshell-my-project.default
+```
+
+or a failure with the fix hint:
+
+```
+--- Inbound SSH ---
+  ✗ my-project: No SSH alias for sandbox 'my-project' resolved (neither
+    openshell-<name> nor openshell-<name>.<workspace> is reachable)
+    Fix: Run: sandboxctl doctor my-project --fix (re-syncs ~/.config/openshell/ssh_config)
+```
+
+To re-sync the SSH config and re-ensure the keepalive block:
+
+```bash
+sandboxctl doctor <name> --fix
+```
+
+Manual fix, step by step:
+
+```bash
+# 1. Regenerate the sandbox's SSH entry
+openshell sandbox ssh-config <name>
+
+# 2. Verify your ~/.ssh/config includes the OpenShell-managed file
+grep -i "^Include .*openshell/ssh_config" ~/.ssh/config
+
+# 3. Probe both alias shapes
+ssh -o ConnectTimeout=3 openshell-<name>.default echo ok
+ssh -o ConnectTimeout=3 openshell-<name> echo ok
+```
+
+If both probes fail but `sandboxctl status <name>` shows the sandbox healthy,
+the gateway is likely unreachable from the host (see the Gateways section of
+`sandboxctl doctor`) — fix that first; the aliases point at the gateway's
+forwarded port.

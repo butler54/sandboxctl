@@ -26,7 +26,9 @@ from sandboxctl.doctor import (
     MCPOAuthCheck,
     SSHKeyCheck,
     check_host_credentials,
+    check_inbound_ssh,
     check_profile_readiness,
+    fix_inbound_ssh,
     fix_sandbox_credentials,
 )
 from sandboxctl.models import CredentialConfig
@@ -947,6 +949,7 @@ class TestDoctorCLI:
             patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
             patch("sandboxctl.health.diagnose", return_value=health_report),
+            patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox.default"),
         ):
             result = runner.invoke(app, ["doctor", "mybox"])
         assert result.exit_code == 0
@@ -970,6 +973,9 @@ class TestDoctorCLI:
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
             patch("sandboxctl.health.diagnose", return_value=health_report),
             patch("sandboxctl.doctor.fix_sandbox_credentials", return_value=fix_results),
+            patch("sandboxctl.openshell.update_local_ssh_config"),
+            patch("sandboxctl.openshell.ensure_ssh_keepalive"),
+            patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox.default"),
         ):
             result = runner.invoke(app, ["doctor", "mybox", "--fix"])
         assert result.exit_code == 0
@@ -1001,6 +1007,7 @@ class TestDoctorCLI:
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
             patch("sandboxctl.openshell.sandbox_list", return_value=sandboxes),
             patch("sandboxctl.health.diagnose", return_value=health_report),
+            patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-box1.default"),
         ):
             result = runner.invoke(app, ["doctor", "--all"])
         assert result.exit_code == 0
@@ -1214,3 +1221,97 @@ class TestProfileReadinessSshDeprecation:
 
         assert readiness["dev"] == []
         assert not any("[ssh]" in record.message for record in caplog.records)
+
+
+# =========================================================================
+# Inbound SSH (alias resolution + keepalive)
+# =========================================================================
+
+
+class TestInboundSsh:
+    def _mock_host_checks(self) -> list[CheckResult]:
+        return [CheckResult(passed=True, name="GitHub PAT", details="Authenticated as user")]
+
+    def test_check_reports_resolved_alias(self) -> None:
+        with patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox.default"):
+            result = check_inbound_ssh("mybox")
+        assert result.passed
+        assert result.name == "Inbound SSH"
+        assert "openshell-mybox.default" in result.details
+
+    def test_check_reports_failure_with_fix_hint(self) -> None:
+        with patch("sandboxctl.health.resolve_ssh_host", return_value=None):
+            result = check_inbound_ssh("mybox")
+        assert not result.passed
+        assert "No SSH alias" in result.details
+        assert result.fix_hint is not None
+        assert "--fix" in result.fix_hint
+
+    def test_fix_calls_resync_and_keepalive(self) -> None:
+        with (
+            patch("sandboxctl.openshell.update_local_ssh_config") as mock_update,
+            patch("sandboxctl.openshell.ensure_ssh_keepalive") as mock_keepalive,
+            patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox"),
+        ):
+            result = fix_inbound_ssh("mybox")
+        mock_update.assert_called_once_with("mybox")
+        mock_keepalive.assert_called_once()
+        assert result.success
+        assert "openshell-mybox" in result.details
+
+    def test_fix_reports_failure_when_still_unresolved(self) -> None:
+        with (
+            patch("sandboxctl.openshell.update_local_ssh_config"),
+            patch("sandboxctl.openshell.ensure_ssh_keepalive"),
+            patch("sandboxctl.health.resolve_ssh_host", return_value=None),
+        ):
+            result = fix_inbound_ssh("mybox")
+        assert not result.success
+
+    def test_fix_reports_error_when_resync_raises(self) -> None:
+        with (
+            patch("sandboxctl.openshell.update_local_ssh_config", side_effect=OSError("boom")),
+            patch("sandboxctl.openshell.ensure_ssh_keepalive"),
+            patch("sandboxctl.health.resolve_ssh_host"),
+        ):
+            result = fix_inbound_ssh("mybox")
+        assert not result.success
+        assert "boom" in result.details
+
+    def test_doctor_cli_shows_inbound_ssh_section(self) -> None:
+        health_report = MagicMock(
+            healthy=True,
+            details=["Gateway: running", "Container: running"],
+            recovery_action="none",
+        )
+        with (
+            patch("sandboxctl.cli.load_config", return_value=MagicMock()),
+            patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
+            patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
+            patch("sandboxctl.health.diagnose", return_value=health_report),
+            patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox.default"),
+        ):
+            result = runner.invoke(app, ["doctor", "mybox"])
+        assert result.exit_code == 0
+        assert "Inbound SSH" in result.output
+        assert "openshell-mybox.default" in result.output
+
+    def test_doctor_cli_fix_runs_inbound_ssh_fix(self) -> None:
+        health_report = MagicMock(healthy=True, details=[], recovery_action="none")
+        with (
+            patch("sandboxctl.cli.load_config", return_value=MagicMock()),
+            patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
+            patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
+            patch("sandboxctl.health.diagnose", return_value=health_report),
+            patch("sandboxctl.doctor.fix_sandbox_credentials", return_value=[]),
+            patch("sandboxctl.doctor.fix_policy_drift") as mock_policy_fix,
+            patch("sandboxctl.openshell.update_local_ssh_config") as mock_update,
+            patch("sandboxctl.openshell.ensure_ssh_keepalive") as mock_keepalive,
+            patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox"),
+        ):
+            mock_policy_fix.return_value = FixResult(success=True, name="policy", details="ok")
+            result = runner.invoke(app, ["doctor", "mybox", "--fix"])
+        assert result.exit_code == 0
+        assert "Fix: Inbound SSH" in result.output
+        mock_update.assert_called_once_with("mybox")
+        mock_keepalive.assert_called_once()

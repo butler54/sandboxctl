@@ -75,3 +75,6 @@ sandboxctl open my-project --pi-only
 - [Egress troubleshooting](doctor.md) — `open` prints a warning when the
   sandbox's policy has drifted from its profile; run
   `sandboxctl policy sync NAME` to reconcile
+- [SSH troubleshooting](../troubleshooting-ssh.md) — how the inbound SSH
+  alias is resolved for VS Code Remote-SSH, the keepalive setup, and what to
+  do when `open` warns that no alias resolved

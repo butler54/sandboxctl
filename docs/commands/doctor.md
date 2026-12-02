@@ -50,6 +50,15 @@ policy with the rendered profile policy. `doctor --fix` reloads network-only
 drift. Filesystem or Landlock policy drift cannot be hot-reloaded and is
 reported with the required restart command instead.
 
+## Inbound SSH
+
+For every checked sandbox, doctor probes the inbound SSH aliases
+(`openshell-<name>` and the workspace-scoped `openshell-<name>.<workspace>`)
+from the host and reports which alias resolved. `doctor --fix` re-syncs
+`~/.config/openshell/ssh_config` from the gateway and re-ensures the
+keepalive block. See [SSH troubleshooting](../troubleshooting-ssh.md) for the
+full alias chain and manual fix steps.
+
 ## Egress diagnostics
 
 For every running sandbox, doctor also runs a static egress correlation: it

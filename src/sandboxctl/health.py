@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from enum import Enum
 
@@ -14,6 +15,12 @@ from enum import Enum
 _CONTAINER_PREFIX = "openshell-sandbox-"
 # Workspace-scoped naming (OpenShell 0.0.9x+): openshell-{workspace}--{name}-{uuid}
 _WORKSPACE_SCOPED_RE = r"^openshell-[^-]+--{name}-[0-9a-f-]+$"
+# Supervisor sidecar (OpenShell >= 0.1.7): openshell-supervisor-{sandbox-uuid}
+_SUPERVISOR_PREFIX = "openshell-supervisor-"
+_UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+# Bounded wait for a wedged sandbox to leave the Starting phase (#236).
+_WEDGE_PHASE_TIMEOUT = 60.0
+_WEDGE_POLL_INTERVAL = 2.0
 
 
 class ContainerState(Enum):
@@ -486,6 +493,163 @@ def _openshell_cli(args: list[str], timeout: int = 180) -> subprocess.CompletedP
         return None
 
 
+# ---------------------------------------------------------------------------
+# Starting-phase wedge recovery (#236)
+# ---------------------------------------------------------------------------
+
+
+def _sandbox_output(sandbox_name: str, args: list[str]) -> str | None:
+    """Combined output of a read-only openshell command; None on any failure."""
+    result = _openshell_cli(args)
+    if result is None or result.returncode != 0:
+        return None
+    return f"{result.stdout}\n{result.stderr}"
+
+
+def _sandbox_phase_reason(sandbox_name: str) -> tuple[str | None, str | None]:
+    """Best-effort (phase, reason) for a sandbox from `openshell sandbox get`.
+
+    The exact output shape varies across OpenShell versions, so the phase is
+    detected by word match rather than a fixed table layout.
+    """
+    try:
+        output = _sandbox_output(sandbox_name, ["sandbox", "get", sandbox_name])
+    except Exception:  # noqa: BLE001 — phase probing must never break recovery
+        return None, None
+    if output is None:
+        return None, None
+    phase = "Starting" if re.search(r"\bStarting\b", output) else None
+    reason = "SupervisorNotConnected" if "SupervisorNotConnected" in output else None
+    return phase, reason
+
+
+def _is_starting_wedge(sandbox_name: str, start_result: subprocess.CompletedProcess[str] | None) -> bool:
+    """Detect a sandbox wedged in Starting with stale running containers (#236).
+
+    Two signals, either sufficient: StartSandbox rejected because podman
+    reports a still-running generation, or the gateway phase is Starting with
+    a SupervisorNotConnected reason (main process died, containers still up —
+    stop is rejected for the wrong phase, start for the running generation).
+    """
+    if start_result is not None and "already running generation" in f"{start_result.stderr}{start_result.stdout}":
+        return True
+    phase, reason = _sandbox_phase_reason(sandbox_name)
+    return phase == "Starting" and reason == "SupervisorNotConnected"
+
+
+def _container_exists(container_name: str) -> bool:
+    try:
+        result = _run(
+            ["podman", "ps", "-a", "--filter", f"name=^{container_name}$", "--format", "{{.Names}}"],
+            env=_podman_env(),
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and container_name in result.stdout.split()
+
+
+def _sandbox_uuid(sandbox_name: str, sandbox_container: str | None) -> str | None:
+    """Resolve the sandbox UUID: from the workspace-scoped container name, else `sandbox get`."""
+    if sandbox_container:
+        match = _UUID_RE.search(sandbox_container)
+        if match:
+            return match.group(0).lower()
+    try:
+        output = _sandbox_output(sandbox_name, ["sandbox", "get", sandbox_name])
+    except Exception:  # noqa: BLE001 — UUID probing must never break recovery
+        return None
+    if output is None:
+        return None
+    match = _UUID_RE.search(output)
+    return match.group(0).lower() if match else None
+
+
+def resolve_wedge_containers(sandbox_name: str) -> list[str]:
+    """Resolve the stale podman containers holding a wedged sandbox (#236).
+
+    The sandbox container (legacy or workspace-scoped naming) plus the
+    supervisor sidecar (``openshell-supervisor-<uuid>``). Volumes are never
+    touched. Empty when nothing could be resolved.
+    """
+    containers: list[str] = []
+    sandbox_container = resolve_container_name(sandbox_name)
+    if sandbox_container:
+        containers.append(sandbox_container)
+    uuid = _sandbox_uuid(sandbox_name, sandbox_container)
+    if uuid:
+        supervisor = f"{_SUPERVISOR_PREFIX}{uuid}"
+        if _container_exists(supervisor):
+            containers.append(supervisor)
+    return containers
+
+
+def _podman_stop_containers(containers: list[str]) -> bool:
+    """Stop stale containers (--ignore: already-stopped is fine); True when at least one was targeted."""
+    stopped_any = False
+    for container in containers:
+        try:
+            result = _run(["podman", "stop", "--ignore", "-t", "10", container], timeout=60, env=_podman_env())
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            return False
+        if result.returncode != 0:
+            return False
+        stopped_any = True
+    return stopped_any
+
+
+def _wait_phase_leaves_starting(sandbox_name: str, timeout: float = _WEDGE_PHASE_TIMEOUT) -> bool:
+    """Bounded wait for the phase to leave Starting (expected: Error).
+
+    An unreadable phase never blocks — the stop/start retry that follows is
+    the actual recovery step.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        phase, _reason = _sandbox_phase_reason(sandbox_name)
+        if phase is None or phase != "Starting":
+            return True
+        time.sleep(_WEDGE_POLL_INTERVAL)
+    return False
+
+
+def _report_unresolvable_wedge(sandbox_name: str, containers: list[str] | None = None) -> None:
+    """Print an actionable manual-recovery path instead of hanging or faking success."""
+    lines = [
+        f"ERROR: sandbox '{sandbox_name}' is wedged in the Starting phase (supervisor not connected) "
+        "but its stale podman containers could not be resolved or stopped automatically.",
+        "Manual recovery (volumes are preserved — never delete them):",
+        f"  openshell sandbox get {sandbox_name}    # note the sandbox UUID",
+        "  podman ps -a | grep -E 'openshell-supervisor-|openshell-.*--'",
+    ]
+    if containers:
+        lines.append(f"  podman stop {' '.join(containers)}")
+    lines.append(f"  openshell sandbox stop {sandbox_name} && openshell sandbox start {sandbox_name}")
+    print("\n".join(lines), file=sys.stderr)
+
+
+def _recover_starting_wedge(sandbox_name: str) -> bool:
+    """Unwedge a Starting-phase sandbox whose containers are still up (#236).
+
+    podman-stop the stale sandbox + supervisor containers, wait (bounded)
+    for the phase to leave Starting, then stop → start through the gateway.
+    """
+    containers = resolve_wedge_containers(sandbox_name)
+    if not containers:
+        _report_unresolvable_wedge(sandbox_name)
+        return False
+    if not _podman_stop_containers(containers):
+        _report_unresolvable_wedge(sandbox_name, containers)
+        return False
+    _wait_phase_leaves_starting(sandbox_name)
+    stopped = _openshell_cli(["sandbox", "stop", sandbox_name])
+    if stopped is None or stopped.returncode != 0:
+        # Stop may be rejected if the phase already moved past Starting on
+        # its own; the start retry below decides success.
+        pass
+    retry = _openshell_cli(["sandbox", "start", sandbox_name])
+    return retry is not None and retry.returncode == 0
+
+
 def recover_container(sandbox_name: str) -> bool:
     """Attempt to start a stopped sandbox (safe — no data loss).
 
@@ -496,8 +660,10 @@ def recover_container(sandbox_name: str) -> bool:
     file (and the supervisor container, created with restart=no, is never
     started at all). When the sandbox sits in the Error phase the gateway
     rejects StartSandbox ("stop the sandbox before retrying start"), so stop
-    first and retry. Raw ``podman start`` remains as a fallback for older
-    gateways or when the gateway is unreachable.
+    first and retry. Sandboxes wedged in the Starting phase with stale
+    running containers (#236) are unwedged by stopping those containers
+    before the stop → start retry. Raw ``podman start`` remains as a fallback
+    for older gateways or when the gateway is unreachable.
     """
     # Preferred: gateway-mediated start (re-provisions supervisor + bootstrap).
     result = _openshell_cli(["sandbox", "start", sandbox_name])
@@ -515,6 +681,14 @@ def recover_container(sandbox_name: str) -> bool:
             retry = _openshell_cli(["sandbox", "start", sandbox_name])
             if retry is not None and retry.returncode == 0:
                 return True
+
+    # Sandboxes wedged in Starting with stale running containers (#236):
+    # stop is rejected (wrong phase), start is rejected (already running
+    # generation). Stop the stale containers, wait (bounded) for the phase
+    # to move, then stop → start through the gateway.
+    if result is not None and result.returncode != 0 and _is_starting_wedge(sandbox_name, result):
+        if _recover_starting_wedge(sandbox_name):
+            return True
 
     # Fallback: raw container start (pre-0.1.7 gateways, gateway unreachable).
     container_name = resolve_container_name(sandbox_name)
@@ -631,7 +805,10 @@ def diagnose(sandbox_name: str, auto_recover: bool = True) -> HealthReport:
 
     if container_state == ContainerState.MISSING:
         recovery_action = "container_missing_needs_recreate"
-        details.append("Container not found — needs `sandboxctl create` to recreate")
+        # Neutral wording (#236): whether the sandbox is unknown or a known
+        # one that was deleted is classified by the callers (open/doctor),
+        # which have the config and association stores.
+        details.append("Container not found (no matching podman container)")
 
     ssh_ok = False
     if container_state == ContainerState.RUNNING:

@@ -852,6 +852,13 @@ def doctor(
                 typer.echo(f"      {detail}")
             if not report.healthy:
                 typer.echo(f"      Recovery: {report.recovery_action}")
+                if report.recovery_action == "container_missing_needs_recreate":
+                    # Unknown vs deleted sandbox (#236): same classification
+                    # as `open` — a name that never existed is a typo.
+                    from sandboxctl.open_cmd import missing_sandbox_guidance
+
+                    for line in missing_sandbox_guidance(sname, cfg):
+                        typer.echo(f"      {line}")
 
     # Section 2c: Inbound SSH (alias resolution from this host)
     if sandbox_names:

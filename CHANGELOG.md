@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.1 (2026-12-02)
+
+### Bug Fixes
+
+- **pi**: Validate the plan before credentials and complete schema/defaults
+  ([`ce1a531`](https://github.com/butler54/sandboxctl/commit/ce1a5319f7a25a0cffc42a815d5f0362f8e18296))
+
+
 ## v2.8.0 (2026-12-02)
 
 ### Features

@@ -10,11 +10,13 @@ from typer.testing import CliRunner
 
 from sandboxctl.cli import app
 from sandboxctl.mcp_auth import (
+    ForwardError,
     extract_authorize_url,
     extract_callback_port,
     host_mcp_servers,
     mcp_server_connected,
     sanitize_log_tail,
+    start_forward,
 )
 from sandboxctl.openshell import ExecOutcome, SandboxError
 
@@ -275,6 +277,19 @@ class TestMcpAuthCommand:
         assert result.exit_code == 0, result.output
         result.gateway.assert_called_once_with("sbx")
         assert result.popen.call_args.kwargs["env"] == gateway_env
+
+    def test_forward_gateway_resolution_error_fails_closed(self) -> None:
+        """M7: never forward through the active gateway when resolution fails."""
+        with (
+            patch(
+                "sandboxctl.mcp_auth.osh.gateway_env_for_sandbox",
+                side_effect=SandboxError("gateway 'gone' is not configured"),
+            ),
+            patch("sandboxctl.mcp_auth.subprocess.Popen") as popen,
+        ):
+            with pytest.raises(ForwardError, match="Could not resolve the gateway"):
+                start_forward("sbx", 53912)
+        popen.assert_not_called()
 
     def test_auth_process_terminated_on_success(self) -> None:
         exec_mock = FakeExec()

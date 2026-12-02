@@ -70,8 +70,8 @@ def _target_gateway(name: str, gateway: str | None) -> str | None:
         from sandboxctl.config import load_config
 
         config = load_config()
-    except Exception:  # noqa: BLE001 — config unloadable = no gateway knowledge
-        return None
+    except Exception as exc:  # noqa: BLE001 — explicit gateway-resolution failure
+        raise SandboxError(f"could not load configuration to resolve the gateway for sandbox '{name}': {exc}") from exc
     return gateways.resolve_gateway_for_sandbox(name, config)
 
 

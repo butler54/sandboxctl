@@ -61,6 +61,7 @@ from sandboxctl.provider_profiles import (
     bounded_provider_id,
     custom_provider_profile,
     kebab_provider_id,
+    validate_reserved_provider_names,
 )
 
 logger = logging.getLogger(__name__)
@@ -2995,6 +2996,54 @@ def composed_provider_rules(config: SandboxctlConfig, providers: list[str]) -> d
     return rules
 
 
+def _validate_provider_plan_names(
+    plans: list[ProviderPlan],
+    custom_gateway_names: dict[str, str],
+) -> None:
+    """Reject reserved or duplicate gateway provider names before any mutation.
+
+    Built-in provider names are reserved even when their plan is skipped for a
+    missing credential: a custom provider with the same generated name would
+    still overwrite the built-in profile file on the next import. Names are
+    checked against the *generated* ids, so pi's agent-scoped/versioned
+    spelling of a reserved provider id remains distinct and valid.
+
+    The plan's gateway provider names and profile ids must also be unique: the
+    profiles share one global providers directory, and the gateway keys
+    providers by name, so two plan entries that agree on either would silently
+    replace one another.
+    """
+    try:
+        validate_reserved_provider_names(custom_gateway_names, context="provider plan")
+    except ValueError as exc:
+        raise SandboxError(f"{exc}. No provider profiles were written.") from exc
+
+    seen_names: dict[str, str] = {}
+    seen_profile_ids: dict[str, str] = {}
+    for plan in plans:
+        if plan.skip_message:
+            continue
+        owner = plan.create_type or plan.name
+        previous = seen_names.get(plan.name)
+        if previous is not None:
+            raise SandboxError(
+                f"provider plan rejected: gateway provider name {plan.name!r} is planned more than "
+                f"once ({previous!r} and {owner!r}). Rename the custom provider so it cannot replace "
+                "a built-in provider. No provider profiles were written."
+            )
+        seen_names[plan.name] = owner
+        if plan.profile_id is None:
+            continue
+        previous_profile = seen_profile_ids.get(plan.profile_id)
+        if previous_profile is not None:
+            raise SandboxError(
+                f"provider plan rejected: provider profile id {plan.profile_id!r} is planned more "
+                f"than once ({previous_profile!r} and {owner!r}); imports would overwrite one "
+                "another. No provider profiles were written."
+            )
+        seen_profile_ids[plan.profile_id] = owner
+
+
 def plan_providers(
     config: SandboxctlConfig,
     policy_path: Path | None = None,
@@ -3009,6 +3058,10 @@ def plan_providers(
     create leaves the global provider profiles untouched.
     """
     plans: list[ProviderPlan] = []
+    # Validate every configured custom provider's *generated* gateway name,
+    # including providers disabled for this profile: a profile switch could
+    # bring one into scope later, and a reserved id is invalid in any plan.
+    custom_gateway_names = custom_provider_gateway_names(config, profile)
     account_user = os.environ.get("USER", "sandboxctl")
     github_service = config.keychain_github
 
@@ -3111,6 +3164,7 @@ def plan_providers(
                 credential_required=True,
             )
         )
+    _validate_provider_plan_names(plans, custom_gateway_names)
     return plans
 
 
@@ -3137,6 +3191,10 @@ def setup_providers(
     """
     if plans is None:
         plans = plan_providers(config, policy_path, profile=profile)
+    else:
+        # A caller-supplied plan must satisfy the same reserved/unique-name
+        # rules before the first profile import or provider create.
+        _validate_provider_plan_names(plans, custom_provider_gateway_names(config, profile))
 
     providers: list[str] = []
     for plan in plans:

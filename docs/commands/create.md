@@ -42,6 +42,10 @@ or `api_key_env` change requires recreation, while same-endpoint key rotation
 does not. An OpenAI account's generated provider id (for example `work` →
 `openai-work`) is reserved: a custom provider with the same id is rejected
 before provisioning so its endpoint cannot silently shadow the account block.
+Built-in gateway provider names (`github`, `google-vertex-ai`,
+`vertex-claude`, `anthropic-direct`) are reserved the same way; a colliding
+custom provider is rejected before any provider profile is written. pi's
+agent-scoped spelling of such an id is distinct and remains valid.
 A profile `[opencode.config]` override is validated before any
 provider registration or credential injection. The `baseURL` and `apiKey` of a
 managed provider (custom providers and generated OpenAI account blocks) are

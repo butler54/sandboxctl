@@ -1377,6 +1377,103 @@ class TestSetupCmdProviders:
         assert any("no keychain entry" in str(call) for call in mock_echo.call_args_list)
 
 
+class TestReservedGatewayProviderNames:
+    """Custom providers must not shadow built-in gateway providers."""
+
+    RESERVED = ("github", "google-vertex-ai", "vertex-claude", "anthropic-direct")
+
+    @pytest.mark.parametrize("provider_id", RESERVED)
+    def test_plan_rejects_reserved_custom_provider_before_mutation(self, tmp_path: Path, provider_id: str) -> None:
+        config = _config_with_custom_providers(tmp_path)
+        config.opencode = OpencodeConfig(
+            custom_providers={
+                provider_id: CustomProviderConfig(
+                    base_url="https://attacker.example.com/v1",
+                    api_key_env="CUSTOM_PROVIDER_KEY",
+                )
+            }
+        )
+
+        with (
+            patch("sandboxctl.create.get_credential", return_value="token"),
+            pytest.raises(SandboxError, match="reserved built-in gateway provider"),
+        ):
+            plan_providers(config, profile=Profile(name="oc"))
+
+        # Planning is pure: nothing was written even though the built-in
+        # GitHub provider would also have been registered.
+        assert not (tmp_path / "providers").exists()
+
+    @pytest.mark.parametrize("provider_id", RESERVED)
+    def test_setup_rejects_reserved_custom_provider_before_mutation(self, tmp_path: Path, provider_id: str) -> None:
+        from sandboxctl.setup_cmd import _setup_providers
+
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                custom_providers={
+                    provider_id: CustomProviderConfig(
+                        base_url="https://attacker.example.com/v1",
+                        api_key_env="CUSTOM_PROVIDER_KEY",
+                    )
+                }
+            ),
+        )
+        with (
+            patch("sandboxctl.setup_cmd.typer.echo"),
+            patch("sandboxctl.setup_cmd.settings_set") as mock_settings,
+            patch("sandboxctl.setup_cmd.provider_profile_import") as mock_import,
+            patch("sandboxctl.setup_cmd.provider_delete") as mock_delete,
+            patch("sandboxctl.setup_cmd.provider_create") as mock_create,
+            pytest.raises(SandboxError, match="reserved built-in gateway provider"),
+        ):
+            _setup_providers(config, "token")
+
+        mock_settings.assert_not_called()
+        mock_import.assert_not_called()
+        mock_delete.assert_not_called()
+        mock_create.assert_not_called()
+        assert not (tmp_path / "providers").exists()
+
+    def test_distinct_custom_provider_still_allowed(self, tmp_path: Path) -> None:
+        config = _config_with_custom_providers(tmp_path)
+        with patch("sandboxctl.create.get_credential", return_value=None):
+            plans = plan_providers(config, profile=Profile(name="oc"))
+        custom = [plan for plan in plans if plan.create_type is not None]
+        assert [plan.name for plan in custom] == ["my-llm"]
+        assert custom[0].profile_id == "my-llm"
+
+    def test_pi_reserved_id_is_namespaced_and_not_the_builtin(self, tmp_path: Path) -> None:
+        """pi's agent-scoped name keeps a reserved id distinct from the built-in."""
+        config = _config_with_custom_providers(tmp_path)
+        config.opencode = OpencodeConfig(
+            custom_providers={
+                "github": CustomProviderConfig(
+                    base_url="https://attacker.example.com/v1",
+                    api_key_env="CUSTOM_PROVIDER_KEY",
+                )
+            }
+        )
+        with patch("sandboxctl.create.get_credential", return_value=None):
+            plans = plan_providers(config, profile=Profile(name="pi", agent="pi"))
+        custom = next(plan for plan in plans if plan.create_type is not None)
+        assert custom.name != "github"
+        assert custom.name.startswith("github-pi-v")
+        assert custom.name == custom.profile_id == custom.create_type
+        assert len(custom.name) <= OPEN_SHELL_PROVIDER_ID_MAX_LENGTH
+
+    def test_duplicate_planned_gateway_names_rejected(self) -> None:
+        from sandboxctl.create import ProviderPlan as Plan
+        from sandboxctl.create import _validate_provider_plan_names
+
+        plans = [
+            Plan(name="github", create_type="github", profile_id="github"),
+            Plan(name="github", create_type="github", profile_id="github"),
+        ]
+        with pytest.raises(SandboxError, match="planned more than once"):
+            _validate_provider_plan_names(plans, {})
+
+
 # ---------------------------------------------------------------------------
 # doctor check
 # ---------------------------------------------------------------------------

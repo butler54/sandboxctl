@@ -165,6 +165,14 @@ credentials, attachment records, and profile scope. Agent-scoped (pi) provider
 names also carry a naming-scheme version so a provider pinned by an older
 sandboxctl can coexist with the current identity.
 
+Built-in gateway provider names and profile ids — `github`, `google-vertex-ai`,
+`vertex-claude`, and `anthropic-direct` — are reserved for the managed
+GitHub/Vertex/Anthropic integrations. A custom provider whose generated name
+matches one is rejected before setup or create writes a provider profile, so it
+cannot replace the built-in endpoint, profile, or credential. pi's
+agent-scoped spelling (for example `github-pi-v3-<digest>`) is distinct from the
+built-in name and remains valid.
+
 OpenShell 0.1.7 limits a provider type to 64 characters. Since the same
 generated value is used as the provider name, type, profile id, and composed
 policy rule, sandboxctl bounds every one of them to that limit. When the

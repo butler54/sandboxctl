@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import socket
 from unittest.mock import MagicMock, patch
 
 import pytest
+import typer
 
-from sandboxctl.open_cmd import open_sandbox
+from sandboxctl.open_cmd import _OPENCODE_SERVER_BACKOFF, open_sandbox
 
 
 class TestOpenSandboxHealth:
@@ -725,30 +727,239 @@ class TestOpenOpenCodeMode:
 
 
 class TestOpenCodeServerMode:
-    def test_starts_server_and_port_forward(self) -> None:
-        """opencode-server mode runs opencode serve and starts SSH port-forward."""
+    """--opencode-server: readiness, idempotency, port fallback, tunnel errors.
+
+    All sandbox exec / ssh is mocked; no live sandbox is touched. The tunnel
+    is established with subprocess.run (captured), the health probe runs
+    inside the sandbox via sandbox_exec_pipe_result.
+    """
+
+    def test_starts_server_and_port_forward(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Cold start: serve launched, readiness polled, tunnel established."""
         report = MagicMock(healthy=True)
         config = MagicMock()
+        run_mock = MagicMock(return_value=MagicMock(returncode=0, stderr=""))
 
         with (
             patch("sandboxctl.open_cmd.diagnose", return_value=report),
             patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
-            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe") as mock_pipe,
-            patch("sandboxctl.open_cmd.subprocess.Popen") as mock_popen,
+            patch("sandboxctl.open_cmd._opencode_server_healthy", side_effect=[False, True, True]),
+            patch("sandboxctl.open_cmd._opencode_major_version", return_value=2),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe") as pipe_mock,
+            patch("sandboxctl.open_cmd.subprocess.run", run_mock),
+            patch("sandboxctl.open_cmd.time.sleep"),
         ):
             open_sandbox("mybox", config, mode="opencode-server")
 
         # Sandbox exec contains opencode serve
-        pipe_script = mock_pipe.call_args[0][1]
-        assert "opencode serve" in pipe_script
-        assert "--hostname 0.0.0.0" in pipe_script
+        serve_scripts = [c.args[1] for c in pipe_mock.call_args_list if "opencode serve" in c.args[1]]
+        assert serve_scripts, "expected an `opencode serve` launch"
+        assert "--hostname 0.0.0.0" in serve_scripts[0]
 
-        # SSH port-forward spawned
-        mock_popen.assert_called_once()
-        popen_args = mock_popen.call_args[0][0]
-        assert "ssh" in popen_args
-        assert "-fNL" in popen_args
-        assert "openshell-mybox" in popen_args
+        # SSH port-forward established with ExitOnForwardFailure
+        run_mock.assert_called_once()
+        ssh_cmd = run_mock.call_args.args[0]
+        assert ssh_cmd[0] == "ssh"
+        assert "-fNL" in ssh_cmd
+        assert "ExitOnForwardFailure=yes" in ssh_cmd
+        assert "localhost:4096:localhost:4096" in ssh_cmd
+        assert ssh_cmd[-1] == "openshell-mybox"
+
+        out = capsys.readouterr().out
+        assert "OpenCode server ready at http://localhost:4096" in out
+        assert "opencode --server http://localhost:4096" in out
+
+    def test_not_ready_fails_with_log_tail(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Server never answers /api/info → polls, prints log tail, exits non-zero."""
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        run_mock = MagicMock()
+
+        def fake_pipe(name: str, script: str) -> str:
+            if "tail" in script:
+                return "FATAL: cannot bind port 4096"
+            return ""
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch("sandboxctl.open_cmd._opencode_server_healthy", return_value=False),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", side_effect=fake_pipe),
+            patch("sandboxctl.open_cmd.subprocess.run", run_mock),
+            patch("sandboxctl.open_cmd.time.sleep") as mock_sleep,
+        ):
+            with pytest.raises(typer.Exit):
+                open_sandbox("mybox", config, mode="opencode-server")
+
+        # Polling happened with backoff, then gave up
+        assert mock_sleep.call_count >= len(_OPENCODE_SERVER_BACKOFF)
+        # No tunnel was established for a dead server
+        run_mock.assert_not_called()
+        out = capsys.readouterr().out
+        assert "did not become ready" in out
+        assert "cannot bind port 4096" in out
+
+    def test_already_healthy_skips_second_serve(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Server already answers /api/info → no second serve, tunnel ensured."""
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        run_mock = MagicMock(return_value=MagicMock(returncode=0, stderr=""))
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch("sandboxctl.open_cmd._opencode_server_healthy", return_value=True),
+            patch("sandboxctl.open_cmd._opencode_major_version", return_value=2),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe") as pipe_mock,
+            patch("sandboxctl.open_cmd.subprocess.run", run_mock),
+        ):
+            open_sandbox("mybox", config, mode="opencode-server")
+
+        # No `opencode serve` launch, but the tunnel was still ensured
+        assert all("opencode serve" not in c.args[1] for c in pipe_mock.call_args_list)
+        run_mock.assert_called_once()
+        out = capsys.readouterr().out
+        assert "already running" in out
+
+    def test_host_port_busy_picks_next_port(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Host port 4096 in use → next free local port; printed URL matches."""
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        run_mock = MagicMock(return_value=MagicMock(returncode=0, stderr=""))
+
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        blocker.bind(("127.0.0.1", 4096))
+        blocker.listen(1)
+        try:
+            with (
+                patch("sandboxctl.open_cmd.diagnose", return_value=report),
+                patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+                patch("sandboxctl.open_cmd._opencode_server_healthy", return_value=True),
+                patch("sandboxctl.open_cmd._opencode_major_version", return_value=2),
+                patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe"),
+                patch("sandboxctl.open_cmd.subprocess.run", run_mock),
+            ):
+                open_sandbox("mybox", config, mode="opencode-server")
+        finally:
+            blocker.close()
+
+        ssh_cmd = run_mock.call_args.args[0]
+        assert "localhost:4097:localhost:4096" in ssh_cmd
+        out = capsys.readouterr().out
+        assert "http://localhost:4097" in out
+        assert "http://localhost:4096" not in out
+
+    def test_tunnel_failure_surfaces_stderr(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """ssh -fNL failure → stderr surfaced with command context, non-zero exit."""
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        run_mock = MagicMock(return_value=MagicMock(returncode=255, stderr="bind: Address already in use", stdout=""))
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch("sandboxctl.open_cmd._opencode_server_healthy", return_value=True),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe"),
+            patch("sandboxctl.open_cmd.subprocess.run", run_mock),
+        ):
+            with pytest.raises(typer.Exit):
+                open_sandbox("mybox", config, mode="opencode-server")
+
+        out = capsys.readouterr().out
+        assert "SSH port-forward failed" in out
+        assert "Address already in use" in out
+        assert "ssh" in out
+
+    def test_version_hint_v1(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """opencode v1 → `opencode attach <url>`."""
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        run_mock = MagicMock(return_value=MagicMock(returncode=0, stderr=""))
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch("sandboxctl.open_cmd._opencode_server_healthy", return_value=True),
+            patch("sandboxctl.open_cmd._opencode_major_version", return_value=1),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe"),
+            patch("sandboxctl.open_cmd.subprocess.run", run_mock),
+        ):
+            open_sandbox("mybox", config, mode="opencode-server")
+
+        out = capsys.readouterr().out
+        assert "opencode attach http://localhost:4096" in out
+        assert "--server" not in out
+
+    def test_version_hint_v2(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """opencode v2 → `opencode --server <url>`."""
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        run_mock = MagicMock(return_value=MagicMock(returncode=0, stderr=""))
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch("sandboxctl.open_cmd._opencode_server_healthy", return_value=True),
+            patch("sandboxctl.open_cmd._opencode_major_version", return_value=2),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe"),
+            patch("sandboxctl.open_cmd.subprocess.run", run_mock),
+        ):
+            open_sandbox("mybox", config, mode="opencode-server")
+
+        out = capsys.readouterr().out
+        assert "opencode --server http://localhost:4096" in out
+        assert "attach" not in out
+
+    def test_version_hint_unknown_prints_both(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Version detection failure → both connect commands, no assumption."""
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        run_mock = MagicMock(return_value=MagicMock(returncode=0, stderr=""))
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch("sandboxctl.open_cmd._opencode_server_healthy", return_value=True),
+            patch("sandboxctl.open_cmd._opencode_major_version", return_value=None),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe"),
+            patch("sandboxctl.open_cmd.subprocess.run", run_mock),
+        ):
+            open_sandbox("mybox", config, mode="opencode-server")
+
+        out = capsys.readouterr().out
+        assert "opencode attach http://localhost:4096" in out
+        assert "opencode --server http://localhost:4096" in out
+
+    def test_password_staged_not_echoed(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """OPENCODE_SERVER_PASSWORD set → staged via upsert_bashrc_export, never echoed."""
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        run_mock = MagicMock(return_value=MagicMock(returncode=0, stderr=""))
+        secret = "s3cret-hunter2"
+
+        def fake_pipe(name: str, script: str) -> str:
+            assert secret not in script, "password must not appear in any sandbox exec script"
+            return "opencode 2.3.2"
+
+        monkeypatch.setenv("OPENCODE_SERVER_PASSWORD", secret)
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch("sandboxctl.open_cmd._opencode_server_healthy", side_effect=[False, True, True]),
+            patch("sandboxctl.open_cmd.upsert_bashrc_export") as mock_upsert,
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", side_effect=fake_pipe),
+            patch("sandboxctl.open_cmd.subprocess.run", run_mock),
+            patch("sandboxctl.open_cmd.time.sleep"),
+        ):
+            open_sandbox("mybox", config, mode="opencode-server")
+
+        mock_upsert.assert_called_once_with("mybox", "OPENCODE_SERVER_PASSWORD", secret)
+        out = capsys.readouterr().out
+        assert secret not in out
+        assert "OPENCODE_SERVER_PASSWORD" in out  # staged notice (name only)
 
 
 class TestSshHostResync:
@@ -832,13 +1043,16 @@ class TestSshHostResync:
         the fallback alias for the SSH port-forward."""
         report = MagicMock(healthy=True)
         config = MagicMock()
+        run_mock = MagicMock(return_value=MagicMock(returncode=0, stderr=""))
 
         with (
             patch("sandboxctl.open_cmd.diagnose", return_value=report),
             patch("sandboxctl.open_cmd.resolve_ssh_host", return_value=None),
             patch("sandboxctl.open_cmd.osh.update_local_ssh_config"),
+            patch("sandboxctl.open_cmd._opencode_server_healthy", return_value=True),
+            patch("sandboxctl.open_cmd._opencode_major_version", return_value=2),
             patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe"),
-            patch("sandboxctl.open_cmd.subprocess.Popen") as mock_popen,
+            patch("sandboxctl.open_cmd.subprocess.run", run_mock),
         ):
             open_sandbox("mybox", config, mode="opencode-server")
 
@@ -846,5 +1060,5 @@ class TestSshHostResync:
         assert "WARNING" in out
         assert "openshell sandbox ssh-config mybox" in out
         assert "sandboxctl doctor mybox" in out
-        popen_args = mock_popen.call_args[0][0]
-        assert popen_args[-1] == "openshell-mybox"
+        ssh_cmd = run_mock.call_args.args[0]
+        assert ssh_cmd[-1] == "openshell-mybox"

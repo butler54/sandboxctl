@@ -5,7 +5,12 @@ from pathlib import Path
 import pytest
 import yaml
 
-from sandboxctl.policy import PolicyIncludeError, prepare_policy_for_apply, render_policy
+from sandboxctl.policy import (
+    PolicyIncludeError,
+    find_provider_overlap,
+    prepare_policy_for_apply,
+    render_policy,
+)
 
 
 def test_render_policy_includes_fragment(tmp_path: Path) -> None:
@@ -287,3 +292,58 @@ def test_prepare_policy_for_apply_rejects_path_outside_profiles(tmp_path: Path) 
 
     with pytest.raises(PolicyIncludeError, match="outside profiles directory"):
         prepare_policy_for_apply(policy, profiles, tmp_path)
+
+
+class TestFindProviderOverlap:
+    """#218: shared host:port overlap check between composed and hand-authored rules."""
+
+    def test_inline_endpoint_overlap_detected(self) -> None:
+        policy = {"network_policies": {"matilda": {"host": "matilda.example.com", "port": 443}}}
+        rules = {"_provider_matilda": {("matilda.example.com", 443)}}
+        message = find_provider_overlap(policy, rules)
+        assert message is not None
+        assert "_provider_matilda" in message
+        assert "'matilda'" in message
+        assert "matilda.example.com:443" in message
+        assert "authoritative" in message
+
+    def test_endpoint_list_overlap_detected(self) -> None:
+        policy = {
+            "network_policies": {
+                "enmaas": {"endpoints": [{"host": "api.enmaas.devshift.net", "port": 443, "protocol": "rest"}]}
+            }
+        }
+        rules = {"_provider_enmaas": {("api.enmaas.devshift.net", 443)}}
+        assert find_provider_overlap(policy, rules) is not None
+
+    def test_different_host_or_port_is_not_an_overlap(self) -> None:
+        policy = {
+            "network_policies": {
+                "a": {"host": "matilda.example.com", "port": 8443},
+                "b": {"host": "other.example.com", "port": 443},
+            }
+        }
+        rules = {"_provider_matilda": {("matilda.example.com", 443)}}
+        assert find_provider_overlap(policy, rules) is None
+
+    def test_provider_prefixed_rules_are_not_compared_with_themselves(self) -> None:
+        policy = {
+            "network_policies": {"_provider_matilda": {"endpoints": [{"host": "matilda.example.com", "port": 443}]}}
+        }
+        rules = {"_provider_matilda": {("matilda.example.com", 443)}}
+        assert find_provider_overlap(policy, rules) is None
+
+    def test_two_hand_authored_overlapping_rules_are_ignored(self) -> None:
+        """Out of scope (#218): only composed-vs-hand-authored overlap is checked here."""
+        policy = {
+            "network_policies": {
+                "one": {"host": "shared.example.com", "port": 443},
+                "two": {"host": "shared.example.com", "port": 443},
+            }
+        }
+        assert find_provider_overlap(policy, {}) is None
+
+    def test_empty_provider_rules_and_malformed_policy(self) -> None:
+        assert find_provider_overlap({}, {"_provider_x": set()}) is None
+        assert find_provider_overlap("not a mapping", {"_provider_x": {("h", 1)}}) is None
+        assert find_provider_overlap({"network_policies": []}, {"_provider_x": {("h", 1)}}) is None

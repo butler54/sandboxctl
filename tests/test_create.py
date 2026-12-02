@@ -2790,3 +2790,168 @@ def test_create_reports_resolved_opencode_models(tmp_path: Path, capsys: pytest.
     assert "OpenCode model: openai-work/gpt-6-luna" in output
     assert "OpenCode plan model: openai-work/gpt-6.1-sol" in output
     assert "OpenCode build model: openai-work/gpt-6-luna" in output
+
+
+class TestProviderOverlapRejection:
+    """#218: hand-authored rules overlapping composed _provider_* rules fail closed at create."""
+
+    def _environment(
+        self,
+        tmp_path: Path,
+        policy_text: str,
+        provider_id: str = "matilda",
+        provider_host: str = "matilda.example.com",
+    ) -> tuple[Profile, MagicMock]:
+        profile = Profile(name="test", sandbox=SandboxConfig(image="ghcr.io/org/img:v1"))
+        policy_dir = tmp_path / "profiles" / "test"
+        policy_dir.mkdir(parents=True)
+        (policy_dir / "policy.yaml").write_text(policy_text)
+        # The sandboxctl-managed provider profile setup_providers would write.
+        providers_dir = tmp_path / "providers"
+        providers_dir.mkdir(exist_ok=True)
+        (providers_dir / f"{provider_id}.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "id": provider_id,
+                    "endpoints": [
+                        {
+                            "host": provider_host,
+                            "port": 443,
+                            "protocol": "rest",
+                            "access": "read-write",
+                            "enforcement": "enforce",
+                        }
+                    ],
+                }
+            )
+        )
+        config = MagicMock(
+            default_model="claude-sonnet-4-20250514",
+            default_theme="dark",
+            ssh_key=MagicMock(exists=MagicMock(return_value=False)),
+            vertex_project_id="",
+            vertex_region="global",
+            profiles_dir=tmp_path / "profiles",
+            config_dir=tmp_path,
+        )
+        return profile, config
+
+    def _run_create(self, profile: Profile, config: MagicMock, providers: list[str]) -> MagicMock:
+        with (
+            patch("sandboxctl.create.Path.home", return_value=config.config_dir / "nohome"),
+            patch("sandboxctl.create.setup_providers", return_value=providers),
+            patch("sandboxctl.create.osh.sandbox_create") as mock_create,
+            patch("sandboxctl.create.osh.policy_set"),
+            patch("sandboxctl.create.osh.update_local_ssh_config"),
+            patch("sandboxctl.create.post_launch_setup"),
+            patch("sandboxctl.create.clone_repos", return_value=[]),
+            patch("sandboxctl.create.generate_workspace"),
+        ):
+            create_sandbox(profile, config, open_editor=False)
+        return mock_create
+
+    def test_incident2_l4_hand_authored_rule_overlapping_composed_rest_rule_rejected(self, tmp_path: Path) -> None:
+        """Incident 2 (#218): L4 rule, metadata absent-vs-present, must fail closed."""
+        profile, config = self._environment(
+            tmp_path,
+            "network_policies:\n"
+            "  matilda:\n"
+            "    host: matilda.example.com\n"
+            "    port: 443\n"
+            "    allow_uninspected_credentials: true\n",
+        )
+        with pytest.raises(SandboxError, match="matilda.example.com:443") as excinfo:
+            self._run_create(profile, config, ["matilda"])
+        assert "_provider_matilda" in str(excinfo.value)
+        assert "'matilda'" in str(excinfo.value)
+        assert "remove" in str(excinfo.value)
+
+    def test_incident2_rejection_happens_before_sandbox_create(self, tmp_path: Path) -> None:
+        profile, config = self._environment(
+            tmp_path,
+            "network_policies:\n  matilda: {host: matilda.example.com, port: 443}\n",
+        )
+        with (
+            patch("sandboxctl.create.Path.home", return_value=config.config_dir / "nohome"),
+            patch("sandboxctl.create.setup_providers", return_value=["matilda"]),
+            patch("sandboxctl.create.osh.sandbox_create") as mock_create,
+        ):
+            with pytest.raises(SandboxError, match="overlaps composed provider rule"):
+                create_sandbox(profile, config, open_editor=False)
+        mock_create.assert_not_called()
+
+    def test_incident1_enforcement_mismatch_overlapping_composed_rule_rejected(self, tmp_path: Path) -> None:
+        """Incident 1 (#218): already caught upstream; assert our actionable error."""
+        profile, config = self._environment(
+            tmp_path,
+            "network_policies:\n"
+            "  enmaas:\n"
+            "    host: api.enmaas.devshift.net\n"
+            "    port: 443\n"
+            "    protocol: rest\n"
+            "    enforcement: audit\n",
+            provider_id="enmaas",
+            provider_host="api.enmaas.devshift.net",
+        )
+        with pytest.raises(SandboxError) as excinfo:
+            self._run_create(profile, config, ["enmaas"])
+        message = str(excinfo.value)
+        assert "_provider_enmaas" in message
+        assert "'enmaas'" in message
+        assert "api.enmaas.devshift.net:443" in message
+
+    def test_no_overlap_creates_normally(self, tmp_path: Path) -> None:
+        profile, config = self._environment(
+            tmp_path,
+            "network_policies:\n  other: {host: other.example.com, port: 443}\n",
+        )
+        mock_create = self._run_create(profile, config, ["matilda"])
+        mock_create.assert_called_once()
+
+    def test_two_hand_authored_overlapping_rules_are_not_rejected(self, tmp_path: Path) -> None:
+        """No composed rule involved: gateway behavior is unchanged (#218 out of scope)."""
+        profile, config = self._environment(
+            tmp_path,
+            "network_policies:\n"
+            "  one: {host: other.example.com, port: 443}\n"
+            "  two:\n"
+            "    endpoints:\n"
+            "      - {host: other.example.com, port: 443, protocol: rest}\n",
+        )
+        mock_create = self._run_create(profile, config, ["matilda"])
+        mock_create.assert_called_once()
+
+    def test_endpoint_list_shape_also_detected(self, tmp_path: Path) -> None:
+        """Hand-authored rule using an endpoints list (not inline host/port) is caught."""
+        profile, config = self._environment(
+            tmp_path,
+            "network_policies:\n"
+            "  matilda:\n"
+            "    endpoints:\n"
+            "      - {host: matilda.example.com, port: 443, protocol: rest}\n",
+        )
+        with pytest.raises(SandboxError, match="matilda.example.com:443"):
+            self._run_create(profile, config, ["matilda"])
+
+    def test_vertex_claude_resolves_managed_google_vertex_profile(self, tmp_path: Path) -> None:
+        """vertex-claude's composed rule reads the google-vertex-ai managed profile."""
+        profile, config = self._environment(
+            tmp_path,
+            "network_policies:\n  vertex: {host: aiplatform.googleapis.com, port: 443}\n",
+        )
+        providers_dir = config.config_dir / "providers"
+        (providers_dir / "google-vertex-ai.yaml").write_text(
+            yaml.safe_dump({"endpoints": [{"host": "aiplatform.googleapis.com", "port": 443}]})
+        )
+        with pytest.raises(SandboxError, match="aiplatform.googleapis.com:443") as excinfo:
+            self._run_create(profile, config, ["vertex-claude"])
+        assert "_provider_vertex-claude" in str(excinfo.value)
+
+    def test_unmanaged_anthropic_direct_provider_is_skipped(self, tmp_path: Path) -> None:
+        """anthropic-direct uses an upstream profile sandboxctl cannot inspect: no false rejection."""
+        profile, config = self._environment(
+            tmp_path,
+            "network_policies:\n  claude: {host: api.anthropic.com, port: 443}\n",
+        )
+        mock_create = self._run_create(profile, config, ["anthropic-direct"])
+        mock_create.assert_called_once()

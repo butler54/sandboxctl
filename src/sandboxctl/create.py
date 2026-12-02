@@ -27,7 +27,11 @@ from sandboxctl.models import (
     Profile,
 )
 from sandboxctl.openshell import SandboxError
-from sandboxctl.policy import prepare_policy_for_apply, record_policy_association
+from sandboxctl.policy import (
+    find_provider_overlap,
+    prepare_policy_for_apply,
+    record_policy_association,
+)
 from sandboxctl.provider_profiles import GITHUB_PROFILE, GOOGLE_VERTEX_AI_PROFILE, custom_provider_profile
 
 logger = logging.getLogger(__name__)
@@ -1071,6 +1075,52 @@ def _ensure_github_provider_yaml(config_dir: Path, policy_path: Path | None = No
     return _ensure_provider_yaml(config_dir, "github", GITHUB_PROFILE, policy_path)
 
 
+# Provider names registered by setup_providers whose profiles sandboxctl does
+# not manage (upstream OpenShell profile types): their composed _provider_*
+# endpoints are unknown to sandboxctl, so the overlap check skips them.
+_UNMANAGED_PROVIDER_NAMES = {"anthropic-direct"}
+
+# Provider names whose sandboxctl-managed profile file is named differently
+# than the registered provider name.
+_PROVIDER_PROFILE_FILES = {"vertex-claude": "google-vertex-ai.yaml"}
+
+
+def composed_provider_rules(config: SandboxctlConfig, providers: list[str]) -> dict[str, set[tuple[str, int]]]:
+    """Return composed ``_provider_<name>`` rules with their endpoint identities (#218).
+
+    OpenShell composes a ``_provider_<name>`` network policy rule for each
+    attached provider from the profile sandboxctl imported, so the endpoints
+    of the sandboxctl-managed profile files are the composed rule's
+    endpoints. Profiles are written by ``setup_providers`` just before this
+    runs on the create path.
+    """
+    rules: dict[str, set[tuple[str, int]]] = {}
+    for name in providers:
+        if name in _UNMANAGED_PROVIDER_NAMES:
+            continue
+        try:
+            profile_path = Path(config.config_dir) / "providers" / _PROVIDER_PROFILE_FILES.get(name, f"{name}.yaml")
+            if not profile_path.exists():
+                continue
+            profile = yaml.safe_load(profile_path.read_text()) or {}
+        except (OSError, TypeError, ValueError, yaml.YAMLError):
+            # Best effort: skip providers whose managed profile cannot be
+            # read; the gateway's own ambiguity validation still applies.
+            continue
+        endpoints = profile.get("endpoints", []) if isinstance(profile, dict) else []
+        if not isinstance(endpoints, list):
+            continue
+        identities: set[tuple[str, int]] = set()
+        for endpoint in endpoints:
+            if not isinstance(endpoint, dict):
+                continue
+            host, port = endpoint.get("host"), endpoint.get("port")
+            if isinstance(host, str) and isinstance(port, int):
+                identities.add((host, port))
+        rules[f"_provider_{name}"] = identities
+    return rules
+
+
 def setup_providers(
     config: SandboxctlConfig,
     policy_path: Path | None = None,
@@ -1867,6 +1917,18 @@ def create_sandbox(
 
         providers = setup_providers(config, policy_path, gateway=gateway_name)
         typer.echo(f"  Providers: {', '.join(providers)}")
+
+        # Fail closed before creating: a hand-authored rule overlapping a
+        # composed _provider_* rule passes the gateway's ambiguity validation
+        # when metadata differs subtly (L4 vs REST, absent vs present) yet
+        # breaks clients at runtime (#218).
+        try:
+            policy_data = yaml.safe_load(policy_path.read_text()) if policy_path.exists() else {}
+        except (OSError, yaml.YAMLError):
+            policy_data = {}
+        overlap = find_provider_overlap(policy_data, composed_provider_rules(config, providers))
+        if overlap:
+            raise SandboxError(f"policy rejected: {overlap}")
 
         typer.echo("\nCreating sandbox...")
         try:

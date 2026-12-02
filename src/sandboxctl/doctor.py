@@ -1129,8 +1129,8 @@ def remote_mcp_servers_from_fragment(fragment: dict | None) -> list[str]:
 
 
 # Prints one remote MCP server name per line (parsed from the sandbox's
-# live OPENCODE_CONFIG_CONTENT); prints nothing when the config is absent
-# or unparseable.
+# live OPENCODE_CONFIG_CONTENT). Exits non-zero when the config is present
+# but unparseable so callers can distinguish "unknown" from "none" (M8).
 _REMOTE_MCP_PROBE_SCRIPT = (
     "source /sandbox/.bashrc 2>/dev/null\n"
     "python3 - <<'PYEOF'\n"
@@ -1139,7 +1139,7 @@ _REMOTE_MCP_PROBE_SCRIPT = (
     "try:\n"
     "    config = json.loads(raw) if raw.strip() else {}\n"
     "except Exception:\n"
-    "    raise SystemExit(0)\n"
+    "    raise SystemExit(3)\n"
     "mcp = config.get('mcp') or {}\n"
     "if isinstance(mcp, dict):\n"
     "    for name, spec in mcp.items():\n"
@@ -1163,14 +1163,34 @@ def _declared_from_profile(sandbox_name: str, config: SandboxctlConfig) -> list[
     return remote_mcp_servers_from_fragment(profile.opencode.config)
 
 
-def _declared_in_sandbox(sandbox_name: str) -> list[str]:
-    """Remote MCP servers declared in the sandbox's live OPENCODE_CONFIG_CONTENT."""
+def _declared_from_host() -> list[str]:
+    """Remote MCP servers declared in the HOST opencode config (M9).
+
+    ``stage_opencode_config`` copies the host config into the sandbox, so a
+    remote server declared only there is genuinely available even though it
+    is absent from the profile fragment and the sandboxctl env patch.
+    """
+    try:
+        from sandboxctl.mcp_auth import host_mcp_servers
+
+        return host_mcp_servers(remote_only=True)
+    except Exception:  # noqa: BLE001 — unreadable host config = no knowledge
+        return []
+
+
+def _declared_in_sandbox(sandbox_name: str) -> list[str] | None:
+    """Remote MCP servers declared in the live OPENCODE_CONFIG_CONTENT.
+
+    Returns None when the probe could not be run or the config could not be
+    parsed — distinct from ``[]`` ("read successfully, nothing declared") so
+    a failed probe is never reported as "no servers declared" (M8).
+    """
     try:
         outcome = osh.sandbox_exec_pipe_result(sandbox_name, _REMOTE_MCP_PROBE_SCRIPT)
-    except Exception:  # noqa: BLE001 — unreachable sandbox / missing CLI reads as none
-        return []
+    except Exception:  # noqa: BLE001 — unreachable sandbox / missing CLI
+        return None
     if outcome.exit_code != 0:
-        return []
+        return None
     return [line.strip() for line in outcome.stdout.splitlines() if line.strip()]
 
 
@@ -1186,7 +1206,18 @@ def check_remote_mcp_auth(sandbox_name: str, config: SandboxctlConfig) -> Remote
     names and statuses are reported.
     """
     status = RemoteMcpStatus()
-    declared = sorted(set(_declared_from_profile(sandbox_name, config)) | set(_declared_in_sandbox(sandbox_name)))
+    live_declared = _declared_in_sandbox(sandbox_name)
+    declared = sorted(
+        set(_declared_from_profile(sandbox_name, config)) | set(_declared_from_host()) | set(live_declared or [])
+    )
+    if live_declared is None and not declared:
+        # The probe failed and no other source declares servers: report
+        # "unknown", never a false "no servers declared" (M8).
+        status.error = (
+            "could not read the sandbox's opencode MCP configuration "
+            "(OPENCODE_CONFIG_CONTENT probe failed); declared servers unknown"
+        )
+        return status
     if not declared:
         # Nothing declared → nothing to auth; the check passes (skips).
         return status

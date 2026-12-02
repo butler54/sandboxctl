@@ -390,6 +390,17 @@ def policy_get_base(name: str, *, gateway: str | None = None) -> str:
     return result.stdout if result.returncode == 0 else ""
 
 
+def policy_get_full(name: str, *, gateway: str | None = None) -> str:
+    """Return the active, provider-composed effective policy as JSON (#218)."""
+    result = _run(
+        ["openshell", "policy", "get", name, "--full", "--output", "json"],
+        check=False,
+        capture=True,
+        env=_cli_env(_target_gateway(name, gateway)),
+    )
+    return result.stdout if result.returncode == 0 else ""
+
+
 def gateway_status(gateway: str | None = None) -> dict[str, str]:
     """Gateway status (``gateway`` is an openshell gateway name; None = active)."""
     result = _run_checked_status(["openshell", "status"], "gateway status", env=_cli_env(gateway))

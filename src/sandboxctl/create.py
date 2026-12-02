@@ -920,10 +920,19 @@ def _openai_account_provider_ids(account: str, index: int) -> set[str]:
 
 
 def _in_scope(provider_ids: set[str], allowlist: set[str] | None, disabled: set[str]) -> bool:
-    """Whether a credential serving these provider ids should be injected (#240)."""
+    """Whether a credential serving these provider ids should be injected (#240).
+
+    Call with a single provider id when checking aliases separately: one
+    OpenAI account can back both ``openai-<name>`` and the built-in
+    ``openai`` provider, and disabling one must not suppress the other.
+    """
     if provider_ids & disabled:
         return False
     return allowlist is None or bool(provider_ids & allowlist)
+
+
+_OPENCODE_GO_PROVIDER_ID = "opencode-go"
+_PROVIDER_SCOPE_KEYS = ("enabled_providers", "disabled_providers")
 
 
 def _opencode_runtime_config(config: SandboxctlConfig, profile: Profile | None = None) -> dict:
@@ -1223,12 +1232,18 @@ def setup_providers(
     config: SandboxctlConfig,
     policy_path: Path | None = None,
     gateway: str | None = None,
+    profile: Profile | None = None,
 ) -> list[str]:
     """Register providers with OpenShell. Returns list of provider names to attach.
 
     ``gateway`` (005): the openshell gateway name to register providers on —
     providers are per-gateway objects, so creation must target the same
     gateway the sandbox will be created on (spec FR-005).
+
+    ``profile`` (#240): custom providers outside the effective provider scope
+    are not imported, registered, or attached. Credential scoping happens
+    before registration so an out-of-scope provider with no keychain entry
+    cannot abort creation; an in-scope provider still fails closed.
     """
     providers: list[str] = []
 
@@ -1266,9 +1281,15 @@ def setup_providers(
     # Custom OpenAI-compatible providers (#178, #205): registered like the managed
     # github/vertex profiles above — the profile must be imported before the
     # provider is created from it (#181). Missing credentials fail closed so a
-    # selected provider is never silently absent.
+    # selected provider is never silently absent. Registration is scoped
+    # (#240): out-of-scope providers are not registered/attached at all, so a
+    # missing key for one cannot abort creation for a least-privilege profile.
     account_user = os.environ.get("USER", "sandboxctl")
+    allowlist, disabled = _provider_credential_scope(config, profile)
     for provider_id, provider in resolved_custom_providers(config.opencode).items():
+        if not _in_scope({provider_id}, allowlist, disabled):
+            typer.echo(f"  {provider.display_name}: provider not enabled for this profile, not registered")
+            continue
         yaml_path = _ensure_provider_yaml(
             config.config_dir,
             provider_id,
@@ -1411,21 +1432,25 @@ def _refresh_opencode_configuration(name: str, config: SandboxctlConfig, profile
     for index, account in enumerate(openai_accounts):
         _validate_repo_ref(account)  # reuse safe-name validation for the env var suffix
         env_suffix = re.sub(r"[^A-Z0-9]", "_", account.upper())
-        # Credential scoping (#240): an account's key is only injected when
-        # the profile enables a provider it serves (its generated
-        # openai-<name> block, or opencode's built-in openai provider for the
-        # first account). The provider block below is still generated —
-        # visibility is the runtime allowlist's job — but an out-of-scope
-        # account's secret never reaches the sandbox.
+        # Credential scoping (#240): an account's key is only injected for the
+        # provider ids the profile actually enables. Aliases are evaluated
+        # individually: the first account serves both its generated
+        # openai-<name> block and opencode's built-in openai provider, so
+        # disabling one must not suppress the other. The provider block below
+        # is still generated — visibility is the runtime allowlist's job — but
+        # an out-of-scope account's secret never reaches the sandbox.
+        provider_id = re.sub(r"[^a-z0-9-]", "-", f"openai-{account.lower()}")
         account_ids = _openai_account_provider_ids(account, index)
-        in_scope = _in_scope(account_ids, allowlist, disabled)
-        key = get_credential(f"sandboxctl-openai-{account}", account_user) if in_scope else None
-        if in_scope and not key:
+        in_scope_ids = {pid for pid in account_ids if _in_scope({pid}, allowlist, disabled)}
+        key = get_credential(f"sandboxctl-openai-{account}", account_user) if in_scope_ids else None
+        if in_scope_ids and not key:
             typer.echo(f"  OpenAI ({account}): no keychain entry, skipped")
             continue
         if key:
-            var_names = [f"OPENAI_API_KEY_{env_suffix}"]
-            if index == 0:
+            var_names: list[str] = []
+            if provider_id in in_scope_ids:
+                var_names.append(f"OPENAI_API_KEY_{env_suffix}")
+            if index == 0 and "openai" in in_scope_ids:
                 var_names.append("OPENAI_API_KEY")
             for var in var_names:
                 _inject_env_secret(name, var, key)
@@ -1434,7 +1459,6 @@ def _refresh_opencode_configuration(name: str, config: SandboxctlConfig, profile
             typer.echo(f"  OpenAI ({account}): key skipped (provider not enabled for this profile)")
         # Build a selectable provider block for this account (#129). apiKey uses
         # opencode's {env:VAR} interpolation so the secret stays in the env var.
-        provider_id = re.sub(r"[^a-z0-9-]", "-", f"openai-{account.lower()}")
         opencode_providers[provider_id] = {
             "npm": "@ai-sdk/openai",
             "name": f"OpenAI ({account})",
@@ -1443,12 +1467,18 @@ def _refresh_opencode_configuration(name: str, config: SandboxctlConfig, profile
         }
 
     if config.opencode.go:
-        go_key = get_credential("sandboxctl-opencode-go", account_user)
-        if go_key:
-            _inject_opencode_auth_content(name, {"opencode-go": {"type": "api", "key": go_key}})
-            typer.echo("  OpenCode Go: configured")
+        # Go credentials are scoped like every other provider credential
+        # (#240): enabling go = true is not enough when the profile's
+        # allowlist excludes the opencode-go provider.
+        if _in_scope({_OPENCODE_GO_PROVIDER_ID}, allowlist, disabled):
+            go_key = get_credential("sandboxctl-opencode-go", account_user)
+            if go_key:
+                _inject_opencode_auth_content(name, {_OPENCODE_GO_PROVIDER_ID: {"type": "api", "key": go_key}})
+                typer.echo("  OpenCode Go: configured")
+            else:
+                typer.echo("  OpenCode Go: no keychain entry, skipped")
         else:
-            typer.echo("  OpenCode Go: no keychain entry, skipped")
+            typer.echo("  OpenCode Go: key skipped (provider not enabled for this profile)")
 
     # Custom OpenAI-compatible providers (#178, #205): shared, agent-agnostic
     # API-key injection plus the opencode provider blocks for the patch below.
@@ -1457,7 +1487,8 @@ def _refresh_opencode_configuration(name: str, config: SandboxctlConfig, profile
     # Accumulate all generated opencode config into a single patch so it is injected once
     # (OPENCODE_CONFIG_CONTENT holds one JSON value). Providers (#129) and the MCP server
     # registration below (#123) both contribute to it.
-    opencode_config = _opencode_runtime_config(config, profile)
+    provider_scope_config = _opencode_runtime_config(config, profile)
+    opencode_config = copy.deepcopy(provider_scope_config)
     if opencode_providers:
         opencode_config["provider"] = opencode_providers
 
@@ -1468,6 +1499,15 @@ def _refresh_opencode_configuration(name: str, config: SandboxctlConfig, profile
     profile_opencode_raw = profile.opencode.config if profile and profile.opencode else {}
     if profile_opencode_raw:
         _deep_merge_config(opencode_config, profile_opencode_raw)
+
+    # Provider filters are reserved (#240): a raw fragment may not replace or
+    # weaken the allowlist/denylist computed from the host + profile settings,
+    # otherwise the runtime filters could disagree with the credential scope
+    # and expose capabilities the profile meant to exclude. Re-assert them
+    # after the fragment merge (closing the gap instead of trusting fragments).
+    for key in _PROVIDER_SCOPE_KEYS:
+        opencode_config.pop(key, None)
+    opencode_config.update(provider_scope_config)
 
     # codebase-memory-mcp (#123): merge the opencode mcp entry into the patch
     # (and write /sandbox/.mcp.json) when the image ships the binary. The
@@ -1982,6 +2022,12 @@ def create_sandbox(
 ) -> str:
     name = sandbox_name or profile.name
 
+    # Validate the effective provider scope before any provisioning side
+    # effects (#240): a profile whose allowlist is disjoint from the host's
+    # cannot be honored, and must fail before provider registration or
+    # sandbox creation instead of leaving a partially provisioned sandbox.
+    _provider_credential_scope(config, profile)
+
     model = profile.sandbox.model or config.default_model
     typer.echo(f"{'=' * 40}")
     typer.echo(f"Creating sandbox: {name}")
@@ -2053,7 +2099,7 @@ def create_sandbox(
             typer.echo(f"  Gateway: {gateway_name}")
             osh.gateway_status(gateway_name)  # loud SandboxError on failure
 
-        providers = setup_providers(config, policy_path, gateway=gateway_name)
+        providers = setup_providers(config, policy_path, gateway=gateway_name, profile=profile)
         typer.echo(f"  Providers: {', '.join(providers)}")
 
         # Fail closed before creating: a hand-authored rule overlapping a

@@ -183,8 +183,11 @@ enabled_providers = ["enmaas"]  # only ENMAAS_KEY reaches this sandbox
 ```
 
 Note: opencode's built-in `openai` provider consumes `OPENAI_API_KEY`, which is
-injected from the first `openai_accounts` entry; an allowlist containing
-`openai` therefore enables that account's key.
+injected from the first `openai_accounts` entry. That account also backs its
+`openai-<name>` provider; the two aliases are scoped independently, so an
+allowlist containing only `openai` injects `OPENAI_API_KEY` but not the named
+account's key (and vice versa). The `sandboxctl-opencode-go` key follows the
+same scope under the provider id `opencode-go`.
 
 > **Migration note (#203 item 3):** the `model`, `build_model`, and
 > `plan_model` overrides were removed. The staged host OpenCode config

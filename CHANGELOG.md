@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.1.0 (2026-12-02)
+
+### Features
+
+- **mlflow**: Pivot to opencode-only plugin-free tracking
+  ([`cf99546`](https://github.com/butler54/sandboxctl/commit/cf995463d4919df5e997ae69a6980b2c34b0eea2))
+
+
 ## v2.0.0 (2026-12-02)
 
 ### Features

@@ -43,18 +43,21 @@ validates against pi's schema. Missing models fail with `pi-models-<id>`; a brok
 file fails with `pi-models-json`.
 
 Credential-isolation failures use the same markers as create: duplicate
-`api_key_env` values across this profile's effective enabled providers,
-account-alias collisions (account aliases are tracked separately from custom
-provider ids, so a custom provider named `openai` cannot borrow an account
-key), and `api_key_env` values that collide with a sandboxctl-managed
+`api_key_env` values across **all configured custom providers** (not just the
+profile's enabled set — a provider switch must never reuse another provider's
+exported key), account-alias collisions (account aliases are tracked separately
+from custom provider ids, so a custom provider named `openai` cannot borrow an
+account key), and `api_key_env` values that collide with a sandboxctl-managed
 credential (`GITLAB_TOKEN`, `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`,
 `OPENCODE_SERVER_PASSWORD`, ...) report `pi-env-<id>`; a variable that would
 authenticate a built-in pi provider reports `pi-builtin-<id>` (shared built-in
-variables are always rejected). Because the check is scoped to the profile,
-two profiles may safely use the same `api_key_env` for providers that are
-isolated from one another. The managed-variable collision check also runs for
-OpenCode sandboxes before any credential fix, so doctor cannot overwrite a
-provider key with the GitLab PAT (or vice versa). Host providers
+variables are always rejected). A custom provider id that collides with a pi
+built-in id is rejected unless the provider explicitly sets
+`builtin_override = true`, because pi overlays `models.json` onto the built-in
+catalog and would leave unconfigured built-in models selectable and
+authenticated by the generated key. The managed-variable collision check also
+runs for OpenCode sandboxes before any credential fix, so doctor cannot
+overwrite a provider key with the GitLab PAT (or vice versa). Host providers
 are never copied, so a host endpoint or literal key cannot make readiness
 fail; only matching per-model metadata is read.
 
@@ -70,15 +73,25 @@ missing scoped OpenAI account credential reports `pi-credential-openai`,
 matching create's pre-provisioning check. `doctor --fix` validates the
 complete pi plan (providers, env-var uniqueness/collisions, models, defaults,
 and the scoped account credential) before it mutates any credential; an
-invalid plan fails without changing secrets. A valid plan is re-staged and
-the scoped custom-provider and OpenAI account credentials are re-injected, so
-rotated keys reach a running pi sandbox. Every in-scope custom-provider
-credential is read before any mutation: if a newly selected provider is
-missing its key, the fix is refused (no export changes, no config push) even
-when it reuses an env var that still holds the previous provider's key. If
-the config upload fails after credentials were refreshed, doctor reports the
-credential/config mismatch and tells you to re-run after fixing the upload
-error or recreate the sandbox.
+invalid plan fails without changing secrets. It also fails closed when
+`/sandbox/.pi/agent/auth.json` already stores a credential for a generated
+provider id: pi gives stored credentials precedence over the generated
+`${<api_key_env>}` reference, so a stored key would be used (and could be sent
+to a changed endpoint). Remove the entry with `pi /logout <provider>` (or delete
+that provider's object from `auth.json`) and configure it through sandboxctl.
+
+A valid plan is re-staged and the scoped custom-provider and OpenAI account
+credentials are re-injected, so rotated keys reach a running pi sandbox. Every
+in-scope custom-provider credential is read before any mutation. Provider
+credentials and agent config are published in a safe order: inject new keys,
+push the regenerated config, then revoke out-of-scope exports. If any
+injection fails, doctor aborts before the push and revocation, so the live
+config still matches its old credentials. If the config upload fails after
+credentials were refreshed, doctor reports the credential/config mismatch and
+tells you to re-run after fixing the upload error or recreate the sandbox.
+Already-running shells keep their old environment (`.bashrc` is read only at
+shell start), so re-source the shell (`exec bash`) or restart the sandbox to
+pick up a changed provider key.
 
 Agent identity comes from the agent persisted in the sandbox association at
 creation. Only an explicit `policy sync --profile <profile> --repair-agent`

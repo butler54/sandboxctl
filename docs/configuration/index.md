@@ -202,6 +202,32 @@ keychain_service = "sandboxctl-my-llm-api-key" # optional, default shown
 | `models` | `[]` | Fallback model allowlist (see *Single source for model lists* below) selectable as `<provider-id>/<model-id>` |
 | `api_key_env` | `<ID>_API_KEY` (uppercased id, symbols → `_`) | Env var exported into the sandbox holding the API key. Must not collide with a sandboxctl-managed credential/env var (`GITLAB_TOKEN`, `GITHUB_TOKEN`, `MLFLOW_TRACKING_URI`, an OpenAI account alias, …) or another provider's key |
 | `keychain_service` | `sandboxctl-<id>-api-key` | Credential-store service name |
+| `builtin_override` | `false` | pi only: allow a provider id that collides with a pi built-in id. Off by default because pi overlays `models.json` onto its built-in catalog, which would authenticate and expose built-in models the profile did not configure |
+
+Every **configured** custom provider must have a unique `api_key_env` — including
+providers that are currently disabled or out of a profile's scope. A profile can
+change without re-reading credentials, so allowing two providers to share one
+variable would let a provider switch reuse the previous provider's exported key
+for the new endpoint. Reuse is rejected before any credential is injected.
+
+`doctor --fix` publishes a provider change in a safe order: it injects the new
+provider keys, pushes the regenerated agent config, and only then revokes
+out-of-scope exports. If any injection fails, no config is pushed and nothing is
+revoked. A config push failure also skips revocation, so the live config keeps
+matching its previous credentials. **Already-running shells keep the
+environment they had when they started**: `.bashrc` is only read by new shells,
+so existing sessions must be re-sourced (`exec bash`) or the sandbox restarted
+to observe a changed provider key. The regenerated pi/opencode config is read
+per process, but a shell that was started earlier still exports the old value.
+
+pi also reads its own credential store at `/sandbox/.pi/agent/auth.json` and gives
+a stored credential precedence over the generated `${<api_key_env>}` reference.
+sandboxctl never writes that file, so it fails closed when the store already has
+an entry for a generated provider id (including the built-in `openai` account
+alias). Remove the entry inside the sandbox (`pi /logout <provider>` or delete
+that provider's object from `auth.json`) and configure the provider through
+sandboxctl instead of `pi /login`. This prevents a stored key from being sent to
+a changed endpoint.
 
 **Single source for model lists.** The host OpenCode config
 (`~/.config/opencode/config.json`, `opencode.jsonc`, or `opencode.json` —

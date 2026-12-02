@@ -357,6 +357,12 @@ _PI_BUILTIN_PROVIDER_ENV_VARS: dict[str, tuple[str, ...]] = {
     "zai-coding-cn": ("ZAI_CODING_CN_API_KEY",),
 }
 
+# Every provider id shipped by pi 1.7.0 (``dist/providers/*.models.js``).
+# ``openai-codex`` is OAuth-only and therefore absent from the env-var map
+# above, but it is still a built-in whose models a colliding custom provider
+# would silently inherit.
+_PI_BUILTIN_PROVIDER_IDS = frozenset(_PI_BUILTIN_PROVIDER_ENV_VARS) | {"openai-codex"}
+
 # Environment variables sandboxctl itself writes into a sandbox. A custom
 # provider's ``api_key_env`` must never reuse one of these names: the provider
 # key injection would overwrite a sandboxctl-managed credential (for example
@@ -951,8 +957,36 @@ def _validate_provider_env_collisions(
     GitLab/GitHub token or a managed provider key on the opencode path too.
     Callers run it before provider registration/injection so an invalid config
     cannot leave a sandbox with a credential pointing at the wrong endpoint.
+
+    Uniqueness is enforced across **all configured** custom providers, not
+    only the effective/enabled set. A profile switch can move a provider into
+    scope while another provider's key is still exported under the same
+    variable; refusing the reuse up front is the only way to guarantee that a
+    switch never hands the new endpoint the old provider's secret. Providers
+    disabled for this profile are included because the profile can change
+    without re-reading credentials.
     """
-    owners = _managed_env_owners(config, providers)
+    configured = resolved_custom_providers(config.opencode)
+    by_env: dict[str, list[str]] = {}
+    for provider_id, provider in sorted(configured.items()):
+        by_env.setdefault(provider.api_key_env, []).append(provider_id)
+    for variable, owner_ids in sorted(by_env.items()):
+        if len(owner_ids) < 2:
+            continue
+        ids = ", ".join(owner_ids)
+        msg = (
+            f"provider credential isolation: env var {variable} is reused by configured "
+            f"providers ({ids}); every configured custom provider must have a unique "
+            "api_key_env, including providers disabled for this profile, so a provider "
+            "switch cannot reuse another provider's exported key"
+        )
+        raise PiProviderError(msg, [f"pi-env-{provider_id}" for provider_id in owner_ids])
+
+    # Include all configured providers in the owner map so an enabled
+    # provider cannot alias a variable owned by a provider that is merely
+    # disabled right now (the same switch hazard as above).
+    validation_providers = {**configured, **providers}
+    owners = _managed_env_owners(config, validation_providers)
     for provider_id, provider in sorted(providers.items()):
         variable = provider.api_key_env
         other_owners = owners.get(variable, set()) - {f"provider:{provider_id}"}
@@ -1066,6 +1100,35 @@ def _require_pi_openai_account_credential(
     account = _pi_missing_openai_account_credential(config, profile)
     if account is not None:
         raise PiProviderError(_pi_missing_openai_credential_message(account), ["pi-credential-openai"])
+
+
+def _pi_validate_no_builtin_id_overlay(enabled: dict[str, ResolvedCustomProvider]) -> None:
+    """Reject custom provider ids that overlay pi's built-in catalog.
+
+    pi composes models.json on top of its built-in providers: a custom entry
+    with the same id keeps the built-in models and applies the generated
+    baseUrl/apiKey to them. The provider's credential would therefore
+    authenticate every unconfigured built-in model too — models the profile
+    never enabled. An explicit ``builtin_override = true`` opts in when using
+    the built-in catalog with a different endpoint really is intended.
+    """
+    collisions = sorted(
+        provider_id
+        for provider_id, provider in enabled.items()
+        if provider_id in _PI_BUILTIN_PROVIDER_IDS and not provider.builtin_override
+    )
+    if not collisions:
+        return
+    ids = ", ".join(collisions)
+    msg = (
+        f"opencode.custom_providers id(s) {ids} collide with pi built-in provider ids. "
+        "pi overlays models.json onto its built-in catalog, so the generated key/endpoint "
+        "would also authenticate the built-in models this profile did not configure and "
+        "they would remain selectable. Use a distinct provider id, or set "
+        "`builtin_override = true` on the provider only when replacing the built-in "
+        "catalog is intended"
+    )
+    raise PiProviderError(msg, [f"pi-builtin-id-{provider_id}" for provider_id in collisions])
 
 
 def _pi_validate_credential_isolation(
@@ -1755,6 +1818,7 @@ def _plan_pi_staging(
         raise PiProviderError(msg, ["pi-provider"])
 
     _pi_validate_credential_isolation(config, profile, enabled)
+    _pi_validate_no_builtin_id_overlay(enabled)
     host_models = _pi_read_host_models(pi_src)
     models, model_ids = _pi_generate_models(enabled, host_models, openai_account)
     _pi_validate_generated_models(models, enabled, openai_account)
@@ -3092,6 +3156,68 @@ def _read_pi_settings_file(name: str, path: str) -> tuple[str, object]:
     return "ok", parsed
 
 
+def _pi_generated_provider_ids(config: SandboxctlConfig, profile: Profile | None) -> set[str]:
+    """Provider ids the generated pi models.json will declare."""
+    enabled = _pi_enabled_custom_providers(config, profile)
+    ids = set(enabled)
+    if _pi_openai_account(config, profile, enabled) is not None:
+        ids.add("openai")
+    return ids
+
+
+#: pi's persistent credential store (``FileAuthStorageBackend`` in
+#: ``pi-coding-agent`` 1.7.0). A stored credential is keyed by provider id and
+#: takes precedence over the provider's ``apiKey`` env reference.
+_PI_AUTH_STORE_PATH = "/sandbox/.pi/agent/auth.json"
+
+
+def _assert_pi_auth_store_safe(name: str, provider_ids: set[str]) -> None:
+    """Fail closed when pi's stored credential would override generated auth.
+
+    pi 1.7.0 resolves credentials in ``/sandbox/.pi/agent/auth.json`` before
+    the provider's generated ``${<api_key_env>}`` reference; a stored entry
+    owns the provider and the env var is never consulted. After an endpoint
+    change (or a provider id reused for a different gateway) that precedence
+    would send the stored key to the new endpoint even though models.json
+    references ``${<ENV>}``. sandboxctl never writes this store, so it cannot
+    prove ownership of an entry: refuse the push and tell the user to remove
+    it. The credential value is never logged.
+    """
+    if not provider_ids:
+        return
+    status, payload = _read_pi_settings_file(name, _PI_AUTH_STORE_PATH)
+    if status == "absent":
+        return
+    if status == "exec-failed":
+        msg = (
+            f"could not read pi's credential store ({_PI_AUTH_STORE_PATH}) in sandbox "
+            f"'{name}' ({payload}); refusing to stage provider config that pi's stored "
+            "credentials could override"
+        )
+        raise PiProviderError(msg, ["pi-auth-store"])
+    if status == "invalid":
+        msg = (
+            f"pi's credential store ({_PI_AUTH_STORE_PATH}) in sandbox '{name}' is not a "
+            "JSON object. Refusing to stage provider config until the store is fixed or "
+            "removed (pi cannot read it either)"
+        )
+        raise PiProviderError(msg, ["pi-auth-store"])
+    conflicts = sorted(provider_id for provider_id in provider_ids if provider_id in payload)
+    if not conflicts:
+        return
+    ids = ", ".join(conflicts)
+    msg = (
+        f"pi's credential store ({_PI_AUTH_STORE_PATH}) already has a stored credential "
+        f"for provider(s) {ids}. pi gives a stored credential precedence over the "
+        "generated ${<api_key_env>} reference, so the stored key would be used instead — "
+        "and could be sent to a changed endpoint. No config was staged. Remove the "
+        "stored entry inside the sandbox (`pi /logout <provider>` or delete that "
+        "provider's object from /sandbox/.pi/agent/auth.json), then re-run; configure "
+        "these providers through sandboxctl, not `pi /login`"
+    )
+    raise PiProviderError(msg, [f"pi-auth-{provider_id}" for provider_id in conflicts])
+
+
 def _merge_pi_image_settings(name: str) -> None:
     """Merge the image's build-time pi settings into the staged settings.json (#247).
 
@@ -3178,8 +3304,10 @@ def push_pi_configuration(
         stage_dir = Path(stage_root) / "sandbox"
         stage_dir.mkdir()
         stage_pi_config(stage_dir, config, profile, pi_version)
-        osh.sandbox_exec_pipe(name, "mkdir -p /sandbox/.pi/agent")
         staged_dir = stage_dir / ".pi" / "agent"
+        staged_models = json.loads((staged_dir / "models.json").read_text())
+        _assert_pi_auth_store_safe(name, set(staged_models.get("providers", {})))
+        osh.sandbox_exec_pipe(name, "mkdir -p /sandbox/.pi/agent")
         for item in sorted(staged_dir.iterdir()):
             osh.sandbox_upload(name, item, f"/sandbox/.pi/agent/{item.name}")
     _merge_pi_image_settings(name)
@@ -3196,6 +3324,14 @@ def post_launch_setup(
     profile: Profile,
     config: SandboxctlConfig,
 ) -> None:
+    # Refuse a pi credential-store conflict before any staged config or
+    # credential is applied. The staged models.json is already uploaded with
+    # the create payload; if pi has its own stored credential for one of the
+    # generated provider ids, pi would use it instead of the injected
+    # ${<api_key_env>} reference (possibly sending it to a changed endpoint).
+    if profile.agent == "pi":
+        _assert_pi_auth_store_safe(name, _pi_generated_provider_ids(config, profile))
+
     typer.echo("Placing uploaded files...")
     osh.sandbox_exec_pipe(
         name,

@@ -153,6 +153,12 @@ class CustomProviderConfig(_SubConfig):
     api_key_env: str = ""
     # Credential-store service name. Defaults to sandboxctl-<id>-api-key.
     keychain_service: str = ""
+    # Opt in to a pi built-in provider id (for example ``anthropic`` or
+    # ``openai``). Without this, pi staging rejects a colliding id because
+    # pi overlays models.json onto its built-in catalog: the provider's key
+    # and endpoint would also authenticate the built-in models that the
+    # profile never configured.
+    builtin_override: bool = False
 
 
 class OpencodeConfig(_SubConfig):
@@ -263,6 +269,8 @@ class ResolvedCustomProvider:
     keychain_service: str
     # Per-model context window sizes (tokens); empty when unconfigured.
     context_windows: dict[str, int] = dataclasses.field(default_factory=dict)
+    # Explicit opt-in for a pi built-in provider id (see CustomProviderConfig).
+    builtin_override: bool = False
 
 
 def resolved_custom_providers(opencode: OpencodeConfig) -> dict[str, ResolvedCustomProvider]:
@@ -285,6 +293,7 @@ def resolved_custom_providers(opencode: OpencodeConfig) -> dict[str, ResolvedCus
             api_key_env=api_key_env,
             keychain_service=provider.keychain_service or f"sandboxctl-{provider_id}-api-key",
             context_windows=dict(getattr(provider, "context_windows", {}) or {}),
+            builtin_override=bool(getattr(provider, "builtin_override", False)),
         )
     return resolved
 

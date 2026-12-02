@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.6.9 (2026-12-02)
+
+### Bug Fixes
+
+- **mcp**: Preserve urls, redact fully, isolate runs, and read sandbox state
+  ([`76854ed`](https://github.com/butler54/sandboxctl/commit/76854ed6024499547e1556806f78abc299227961))
+
+
 ## v2.6.8 (2026-12-02)
 
 ### Bug Fixes

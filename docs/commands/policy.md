@@ -54,7 +54,8 @@ agent recorded when the sandbox was created remains authoritative so an
 edited profile cannot silently turn an OpenCode sandbox into a pi sandbox (or
 the reverse). If the profile and recorded identity disagree, sync preserves
 the record and prints the `--repair-agent` guidance. Legacy associations with
-no recorded identity are backfilled from the profile.
+no recorded identity are left **unset** by an ordinary sync; only
+`--repair-agent` (after verifying the sandbox's real agent) records one.
 
 ## Sandbox → profile and gateway associations
 

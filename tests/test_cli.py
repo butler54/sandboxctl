@@ -338,6 +338,7 @@ class TestRecoverCommand:
     def test_recover_single(self) -> None:
         with (
             patch("sandboxctl.health.check_container_state") as mock_state,
+            patch("sandboxctl.health.is_starting_wedge", return_value=False),
             patch("sandboxctl.health.recover_container", return_value=True),
         ):
             from sandboxctl.health import ContainerState
@@ -348,13 +349,33 @@ class TestRecoverCommand:
         assert "recovered" in result.output
 
     def test_recover_already_running(self) -> None:
-        with patch("sandboxctl.health.check_container_state") as mock_state:
+        with (
+            patch("sandboxctl.health.check_container_state") as mock_state,
+            patch("sandboxctl.health.is_starting_wedge", return_value=False),
+        ):
             from sandboxctl.health import ContainerState
 
             mock_state.return_value = ContainerState.RUNNING
             result = runner.invoke(app, ["recover", "mybox"])
         assert result.exit_code == 0
         assert "already running" in result.output
+
+    def test_recover_running_starting_wedge_enters_recovery(self) -> None:
+        """#236 review: a RUNNING container wedged in Starting must not be skipped."""
+        with (
+            patch("sandboxctl.health.check_container_state") as mock_state,
+            patch("sandboxctl.health.is_starting_wedge", return_value=True),
+            patch("sandboxctl.health.recover_starting_wedge", return_value=True) as mock_recover,
+        ):
+            from sandboxctl.health import ContainerState
+
+            mock_state.return_value = ContainerState.RUNNING
+            result = runner.invoke(app, ["recover", "mybox"])
+        assert result.exit_code == 0
+        mock_recover.assert_called_once_with("mybox")
+        assert "wedged in Starting" in result.output
+        assert "recovered" in result.output
+        assert "already running" not in result.output
 
 
 class TestDoctorCommand:

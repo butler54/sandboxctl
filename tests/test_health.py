@@ -376,6 +376,79 @@ class TestDiagnose:
             assert report.healthy is True
             assert report.recovery_action == "none"
 
+    def test_starting_wedge_with_running_container_enters_recovery(self) -> None:
+        """#236 review: RUNNING stale containers + Starting/SupervisorNotConnected must recover."""
+        with (
+            patch("sandboxctl.health.check_gateway_state", return_value=GatewayState.RUNNING),
+            patch("sandboxctl.health.check_compute_state", return_value=ComputeState.RUNNING),
+            patch("sandboxctl.health.check_gateway_api_state", return_value=GatewayApiState.RUNNING),
+            patch(
+                "sandboxctl.health.check_container_state",
+                side_effect=[ContainerState.RUNNING, ContainerState.RUNNING],
+            ),
+            patch("sandboxctl.health._is_starting_wedge", return_value=True) as mock_wedge,
+            patch("sandboxctl.health._recover_starting_wedge", return_value=True) as mock_recover,
+            patch("sandboxctl.health.check_ssh_connectivity", return_value=True),
+        ):
+            report = diagnose("test", auto_recover=True)
+
+        assert mock_wedge.called
+        mock_recover.assert_called_once()
+        assert report.recovery_action == "starting_wedge_recovered"
+        assert report.healthy is True
+
+    def test_starting_wedge_with_running_container_recovery_failure(self) -> None:
+        """A failed wedge recovery is reported, never silently skipped as healthy."""
+        with (
+            patch("sandboxctl.health.check_gateway_state", return_value=GatewayState.RUNNING),
+            patch("sandboxctl.health.check_compute_state", return_value=ComputeState.RUNNING),
+            patch("sandboxctl.health.check_gateway_api_state", return_value=GatewayApiState.RUNNING),
+            patch("sandboxctl.health.check_container_state", return_value=ContainerState.RUNNING),
+            patch("sandboxctl.health._is_starting_wedge", return_value=True),
+            patch("sandboxctl.health._recover_starting_wedge", return_value=False),
+            patch("sandboxctl.health.check_ssh_connectivity", return_value=False),
+        ):
+            report = diagnose("test", auto_recover=True)
+
+        assert report.recovery_action == "starting_wedge_recovery_failed"
+        assert not report.healthy
+
+    def test_starting_wedge_phase_output_with_running_container_enters_recovery(self) -> None:
+        """End-to-end detector: real Starting/SupervisorNotConnected output routes to recovery."""
+        uuid = "8b9c3917-fcf7-4b3a-bb20-273c0b9ef1d3"
+        sandbox_container = f"openshell-default--mybox-{uuid}"
+        supervisor_container = f"openshell-supervisor-{uuid}"
+        cli_results = [
+            MagicMock(returncode=0, stdout=f"Phase: Starting\nReason: SupervisorNotConnected\nID: {uuid}", stderr=""),
+            MagicMock(returncode=0, stdout=f"Phase: Starting\nReason: SupervisorNotConnected\nID: {uuid}", stderr=""),
+            MagicMock(returncode=0, stdout="Phase: Error", stderr=""),
+            MagicMock(returncode=0, stderr="", stdout=""),
+            MagicMock(returncode=0, stderr="", stdout=""),
+        ]
+        run_results = [
+            MagicMock(returncode=0, stdout=supervisor_container),
+            MagicMock(returncode=0, stdout=""),
+            MagicMock(returncode=0, stdout=""),
+        ]
+        with (
+            patch("sandboxctl.health.check_gateway_state", return_value=GatewayState.RUNNING),
+            patch("sandboxctl.health.check_compute_state", return_value=ComputeState.RUNNING),
+            patch("sandboxctl.health.check_gateway_api_state", return_value=GatewayApiState.RUNNING),
+            patch(
+                "sandboxctl.health.check_container_state",
+                side_effect=[ContainerState.RUNNING, ContainerState.RUNNING],
+            ),
+            patch("sandboxctl.health._target_gateway_env", return_value=None),
+            patch("sandboxctl.health._container_candidates", return_value=[sandbox_container]),
+            patch("sandboxctl.health._openshell_cli", side_effect=cli_results),
+            patch("sandboxctl.health._run", side_effect=run_results),
+            patch("sandboxctl.health.check_ssh_connectivity", return_value=True),
+        ):
+            report = diagnose("mybox", auto_recover=True)
+
+        assert report.recovery_action == "starting_wedge_recovered"
+        assert report.container_state == ContainerState.RUNNING
+
     def test_stopped_container_auto_recovers(self) -> None:
         with (
             patch("sandboxctl.health.check_gateway_state", return_value=GatewayState.RUNNING),
@@ -604,6 +677,7 @@ class TestRecoverStartingWedge:
     """#236: sandbox wedged in Starting with stale running containers."""
 
     UUID = "8b9c3917-fcf7-4b3a-bb20-273c0b9ef1d3"
+    UUID_OTHER = "11111111-2222-3333-4444-555555555555"
     SANDBOX_CONTAINER = f"openshell-default--mybox-{UUID}"
     SUPERVISOR_CONTAINER = f"openshell-supervisor-{UUID}"
 
@@ -612,6 +686,8 @@ class TestRecoverStartingWedge:
         cli_results = [
             # gateway start rejected: stale generation still running
             MagicMock(returncode=1, stderr="Podman sandbox is already running generation 3", stdout=""),
+            # sandbox get: exact UUID for the wedge containers
+            MagicMock(returncode=0, stdout=f"Name: mybox\nID: {self.UUID}\n", stderr=""),
             # phase probe during the bounded wait: phase left Starting (Error)
             MagicMock(returncode=0, stdout="Name: mybox\nPhase: Error\n", stderr=""),
             # gateway stop after the containers were stopped
@@ -628,7 +704,7 @@ class TestRecoverStartingWedge:
             MagicMock(returncode=0, stdout=""),
         ]
         with (
-            patch("sandboxctl.health.resolve_container_name", return_value=self.SANDBOX_CONTAINER),
+            patch("sandboxctl.health._container_candidates", return_value=[self.SANDBOX_CONTAINER]),
             patch("sandboxctl.health._openshell_cli", side_effect=cli_results) as mock_cli,
             patch("sandboxctl.health._run", side_effect=run_results) as mock_run,
         ):
@@ -637,6 +713,7 @@ class TestRecoverStartingWedge:
         cli_cmds = [call.args[0] for call in mock_cli.call_args_list]
         assert cli_cmds == [
             ["sandbox", "start", "mybox"],
+            ["sandbox", "get", "mybox"],
             ["sandbox", "get", "mybox"],
             ["sandbox", "stop", "mybox"],
             ["sandbox", "start", "mybox"],
@@ -656,6 +733,8 @@ class TestRecoverStartingWedge:
             MagicMock(returncode=1, stderr="start failed: boom", stdout=""),
             # wedge detection probe
             MagicMock(returncode=0, stdout="Phase: Starting\nReason: SupervisorNotConnected", stderr=""),
+            # uuid probe for the wedge containers
+            MagicMock(returncode=0, stdout=f"Name: mybox\nID: {self.UUID}\n", stderr=""),
             # phase-wait probe: left Starting
             MagicMock(returncode=0, stdout="Phase: Error", stderr=""),
             MagicMock(returncode=0, stderr="", stdout=""),  # stop
@@ -667,7 +746,7 @@ class TestRecoverStartingWedge:
             MagicMock(returncode=0, stdout=""),
         ]
         with (
-            patch("sandboxctl.health.resolve_container_name", return_value=self.SANDBOX_CONTAINER),
+            patch("sandboxctl.health._container_candidates", return_value=[self.SANDBOX_CONTAINER]),
             patch("sandboxctl.health._openshell_cli", side_effect=cli_results),
             patch("sandboxctl.health._run", side_effect=run_results) as mock_run,
         ):
@@ -678,25 +757,18 @@ class TestRecoverStartingWedge:
         """The phase stays Starting: the wait gives up after the bounded poll, no hang."""
         cli_results = [
             MagicMock(returncode=1, stderr="Podman sandbox is already running generation 3", stdout=""),
+            # uuid probe
+            MagicMock(returncode=0, stdout=f"Name: mybox\nID: {self.UUID}\n", stderr=""),
+            MagicMock(returncode=0, stderr="", stdout=""),  # stop
+            MagicMock(returncode=0, stderr="", stdout=""),  # start retry
         ]
-        # Every get reports Starting; stop and start succeed afterwards.
-        cli_results.extend(
-            MagicMock(returncode=0, stdout="Phase: Starting\nReason: SupervisorNotConnected", stderr="")
-            for _ in range(50)
-        )
-        cli_results.extend(
-            [
-                MagicMock(returncode=0, stderr="", stdout=""),  # stop
-                MagicMock(returncode=0, stderr="", stdout=""),  # start retry
-            ]
-        )
         run_results = [
             MagicMock(returncode=0, stdout=self.SUPERVISOR_CONTAINER),
             MagicMock(returncode=0, stdout=""),
             MagicMock(returncode=0, stdout=""),
         ]
         with (
-            patch("sandboxctl.health.resolve_container_name", return_value=self.SANDBOX_CONTAINER),
+            patch("sandboxctl.health._container_candidates", return_value=[self.SANDBOX_CONTAINER]),
             patch("sandboxctl.health._openshell_cli", side_effect=cli_results),
             patch("sandboxctl.health._run", side_effect=run_results),
             patch("sandboxctl.health.time.monotonic", side_effect=[0, 61.0]),
@@ -708,14 +780,12 @@ class TestRecoverStartingWedge:
     def test_wedge_unresolvable_containers_reports_actionable_error(self, capsys: pytest.CaptureFixture[str]) -> None:
         """No container/uuid resolvable: actionable stderr message, no podman stop, no hang."""
         with (
-            patch("sandboxctl.health.resolve_container_name", return_value=None),
+            patch("sandboxctl.health._container_candidates", return_value=[]),
             patch("sandboxctl.health._openshell_cli") as mock_cli,
             patch("sandboxctl.health._run") as mock_run,
         ):
             mock_cli.side_effect = [
                 MagicMock(returncode=1, stderr="Podman sandbox is already running generation 3", stdout=""),
-                # sandbox get for the uuid: no uuid in the output
-                MagicMock(returncode=0, stdout="Name: ghost\nPhase: Starting\n", stderr=""),
             ]
             mock_run.return_value = MagicMock(returncode=0, stdout="")
             assert recover_container("ghost") is False
@@ -734,17 +804,18 @@ class TestRecoverStartingWedge:
     def test_wedge_podman_stop_failure_reports_actionable_error(self, capsys: pytest.CaptureFixture[str]) -> None:
         """podman stop fails: actionable error naming the containers, no false success."""
         with (
-            patch("sandboxctl.health.resolve_container_name", return_value=self.SANDBOX_CONTAINER),
+            patch("sandboxctl.health._container_candidates", return_value=[self.SANDBOX_CONTAINER]),
+            patch("sandboxctl.health.resolve_container_name", return_value=None),
             patch("sandboxctl.health._openshell_cli") as mock_cli,
             patch("sandboxctl.health._run") as mock_run,
         ):
             mock_cli.side_effect = [
                 MagicMock(returncode=1, stderr="Podman sandbox is already running generation 3", stdout=""),
+                MagicMock(returncode=0, stdout=f"Name: mybox\nID: {self.UUID}\n", stderr=""),
             ]
             mock_run.side_effect = [
                 MagicMock(returncode=0, stdout=self.SUPERVISOR_CONTAINER),  # supervisor probe
                 MagicMock(returncode=125, stdout="", stderr="podman stop failed"),  # podman stop
-                MagicMock(returncode=1, stdout="", stderr="already running"),  # raw podman start fallback
             ]
             assert recover_container("mybox") is False
 
@@ -758,6 +829,7 @@ class TestRecoverStartingWedge:
         """Containers stopped but the start retry still fails: no false success."""
         cli_results = [
             MagicMock(returncode=1, stderr="Podman sandbox is already running generation 3", stdout=""),
+            MagicMock(returncode=0, stdout=f"Name: mybox\nID: {self.UUID}\n", stderr=""),  # uuid probe
             MagicMock(returncode=0, stdout="Phase: Error", stderr=""),  # phase-wait probe
             MagicMock(returncode=0, stderr="", stdout=""),  # stop
             MagicMock(returncode=1, stderr="start failed again", stdout=""),  # start retry
@@ -766,20 +838,45 @@ class TestRecoverStartingWedge:
             MagicMock(returncode=0, stdout=self.SUPERVISOR_CONTAINER),
             MagicMock(returncode=0, stdout=""),
             MagicMock(returncode=0, stdout=""),
-            MagicMock(returncode=1, stdout="", stderr="still wedged"),  # raw podman start fallback
         ]
         with (
-            patch("sandboxctl.health.resolve_container_name", return_value=self.SANDBOX_CONTAINER),
+            patch("sandboxctl.health._container_candidates", return_value=[self.SANDBOX_CONTAINER]),
+            patch("sandboxctl.health.resolve_container_name", return_value=None),
             patch("sandboxctl.health._openshell_cli", side_effect=cli_results),
             patch("sandboxctl.health._run", side_effect=run_results),
         ):
             assert recover_container("mybox") is False
 
+    def test_recover_wedge_uses_associated_gateway_env(self) -> None:
+        """Recovery targets the sandbox's gateway, not whichever gateway is active."""
+        gateway_env = {"OPENSHELL_GATEWAY": "gw-2"}
+        cli_results = [
+            MagicMock(returncode=1, stderr="Podman sandbox is already running generation 3", stdout=""),
+            MagicMock(returncode=0, stdout=f"Name: mybox\nID: {self.UUID}\n", stderr=""),
+            MagicMock(returncode=0, stdout="Phase: Error", stderr=""),
+            MagicMock(returncode=0, stderr="", stdout=""),
+            MagicMock(returncode=0, stderr="", stdout=""),
+        ]
+        run_results = [
+            MagicMock(returncode=0, stdout=self.SUPERVISOR_CONTAINER),
+            MagicMock(returncode=0, stdout=""),
+            MagicMock(returncode=0, stdout=""),
+        ]
+        with (
+            patch("sandboxctl.health._target_gateway_env", return_value=gateway_env),
+            patch("sandboxctl.health._container_candidates", return_value=[self.SANDBOX_CONTAINER]),
+            patch("sandboxctl.health._openshell_cli", side_effect=cli_results) as mock_cli,
+            patch("sandboxctl.health._run", side_effect=run_results),
+        ):
+            assert recover_container("mybox") is True
+
+        assert all(call.kwargs.get("env") == gateway_env for call in mock_cli.call_args_list)
+
     def test_resolve_wedge_containers_includes_supervisor_for_legacy_name(self) -> None:
         """Legacy container name has no uuid: the supervisor comes from `sandbox get`."""
         get = MagicMock(returncode=0, stdout=f"Name: mybox\nID: {self.UUID}\n", stderr="")
         with (
-            patch("sandboxctl.health.resolve_container_name", return_value=f"{_CONTAINER_PREFIX}mybox"),
+            patch("sandboxctl.health._container_candidates", return_value=[f"{_CONTAINER_PREFIX}mybox"]),
             patch("sandboxctl.health._openshell_cli", return_value=get),
             patch("sandboxctl.health._run") as mock_run,
         ):
@@ -788,6 +885,52 @@ class TestRecoverStartingWedge:
                 f"{_CONTAINER_PREFIX}mybox",
                 self.SUPERVISOR_CONTAINER,
             ]
+
+    def test_resolve_wedge_containers_targets_exact_gateway_uuid_among_duplicates(self) -> None:
+        """Duplicate names across workspaces: only the container with the gateway UUID is selected."""
+        other_container = f"openshell-other--mybox-{self.UUID_OTHER}"
+        get = MagicMock(returncode=0, stdout=f"Name: mybox\nID: {self.UUID}\n", stderr="")
+        run_results = [
+            MagicMock(returncode=0, stdout=self.SUPERVISOR_CONTAINER),  # supervisor existence
+        ]
+        with (
+            patch(
+                "sandboxctl.health._container_candidates",
+                return_value=[other_container, self.SANDBOX_CONTAINER],
+            ),
+            patch("sandboxctl.health._openshell_cli", return_value=get),
+            patch("sandboxctl.health._run", side_effect=run_results),
+        ):
+            containers = resolve_wedge_containers("mybox")
+
+        assert containers == [self.SANDBOX_CONTAINER, self.SUPERVISOR_CONTAINER]
+        assert other_container not in containers
+
+    def test_ambiguous_duplicate_names_refuse_and_report_candidates(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Ambiguous name + no resolvable UUID: never guess, report candidates, no podman stop."""
+        other_container = f"openshell-other--mybox-{self.UUID_OTHER}"
+        with (
+            patch(
+                "sandboxctl.health._container_candidates",
+                return_value=[self.SANDBOX_CONTAINER, other_container],
+            ),
+            patch("sandboxctl.health.resolve_container_name", return_value=None),
+            patch("sandboxctl.health._openshell_cli") as mock_cli,
+            patch("sandboxctl.health._run") as mock_run,
+        ):
+            mock_cli.side_effect = [
+                MagicMock(returncode=1, stderr="Podman sandbox is already running generation 3", stdout=""),
+                # gateway output has no UUID: cannot disambiguate the two names
+                MagicMock(returncode=0, stdout="Name: mybox\nPhase: Starting\n", stderr=""),
+            ]
+            assert recover_container("mybox") is False
+
+        err = capsys.readouterr().err
+        assert "refusing to guess" in err
+        assert self.SANDBOX_CONTAINER in err
+        assert other_container in err
+        for call in mock_run.call_args_list:
+            assert call.args[0][:2] != ["podman", "stop"]
 
 
 class TestPodmanEnv:

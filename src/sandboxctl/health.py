@@ -485,11 +485,30 @@ def recover_gateway() -> bool:
         return False
 
 
-def _openshell_cli(args: list[str], timeout: int = 180) -> subprocess.CompletedProcess[str] | None:
+def _openshell_cli(
+    args: list[str],
+    timeout: int = 180,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str] | None:
     """Run a gateway-mediated `openshell` command; None when the CLI is unavailable."""
     try:
-        return _run(["openshell", *args], timeout=timeout)
+        return _run(["openshell", *args], timeout=timeout, env=env)
     except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+
+
+def _target_gateway_env(sandbox_name: str) -> dict[str, str] | None:
+    """Subprocess env selecting the gateway associated with ``sandbox_name`` (005).
+
+    Delegates to the single gateway seam in ``openshell`` so recovery targets
+    the sandbox's gateway rather than whichever gateway happens to be active.
+    ``None`` means "inherit the environment untouched".
+    """
+    try:
+        from sandboxctl import openshell as osh
+
+        return osh.gateway_env_for_sandbox(sandbox_name)
+    except Exception:  # noqa: BLE001 — gateway resolution must never break recovery
         return None
 
 
@@ -498,22 +517,29 @@ def _openshell_cli(args: list[str], timeout: int = 180) -> subprocess.CompletedP
 # ---------------------------------------------------------------------------
 
 
-def _sandbox_output(sandbox_name: str, args: list[str]) -> str | None:
+def _sandbox_output(
+    sandbox_name: str,
+    args: list[str],
+    env: dict[str, str] | None = None,
+) -> str | None:
     """Combined output of a read-only openshell command; None on any failure."""
-    result = _openshell_cli(args)
+    result = _openshell_cli(args, env=env)
     if result is None or result.returncode != 0:
         return None
     return f"{result.stdout}\n{result.stderr}"
 
 
-def _sandbox_phase_reason(sandbox_name: str) -> tuple[str | None, str | None]:
+def _sandbox_phase_reason(
+    sandbox_name: str,
+    env: dict[str, str] | None = None,
+) -> tuple[str | None, str | None]:
     """Best-effort (phase, reason) for a sandbox from `openshell sandbox get`.
 
     The exact output shape varies across OpenShell versions, so the phase is
     detected by word match rather than a fixed table layout.
     """
     try:
-        output = _sandbox_output(sandbox_name, ["sandbox", "get", sandbox_name])
+        output = _sandbox_output(sandbox_name, ["sandbox", "get", sandbox_name], env=env)
     except Exception:  # noqa: BLE001 — phase probing must never break recovery
         return None, None
     if output is None:
@@ -523,7 +549,11 @@ def _sandbox_phase_reason(sandbox_name: str) -> tuple[str | None, str | None]:
     return phase, reason
 
 
-def _is_starting_wedge(sandbox_name: str, start_result: subprocess.CompletedProcess[str] | None) -> bool:
+def _is_starting_wedge(
+    sandbox_name: str,
+    start_result: subprocess.CompletedProcess[str] | None = None,
+    env: dict[str, str] | None = None,
+) -> bool:
     """Detect a sandbox wedged in Starting with stale running containers (#236).
 
     Two signals, either sufficient: StartSandbox rejected because podman
@@ -533,8 +563,19 @@ def _is_starting_wedge(sandbox_name: str, start_result: subprocess.CompletedProc
     """
     if start_result is not None and "already running generation" in f"{start_result.stderr}{start_result.stdout}":
         return True
-    phase, reason = _sandbox_phase_reason(sandbox_name)
+    phase, reason = _sandbox_phase_reason(sandbox_name, env=env)
     return phase == "Starting" and reason == "SupervisorNotConnected"
+
+
+def is_starting_wedge(sandbox_name: str) -> bool:
+    """Public phase probe: True when a running sandbox is wedged in Starting (#236).
+
+    Callers that skip running containers (``recover``, ``diagnose``) must use
+    this *before* deciding a RUNNING container is healthy: the stale sandbox
+    and supervisor containers stay up while the supervisor is disconnected, so
+    a container-state check alone never reaches the recovery path.
+    """
+    return _is_starting_wedge(sandbox_name, None, env=_target_gateway_env(sandbox_name))
 
 
 def _container_exists(container_name: str) -> bool:
@@ -548,34 +589,92 @@ def _container_exists(container_name: str) -> bool:
     return result.returncode == 0 and container_name in result.stdout.split()
 
 
-def _sandbox_uuid(sandbox_name: str, sandbox_container: str | None) -> str | None:
-    """Resolve the sandbox UUID: from the workspace-scoped container name, else `sandbox get`."""
-    if sandbox_container:
-        match = _UUID_RE.search(sandbox_container)
-        if match:
-            return match.group(0).lower()
+def _container_candidates(sandbox_name: str) -> list[str]:
+    """All local podman containers whose name matches ``sandbox_name``.
+
+    OpenShell has used a legacy name (``openshell-sandbox-{name}``) and a
+    workspace-scoped name (``openshell-{workspace}--{name}-{uuid}``). A name
+    can occur in more than one workspace, so callers must disambiguate with
+    the sandbox UUID instead of taking the first match.
+    """
+    legacy_name = f"{_CONTAINER_PREFIX}{sandbox_name}"
+    scoped_re = re.compile(_WORKSPACE_SCOPED_RE.format(name=re.escape(sandbox_name)))
     try:
-        output = _sandbox_output(sandbox_name, ["sandbox", "get", sandbox_name])
-    except Exception:  # noqa: BLE001 — UUID probing must never break recovery
-        return None
+        result = _run(["podman", "ps", "-a", "--format", "{{.Names}}"], env=_podman_env())
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return []
+    if result.returncode != 0:
+        return []
+    return [
+        name
+        for name in (line.strip() for line in result.stdout.splitlines())
+        if name and (name == legacy_name or scoped_re.match(name))
+    ]
+
+
+def _gateway_uuids(sandbox_name: str, env: dict[str, str] | None = None) -> list[str]:
+    """Sandbox UUID(s) reported by the associated gateway for ``sandbox_name``."""
+    output = _sandbox_output(sandbox_name, ["sandbox", "get", sandbox_name], env=env)
     if output is None:
-        return None
-    match = _UUID_RE.search(output)
-    return match.group(0).lower() if match else None
+        return []
+    uuids: list[str] = []
+    for match in _UUID_RE.finditer(output):
+        uuid = match.group(0).lower()
+        if uuid not in uuids:
+            uuids.append(uuid)
+    return uuids
 
 
-def resolve_wedge_containers(sandbox_name: str) -> list[str]:
+def resolve_wedge_containers(
+    sandbox_name: str,
+    env: dict[str, str] | None = None,
+) -> list[str]:
     """Resolve the stale podman containers holding a wedged sandbox (#236).
+
+    Safety (#236 review): a duplicate sandbox name across workspaces must not
+    let recovery stop an unrelated container or supervisor. The gateway
+    association selects the gateway, ``sandbox get`` yields the exact sandbox
+    UUID, and only containers carrying that UUID are targeted. When the UUID
+    cannot be resolved and the name is ambiguous, return an empty list so the
+    caller reports the candidates and refuses to guess.
 
     The sandbox container (legacy or workspace-scoped naming) plus the
     supervisor sidecar (``openshell-supervisor-<uuid>``). Volumes are never
-    touched. Empty when nothing could be resolved.
+    touched.
     """
-    containers: list[str] = []
-    sandbox_container = resolve_container_name(sandbox_name)
-    if sandbox_container:
-        containers.append(sandbox_container)
-    uuid = _sandbox_uuid(sandbox_name, sandbox_container)
+    candidates = _container_candidates(sandbox_name)
+    if not candidates:
+        return []
+
+    by_uuid: dict[str, list[str]] = {}
+    for candidate in candidates:
+        match = _UUID_RE.search(candidate)
+        if match:
+            by_uuid.setdefault(match.group(0).lower(), []).append(candidate)
+
+    gateway_uuids = _gateway_uuids(sandbox_name, env=env)
+    uuid: str | None = None
+    sandbox_containers: list[str] = []
+
+    if gateway_uuids:
+        matched = [candidate_uuid for candidate_uuid in gateway_uuids if candidate_uuid in by_uuid]
+        if len(matched) == 1:
+            uuid = matched[0]
+            sandbox_containers = list(by_uuid[uuid])
+        elif not matched and len(candidates) == 1 and not by_uuid:
+            # Legacy container name has no UUID; the gateway's UUID is exact.
+            uuid = gateway_uuids[0]
+            sandbox_containers = list(candidates)
+        # Anything else is ambiguous or a UUID mismatch: refuse to guess.
+    elif len(candidates) == 1:
+        # No gateway UUID available, but a single candidate is unambiguous.
+        uuid = next(iter(by_uuid), None)
+        sandbox_containers = list(candidates)
+
+    if not sandbox_containers:
+        return []
+
+    containers = list(dict.fromkeys(sandbox_containers))
     if uuid:
         supervisor = f"{_SUPERVISOR_PREFIX}{uuid}"
         if _container_exists(supervisor):
@@ -597,7 +696,11 @@ def _podman_stop_containers(containers: list[str]) -> bool:
     return stopped_any
 
 
-def _wait_phase_leaves_starting(sandbox_name: str, timeout: float = _WEDGE_PHASE_TIMEOUT) -> bool:
+def _wait_phase_leaves_starting(
+    sandbox_name: str,
+    timeout: float = _WEDGE_PHASE_TIMEOUT,
+    env: dict[str, str] | None = None,
+) -> bool:
     """Bounded wait for the phase to leave Starting (expected: Error).
 
     An unreadable phase never blocks — the stop/start retry that follows is
@@ -605,52 +708,78 @@ def _wait_phase_leaves_starting(sandbox_name: str, timeout: float = _WEDGE_PHASE
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        phase, _reason = _sandbox_phase_reason(sandbox_name)
+        phase, _reason = _sandbox_phase_reason(sandbox_name, env=env)
         if phase is None or phase != "Starting":
             return True
         time.sleep(_WEDGE_POLL_INTERVAL)
     return False
 
 
-def _report_unresolvable_wedge(sandbox_name: str, containers: list[str] | None = None) -> None:
+def _report_unresolvable_wedge(
+    sandbox_name: str,
+    containers: list[str] | None = None,
+    candidates: list[str] | None = None,
+) -> None:
     """Print an actionable manual-recovery path instead of hanging or faking success."""
     lines = [
         f"ERROR: sandbox '{sandbox_name}' is wedged in the Starting phase (supervisor not connected) "
         "but its stale podman containers could not be resolved or stopped automatically.",
-        "Manual recovery (volumes are preserved — never delete them):",
-        f"  openshell sandbox get {sandbox_name}    # note the sandbox UUID",
-        "  podman ps -a | grep -E 'openshell-supervisor-|openshell-.*--'",
     ]
+    if candidates and len(candidates) > 1:
+        lines.append("Multiple podman containers match this sandbox name — refusing to guess:")
+        lines.extend(f"  {candidate}" for candidate in candidates)
+        lines.append(
+            "Match the sandbox UUID from `openshell sandbox get` to the container's UUID suffix, "
+            "then stop the matching container explicitly."
+        )
+    lines.extend(
+        [
+            "Manual recovery (volumes are preserved — never delete them):",
+            f"  openshell sandbox get {sandbox_name}    # note the sandbox UUID",
+            "  podman ps -a | grep -E 'openshell-supervisor-|openshell-.*--'",
+        ]
+    )
     if containers:
         lines.append(f"  podman stop {' '.join(containers)}")
     lines.append(f"  openshell sandbox stop {sandbox_name} && openshell sandbox start {sandbox_name}")
     print("\n".join(lines), file=sys.stderr)
 
 
-def _recover_starting_wedge(sandbox_name: str) -> bool:
+def _recover_starting_wedge(
+    sandbox_name: str,
+    env: dict[str, str] | None = None,
+) -> bool:
     """Unwedge a Starting-phase sandbox whose containers are still up (#236).
 
-    podman-stop the stale sandbox + supervisor containers, wait (bounded)
-    for the phase to leave Starting, then stop → start through the gateway.
+    podman-stop the stale sandbox + supervisor containers (selected by the
+    gateway's exact sandbox UUID), wait (bounded) for the phase to leave
+    Starting, then stop → start through the gateway.
     """
-    containers = resolve_wedge_containers(sandbox_name)
+    if env is None:
+        env = _target_gateway_env(sandbox_name)
+    containers = resolve_wedge_containers(sandbox_name, env=env)
     if not containers:
-        _report_unresolvable_wedge(sandbox_name)
+        _report_unresolvable_wedge(sandbox_name, candidates=_container_candidates(sandbox_name))
         return False
     if not _podman_stop_containers(containers):
         _report_unresolvable_wedge(sandbox_name, containers)
         return False
-    _wait_phase_leaves_starting(sandbox_name)
-    stopped = _openshell_cli(["sandbox", "stop", sandbox_name])
+    _wait_phase_leaves_starting(sandbox_name, env=env)
+    stopped = _openshell_cli(["sandbox", "stop", sandbox_name], env=env)
     if stopped is None or stopped.returncode != 0:
         # Stop may be rejected if the phase already moved past Starting on
         # its own; the start retry below decides success.
         pass
-    retry = _openshell_cli(["sandbox", "start", sandbox_name])
+    retry = _openshell_cli(["sandbox", "start", sandbox_name], env=env)
     return retry is not None and retry.returncode == 0
 
 
-def recover_container(sandbox_name: str) -> bool:
+def recover_starting_wedge(sandbox_name: str) -> bool:
+    """Public entry point for Starting-phase wedge recovery (#236)."""
+    return _recover_starting_wedge(sandbox_name, env=_target_gateway_env(sandbox_name))
+
+
+def recover_container(sandbox_name: str, env: dict[str, str] | None = None) -> bool:
     """Attempt to start a stopped sandbox (safe — no data loss).
 
     Gateway-mediated first: on OpenShell >= 0.1.7 the boundary bootstrap
@@ -665,8 +794,11 @@ def recover_container(sandbox_name: str) -> bool:
     before the stop → start retry. Raw ``podman start`` remains as a fallback
     for older gateways or when the gateway is unreachable.
     """
+    if env is None:
+        env = _target_gateway_env(sandbox_name)
+
     # Preferred: gateway-mediated start (re-provisions supervisor + bootstrap).
-    result = _openshell_cli(["sandbox", "start", sandbox_name])
+    result = _openshell_cli(["sandbox", "start", sandbox_name], env=env)
     if result is not None and result.returncode == 0:
         return True
 
@@ -676,9 +808,9 @@ def recover_container(sandbox_name: str) -> bool:
         and result.returncode != 0
         and "stop the sandbox before retrying start" in f"{result.stderr}{result.stdout}"
     ):
-        stopped = _openshell_cli(["sandbox", "stop", sandbox_name])
+        stopped = _openshell_cli(["sandbox", "stop", sandbox_name], env=env)
         if stopped is not None and stopped.returncode == 0:
-            retry = _openshell_cli(["sandbox", "start", sandbox_name])
+            retry = _openshell_cli(["sandbox", "start", sandbox_name], env=env)
             if retry is not None and retry.returncode == 0:
                 return True
 
@@ -686,8 +818,8 @@ def recover_container(sandbox_name: str) -> bool:
     # stop is rejected (wrong phase), start is rejected (already running
     # generation). Stop the stale containers, wait (bounded) for the phase
     # to move, then stop → start through the gateway.
-    if result is not None and result.returncode != 0 and _is_starting_wedge(sandbox_name, result):
-        if _recover_starting_wedge(sandbox_name):
+    if result is not None and result.returncode != 0 and _is_starting_wedge(sandbox_name, result, env=env):
+        if _recover_starting_wedge(sandbox_name, env=env):
             return True
 
     # Fallback: raw container start (pre-0.1.7 gateways, gateway unreachable).
@@ -792,10 +924,29 @@ def diagnose(sandbox_name: str, auto_recover: bool = True) -> HealthReport:
 
     container_state = check_container_state(sandbox_name)
     details.append(f"Container: {container_state.value}")
+    gateway_env = _target_gateway_env(sandbox_name)
+
+    # Starting-phase wedge (#236 review): the stale sandbox/supervisor
+    # containers are still UP while the supervisor is disconnected, so a
+    # STOPPED-only recovery check never reaches the wedge path. Detect the
+    # gateway phase before treating a running container as healthy.
+    if (
+        auto_recover
+        and container_state == ContainerState.RUNNING
+        and _is_starting_wedge(sandbox_name, None, env=gateway_env)
+    ):
+        details.append("Detected Starting-phase wedge (supervisor not connected); recovering...")
+        if _recover_starting_wedge(sandbox_name, env=gateway_env):
+            container_state = check_container_state(sandbox_name)
+            details.append("Starting-phase wedge recovered")
+            recovery_action = "starting_wedge_recovered"
+        else:
+            details.append("Starting-phase wedge recovery failed")
+            recovery_action = "starting_wedge_recovery_failed"
 
     if container_state == ContainerState.STOPPED and auto_recover:
         details.append("Attempting container recovery (safe — no data loss)...")
-        if recover_container(sandbox_name):
+        if recover_container(sandbox_name, env=gateway_env):
             container_state = ContainerState.RUNNING
             details.append("Container recovered successfully")
             recovery_action = "container_restarted"

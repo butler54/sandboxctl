@@ -89,6 +89,16 @@ def _cli_env(gateway: str | None) -> dict[str, str] | None:
     return {**os.environ, "OPENSHELL_GATEWAY": gateway}
 
 
+def gateway_env_for_sandbox(name: str) -> dict[str, str] | None:
+    """Subprocess env selecting the gateway associated with ``name`` (005).
+
+    Public seam for callers that must run raw ``openshell`` CLI commands
+    (e.g. ``health`` wedge recovery): keeps gateway resolution and env
+    injection in this module rather than duplicating them.
+    """
+    return _cli_env(_target_gateway(name, None))
+
+
 def _run_checked_status(
     args: list[str],
     action: str,

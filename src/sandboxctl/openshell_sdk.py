@@ -49,6 +49,15 @@ def resolve_workspace() -> str:
     return DEFAULT_WORKSPACE
 
 
+def workspace_scoped_alias(sandbox_name: str) -> str:
+    """Return the workspace-scoped SSH alias for ``sandbox_name``.
+
+    Alias construction is derived from the workspace seam so callers outside
+    this module never hard-code the workspace segment.
+    """
+    return f"openshell-{sandbox_name}.{DEFAULT_WORKSPACE}"
+
+
 def _backend_mode() -> str:
     """Resolve and cache the backend mode for this process (FR-006)."""
     global _backend_decision

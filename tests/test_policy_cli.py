@@ -14,7 +14,7 @@ from typer.testing import CliRunner
 from sandboxctl import gateways
 from sandboxctl.associations import AssociationStoreError
 from sandboxctl.cli import app
-from sandboxctl.config import SandboxctlConfig
+from sandboxctl.config import GatewayEntry, SandboxctlConfig
 from sandboxctl.open_cmd import open_sandbox
 from sandboxctl.policy import (
     fix_policy_drift,
@@ -359,6 +359,7 @@ class TestPolicySyncCommand:
     def test_sync_with_gateway_restores_both_associations(self, tmp_path: Path) -> None:
         """R5: recovery must restore the gateway half, not just the profile."""
         config = _config_with_policy(tmp_path)
+        config.gateways["k8s-prod"] = GatewayEntry()
         with (
             patch("sandboxctl.cli.load_config", return_value=config),
             patch("sandboxctl.policy.osh.policy_get_base", return_value=_CURRENT),
@@ -380,6 +381,73 @@ class TestPolicySyncCommand:
         assert "gateway association recorded (k8s-prod)" in result.output
         assert lookup_policy_association(config, "custom") == "dev"
         assert gateways.lookup_gateway_association(config, "custom") == "k8s-prod"
+
+    def test_sync_dry_run_with_gateway_queries_it_without_persisting(self, tmp_path: Path) -> None:
+        """A dry run may preview a gateway but must not reroute later operations."""
+        config = _config_with_policy(tmp_path)
+        config.gateways["local"] = GatewayEntry()
+        config.gateways["k8s-prod"] = GatewayEntry()
+        gateways.record_gateway_association(config, "custom", "local")
+        with (
+            patch("sandboxctl.cli.load_config", return_value=config),
+            patch("sandboxctl.policy.osh.policy_get_base", return_value=_DRIFTED) as policy_get_base,
+        ):
+            result = runner.invoke(
+                app,
+                [
+                    "policy",
+                    "sync",
+                    "custom",
+                    "--profile",
+                    "dev",
+                    "--gateway",
+                    "k8s-prod",
+                    "--dry-run",
+                ],
+            )
+        assert result.exit_code == 0
+        assert "dry run" in result.output
+        # Both the drift check and the rule summary read the previewed gateway.
+        assert policy_get_base.call_count == 2
+        assert all(c.kwargs == {"gateway": "k8s-prod"} for c in policy_get_base.call_args_list)
+        assert all(c.args == ("custom",) for c in policy_get_base.call_args_list)
+        # The original association still routes subsequent operations.
+        assert gateways.lookup_gateway_association(config, "custom") == "local"
+
+    def test_sync_dry_run_with_gateway_persists_nothing(self, tmp_path: Path) -> None:
+        """With no explicit --profile, a gateway dry run makes no store write at all."""
+        config = _config_with_policy(tmp_path)
+        config.gateways["k8s-prod"] = GatewayEntry()
+        with (
+            patch("sandboxctl.cli.load_config", return_value=config),
+            patch("sandboxctl.policy.osh.policy_get_base", return_value=_DRIFTED),
+        ):
+            result = runner.invoke(app, ["policy", "sync", "dev", "--gateway", "k8s-prod", "--dry-run"])
+        assert result.exit_code == 0
+        assert "dry run" in result.output
+        assert not (tmp_path / "sandboxes.json").exists()
+        assert gateways.lookup_gateway_association(config, "dev") is None
+
+    @pytest.mark.parametrize("dry_run", [True, False])
+    def test_sync_unknown_gateway_is_rejected_before_persisting(self, tmp_path: Path, dry_run: bool) -> None:
+        config = _config_with_policy(tmp_path)
+        config.gateways["local"] = GatewayEntry()
+        gateways.record_gateway_association(config, "custom", "local")
+        store = tmp_path / "sandboxes.json"
+        before = store.read_bytes()
+        args = ["policy", "sync", "custom", "--gateway", "missing", "--yes"]
+        if dry_run:
+            args.append("--dry-run")
+        with (
+            patch("sandboxctl.cli.load_config", return_value=config),
+            patch("sandboxctl.policy.osh.policy_get_base") as policy_get_base,
+        ):
+            result = runner.invoke(app, args)
+        assert result.exit_code == 1
+        assert "not configured" in result.output
+        policy_get_base.assert_not_called()
+        assert store.read_bytes() == before
+        assert gateways.lookup_gateway_association(config, "custom") == "local"
 
 
 class TestLifecycleIntegration:

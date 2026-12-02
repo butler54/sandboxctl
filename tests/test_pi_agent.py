@@ -23,7 +23,7 @@ from sandboxctl.create import (
     stage_pi_config,
     validate_pi_models_json,
 )
-from sandboxctl.models import Profile
+from sandboxctl.models import OpencodeProfileConfig, Profile
 from sandboxctl.open_cmd import _get_default_repo, _resolve_default_mode, open_sandbox
 from sandboxctl.openshell import ExecOutcome, SandboxError
 from sandboxctl.policy import record_policy_association, render_policy
@@ -244,8 +244,33 @@ class TestStagePiConfig:
     def test_warns_on_literal_api_key_in_non_enmaas_provider(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """A literal apiKey on another provider is copied verbatim, so staging
-        warns without aborting (the host file is the user's own)."""
+        """An in-scope literal apiKey is still copied, with a warning."""
+        models = json.dumps(
+            {
+                "providers": {
+                    "enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_KEY}"},
+                    "openai": {"apiKey": "sk-hardcoded-secret"},
+                }
+            }
+        )
+        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "enmaas"})
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+        profile = Profile(name="pi", opencode=OpencodeProfileConfig(enabled_providers=["openai"]))
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            caplog.at_level(logging.WARNING, logger="sandboxctl.create"),
+        ):
+            staged = stage_pi_config(stage_dir, _pi_config(tmp_path), profile)
+
+        # Non-fatal for an explicitly in-scope provider: staging completes.
+        assert staged == 4
+        assert "literal apiKey" in caplog.text
+        assert "'openai'" in caplog.text or "openai" in caplog.text
+
+    def test_refuses_literal_api_key_without_resolved_scope(self, tmp_path: Path) -> None:
+        """Unknown credential scope must never stage a literal provider key."""
         models = json.dumps(
             {
                 "providers": {
@@ -260,14 +285,32 @@ class TestStagePiConfig:
 
         with (
             patch("sandboxctl.create.Path.home", return_value=home),
-            caplog.at_level(logging.WARNING, logger="sandboxctl.create"),
+            pytest.raises(ValueError, match="credential scope is unknown"),
         ):
-            staged = stage_pi_config(stage_dir, _pi_config(tmp_path))
+            stage_pi_config(stage_dir, _pi_config(tmp_path))
 
-        # Non-fatal: staging completes and still copies the file verbatim.
-        assert staged == 4
-        assert "literal apiKey" in caplog.text
-        assert "'openai'" in caplog.text or "openai" in caplog.text
+        assert not (stage_dir / ".pi" / "agent" / "models.json").exists()
+
+    def test_drops_out_of_scope_provider_from_staged_models(self, tmp_path: Path) -> None:
+        """A resolved profile keeps the staged provider list inside its scope."""
+        models = json.dumps(
+            {
+                "providers": {
+                    "enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_KEY}"},
+                    "openai": {"apiKey": "sk-hardcoded-secret"},
+                }
+            }
+        )
+        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "enmaas"})
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+        profile = Profile(name="pi", opencode=OpencodeProfileConfig(enabled_providers=["enmaas"]))
+
+        with patch("sandboxctl.create.Path.home", return_value=home):
+            stage_pi_config(stage_dir, _pi_config(tmp_path), profile)
+
+        staged = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
+        assert set(staged["providers"]) == {"enmaas"}
 
     def test_no_warning_on_env_ref_api_key_in_non_enmaas_provider(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -1410,16 +1453,21 @@ class TestDoctorAgentAwarePush:
             results = fix_sandbox_credentials("mybox", cfg, checks=[])
         return results, mock_push, mock_refresh
 
-    def test_pi_filesystem_with_missing_profile_repushes_pi(self) -> None:
-        """F4: profile deleted after creation + pi sandbox filesystem ⇒ pi."""
+    def test_pi_filesystem_with_missing_profile_refuses_repush(self) -> None:
+        """A pi sandbox with no resolvable profile must not receive host config.
+
+        Re-staging copies models.json; with an unknown credential scope that
+        could push literal provider keys into a sandbox not entitled to them.
+        """
         cfg = MagicMock()
         results, mock_push, mock_refresh = self._run_fix(cfg, probe="pi", profile=None)
 
-        mock_push.assert_called_once_with("mybox", cfg)
+        mock_push.assert_not_called()
         mock_refresh.assert_not_called()
-        assert results[-1].success is True
+        assert results[-1].success is False
         assert results[-1].name == "pi config"
-        assert "re-staged" in results[-1].details
+        assert "left untouched" in results[-1].details
+        assert "no profile" in results[-1].details
 
     def test_opencode_filesystem_keeps_opencode_repush(self) -> None:
         """F4: opencode sandbox unchanged — the probe wins even when the
@@ -1446,7 +1494,7 @@ class TestDoctorAgentAwarePush:
             cfg, probe=RuntimeError("sandbox unreachable"), profile=profile
         )
 
-        mock_push.assert_called_once_with("mybox", cfg)
+        mock_push.assert_called_once_with("mybox", cfg, profile)
         mock_refresh.assert_not_called()
         assert results[-1].name == "pi config"
 
@@ -1478,10 +1526,12 @@ class TestDoctorAgentAwarePush:
         """Leading MOTD/noise lines don't defeat the probe: the last
         non-empty line is the agent signal."""
         cfg = MagicMock()
+        profile = MagicMock()
+        profile.agent = "opencode"
         noisy_probe = "Welcome to the sandbox\nLast login: yesterday\npi"
-        results, mock_push, mock_refresh = self._run_fix(cfg, probe=noisy_probe, profile=None)
+        results, mock_push, mock_refresh = self._run_fix(cfg, probe=noisy_probe, profile=profile)
 
-        mock_push.assert_called_once_with("mybox", cfg)
+        mock_push.assert_called_once_with("mybox", cfg, profile)
         mock_refresh.assert_not_called()
         assert results[-1].name == "pi config"
 
@@ -1507,6 +1557,7 @@ class TestDoctorAgentAwarePush:
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
             patch("sandboxctl.create.push_pi_configuration", side_effect=RuntimeError("upload failed")),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
             patch("sandboxctl.profile.load_profile", return_value=profile),
         ):
             results = fix_sandbox_credentials("mybox", cfg, checks=[])

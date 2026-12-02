@@ -1365,14 +1365,36 @@ def check_profile_readiness(config: SandboxctlConfig) -> dict[str, list[str]]:
         cred_config = profile.credentials
         missing: list[str] = []
         for chk in ALL_CHECKS:
-            if chk.required_by(cred_config):
+            try:
+                required = chk.required_by(cred_config)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("profile %r check %r failed: %s", profile_name, chk.check_name, exc)
+                missing.append(f"{chk.check_name} (check error)")
+                continue
+            if required:
                 # Pass the profile so provider-scoped checks (#240) only
                 # demand the credentials this profile actually enables.
-                result = chk.check(config, profile)
+                try:
+                    result = chk.check(config, profile)
+                except Exception as exc:  # noqa: BLE001 — one bad profile check
+                    # must not abort readiness for every profile; report the
+                    # failing check for this profile instead.
+                    logger.warning(
+                        "profile %r check %r failed: %s",
+                        profile_name,
+                        chk.check_name,
+                        exc,
+                    )
+                    missing.append(f"{chk.check_name} (check error)")
+                    continue
                 if not result.passed:
                     missing.append(chk.check_name)
         if profile.agent == "pi":
-            missing.extend(_pi_readiness_markers(config))
+            try:
+                missing.extend(_pi_readiness_markers(config))
+            except Exception as exc:  # noqa: BLE001 — never abort all profiles
+                logger.warning("profile %r pi readiness check failed: %s", profile_name, exc)
+                missing.append("pi config (check error)")
             if profile.opencode.config:
                 # Non-fatal: pi reads its own staged ~/.pi/agent config, so
                 # the profile's [opencode.config] fragment is silently
@@ -1414,26 +1436,24 @@ def _provider_secret_env_scope(
     ``include_custom=False`` skips custom providers because the caller runs
     the custom-provider check itself (avoiding a duplicate removal command).
 
-    ``_in_scope`` mirrors create-time injection exactly: an OpenAI account's
-    generated ``openai-<name>`` provider and (for the first account) the
-    built-in ``openai`` provider are evaluated as a set, because create
-    injects the account's env var when any of its provider ids is enabled.
+    ``_in_scope`` mirrors create-time injection exactly. Aliases are
+    evaluated independently: the first OpenAI account backs both the
+    generated ``openai-<name>`` provider (via ``OPENAI_API_KEY_<NAME>``) and
+    the built-in ``openai`` provider (via ``OPENAI_API_KEY``), so disabling
+    or excluding one must not keep the other's variable alive.
     """
     from sandboxctl.create import (
         _in_scope,
-        _openai_account_provider_ids,
         _provider_credential_scope,
     )
 
     allowlist, disabled = _provider_credential_scope(config, profile)
-    managed: set[str] = set()
-    in_scope: set[str] = set()
-
+    # env var -> provider ids it serves. A shared env name is retained when
+    # any of its owners remains in scope.
+    managed: dict[str, set[str]] = {}
     if include_custom:
         for provider_id, provider in resolved_custom_providers(config.opencode).items():
-            managed.add(provider.api_key_env)
-            if _in_scope({provider_id}, allowlist, disabled):
-                in_scope.add(provider.api_key_env)
+            managed.setdefault(provider.api_key_env, set()).add(provider_id)
 
     accounts = getattr(config.opencode, "openai_accounts", [])
     if isinstance(accounts, list):
@@ -1441,13 +1461,16 @@ def _provider_secret_env_scope(
             if not isinstance(account, str):
                 continue
             suffix = re.sub(r"[^A-Z0-9]", "_", account.upper())
-            names = {f"OPENAI_API_KEY_{suffix}"}
+            generated_id = re.sub(r"[^a-z0-9-]", "-", f"openai-{account.lower()}")
+            managed.setdefault(f"OPENAI_API_KEY_{suffix}", set()).add(generated_id)
             if index == 0:
-                names.add("OPENAI_API_KEY")
-            managed.update(names)
-            if _in_scope(_openai_account_provider_ids(account, index), allowlist, disabled):
-                in_scope.update(names)
+                managed.setdefault("OPENAI_API_KEY", set()).add("openai")
 
+    in_scope = {
+        variable
+        for variable, provider_ids in managed.items()
+        if any(_in_scope({provider_id}, allowlist, disabled) for provider_id in provider_ids)
+    }
     return sorted(managed), sorted(in_scope)
 
 
@@ -1483,6 +1506,42 @@ def _reconcile_provider_env_exports(
         success=True,
         name="Provider credentials",
         details=f"Removed out-of-scope managed export(s): {', '.join(removed)}",
+    )
+
+
+def _reconcile_opencode_go_credential(
+    sandbox_name: str,
+    config: SandboxctlConfig,
+    profile: Profile | None,
+) -> FixResult | None:
+    """Remove a managed OpenCode Go entry when Go is revoked/out of scope.
+
+    ``go = false`` or an allowlist that excludes ``opencode-go`` previously
+    stopped re-injection but left the old key in the sandbox's real
+    ``auth.json`` — opencode kept using it. Only the ``opencode-go`` entry is
+    removed; every other provider entry in the file is preserved. Requires a
+    resolved profile because an unknown scope cannot justify a deletion.
+    """
+    if profile is None:
+        return None
+    from sandboxctl.create import (
+        _OPENCODE_GO_PROVIDER_ID,
+        _in_scope,
+        _provider_credential_scope,
+        _remove_opencode_auth_entry,
+    )
+
+    allowlist, disabled = _provider_credential_scope(config, profile)
+    go_enabled = bool(getattr(config.opencode, "go", False))
+    if go_enabled and _in_scope({_OPENCODE_GO_PROVIDER_ID}, allowlist, disabled):
+        return None
+    removed = _remove_opencode_auth_entry(sandbox_name, _OPENCODE_GO_PROVIDER_ID)
+    if not removed:
+        return None
+    return FixResult(
+        success=True,
+        name="OpenCode Go",
+        details="Removed out-of-scope opencode-go credential from auth.json",
     )
 
 
@@ -1650,14 +1709,35 @@ def fix_sandbox_credentials(
             agent = profile.agent if profile is not None else "opencode"
 
         if agent == "pi":
-            push_pi_configuration(sandbox_name, config)
-            results.append(
-                FixResult(
-                    success=True,
-                    name="pi config",
-                    details="pi agent config re-staged",
+            if profile is None:
+                # Re-staging copies the host models.json into the sandbox. An
+                # unresolved profile means the credential scope is unknown,
+                # so literal provider keys must never be pushed (and even
+                # env-reference-only config could belong to a different
+                # profile). Leave the live files untouched and fail visibly.
+                results.append(
+                    FixResult(
+                        success=False,
+                        name="pi config",
+                        details=(
+                            "pi agent config left untouched: "
+                            f"{profile_error or 'no profile is associated with this sandbox'}"
+                            ". Refusing to re-stage host pi config without a resolved "
+                            "credential scope; run "
+                            f"`sandboxctl policy sync {sandbox_name} --profile <profile>` "
+                            "(or recreate the sandbox) to associate a profile."
+                        ),
+                    )
                 )
-            )
+            else:
+                push_pi_configuration(sandbox_name, config, profile)
+                results.append(
+                    FixResult(
+                        success=True,
+                        name="pi config",
+                        details="pi agent config re-staged",
+                    )
+                )
         else:
             if profile is None:
                 # Keep the existing OPENCODE_CONFIG_CONTENT untouched rather
@@ -1675,6 +1755,19 @@ def fix_sandbox_credentials(
                     )
                 )
             else:
+                try:
+                    go_result = _reconcile_opencode_go_credential(sandbox_name, config, profile)
+                except Exception as exc:  # noqa: BLE001
+                    results.append(
+                        FixResult(
+                            success=False,
+                            name="OpenCode Go",
+                            details=f"Credential revocation failed: {exc}",
+                        )
+                    )
+                else:
+                    if go_result is not None:
+                        results.append(go_result)
                 _refresh_opencode_configuration(sandbox_name, config, profile)
                 results.append(
                     FixResult(

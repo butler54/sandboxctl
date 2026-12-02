@@ -31,7 +31,7 @@ headless sandbox that flow does not work on its own:
 `sandboxctl mcp-auth` orchestrates the verified workaround end-to-end:
 
 1. launches `opencode mcp auth <server>` **detached** inside the sandbox,
-   logging to `/tmp/opencode-mcp-auth-<server>.log`;
+   logging to a per-run `/tmp/opencode-mcp-auth-<server>-<run>.log`;
 2. polls that log (up to ~30s) for the authorize URL and parses the ephemeral
    callback port from its `redirect_uri=http://127.0.0.1:<PORT>/callback`
    parameter;
@@ -50,10 +50,13 @@ error.
 
 ## Prerequisites
 
-- The server must be declared in the sandbox's profile (the flat V1 `mcp`
-  shape inside `[opencode.config]`, merged into `OPENCODE_CONFIG_CONTENT`) or
-  in the host opencode config staged into the sandbox. `mcp-auth` fails fast
-  with a declaration hint if it is not.
+- The server must be declared in the sandbox's **actual** staged/effective
+  opencode config (the flat V1 `mcp` shape inside `[opencode.config]`, merged
+  into `OPENCODE_CONFIG_CONTENT`, or the config file staged at create time).
+  `mcp-auth` fails fast with a declaration hint if that readable config omits
+  it. If the sandbox config cannot be read, the current host config is used
+  only as an explicitly-marked fallback; otherwise the check is reported as
+  unknown and auth proceeds.
 - The sandbox must be running and reachable.
 - An `openshell` CLI version that supports `openshell forward service`. If the
   forward fails, the command surfaces the CLI's stderr — upgrade with
@@ -97,14 +100,15 @@ grant is revoked server-side.
   token can invalidate the copy mid-session). Each sandbox completes its own
   handshake.
 - **Detecting missing auth.** `sandboxctl doctor <sandbox>` reports a
-  *Remote MCP* section: for every remote MCP server declared via the
-  profile's `[opencode.config]` fragment, the host opencode config staged
-  into the sandbox, or the sandbox's live `OPENCODE_CONFIG_CONTENT`, it
-  checks `opencode mcp list` inside the sandbox and warns with the exact
-  remediation (`sandboxctl mcp-auth <sandbox> <server>`) for any server that
-  is not connected. A failed declaration probe is reported as unknown rather
-  than as "no servers declared". The warning never fails the doctor run, and
-  no tokens are printed.
+  *Remote MCP* section from the sandbox's actual staged/effective config
+  (live `OPENCODE_CONFIG_CONTENT` and the staged config file): it checks
+  `opencode mcp list` inside the sandbox and warns with the exact remediation
+  (`sandboxctl mcp-auth <sandbox> <server>`) for any server that is not
+  connected. A fully failed declaration probe is reported as unknown rather
+  than as "no servers declared"; a partial probe failure is shown alongside
+  the servers that could be read. Profile and host configs are used only as
+  explicitly-marked fallbacks when the sandbox state is unreadable. The
+  warning never fails the doctor run, and no tokens are printed.
 
 
 ## Caveats

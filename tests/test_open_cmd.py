@@ -1104,7 +1104,10 @@ class TestOpenCodeServerReadiness:
         raw = (
             "Authorization: Bearer abc.def.ghi\n"
             '{"access_token": "tok-123", "refresh_token": "ref-456", "password": "hunter2"}\n'
+            '{"private_key": "-----BEGIN PRIVATE KEY-----\\nsecretbody\\n-----END PRIVATE KEY-----"}\n'
+            '{"password": "quoted password with spaces"}\n'
             "OPENCODE_SERVER_PASSWORD=env-secret\n"
+            'OPENCODE_SERVER_PASSWORD="env secret with spaces"\n'
             "server password Generated-Pass_123\n"
             "OPTIONS --password cli-secret\n"
         )
@@ -1115,7 +1118,11 @@ class TestOpenCodeServerReadiness:
             "tok-123",
             "ref-456",
             "hunter2",
+            "secretbody",
+            "BEGIN PRIVATE KEY",
+            "quoted password with spaces",
             "env-secret",
+            "env secret with spaces",
             "Generated-Pass_123",
             "cli-secret",
         ):

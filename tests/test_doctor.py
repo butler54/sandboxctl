@@ -1709,15 +1709,38 @@ class FakeMcpExec:
         env_servers: list[str] | None = None,
         list_output: str = "",
         env_exit_code: int = 0,
+        file_servers: list[str] | None = None,
+        file_present: bool = False,
+        file_readable: bool = True,
+        probe_fails: bool = False,
     ) -> None:
         self.env_servers = env_servers if env_servers is not None else []
         self.list_output = list_output
         self.env_exit_code = env_exit_code
+        self.file_servers = file_servers if file_servers is not None else []
+        self.file_present = file_present
+        self.file_readable = file_readable
+        self.probe_fails = probe_fails
 
     def __call__(self, name: str, script: str, **_kwargs: object) -> object:
-        if "OPENCODE_CONFIG_CONTENT" in script:
-            stdout = "".join(f"{server}\n" for server in self.env_servers)
-            return MagicMock(exit_code=self.env_exit_code, stdout=stdout, stderr="")
+        from sandboxctl.mcp_auth import MCP_STATE_PROBE_MARKER
+
+        if MCP_STATE_PROBE_MARKER in script:
+            if self.probe_fails:
+                raise RuntimeError("probe failed")
+            env_readable = self.env_exit_code == 0
+            payload = {
+                "env": {
+                    "readable": env_readable,
+                    "servers": {} if not env_readable else dict.fromkeys(self.env_servers, True),
+                },
+                "file": {
+                    "readable": self.file_readable,
+                    "present": self.file_present,
+                    "servers": dict.fromkeys(self.file_servers, True),
+                },
+            }
+            return MagicMock(exit_code=0, stdout=json.dumps(payload), stderr="")
         if "opencode mcp list" in script:
             return MagicMock(exit_code=0, stdout=self.list_output, stderr="")
         raise AssertionError(f"unexpected exec script: {script}")
@@ -1756,11 +1779,19 @@ class TestCheckRemoteMcpAuth:
         list_output: str = "",
         host_servers: list[str] | None = None,
         env_exit_code: int = 0,
+        file_servers: list[str] | None = None,
+        file_present: bool = False,
+        file_readable: bool = True,
+        probe_fails: bool = False,
     ) -> RemoteMcpStatus:
         fake = FakeMcpExec(
             env_servers=env_servers,
             list_output=list_output,
             env_exit_code=env_exit_code,
+            file_servers=file_servers,
+            file_present=file_present,
+            file_readable=file_readable,
+            probe_fails=probe_fails,
         )
         with (
             patch("sandboxctl.policy.resolve_policy_profile", return_value="myprof"),
@@ -1773,6 +1804,7 @@ class TestCheckRemoteMcpAuth:
     def test_declared_but_not_connected_warns(self) -> None:
         status = self._run(
             profile_fragment={"mcp": {"atlassian": {"type": "remote"}}},
+            env_servers=["atlassian"],
             list_output=DISCONNECTED_LIST,
         )
         assert status.declared == ["atlassian"]
@@ -1782,6 +1814,7 @@ class TestCheckRemoteMcpAuth:
     def test_connected_server_reports_no_warning(self) -> None:
         status = self._run(
             profile_fragment={"mcp": {"atlassian": {"type": "remote"}}},
+            env_servers=["atlassian"],
             list_output=CONNECTED_LIST,
         )
         assert status.declared == ["atlassian"]
@@ -1800,15 +1833,56 @@ class TestCheckRemoteMcpAuth:
         assert status.declared == ["atlassian"]
         assert status.not_connected == ["atlassian"]
 
-    def test_malformed_live_config_reads_as_undeclared(self) -> None:
-        # The probe script exits non-zero / prints nothing usable: the live
-        # config contributes no servers and the profile fragment still works.
+    def test_staged_config_file_declares_remote_server(self) -> None:
+        # M5: the staged config file is part of the sandbox's effective
+        # configuration even when the env patch declares nothing.
+        status = self._run(
+            profile_fragment=None,
+            env_servers=[],
+            file_present=True,
+            file_servers=["atlassian"],
+            list_output=DISCONNECTED_LIST,
+        )
+        assert status.declared == ["atlassian"]
+        assert status.not_connected == ["atlassian"]
+
+    def test_readable_sandbox_config_is_authoritative_over_profile(self) -> None:
+        # M5: a readable sandbox config that omits the server must not be
+        # overridden by the current profile/host declarations.
         status = self._run(
             profile_fragment={"mcp": {"atlassian": {"type": "remote"}}},
             env_servers=[],
             list_output=DISCONNECTED_LIST,
         )
+        assert status.declared == []
+        assert status.not_connected == []
+        assert status.error is None
+
+    def test_partial_probe_failure_is_reported_not_dropped(self) -> None:
+        # M4: one source's failure must not disappear just because another
+        # source declares a server.
+        status = self._run(
+            profile_fragment={"mcp": {"atlassian": {"type": "remote"}}},
+            env_servers=[],
+            env_exit_code=3,
+            list_output=DISCONNECTED_LIST,
+        )
         assert status.declared == ["atlassian"]
+        assert status.not_connected == ["atlassian"]
+        assert status.error is None
+        assert status.unknown_sources == ["OPENCODE_CONFIG_CONTENT"]
+
+    def test_malformed_live_config_reads_as_undeclared(self) -> None:
+        # A failed source with a profile fallback: the profile server is
+        # reported, but the unknown source is preserved (M4/M5).
+        status = self._run(
+            profile_fragment={"mcp": {"atlassian": {"type": "remote"}}},
+            env_servers=[],
+            env_exit_code=3,
+            list_output=DISCONNECTED_LIST,
+        )
+        assert status.declared == ["atlassian"]
+        assert status.unknown_sources == ["OPENCODE_CONFIG_CONTENT"]
 
     def test_unreachable_sandbox_sets_error_not_exception(self) -> None:
         def boom(name: str, script: str, **_kwargs: object) -> object:
@@ -1836,16 +1910,32 @@ class TestCheckRemoteMcpAuth:
         assert status.error is not None
         assert "probe failed" in status.error
 
-    def test_host_config_declares_remote_server(self) -> None:
-        # M9: a server staged from the host opencode config is discovered.
+    def test_host_config_is_fallback_only_when_sandbox_state_unreadable(self) -> None:
+        # M5: host config is marked fallback, not silently mixed in.
+        status = self._run(
+            profile_fragment=None,
+            env_servers=[],
+            probe_fails=True,
+            host_servers=["atlassian"],
+            list_output=DISCONNECTED_LIST,
+        )
+        assert status.declared == ["atlassian"]
+        assert status.not_connected == ["atlassian"]
+        assert status.unknown_sources == ["sandbox config"]
+        assert status.fallback_sources == ["host"]
+
+    def test_readable_sandbox_config_wins_over_host_config(self) -> None:
+        # M5: a readable sandbox config that omits the server is not
+        # overridden by the current host config.
         status = self._run(
             profile_fragment=None,
             env_servers=[],
             host_servers=["atlassian"],
             list_output=DISCONNECTED_LIST,
         )
-        assert status.declared == ["atlassian"]
-        assert status.not_connected == ["atlassian"]
+        assert status.declared == []
+        assert status.error is None
+        assert status.fallback_sources == []
 
     def test_no_profile_resolution_does_not_crash(self) -> None:
         fake = FakeMcpExec(env_servers=["atlassian"], list_output=CONNECTED_LIST)
@@ -1922,11 +2012,26 @@ class TestDoctorCliRemoteMcp:
         assert "declared servers unknown" in result.output
         assert "no remote MCP servers declared" not in result.output
 
-    def test_host_config_declared_server_is_reported(self) -> None:
-        # M9: a host-config remote server is surfaced even when the profile
-        # and live env patch declare nothing.
-        fake = FakeMcpExec(env_servers=[], list_output=DISCONNECTED_LIST)
+    def test_host_config_fallback_is_explicitly_marked(self) -> None:
+        # M5: the host fallback is surfaced with an explicit warning.
+        fake = FakeMcpExec(env_servers=[], list_output=DISCONNECTED_LIST, probe_fails=True)
         result = self._invoke_doctor(["doctor", "mybox"], fake, host_servers=["atlassian"])
         assert result.exit_code == 0
         assert "not connected: atlassian" in result.output
         assert "sandboxctl mcp-auth mybox atlassian" in result.output
+        assert "sandbox config unknown" in result.output
+        assert "using host as a fallback" in result.output
+
+    def test_partial_probe_failure_reports_unknown_source(self) -> None:
+        # M4: a partial probe failure is visible even when a fallback source
+        # still supplies a declared server.
+        fake = FakeMcpExec(
+            env_servers=[],
+            env_exit_code=3,
+            list_output=DISCONNECTED_LIST,
+        )
+        result = self._invoke_doctor(["doctor", "mybox"], fake, host_servers=["atlassian"])
+        assert result.exit_code == 0
+        assert "OPENCODE_CONFIG_CONTENT unknown" in result.output
+        assert "declared servers may be incomplete" in result.output
+        assert "not connected: atlassian" in result.output

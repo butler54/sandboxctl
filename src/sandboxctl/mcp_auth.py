@@ -11,7 +11,7 @@ callback code into) and the ephemeral callback port cannot be pinned. The
 verified flow is:
 
 1. launch ``opencode mcp auth <server>`` detached inside the sandbox,
-   logging to ``/tmp/opencode-mcp-auth-<server>.log``;
+   logging to a per-run ``/tmp/opencode-mcp-auth-<server>-<run>.log``;
 2. parse the ephemeral callback port from the authorize URL in that log
    (``redirect_uri=http://127.0.0.1:<PORT>/callback``);
 3. run ``openshell forward service --target-port <PORT> <sandbox>`` on the
@@ -24,25 +24,32 @@ verified flow is:
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import shlex
 import subprocess
 import time
+import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from sandboxctl import openshell as osh
 from sandboxctl.config import SandboxctlConfig
+from sandboxctl.redaction import redact_text
 
 # Test seams: patch these in unit tests instead of the real clock.
 _sleep = time.sleep
 _monotonic = time.monotonic
 
-# The verified flow writes the auth log/pid to /tmp inside the sandbox (the
-# paths are fixed, server-scoped filenames; nothing host-side touches them).
-AUTH_LOG_TEMPLATE = "/tmp/opencode-mcp-auth-{server}.log"  # noqa: S108
-AUTH_PID_TEMPLATE = "/tmp/opencode-mcp-auth-{server}.pid"  # noqa: S108
+# The verified flow writes an auth log/pid to /tmp inside the sandbox. The
+# run id makes the paths unique per invocation so two concurrent runs for the
+# same server never overwrite each other's pid/log or kill each other's
+# process (M3).
+AUTH_LOG_TEMPLATE = "/tmp/opencode-mcp-auth-{server}-{run_id}.log"  # noqa: S108
+AUTH_PID_TEMPLATE = "/tmp/opencode-mcp-auth-{server}-{run_id}.pid"  # noqa: S108
 AUTH_URL_WAIT_SECONDS = 30.0
 POLL_INTERVAL_SECONDS = 1.0
 LIST_POLL_INTERVAL_SECONDS = 2.0
@@ -63,28 +70,6 @@ _CONNECTED_RE = re.compile(r"\bconnected\b", re.IGNORECASE)
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _LIST_SEPARATOR_RE = re.compile(r"[\s|│┃]+")
 _LIST_DECORATION_CHARS = "`*•·●○◐◑✓✗✔✘,[](){}<>:"
-# Keys whose values must never be printed.
-_SENSITIVE_KEY_NAMES = r"token|code|secret|password|credential|api[_-]?key|private[_-]?key|access[_-]?key"
-_SENSITIVE_KEY_RE = re.compile(_SENSITIVE_KEY_NAMES, re.IGNORECASE)
-_QUERY_PARAM_RE = re.compile(r"([?&]([A-Za-z0-9_.\-]+)=)([^&\s'\"]*)")
-_BARE_ASSIGN_RE = re.compile(
-    rf"(\b[A-Za-z0-9_.\-]*(?:{_SENSITIVE_KEY_NAMES})[A-Za-z0-9_.\-]*=)(\S+)",
-    re.IGNORECASE,
-)
-# Authorization headers (Bearer/Basic/Token) and standalone credentials (H9).
-_AUTH_HEADER_RE = re.compile(r"(?i)\b(authorization\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?[^\s'\",;}]+")
-_STANDALONE_AUTH_RE = re.compile(r"(?i)\b((?:bearer|basic|token)\s+)[A-Za-z0-9._~+/=-]{8,}")
-# JSON/env-style sensitive key/value pairs, including quoted values with
-# spaces (e.g. {"authorization": "Bearer abc"}). Keys are matched as whole
-# identifiers so status_code/token_type are not over-redacted.
-_SENSITIVE_JSON_KEY = (
-    r"access[_-]?token|refresh[_-]?token|id[_-]?token|token|code|secret|"
-    r"client[_-]?secret|password|credential|api[_-]?key|authorization"
-)
-_JSON_KV_RE = re.compile(
-    rf"(?i)(?<![A-Za-z0-9_])([\"']?(?:{_SENSITIVE_JSON_KEY})[\"']?\s*[:=]\s*)"
-    r"(\"(?:[^\"\\]|\\.)*\"|'[^']*'|[^\s,}\]]+)"
-)
 
 
 class McpAuthError(Exception):
@@ -95,15 +80,42 @@ class ForwardError(McpAuthError):
     """``openshell forward service`` could not be started."""
 
 
+_WRAPPER_OPENERS = {")": "(", "]": "[", "}": "{"}
+
+
+def _strip_url_wrappers(url: str, preceding_text: str = "") -> str:
+    """Strip only delimiters that wrap a URL, never valid URL punctuation.
+
+    A log line may surround the URL with ``()``/``[]``/``{}`` or quotes. A
+    closing delimiter is removed only when its opener appears before the URL
+    and the URL does not contain a matching opener of its own. That preserves
+    a balanced path such as ``/Foo_(bar)`` and a query value ending in
+    ``.``/``,``/``;`` byte-for-byte, while still unwrapping ``(url)`` (M1).
+    """
+    while url:
+        last = url[-1]
+        if last in "\"'<>":
+            url = url[:-1]
+            continue
+        opener = _WRAPPER_OPENERS.get(last)
+        if opener is not None and opener in preceding_text and url.count(last) > url.count(opener):
+            url = url[:-1]
+            continue
+        break
+    return url
+
+
 def extract_authorize_url(log_text: str) -> str | None:
     """Return the authorize URL printed by ``opencode mcp auth``, if any.
 
     The URL is returned byte-identical to the log: decoding the whole line
     would turn an encoded ``scope=read%3Ame%20write`` into a URL with spaces
     (truncating it) and turn encoded ``+``/``&`` into different values (H8).
-    Only the ``redirect_uri`` *value* is decoded, separately, for the port.
+    Only surrounding wrapper delimiters are stripped; valid trailing URL
+    punctuation (``.``, ``,``, ``;``) is never trimmed (M1). Only the
+    ``redirect_uri`` *value* is decoded, separately, for the port.
     """
-    candidates = [m.group(0).rstrip(".,;") for m in _URL_RE.finditer(log_text)]
+    candidates = [_strip_url_wrappers(m.group(0), log_text[: m.start()]) for m in _URL_RE.finditer(log_text)]
     # Prefer an https consent URL that mentions redirect_uri or authorize.
     for url in candidates:
         if url.startswith("https://") and ("redirect_uri" in url or "authorize" in url):
@@ -144,24 +156,15 @@ def extract_callback_port(log_text: str) -> int | None:
 
 
 def _redact_line(line: str) -> str:
-    """Redact structured credentials and token-like values from a log line.
+    """Redact credential values from a log line (M2).
 
-    Covers OAuth JSON bodies (``{"access_token": "..."}``), Authorization
-    headers and standalone Bearer/Basic credentials, env-style assignments,
-    and URL query parameters (H9). Over-redaction is preferred to a leak.
+    Delegates to the shared JSON-aware redactor: any credential-looking key's
+    *full* value (including quoted spaces and escapes), Authorization
+    Bearer/Basic headers, standalone credentials, env assignments, URL
+    parameters, and CLI flags are removed. Over-redaction is preferred to a
+    leak.
     """
-
-    def redact_param(m: re.Match[str]) -> str:
-        key, value = m.group(2), m.group(3)
-        if _SENSITIVE_KEY_RE.search(key) or len(value) >= 16:
-            return f"{m.group(1)}<redacted>"
-        return m.group(0)
-
-    line = _AUTH_HEADER_RE.sub(r"\1<redacted>", line)
-    line = _STANDALONE_AUTH_RE.sub(r"\1<redacted>", line)
-    line = _JSON_KV_RE.sub(r"\1<redacted>", line)
-    line = _QUERY_PARAM_RE.sub(redact_param, line)
-    return _BARE_ASSIGN_RE.sub(r"\1<redacted>", line)
+    return redact_text(line, placeholder="<redacted>")
 
 
 def sanitize_log_tail(log_text: str, max_lines: int = LOG_TAIL_LINES) -> list[str]:
@@ -170,46 +173,58 @@ def sanitize_log_tail(log_text: str, max_lines: int = LOG_TAIL_LINES) -> list[st
     return [_redact_line(line) for line in lines[-max_lines:]]
 
 
-def _list_line_tokens(line: str) -> set[str]:
-    """Server/status tokens on one ``opencode mcp list`` line.
+def _list_line_columns(line: str) -> list[str]:
+    """Ordered, decoration-free columns on one ``opencode mcp list`` line.
 
-    Splits on whitespace and table separators and strips decoration so an
-    exact token comparison is possible (``atlassian`` must not match
-    ``atlassian-other`` — M8).
+    The first column is the server NAME column; status and URL follow. Keeping
+    the order (rather than a set of tokens) is what prevents a server named
+    ``connected`` from matching another row's status token (M4).
     """
     clean = _ANSI_ESCAPE_RE.sub("", line)
-    return {
-        token.strip(_LIST_DECORATION_CHARS).lower()
-        for token in _LIST_SEPARATOR_RE.split(clean)
-        if token.strip(_LIST_DECORATION_CHARS)
-    }
+    columns: list[str] = []
+    for token in _LIST_SEPARATOR_RE.split(clean):
+        cleaned = token.strip(_LIST_DECORATION_CHARS).strip()
+        if cleaned:
+            columns.append(cleaned)
+    return columns
 
 
 def mcp_server_connected(list_output: str, server: str) -> bool:
     """True when ``opencode mcp list`` reports exactly ``server`` as connected.
 
-    Matching is against whole server-name tokens, not substrings: a
-    ``atlassian-other`` row must never make ``atlassian`` look connected.
+    Matching uses the explicit NAME column (first column) only, never any
+    token on the line: a server named ``connected`` must not match another
+    server's status, and ``atlassian`` must not match ``atlassian-other``
+    (M4/M8).
     """
     wanted = server.strip().lower()
     if not wanted:
         return False
     for line in list_output.splitlines():
-        if wanted not in _list_line_tokens(line):
+        columns = _list_line_columns(line)
+        if not columns or columns[0].lower() != wanted:
             continue
-        if _NOT_CONNECTED_RE.search(line):
+        # Status lives after the name column; ignore URL columns so a URL
+        # containing the word "connected" can never count as a status.
+        status = " ".join(column for column in columns[1:] if not column.lower().startswith(("http://", "https://")))
+        if _NOT_CONNECTED_RE.search(status):
             continue
-        if _CONNECTED_RE.search(line):
+        if _CONNECTED_RE.search(status):
             return True
     return False
 
 
-def _sandbox_log_path(server: str) -> str:
-    return AUTH_LOG_TEMPLATE.format(server=server)
+def _new_run_id() -> str:
+    """Unique id for one auth invocation (host pid + random suffix)."""
+    return f"{os.getpid()}-{uuid.uuid4().hex[:12]}"
 
 
-def _sandbox_pid_path(server: str) -> str:
-    return AUTH_PID_TEMPLATE.format(server=server)
+def _sandbox_log_path(server: str, run_id: str) -> str:
+    return AUTH_LOG_TEMPLATE.format(server=server, run_id=run_id)
+
+
+def _sandbox_pid_path(server: str, run_id: str) -> str:
+    return AUTH_PID_TEMPLATE.format(server=server, run_id=run_id)
 
 
 def _check_sandbox_reachable(name: str, cfg: SandboxctlConfig, echo: Callable[[str], None]) -> None:
@@ -251,13 +266,14 @@ def mcp_servers_from_config(config: dict | None, *, remote_only: bool = False) -
 
 
 def host_mcp_servers(*, remote_only: bool = False) -> list[str]:
-    """MCP servers declared in the HOST opencode config (M9).
+    """MCP servers declared in the HOST opencode config (fallback only).
 
-    ``stage_opencode_config`` copies the host config into the sandbox, so a
-    remote server declared only there is genuinely available even though it
-    is absent from the profile's ``[opencode.config]`` fragment and the
-    sandboxctl-generated ``OPENCODE_CONFIG_CONTENT`` patch. Imported lazily
-    to avoid an import cycle (``create`` imports the openshell seam).
+    The authoritative source is the sandbox's own staged/effective config (see
+    :func:`probe_sandbox_mcp_state`). The host config is consulted only when
+    the sandbox state is unreadable, and callers must mark that fallback
+    explicitly: a server added to the host after the sandbox was created is not
+    actually present in the sandbox (M5). Imported lazily to avoid an import
+    cycle (``create`` imports the openshell seam).
     """
     try:
         from sandboxctl.create import load_host_opencode_config
@@ -268,40 +284,223 @@ def host_mcp_servers(*, remote_only: bool = False) -> list[str]:
     return mcp_servers_from_config(config, remote_only=remote_only)
 
 
-def _server_declared(name: str, server: str) -> bool | None:
-    """Cheap check that ``server`` is declared in the sandbox's opencode config.
+@dataclass(frozen=True)
+class SandboxMcpState:
+    """MCP declarations read from the sandbox's own effective configuration.
 
-    Considers both the live ``OPENCODE_CONFIG_CONTENT`` patch and the host
-    opencode config staged into the sandbox (M9). Returns True/False when
-    the declarations could be read, None when the check was inconclusive
-    (caller proceeds and lets the auth log report the problem).
+    ``servers`` maps name -> whether the entry is a remote server. ``readable``
+    flags distinguish "read successfully, nothing declared" from "could not
+    read" so callers never reject or accept on unknown state (M5).
     """
-    if server in host_mcp_servers():
-        return True
-    script = (
-        "source /sandbox/.bashrc 2>/dev/null\n"
-        f"MCP_SERVER={shlex.quote(server)} python3 - <<'PYEOF'\n"
-        "import json, os\n"
-        "raw = os.environ.get('OPENCODE_CONFIG_CONTENT', '')\n"
-        "try:\n"
-        "    config = json.loads(raw) if raw.strip() else {}\n"
-        "except Exception:\n"
-        "    print('unknown')\n"
-        "    raise SystemExit\n"
-        "mcp = config.get('mcp') or {}\n"
-        "print('yes' if os.environ['MCP_SERVER'] in mcp else 'no')\n"
-        "PYEOF\n"
-    )
+
+    servers: dict[str, bool]
+    env_readable: bool = True
+    file_readable: bool = True
+    file_present: bool = False
+
+    @property
+    def unknown_sources(self) -> tuple[str, ...]:
+        unknown: list[str] = []
+        if not self.env_readable:
+            unknown.append("OPENCODE_CONFIG_CONTENT")
+        if self.file_present and not self.file_readable:
+            unknown.append("staged config")
+        return tuple(unknown)
+
+    @property
+    def complete(self) -> bool:
+        """True when both effective config sources were conclusively read."""
+        return self.env_readable and (self.file_readable or not self.file_present)
+
+    def names(self, *, remote_only: bool = False) -> list[str]:
+        return sorted(name for name, remote in self.servers.items() if remote or not remote_only)
+
+
+# The probe reads the sandbox's effective opencode config, not the host's:
+# the live OPENCODE_CONFIG_CONTENT patch (includes the profile fragment) and
+# the staged config file copied at create time. Only names/remote-ness are
+# printed, never values, so no credential material crosses the boundary.
+# Exits non-zero if Python itself fails; a per-source parse failure is reported
+# in the JSON so the caller can distinguish partial-unknown state.
+MCP_STATE_PROBE_MARKER = "sandboxctl-mcp-state-probe"
+_MCP_STATE_PROBE_SCRIPT = (
+    f"# {MCP_STATE_PROBE_MARKER}\n"
+    "source /sandbox/.bashrc 2>/dev/null\n"
+    "python3 - <<'PYEOF'\n"
+    r"""
+import json, os, re
+from pathlib import Path
+
+
+def strip_jsonc(text):
+    out = []
+    i = 0
+    n = len(text)
+    quote = ''
+    esc = False
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == '\\':
+                esc = True
+            elif ch == quote:
+                in_str = False
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = True
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '/' and i + 1 < n and text[i + 1] == '/':
+            i += 2
+            while i < n and text[i] not in '\r\n':
+                i += 1
+            continue
+        if ch == '/' and i + 1 < n and text[i + 1] == '*':
+            i += 2
+            while i + 1 < n and not (text[i] == '*' and text[i + 1] == '/'):
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    cleaned = ''.join(out)
+    return re.sub(r',(\s*[}\]])', r'\1', cleaned)
+
+
+def mcp_entries(data):
+    mcp = data.get('mcp') if isinstance(data, dict) else None
+    if not isinstance(mcp, dict):
+        return {}
+    entries = {}
+    for name, spec in mcp.items():
+        if isinstance(spec, dict):
+            entries[str(name)] = spec.get('type') == 'remote'
+    return entries
+
+
+state = {
+    'env': {'readable': True, 'servers': {}},
+    'file': {'readable': True, 'present': False, 'servers': {}},
+}
+raw = os.environ.get('OPENCODE_CONFIG_CONTENT')
+if raw is not None and raw.strip():
     try:
-        outcome = osh.sandbox_exec_pipe_result(name, script)
-    except osh.SandboxError:
+        state['env']['servers'] = mcp_entries(json.loads(raw))
+    except Exception:
+        state['env']['readable'] = False
+for filename in ('config.json', 'opencode.jsonc', 'opencode.json'):
+    path = Path('/sandbox/.config/opencode') / filename
+    if path.exists():
+        state['file']['present'] = True
+        try:
+            state['file']['servers'] = mcp_entries(json.loads(strip_jsonc(path.read_text())))
+        except Exception:
+            state['file']['readable'] = False
+        break
+print(json.dumps(state))
+"""
+    "PYEOF\n"
+)
+
+
+def _state_from_payload(payload: object) -> SandboxMcpState | None:
+    if not isinstance(payload, dict):
         return None
-    answer = outcome.stdout.strip().splitlines()[-1].strip() if outcome.stdout.strip() else ""
-    if answer == "yes":
-        return True
-    if answer == "no":
-        return False
-    return None
+    env = payload.get("env")
+    staged = payload.get("file")
+    if not isinstance(env, dict) or not isinstance(staged, dict):
+        return None
+    servers: dict[str, bool] = {}
+    for source in (env, staged):
+        entries = source.get("servers")
+        if not isinstance(entries, dict):
+            continue
+        for name, remote in entries.items():
+            # A server declared in either source is effective; remote-ness
+            # wins if the other source omits the type.
+            servers[str(name)] = bool(remote) or servers.get(str(name), False)
+    return SandboxMcpState(
+        servers=servers,
+        env_readable=bool(env.get("readable", False)),
+        file_readable=bool(staged.get("readable", False)),
+        file_present=bool(staged.get("present", False)),
+    )
+
+
+def probe_sandbox_mcp_state(name: str) -> SandboxMcpState | None:
+    """Read the sandbox's actual staged/effective MCP declarations (M5).
+
+    Returns None when the sandbox could not be probed at all. A partial read
+    (one source unreadable) returns a state whose ``unknown_sources`` is
+    non-empty and ``complete`` is False.
+    """
+    try:
+        outcome = osh.sandbox_exec_pipe_result(name, _MCP_STATE_PROBE_SCRIPT)
+    except Exception:  # noqa: BLE001 — any probe failure is UNKNOWN, never a rejection
+        return None
+    if outcome.exit_code != 0:
+        return None
+    stdout = outcome.stdout.strip()
+    if not stdout:
+        # Older/plain probes print one name per line and nothing for an empty
+        # config. Treat that as a readable empty env source.
+        return SandboxMcpState(servers={})
+    try:
+        payload = json.loads(stdout.splitlines()[-1])
+    except json.JSONDecodeError:
+        # Tolerate the previous plain-name probe output (one server per line)
+        # while never treating a yes/no answer as a declaration list.
+        lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+        if lines and all(line.lower() not in {"yes", "no", "unknown"} for line in lines):
+            return SandboxMcpState(servers=dict.fromkeys(lines, True))
+        return None
+    return _state_from_payload(payload)
+
+
+@dataclass(frozen=True)
+class ServerDeclaration:
+    """Outcome of the declaration check, including where the answer came from."""
+
+    declared: bool | None
+    source: str
+    unknown_sources: tuple[str, ...] = ()
+
+
+def resolve_server_declaration(name: str, server: str) -> ServerDeclaration:
+    """Resolve whether ``server`` is declared in the sandbox (M5).
+
+    The sandbox's staged/effective config is authoritative. A readable config
+    that omits the server means "not declared" even if the current host config
+    mentions it. Host config is used only as an explicit fallback when the
+    sandbox state is unreadable, and the returned ``source`` marks that fact.
+    """
+    state = probe_sandbox_mcp_state(name)
+    if state is not None:
+        if server in state.servers:
+            return ServerDeclaration(True, "sandbox")
+        if state.complete:
+            return ServerDeclaration(False, "sandbox")
+        unknown = state.unknown_sources
+        if server in host_mcp_servers():
+            return ServerDeclaration(True, "host-fallback", unknown)
+        return ServerDeclaration(None, "unknown", unknown)
+
+    unknown = ("sandbox config",)
+    if server in host_mcp_servers():
+        return ServerDeclaration(True, "host-fallback", unknown)
+    return ServerDeclaration(None, "unknown", unknown)
+
+
+def _server_declared(name: str, server: str) -> bool | None:
+    """Back-compat helper returning only the tri-state declaration result."""
+    return resolve_server_declaration(name, server).declared
 
 
 def _launch_detached_auth(name: str, server: str, log_path: str, pid_path: str) -> int | None:
@@ -339,14 +538,15 @@ def _launch_detached_auth(name: str, server: str, log_path: str, pid_path: str) 
     return None
 
 
-def _stop_auth_process(name: str, server: str, pid: int | None) -> None:
-    """Terminate the detached ``opencode mcp auth`` process (M7).
+def _stop_auth_process(name: str, pid_path: str, pid: int | None) -> None:
+    """Terminate only the detached process this run started (M3/M7).
 
-    Best-effort and never raises: cleanup runs in a ``finally`` and must not
-    mask the original success/failure. Kills the process group first
-    (``setsid`` makes the pid its leader), then the pid itself.
+    ``pid_path`` is unique to this invocation, so concurrent auth runs for the
+    same server cannot read or remove each other's pid file. Best-effort and
+    never raises: cleanup runs in a ``finally`` and must not mask the original
+    success/failure. Kills the process group first (``setsid`` makes the pid
+    its leader), then the pid itself.
     """
-    pid_path = _sandbox_pid_path(server)
     pid_line = f"pid=$(cat {shlex.quote(pid_path)} 2>/dev/null || true)\n"
     if pid is not None:
         # The pid file holds the exec'd opencode pid; the launch-time $! is
@@ -510,20 +710,33 @@ def run_mcp_auth(
 
     _check_sandbox_reachable(name, cfg, echo)
 
-    declared = _server_declared(name, server)
-    if declared is False:
+    declaration = resolve_server_declaration(name, server)
+    if declaration.declared is False:
         echo(
             f"Server '{server}' is not declared in sandbox '{name}''s opencode config "
-            "(OPENCODE_CONFIG_CONTENT 'mcp' section)."
+            "('mcp' section of OPENCODE_CONFIG_CONTENT or the staged config file)."
         )
         echo(
             "  Declare it in the sandbox's profile via an [opencode.config.mcp.<server>] "
             "fragment, then recreate the sandbox."
         )
         return False
+    if declaration.source == "host-fallback":
+        echo(
+            "Note: the sandbox's opencode config could not be read "
+            f"({', '.join(declaration.unknown_sources) or 'probe failed'}); "
+            "using the current host config as a fallback."
+        )
+    elif declaration.declared is None:
+        echo(
+            "Warning: could not read the sandbox's opencode config "
+            f"({', '.join(declaration.unknown_sources) or 'probe failed'}); "
+            "continuing without the declaration check."
+        )
 
-    log_path = _sandbox_log_path(server)
-    pid_path = _sandbox_pid_path(server)
+    run_id = _new_run_id()
+    log_path = _sandbox_log_path(server, run_id)
+    pid_path = _sandbox_pid_path(server, run_id)
     echo(f"Starting 'opencode mcp auth {server}' in sandbox '{name}'...")
 
     forward: subprocess.Popen[Any] | None = None
@@ -568,4 +781,4 @@ def run_mcp_auth(
         return False
     finally:
         _stop_forward(forward)
-        _stop_auth_process(name, server, auth_pid)
+        _stop_auth_process(name, pid_path, auth_pid)

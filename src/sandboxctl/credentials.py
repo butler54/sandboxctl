@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import os
 import re
 import shutil
@@ -233,18 +232,6 @@ def _managed_export_line(variable: str, value: str) -> str:
     return f'export {variable}="$(printf %s {encoded} | base64 -d)"'
 
 
-def _line_fingerprint(line: str) -> str:
-    """Hash an exact managed line; the registry never stores the secret.
-
-    This is a deterministic identity check for ownership, not password
-    storage: the sandbox user can already decode the line itself, and the
-    hash only answers "is this still the exact line sandboxctl wrote?".
-    """
-    # codeql[py/weak-sensitive-data-hashing] — one-way identity check, not
-    # password storage; the sandbox user can already read the line.
-    return hashlib.sha256(line.encode(), usedforsecurity=False).hexdigest()
-
-
 def _checked_sandbox_exec(sandbox_name: str, script: str, *, action: str) -> ExecOutcome:
     """Run a sandbox script and raise when it exits non-zero.
 
@@ -298,8 +285,12 @@ def upsert_bashrc_export(sandbox_name: str, variable: str, value: str) -> None:
         raise ValueError(msg)
 
     line = _managed_export_line(variable, value)
-    fingerprint = _line_fingerprint(line)
     script = (
+        # Fingerprint the exact line inside the sandbox: the hash is an
+        # ownership identity, never a secret, and Python never handles the
+        # credential value as hash input.
+        "command -v sha256sum >/dev/null 2>&1 "
+        '|| { echo "sha256sum unavailable; cannot record managed export ownership" >&2; exit 1; }; '
         "bashrc=/sandbox/.bashrc; "
         f"registry={_MANAGED_EXPORTS_PATH}; "
         'if [ -e "$bashrc" ]; then '
@@ -309,18 +300,23 @@ def upsert_bashrc_export(sandbox_name: str, variable: str, value: str) -> None:
         '|| { echo "failed to write export line" >&2; exit 1; }; '
         f"grep -qxF -- '{line}' \"$bashrc\" "
         '|| { echo "failed to verify export line" >&2; exit 1; }; '
+        # Hash the exact line without sending the secret through Python.
+        f"fingerprint=$(printf '%s' '{line}' | sha256sum | awk '{{print $1}}') "
+        '|| { echo "failed to fingerprint export line" >&2; exit 1; }; '
+        '[ -n "$fingerprint" ] '
+        '|| { echo "failed to fingerprint export line" >&2; exit 1; }; '
         # Replace only this variable's registry entries, preserving others.
         'rtmp="${registry}.tmp.$$"; '
         '{ if [ -f "$registry" ]; then '
         f"grep -vE '^{variable}([[:space:]]|$)' \"$registry\" "
         '|| { status=$?; if [ "$status" -gt 1 ]; then rm -f "$rtmp"; '
         'echo "failed to read managed-exports registry" >&2; exit 1; fi; }; fi; '
-        f"printf '%s %s\\n' '{variable}' '{fingerprint}'; "
+        f"printf '%s %s\\n' '{variable}' \"$fingerprint\"; "
         '} > "$rtmp" || { rm -f "$rtmp"; '
         'echo "failed to write managed-exports registry" >&2; exit 1; }; '
         'mv "$rtmp" "$registry" || { rm -f "$rtmp"; '
         'echo "failed to replace managed-exports registry" >&2; exit 1; }; '
-        f"grep -qxF -- '{variable} {fingerprint}' \"$registry\" "
+        f'grep -qxF -- \'{variable} \'"$fingerprint" "$registry" '
         '|| { echo "failed to verify managed-exports registry" >&2; exit 1; }; '
         'echo "bashrc export: configured"'
     )

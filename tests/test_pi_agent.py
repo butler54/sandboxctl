@@ -31,6 +31,7 @@ from sandboxctl.create import (
     PiSettingsError,
     _assert_pi_auth_store_safe,
     _assert_pi_credential_transition_safe,
+    _assert_pi_live_transition_safe,
     _commit_pi_staged_config,
     _pi_atomic_commit_script,
     _pi_validate_credential_isolation,
@@ -196,8 +197,9 @@ def _pi_exec_result_fake(
     Dispatches on script content: the image-settings.json read, the merge
     write (base64 -d > settings.json), the staged settings.json read, and the
     live models.json transition read. Exception values raise, simulating
-    exec-infrastructure failures. ``models=None`` means the live config is
-    absent (a first push has no transition to check).
+    exec-infrastructure failures. ``models=None`` uses a valid live ENMAAS
+    identity so the transition is known; tests that need an unknown/absent
+    live config pass an explicit probe outcome.
     """
 
     def fake(name: str, script: str) -> ExecOutcome:
@@ -218,7 +220,16 @@ def _pi_exec_result_fake(
             return _outcome(stdout=f"{_PI_ABSENT_SENTINEL}\n")
         if "/sandbox/.pi/agent/models.json" in script:
             if models is None:
-                return _read_absent()
+                return _read_ok(
+                    {
+                        "providers": {
+                            "enmaas": {
+                                "baseUrl": ENMAAS.base_url,
+                                "apiKey": "${" + _pi_env(ENMAAS) + "}",
+                            }
+                        }
+                    }
+                )
             if isinstance(models, Exception):
                 raise models
             return models
@@ -2602,6 +2613,7 @@ class TestDoctorAgentAwarePush:
         probe: str | Exception,
         profile: MagicMock | None,
         push_side_effect: Exception | None = None,
+        inject_side_effect: Exception | None = None,
     ) -> tuple:
         from sandboxctl.doctor import fix_sandbox_credentials
 
@@ -2611,14 +2623,17 @@ class TestDoctorAgentAwarePush:
             {"side_effect": FileNotFoundError("no profile")} if profile is None else {"return_value": profile}
         )
         push_kwargs: dict = {"side_effect": push_side_effect} if push_side_effect else {}
+        inject_kwargs: dict = {"side_effect": inject_side_effect} if inject_side_effect else {}
         with (
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.openshell.sandbox_exec_pipe", **probe_kwargs),
             patch("sandboxctl.create._plan_pi_staging", return_value=MagicMock()),
             patch("sandboxctl.create._assert_pi_live_transition_safe"),
+            patch("sandboxctl.create._assert_live_provider_env_ownership"),
+            patch("sandboxctl.create._assert_opencode_live_transition_safe"),
             patch("sandboxctl.create._require_pi_openai_account_credential"),
             patch("sandboxctl.create.push_pi_configuration", **push_kwargs) as mock_push,
-            patch("sandboxctl.create._inject_pi_openai_account_secrets") as mock_inject,
+            patch("sandboxctl.create._inject_pi_openai_account_secrets", **inject_kwargs) as mock_inject,
             patch("sandboxctl.create._refresh_opencode_configuration") as mock_refresh,
             patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
             patch("sandboxctl.profile.load_profile", **profile_kwargs),
@@ -2651,11 +2666,33 @@ class TestDoctorAgentAwarePush:
 
         results, mock_push, mock_inject, mock_refresh = self._run_fix(cfg, probe="opencode", profile=profile)
 
-        mock_refresh.assert_called_once_with("mybox", cfg, profile)
+        mock_refresh.assert_called_once_with("mybox", cfg, profile, check_live_transition=True)
         mock_push.assert_not_called()
         assert results[-1].success is True
         assert results[-1].name == "opencode config"
         assert "OPENCODE_CONFIG_CONTENT re-injected" in results[-1].details
+
+    def test_pi_post_commit_openai_injection_failure_is_reported_committed(self) -> None:
+        """A failure after the atomic commit must not claim 'before commit'."""
+        cfg = MagicMock()
+        profile = MagicMock()
+        profile.agent = "pi"
+        profile.name = "pi-profile"
+
+        results, _, mock_inject, _ = self._run_fix(
+            cfg,
+            probe="pi",
+            profile=profile,
+            inject_side_effect=RuntimeError("missing openai account key"),
+        )
+
+        mock_inject.assert_called_once()
+        details = results[-1].details
+        assert results[-1].name == "pi config"
+        assert results[-1].success is False
+        assert "was committed" in details
+        assert "already use the new config" in details
+        assert "before commit" not in details
 
     def test_persisted_pi_identity_fixes_without_models_json(self) -> None:
         """Missing models.json must not turn a persisted pi sandbox into OpenCode."""
@@ -3357,3 +3394,81 @@ class TestCliPiOnly:
         assert result.exit_code == 0
         cmd = mock_exec.call_args[0][1]
         assert "opencode -c" in cmd
+
+
+class TestPiUnknownLiveIdentity:
+    """A missing/unreadable live config is unknown, never safe."""
+
+    @pytest.mark.parametrize("status", ["absent", "invalid"])
+    def test_unknown_live_models_requires_recreation(self, status: str) -> None:
+        with patch("sandboxctl.create._read_pi_settings_file", return_value=(status, None)):
+            with pytest.raises(PiProviderError, match="identity is unknown") as excinfo:
+                _assert_pi_live_transition_safe("box", {"providers": {}})
+
+        message = str(excinfo.value)
+        assert "Recreate the sandbox" in message
+        assert excinfo.value.markers == ["pi-transition-unknown"]
+
+    def test_push_with_missing_live_models_refuses_before_upload(self, tmp_path: Path) -> None:
+        home = _write_pi_host(tmp_path)
+        config = _pi_config(tmp_path)
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.openshell.sandbox_upload") as mock_upload,
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                side_effect=_pi_exec_result_fake(
+                    _read_absent(),
+                    _read_ok({"defaultProvider": "enmaas"}),
+                    models=_read_absent(),
+                ),
+            ),
+            pytest.raises(PiProviderError, match="identity is unknown"),
+        ):
+            push_pi_configuration("mybox", config)
+
+        mock_upload.assert_not_called()
+
+
+class TestPiCommitOutcomeClassification:
+    """Distinguish rolled-back, committed, and unknown commit outcomes."""
+
+    def test_transport_failure_is_unknown(self) -> None:
+        with patch(
+            "sandboxctl.create.osh.sandbox_exec_pipe_result",
+            side_effect=SandboxError("connection reset"),
+        ):
+            with pytest.raises(PiConfigCommitError) as excinfo:
+                _commit_pi_staged_config("mybox", "/stage", ["models.json"])
+
+        assert excinfo.value.outcome == "unknown"
+        assert "commit may have completed" in str(excinfo.value)
+
+    def test_lost_response_is_unknown(self) -> None:
+        outcome = _outcome(exit_code=0, stdout="")
+        with patch("sandboxctl.create.osh.sandbox_exec_pipe_result", return_value=outcome):
+            with pytest.raises(PiConfigCommitError) as excinfo:
+                _commit_pi_staged_config("mybox", "/stage", ["models.json"])
+
+        assert excinfo.value.outcome == "unknown"
+        assert "no commit confirmation was received" in str(excinfo.value)
+
+    def test_committed_then_failed_is_committed(self) -> None:
+        outcome = _outcome(exit_code=1, stdout="committed\n", stderr="post-commit cleanup failed\n")
+        with patch("sandboxctl.create.osh.sandbox_exec_pipe_result", return_value=outcome):
+            with pytest.raises(PiConfigCommitError) as excinfo:
+                _commit_pi_staged_config("mybox", "/stage", ["models.json"])
+
+        assert excinfo.value.outcome == "committed"
+        assert "already uses the new config" in str(excinfo.value)
+
+    def test_pre_commit_failure_is_rolled_back(self) -> None:
+        outcome = _outcome(exit_code=1, stderr="pre-commit: could not create backup dir\n")
+        with patch("sandboxctl.create.osh.sandbox_exec_pipe_result", return_value=outcome):
+            with pytest.raises(PiConfigCommitError) as excinfo:
+                _commit_pi_staged_config("mybox", "/stage", ["models.json"])
+
+        assert excinfo.value.outcome == "rolled-back"
+        assert "previous contents" in str(excinfo.value)

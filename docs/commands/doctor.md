@@ -98,10 +98,14 @@ outcome:
   the live pair is its previous contents.
 - **committed** — the files were committed and a later step failed; the live
   pair already uses the new config.
-- **unknown** — rollback could not be verified; inspect
-  `/sandbox/.pi/agent` before relying on the previous credential references.
+- **unknown** — a transport failure, a lost commit response, or an
+  unverified rollback; inspect `/sandbox/.pi/agent` before relying on either
+  the previous or new credential references.
 
-Re-run after fixing the error, or recreate the sandbox.
+Re-run after fixing the error, or recreate the sandbox. A failure after the
+files were committed is reported as **committed**, including a failed
+post-commit OpenAI account injection; it is never described as "before
+commit".
 
 pi custom-provider credentials are named by provider and endpoint (see
 [pi provider credentials](../configuration/credentials.md#pi-provider-credentials-endpoint-versioned)).
@@ -113,6 +117,17 @@ success can never leave a stale egress rule behind. Same-endpoint key rotation
 keeps the same variable name and still applies live. For a rotated key,
 already-running shells keep their old environment (`.bashrc` is read only at
 shell start): restart or re-source them (`exec bash`).
+
+The same rule applies to OpenCode custom providers. Doctor reads the provider
+ids, `baseURL`s, and credential references from the live
+`OPENCODE_CONFIG_CONTENT` and refuses a provider add/remove, endpoint change,
+or credential-reference change on a running sandbox before publishing.
+An absent generated config is treated as a first push; a present but
+unreadable one is **unknown** and also requires recreation. Before injecting
+any provider key, doctor also compares the live provider mapping: reusing a
+variable that a different live provider/endpoint owns is refused, because a
+later config-push failure could otherwise hand the new key to the old
+endpoint.
 
 Agent identity comes from the agent persisted in the sandbox association at
 creation. Only an explicit `policy sync --profile <profile> --repair-agent`

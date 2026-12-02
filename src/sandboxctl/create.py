@@ -440,6 +440,22 @@ _PI_SETTINGS_IMAGE_OWNED_KEYS = ("packages", "lastChangelogVersion", "extensionC
 # exec-infrastructure failure, never "file absent" — the two previously
 # shared the empty-stdout signature.
 _PI_ABSENT_SENTINEL = "__sandboxctl_pi_file_absent__"
+#: Marker for the opencode provider-identity probe. The probe reads only the
+#: provider id, base URL, and environment-variable reference from the live
+#: OPENCODE_CONFIG_CONTENT (never the secret value) so identity can be
+#: compared before any credential is injected or config published.
+_OPENCODE_IDENTITY_PROBE_MARKER = "sandboxctl-opencode-identity-probe"
+_OPENCODE_ENV_REF_RE = re.compile(r"^(?:\{env:([A-Za-z_][A-Za-z0-9_]*)\}|\$\{([A-Za-z_][A-Za-z0-9_]*)\})$")
+
+
+def _opencode_env_from_api_key(value: object) -> str | None:
+    """Extract the env var name from an OpenCode ``{env:VAR}``/``${VAR}`` ref."""
+    if not isinstance(value, str):
+        return None
+    match = _OPENCODE_ENV_REF_RE.fullmatch(value)
+    if match is None:
+        return None
+    return match.group(1) or match.group(2)
 
 
 def _normalize_pi_endpoint(base_url: str) -> str:
@@ -3084,14 +3100,28 @@ def _inject_pi_openai_account_secrets(name: str, config: SandboxctlConfig, profi
     typer.echo(f"  OpenAI ({account}): OPENAI_API_KEY configured for pi")
 
 
-def _refresh_opencode_configuration(name: str, config: SandboxctlConfig, profile: Profile | None) -> None:
+def _refresh_opencode_configuration(
+    name: str,
+    config: SandboxctlConfig,
+    profile: Profile | None,
+    *,
+    check_live_transition: bool = False,
+) -> None:
     """Inject the sandbox's opencode credentials, providers, and config patch.
 
     Extracted from post_launch_setup so ``doctor --fix`` can re-push a
     regenerated OPENCODE_CONFIG_CONTENT into running sandboxes: the injection
-    upserts, so model-list additions (e.g. a new free-tier model) and provider
-    changes propagate without recreating the sandbox.
+    upserts, so model-list additions (e.g. a new free-tier model) propagate
+    without recreating the sandbox.
+
+    ``check_live_transition`` makes a re-push fail closed before any
+    credential or config write when the live provider endpoint/identity (or
+    credential-variable ownership) cannot be preserved. The create path
+    leaves it off because there is no prior live config to compare against.
     """
+    if check_live_transition and profile is not None:
+        _assert_live_provider_env_ownership(name, config, profile, profile.agent)
+        _assert_opencode_live_transition_safe(name, config, profile)
     # OpenAI API keys for opencode (#129): stage named accounts from the host keychain
     # as OPENAI_API_KEY_<NAME> env vars (base64 to survive arbitrary key chars). The
     # first account also sets OPENAI_API_KEY (opencode's built-in openai default).
@@ -3277,6 +3307,97 @@ def _read_pi_settings_file(name: str, path: str) -> tuple[str, object]:
     if parsed is None:
         return "invalid", raw
     return "ok", parsed
+
+
+_OPENCODE_IDENTITY_PROBE_BODY = r"""
+import json, os, re
+raw = os.environ.get("OPENCODE_CONFIG_CONTENT")
+if raw is None or not raw.strip():
+    print(json.dumps({"status": "absent"}))
+else:
+    try:
+        data = json.loads(raw)
+    except Exception:
+        data = None
+    if not isinstance(data, dict):
+        print(json.dumps({"status": "invalid"}))
+    else:
+        providers = data.get("provider")
+        if not isinstance(providers, dict):
+            providers = {}
+        identity = {}
+        for provider_id, entry in providers.items():
+            if not isinstance(entry, dict):
+                continue
+            options = entry.get("options")
+            if not isinstance(options, dict):
+                options = {}
+            base_url = options.get("baseURL")
+            api_key = options.get("apiKey")
+            env_var = None
+            if isinstance(api_key, str):
+                match = re.fullmatch(r"\{env:([A-Za-z_][A-Za-z0-9_]*)\}", api_key)
+                if match is None:
+                    match = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", api_key)
+                if match is not None:
+                    env_var = match.group(1)
+            if isinstance(base_url, str) or env_var is not None:
+                identity[str(provider_id)] = {
+                    "baseURL": base_url if isinstance(base_url, str) else None,
+                    "env": env_var,
+                }
+        print(json.dumps({"status": "ok", "providers": identity}))
+"""
+
+
+def _read_opencode_provider_identity(name: str) -> tuple[str, dict[str, tuple[str | None, str | None]]]:
+    """Read live OpenCode provider identity without returning any secret value.
+
+    Returns ``(status, providers)`` where status is one of ``"ok"``,
+    ``"absent"`` (no generated config), ``"invalid"`` (present but not a JSON
+    object), or ``"exec-failed"``. ``providers`` maps provider id to
+    ``(baseURL, api-key env var)``. Only the environment-variable *name* is
+    read from an ``{env:VAR}``/``${VAR}`` reference, never the key itself.
+    """
+    script = (
+        f"# {_OPENCODE_IDENTITY_PROBE_MARKER}\n"
+        "source /sandbox/.bashrc 2>/dev/null\n"
+        "python3 - <<'PYEOF'\n" + _OPENCODE_IDENTITY_PROBE_BODY + "PYEOF\n"
+    )
+    try:
+        outcome = osh.sandbox_exec_pipe_result(name, script)
+    except Exception:  # noqa: BLE001 — reported as unknown identity, never as absent
+        return "exec-failed", {}
+    if outcome.exit_code != 0:
+        return "exec-failed", {}
+    lines = [line.strip() for line in outcome.stdout.splitlines() if line.strip()]
+    if not lines:
+        return "invalid", {}
+    try:
+        payload = json.loads(lines[-1])
+    except (json.JSONDecodeError, TypeError):
+        return "invalid", {}
+    if not isinstance(payload, dict):
+        return "invalid", {}
+    status = payload.get("status")
+    if status == "absent":
+        return "absent", {}
+    if status != "ok":
+        return "invalid", {}
+    raw_providers = payload.get("providers")
+    if not isinstance(raw_providers, dict):
+        return "invalid", {}
+    identity: dict[str, tuple[str | None, str | None]] = {}
+    for provider_id, entry in raw_providers.items():
+        if not isinstance(entry, dict):
+            continue
+        base_url = entry.get("baseURL")
+        env_var = entry.get("env")
+        identity[str(provider_id)] = (
+            base_url if isinstance(base_url, str) else None,
+            env_var if isinstance(env_var, str) else None,
+        )
+    return "ok", identity
 
 
 def _pi_generated_provider_ids(config: SandboxctlConfig, profile: Profile | None) -> set[str]:
@@ -3490,16 +3611,265 @@ def _assert_pi_credential_transition_safe(
 def _assert_pi_live_transition_safe(name: str, staged_models: object) -> None:
     """Compare a running sandbox's live pi config with the staged replacement.
 
-    A live file that cannot be read is not evidence of safety: an exec
-    failure means the transition cannot be verified, so fail closed instead
-    of publishing an endpoint/provider identity change.
+    A live file that cannot be read is not evidence of safety. An exec
+    failure, a missing file, or unparseable JSON means the attached provider
+    identity is *unknown*: the gateway may still be using an endpoint or
+    credential the staged config no longer matches. Fail closed and require
+    recreation instead of publishing a change and reporting success.
     """
     live_status, live_models = _read_pi_settings_file(name, "/sandbox/.pi/agent/models.json")
     if live_status == "exec-failed":
         msg = f"could not read /sandbox/.pi/agent/models.json (sandbox exec failed: {live_models})"
         raise SandboxError(msg)
-    if live_status == "ok":
-        _assert_pi_credential_transition_safe(name, live_models, staged_models)
+    if live_status != "ok":
+        msg = (
+            f"sandbox '{name}': the live pi provider identity is unknown "
+            f"(/sandbox/.pi/agent/models.json is {live_status}). The gateway's attached "
+            "providers and egress rules cannot be verified, so a live re-push could report "
+            "success while requests still use a stale endpoint. No config was written. "
+            "Recreate the sandbox, then re-run."
+        )
+        raise PiProviderError(msg, ["pi-transition-unknown"])
+    _assert_pi_credential_transition_safe(name, live_models, staged_models)
+
+
+def _planned_opencode_provider_identity(
+    config: SandboxctlConfig,
+    profile: Profile | None,
+) -> dict[str, tuple[str | None, str | None]]:
+    """Provider id -> (base URL, api-key env var) the next push will publish.
+
+    Custom providers are emitted for every configured id (the profile scope
+    only controls secret injection/visibility), so the identity set is the
+    configured provider set. A profile ``[opencode.config]`` fragment may
+    refine a provider block (it is deep-merged last), so mirror those
+    overrides here. Endpoint-bearing built-in/account providers are not
+    gateway-attached and are intentionally excluded.
+    """
+    planned: dict[str, tuple[str | None, str | None]] = {
+        provider_id: (provider.base_url, provider.api_key_env)
+        for provider_id, provider in resolved_custom_providers(config.opencode).items()
+    }
+    fragment = profile.opencode.config if profile is not None and profile.opencode else {}
+    fragment_providers = fragment.get("provider") if isinstance(fragment, dict) else None
+    if not isinstance(fragment_providers, dict):
+        return planned
+    for provider_id, entry in fragment_providers.items():
+        if not isinstance(entry, dict):
+            continue
+        options = entry.get("options")
+        if not isinstance(options, dict):
+            continue
+        base_url, env_var = planned.get(str(provider_id), (None, None))
+        if "baseURL" in options:
+            base_url = options["baseURL"] if isinstance(options["baseURL"], str) else None
+        if "apiKey" in options:
+            env_var = _opencode_env_from_api_key(options["apiKey"])
+        if base_url is not None or env_var is not None:
+            planned[str(provider_id)] = (base_url, env_var)
+    return planned
+
+
+def _assert_opencode_provider_transition_safe(
+    name: str,
+    live: dict[str, tuple[str | None, str | None]],
+    desired: dict[str, tuple[str | None, str | None]],
+) -> None:
+    """Refuse endpoint/provider-identity changes on a running OpenCode sandbox.
+
+    OpenShell attaches custom providers and derives their egress rules at
+    creation time, exactly as for pi. Re-pushing OPENCODE_CONFIG_CONTENT with
+    a new provider id, endpoint, or credential variable would report success
+    while the gateway still targets the old endpoint/credential. Only
+    same-endpoint key rotation (identical identity, new secret value) is a
+    live operation.
+    """
+    live_endpoints = {provider_id: entry for provider_id, entry in live.items() if entry[0] is not None}
+    desired_endpoints = {provider_id: entry for provider_id, entry in desired.items() if entry[0] is not None}
+
+    removed = sorted(set(live_endpoints) - set(desired_endpoints))
+    added = sorted(set(desired_endpoints) - set(live_endpoints))
+    if removed or added:
+        changes: list[str] = []
+        if removed:
+            changes.append(f"removed {', '.join(removed)}")
+        if added:
+            changes.append(f"added {', '.join(added)}")
+        msg = (
+            f"sandbox '{name}': OpenCode provider identity changed on a running sandbox "
+            f"({'; '.join(changes)}). The gateway's attached providers and egress rules "
+            "were created with the sandbox and cannot be changed live. No config was written. "
+            "Recreate the sandbox so the new provider set is registered and attached, then "
+            "re-run."
+        )
+        raise SandboxError(msg)
+
+    for provider_id in sorted(live_endpoints):
+        live_url, live_ref = live_endpoints[provider_id]
+        new_url, new_ref = desired_endpoints[provider_id]
+        if live_url != new_url:
+            msg = (
+                f"sandbox '{name}': OpenCode provider '{provider_id}' changes endpoint "
+                f"({live_url!r} -> {new_url!r}) on a running sandbox. The gateway provider's "
+                "egress rule still targets the old endpoint, so a live push would leave "
+                "requests denied while reporting success. No config was written. Recreate the "
+                "sandbox so the provider and egress rule are created with the new endpoint."
+            )
+            raise SandboxError(msg)
+        if live_ref != new_ref:
+            msg = (
+                f"sandbox '{name}': OpenCode provider '{provider_id}' changes credential "
+                f"reference ({live_ref!r} -> {new_ref!r}) on a running sandbox. The gateway "
+                "provider was attached with the previous credential name, so a live push "
+                "would stop injecting the key. Same-endpoint key rotation keeps the reference "
+                "and is still supported; changing the provider identity requires recreation. "
+                "No config was written. Recreate the sandbox, then re-run."
+            )
+            raise SandboxError(msg)
+
+
+def _assert_opencode_live_transition_safe(
+    name: str,
+    config: SandboxctlConfig,
+    profile: Profile | None,
+) -> None:
+    """Compare live OpenCode provider identity with the next generated patch.
+
+    An absent OPENCODE_CONFIG_CONTENT means there is no generated identity to
+    contradict (a first push). A present-but-unreadable config is *unknown*,
+    not safe, so fail closed rather than publish over an identity that cannot
+    be verified.
+    """
+    live_status, live_identity = _read_opencode_provider_identity(name)
+    if live_status == "absent":
+        return
+    if live_status != "ok":
+        msg = (
+            f"sandbox '{name}': the live OpenCode provider identity is unknown "
+            f"(OPENCODE_CONFIG_CONTENT is {live_status}). The gateway's attached providers "
+            "and egress rules cannot be verified, so a live re-push could report success "
+            "while requests still use a stale endpoint. No config was written. Recreate the "
+            "sandbox, then re-run."
+        )
+        raise SandboxError(msg)
+    _assert_opencode_provider_transition_safe(
+        name,
+        live_identity,
+        _planned_opencode_provider_identity(config, profile),
+    )
+
+
+def _live_provider_env_owners(
+    name: str,
+    agent: str | None,
+) -> tuple[str, dict[str, tuple[str, str | None]]]:
+    """Map a live credential env var to the provider/endpoint that currently owns it.
+
+    The live agent config is the only authoritative ownership record: the
+    managed-export registry proves sandboxctl wrote a variable, not which
+    endpoint it authenticates. ``("ok", {})`` with no entries is a valid
+    ownership answer; ``"absent"`` means there is no live agent config to
+    compare against (a first push), while ``"invalid"``/``"exec-failed"``
+    means ownership is unknown and callers must fail closed.
+    """
+    if agent == "pi":
+        status, models = _read_pi_settings_file(name, "/sandbox/.pi/agent/models.json")
+        if status == "absent":
+            return "absent", {}
+        if status != "ok":
+            return status, {}
+        owners: dict[str, tuple[str, str | None]] = {}
+        for provider_id, (base_url, ref) in _pi_provider_credential_refs(models).items():
+            env_var = _api_key_env_from_ref(ref)
+            if env_var is None:
+                continue
+            if env_var in owners:
+                return "invalid", {}
+            owners[env_var] = (provider_id, base_url if isinstance(base_url, str) else None)
+        return "ok", owners
+
+    status, identity = _read_opencode_provider_identity(name)
+    if status == "absent":
+        return "absent", {}
+    if status != "ok":
+        return status, {}
+    owners = {}
+    for provider_id, (base_url, env_var) in identity.items():
+        if env_var is None:
+            continue
+        if env_var in owners:
+            return "invalid", {}
+        owners[env_var] = (provider_id, base_url)
+    return "ok", owners
+
+
+def _api_key_env_from_ref(ref: object) -> str | None:
+    """Extract the env var name from a ``${VAR}`` pi apiKey reference."""
+    if not isinstance(ref, str):
+        return None
+    match = _PI_ENV_API_KEY_RE.fullmatch(ref)
+    if match is None:
+        return None
+    return match.group(1) or match.group(2)
+
+
+def _assert_live_provider_env_ownership(
+    name: str,
+    config: SandboxctlConfig,
+    profile: Profile | None,
+    agent: str | None,
+) -> None:
+    """Refuse reusing a live credential variable for a different provider.
+
+    Replacing a removed provider while reusing its env name is unsafe: the
+    new key would be injected before the config push. If the push fails, the
+    still-live old config references that variable and can send the new key
+    to the old endpoint. Compare against live ownership *before* injection
+    and allow only the same provider id and endpoint (key rotation).
+    """
+    planned = resolved_custom_providers(config.opencode)
+    if not planned:
+        return
+    allowlist, disabled = _provider_credential_scope(config, profile)
+    status, owners = _live_provider_env_owners(name, agent)
+    if status == "absent":
+        return
+    if status != "ok":
+        msg = (
+            f"sandbox '{name}': live provider credential ownership is unknown ({status}). "
+            "Refusing to inject a provider key that the still-live agent config might use. "
+            "No credentials were changed. Recreate the sandbox, then re-run."
+        )
+        raise SandboxError(msg)
+    for provider_id, provider in sorted(planned.items()):
+        if not _in_scope({provider_id}, allowlist, disabled):
+            continue
+        env_var = _provider_api_key_env(provider, agent)
+        owner = owners.get(env_var)
+        if owner is None:
+            continue
+        owner_id, owner_url = owner
+        if owner_id == provider_id and owner_url == provider.base_url:
+            continue
+        if owner_id == provider_id:
+            msg = (
+                f"sandbox '{name}': OpenCode provider '{provider_id}' changes endpoint "
+                f"({owner_url!r} -> {provider.base_url!r}) on a running sandbox. The gateway "
+                "provider's egress rule still targets the old endpoint, so a live push would "
+                "leave requests denied while reporting success. No config was written. "
+                "Recreate the sandbox so the provider and egress rule are created with the new "
+                "endpoint."
+            )
+            raise SandboxError(msg)
+        msg = (
+            f"sandbox '{name}': credential variable {env_var} is owned by live provider "
+            f"{owner_id!r} ({owner_url!r}), but the new configuration would assign it to "
+            f"{provider_id!r} ({provider.base_url!r}). Injecting the new key first could hand "
+            "it to the old endpoint if the config push fails. No credentials were changed. "
+            "Recreate the sandbox (or give the new provider a different api_key_env), then "
+            "re-run."
+        )
+        raise SandboxError(msg)
 
 
 def _pi_atomic_commit_script(base: str, stage: str, filenames: list[str]) -> str:
@@ -3516,7 +3886,7 @@ base={shlex.quote(base)}
 stage={shlex.quote(stage)}
 backup="$stage/.backup"
 journal="$stage/.journal"
-mkdir -p "$backup" || {{ echo "could not create backup dir" >&2; exit 1; }}
+mkdir -p "$backup" || {{ echo "pre-commit: could not create backup dir" >&2; exit 1; }}
 rollback() {{
   failed=0
   if [ -f "$journal" ]; then
@@ -3569,26 +3939,52 @@ def _commit_pi_staged_config(name: str, remote_stage: str, filenames: list[str])
     committed file (and removes any newly created one) if a later move fails.
     """
     script = _pi_atomic_commit_script("/sandbox/.pi/agent", remote_stage, filenames)
-    outcome = osh.sandbox_exec_pipe_result(name, script)
+    try:
+        outcome = osh.sandbox_exec_pipe_result(name, script)
+    except Exception as exc:  # noqa: BLE001 — the commit may already have run
+        # A transport failure is not evidence of rollback: the remote script
+        # may have committed before the response was lost. Report unknown.
+        msg = (
+            "pi config commit transport failed; the commit may have completed. "
+            "Inspect /sandbox/.pi/agent before relying on either the previous or new "
+            f"credential references ({exc})"
+        )
+        raise PiConfigCommitError(msg, outcome="unknown") from exc
     if outcome.exit_code == 0 and "committed" in outcome.stdout:
         return
     details = outcome.stderr.strip() or outcome.stdout.strip()
-    if "rolled back:" in outcome.stderr:
+    if "rolled back:" in outcome.stderr or "pre-commit:" in outcome.stderr:
+        # The script verified every touched file was restored, or failed
+        # before any file was moved. Either way the live config is unchanged.
         outcome_text = (
-            "the commit script verified that every touched file was restored; the live agent "
-            "config is its previous contents"
+            "the commit script verified that every touched file was restored (or failed "
+            "before moving any file); the live agent config is its previous contents"
         )
         result = PiConfigCommitError(
             f"pi config commit failed (rc={outcome.exit_code}); {outcome_text}"
             + (f": {details[:200]}" if details else ""),
             outcome="rolled-back",
         )
-    else:
+    elif "committed" in outcome.stdout:
+        # The script reported the commit, then failed (a later step or a
+        # truncated/lost response). The files are live; never call this a
+        # pre-commit failure.
         outcome_text = (
-            "rollback was not verified; inspect /sandbox/.pi/agent before relying on the previous credential references"
+            "the commit script reported the files committed before the failure; the live agent "
+            "config already uses the new config"
         )
         result = PiConfigCommitError(
-            f"pi config commit failed (rc={outcome.exit_code}); {outcome_text}"
+            f"pi config commit failed after commit (rc={outcome.exit_code}); {outcome_text}"
+            + (f": {details[:200]}" if details else ""),
+            outcome="committed",
+        )
+    else:
+        outcome_text = (
+            "rollback was not verified and no commit confirmation was received; inspect "
+            "/sandbox/.pi/agent before relying on either the previous or new credential references"
+        )
+        result = PiConfigCommitError(
+            f"pi config commit outcome is unknown (rc={outcome.exit_code}); {outcome_text}"
             + (f": {details[:200]}" if details else ""),
             outcome="unknown",
         )
@@ -3617,6 +4013,8 @@ def push_pi_configuration(
     live->staged endpoint or provider-identity change is refused before an
     upload starts: the gateway attached that provider and its egress rule at
     creation time, so only same-endpoint key rotation is a live operation.
+    A missing or unreadable live models.json means the identity is unknown
+    and is refused the same way rather than reported as a successful push.
 
     ``profile`` scopes the staged providers. Doctor refuses to call this at
     all when the profile cannot be resolved; the optional argument keeps the

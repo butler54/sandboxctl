@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 from typer.testing import CliRunner
@@ -799,19 +799,26 @@ class TestOrchestration:
         nothing was injected), the list of exec scripts that were run, and
         the fix results.
         """
-        ok = MagicMock(exit_code=0, stdout="configured\n", stderr="")
+
+        def exec_result(_name: str, script: str) -> MagicMock:
+            if "sandboxctl-opencode-identity-probe" in script:
+                return MagicMock(exit_code=0, stdout=json.dumps({"status": "absent"}), stderr="")
+            return MagicMock(exit_code=0, stdout="configured\n", stderr="")
+
         health_report = MagicMock(healthy=True)
         cfg = load_config(config_dir=tmp_dir)
         with (
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="opencode"),
-            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=exec_result) as mock_exec,
             patch("sandboxctl.create.get_credential", return_value=None),
         ):
             results = fix_sandbox_credentials(sandbox, cfg, checks=[])
 
         scripts = [call.args[1] for call in mock_exec.call_args_list]
-        config_scripts = [s for s in scripts if "OPENCODE_CONFIG_CONTENT" in s]
+        config_scripts = [
+            s for s in scripts if "OPENCODE_CONFIG_CONTENT=" in s and "sandboxctl-opencode-identity-probe" not in s
+        ]
         if not config_scripts:
             return None, scripts, results
         b64 = re.search(r"printf %%s ([A-Za-z0-9+/=]+) \| base64 -d", config_scripts[0]).group(1)
@@ -969,6 +976,17 @@ def _write_provider_config(tmp_path: Path, profile_body: str = "[opencode]\n") -
     return load_config(config_dir=tmp_path)
 
 
+def _isolated_env() -> dict[str, str]:
+    """Environment without the caller's live OPENCODE_CONFIG_CONTENT.
+
+    The probe sources the sandbox profile; inheriting the test runner's own
+    overlay would make a "missing live config" look populated.
+    """
+    env = dict(os.environ)
+    env.pop("OPENCODE_CONFIG_CONTENT", None)
+    return env
+
+
 def _localized_exec(root: Path) -> Callable[..., MagicMock]:
     """Run generated sandbox scripts with real bash under ``root``."""
 
@@ -977,6 +995,7 @@ def _localized_exec(root: Path) -> Callable[..., MagicMock]:
             ["bash", "-c", script.replace("/sandbox", str(root))],
             capture_output=True,
             text=True,
+            env=_isolated_env(),
         )
         return MagicMock(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
 
@@ -1030,7 +1049,12 @@ class _FakeBashrcSandbox:
         )
 
     def _run(self, script: str) -> MagicMock:
-        result = subprocess.run(["bash", "-c", self._localize(script)], capture_output=True, text=True)
+        result = subprocess.run(
+            ["bash", "-c", self._localize(script)],
+            capture_output=True,
+            text=True,
+            env=_isolated_env(),
+        )
         return MagicMock(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
 
     def exec(self, _name: str, script: str) -> str:
@@ -1039,6 +1063,8 @@ class _FakeBashrcSandbox:
         return ""
 
     def exec_result(self, _name: str, script: str) -> MagicMock:
+        if "sandboxctl-opencode-identity-probe" in script:
+            return self._run(script)
         if "managed-exports" in script or "bashrc export" in script or "bashrc=/sandbox/.bashrc" in script:
             return self._run(script)
         if ".sandboxctl-managed-auth" in script and "cat " in script:
@@ -1096,6 +1122,10 @@ class TestProviderCredentialReconcile:
             patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
             patch("sandboxctl.doctor.get_credential", side_effect=credential),
             patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout=json.dumps({"status": "absent"}), stderr=""),
+            ),
             patch("sandboxctl.doctor._probe_sandbox_agent", return_value="opencode"),
             patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
             patch("sandboxctl.profile.load_profile", return_value=profile),
@@ -1142,6 +1172,10 @@ class TestProviderCredentialReconcile:
             patch("sandboxctl.doctor.upsert_bashrc_export", side_effect=inject),
             patch("sandboxctl.doctor.remove_bashrc_exports") as revoke,
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="opencode"),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout=json.dumps({"status": "absent"}), stderr=""),
+            ),
             patch("sandboxctl.doctor._probe_sandbox_agent", return_value="opencode"),
             patch("sandboxctl.create._refresh_opencode_configuration") as refresh,
             patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
@@ -2662,3 +2696,176 @@ class TestDoctorCliRemoteMcp:
         assert "OPENCODE_CONFIG_CONTENT unknown" in result.output
         assert "declared servers may be incomplete" in result.output
         assert "not connected: atlassian" in result.output
+
+
+class TestOpenCodeProviderIdentityTransition:
+    """Running OpenCode sandboxes keep the gateway's attached provider/egress."""
+
+    @staticmethod
+    def _provider(base_url: str, env: str = "GATEWAY_KEY") -> CustomProviderConfig:
+        return CustomProviderConfig(
+            base_url=base_url,
+            models=["m"],
+            api_key_env=env,
+            keychain_service="sandboxctl-gateway-key",
+        )
+
+    @staticmethod
+    def _exec(providers: dict | None) -> Callable[..., MagicMock]:
+        def result(_name: str, script: str) -> MagicMock:
+            if "sandboxctl-opencode-identity-probe" in script:
+                payload = {"status": "ok", "providers": providers} if providers is not None else {"status": "absent"}
+                return MagicMock(exit_code=0, stdout=json.dumps(payload), stderr="")
+            return MagicMock(exit_code=0, stdout="configured\n", stderr="")
+
+        return result
+
+    def _fix(
+        self,
+        tmp_path: Path,
+        provider: CustomProviderConfig,
+        live: dict | None,
+        *,
+        checks: list | None = None,
+        refresh: MagicMock | None = None,
+    ) -> tuple[list[FixResult], list[str], MagicMock, MagicMock]:
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": provider}),
+        )
+        profile = Profile(name="mybox", agent="opencode")
+        scripts: list[str] = []
+
+        def result(_name: str, script: str) -> MagicMock:
+            scripts.append(script)
+            return self._exec(live)(_name, script)
+
+        refresh = refresh or MagicMock()
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="secret"),
+            patch("sandboxctl.doctor.upsert_bashrc_export") as upsert,
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="opencode"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=result),
+            patch("sandboxctl.doctor._probe_sandbox_agent", return_value="opencode"),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+            patch("sandboxctl.create._refresh_opencode_configuration", refresh),
+            patch("sandboxctl.doctor._reconcile_provider_env_exports", return_value=None),
+            patch("sandboxctl.doctor._reconcile_opencode_go_credential", return_value=None),
+        ):
+            results = fix_sandbox_credentials(
+                "mybox",
+                cfg,
+                checks=checks if checks is not None else [CustomProvidersCheck()],
+            )
+        return results, scripts, upsert, refresh
+
+    def test_endpoint_change_is_refused_before_any_publish(self, tmp_path: Path) -> None:
+        old = self._provider("https://old.example/v1")
+        new = self._provider("https://new.example/v1")
+        live = {"gateway": {"baseURL": old.base_url, "env": "GATEWAY_KEY"}}
+
+        results, scripts, upsert, refresh = self._fix(tmp_path, new, live)
+
+        assert len(results) == 1
+        assert results[0].success is False
+        assert results[0].name == "provider identity"
+        assert "changes endpoint" in results[0].details
+        assert "Recreate the sandbox" in results[0].details
+        # No credential upsert and no OPENCODE_CONFIG_CONTENT publish.
+        upsert.assert_not_called()
+        refresh.assert_not_called()
+        assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
+
+    def test_same_endpoint_key_rotation_is_allowed(self, tmp_path: Path) -> None:
+        provider = self._provider("https://api.example/v1")
+        live = {"gateway": {"baseURL": provider.base_url, "env": "GATEWAY_KEY"}}
+        refresh = MagicMock()
+
+        results, _, _, refresh = self._fix(tmp_path, provider, live, checks=[], refresh=refresh)
+
+        assert all(result.success for result in results)
+        refresh.assert_called_once_with(
+            "mybox",
+            ANY,
+            ANY,
+            check_live_transition=True,
+        )
+
+    def test_live_env_owned_by_another_provider_is_refused_before_injection(self, tmp_path: Path) -> None:
+        provider = self._provider("https://new.example/v1", env="SHARED_KEY")
+        live = {"old-provider": {"baseURL": "https://old.example/v1", "env": "SHARED_KEY"}}
+
+        results, scripts, upsert, refresh = self._fix(tmp_path, provider, live)
+
+        assert len(results) == 1
+        assert results[0].name == "provider identity"
+        assert "owned by live provider 'old-provider'" in results[0].details
+        assert "Recreate the sandbox" in results[0].details
+        upsert.assert_not_called()
+        refresh.assert_not_called()
+        assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
+
+    def test_same_owner_reuse_is_allowed(self, tmp_path: Path) -> None:
+        provider = self._provider("https://api.example/v1", env="SHARED_KEY")
+        live = {"gateway": {"baseURL": provider.base_url, "env": "SHARED_KEY"}}
+
+        results, _, upsert, _ = self._fix(tmp_path, provider, live)
+
+        assert results[0].success is True
+        assert "SHARED_KEY" in results[0].details
+        upsert.assert_called()
+
+    def test_unreadable_live_identity_fails_closed(self, tmp_path: Path) -> None:
+        provider = self._provider("https://api.example/v1")
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": provider}),
+        )
+        profile = Profile(name="mybox", agent="opencode")
+
+        def result(_name: str, script: str) -> MagicMock:
+            if "sandboxctl-opencode-identity-probe" in script:
+                return MagicMock(exit_code=0, stdout="not json", stderr="")
+            return MagicMock(exit_code=0, stdout="configured\n", stderr="")
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="secret"),
+            patch("sandboxctl.doctor.upsert_bashrc_export") as upsert,
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="opencode"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=result),
+            patch("sandboxctl.doctor._probe_sandbox_agent", return_value="opencode"),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+            patch("sandboxctl.create._refresh_opencode_configuration") as refresh,
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[CustomProvidersCheck()])
+
+        assert results[0].name == "provider identity"
+        assert results[0].success is False
+        assert "unknown" in results[0].details
+        assert "Recreate the sandbox" in results[0].details
+        upsert.assert_not_called()
+        refresh.assert_not_called()
+
+
+class TestOpenCodeProviderTransitionUnit:
+    """The pure transition comparison (no sandbox exec)."""
+
+    def test_same_endpoint_and_reference_is_safe(self) -> None:
+        from sandboxctl.create import _assert_opencode_provider_transition_safe
+
+        identity = {"gateway": ("https://api.example/v1", "GATEWAY_KEY")}
+        # No exception: only the secret behind the unchanged variable rotates.
+        _assert_opencode_provider_transition_safe("box", identity, dict(identity))
+
+    def test_provider_add_on_running_sandbox_is_refused(self) -> None:
+        from sandboxctl.create import _assert_opencode_provider_transition_safe
+
+        live = {"gateway": ("https://api.example/v1", "GATEWAY_KEY")}
+        desired = {**live, "second": ("https://second.example/v1", "SECOND_KEY")}
+
+        with pytest.raises(Exception, match="provider identity changed"):
+            _assert_opencode_provider_transition_safe("box", live, desired)

@@ -182,8 +182,16 @@ attached provider's credential or retarget its egress rule. sandboxctl
 therefore refuses an endpoint change, a credential-reference change, or a
 provider add/remove on a running sandbox with explicit "recreate the sandbox"
 guidance, before publishing any config. Same-endpoint key rotation keeps the
-provider id, endpoint, and variable name, so it still applies live. opencode
-credentials are unchanged and keep `api_key_env` verbatim.
+provider id, endpoint, and variable name, so it still applies live.
+
+OpenCode keeps `api_key_env` verbatim, but its custom-provider *identity* has
+the same recreation rule: changing a provider's id, `base_url`, or
+`api_key_env` on a running sandbox requires recreation because the gateway
+attached the old provider and egress rule. Same-endpoint key rotation is still
+a live operation. Doctor compares live provider ownership before injecting a
+key and refuses reusing a variable that the live config assigns to a different
+provider or endpoint. A missing/unreadable live provider identity is unknown
+and fails closed rather than reporting a stale-egress success.
 
 ### OpenCode Providers and Models
 

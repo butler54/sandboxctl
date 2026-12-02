@@ -37,6 +37,9 @@ rather than using `api_key_env` verbatim, so changing a provider's `base_url`
 can never reuse the previous endpoint's key. Changing an endpoint or provider
 identity on an existing sandbox requires recreation; see
 [pi provider credentials](../configuration/credentials.md#pi-provider-credentials-endpoint-versioned).
+OpenCode custom providers follow the same live rule: a provider id, `base_url`,
+or `api_key_env` change requires recreation, while same-endpoint key rotation
+does not.
 
 ## Preflight checks
 

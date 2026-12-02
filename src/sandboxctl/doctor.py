@@ -903,12 +903,31 @@ class CustomProvidersCheck(CredentialCheck):
                 name=self.check_name,
                 details="No custom providers configured",
             )
-        from sandboxctl.create import _in_scope, _provider_api_key_env, _provider_credential_scope
+        from sandboxctl.create import (
+            _assert_live_provider_env_ownership,
+            _in_scope,
+            _provider_api_key_env,
+            _provider_credential_scope,
+        )
 
         allowlist, disabled = _provider_credential_scope(config, profile)
         scoped = {provider_id for provider_id in providers if _in_scope({provider_id}, allowlist, disabled)}
         skipped = sorted(set(providers) - scoped)
         agent = profile.agent if profile is not None else None
+
+        # Direct callers (and the doctor orchestration preflight) must not
+        # inject a new key into a variable the live config still assigns to a
+        # different provider/endpoint. The orchestration path checks this
+        # before any check runs; keep the same guard at the injection point.
+        if profile is not None:
+            try:
+                _assert_live_provider_env_ownership(sandbox_name, config, profile, agent)
+            except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix
+                return FixResult(
+                    success=False,
+                    name=self.check_name,
+                    details=f"{exc} No credentials were changed.",
+                )
 
         # Read every required credential BEFORE mutating the sandbox. A
         # provider switch that reused an env var (A -> B, both using KEY)
@@ -1851,6 +1870,8 @@ def fix_sandbox_credentials(
     try:
         from sandboxctl.create import (
             PiConfigCommitError,
+            _assert_live_provider_env_ownership,
+            _assert_opencode_live_transition_safe,
             _assert_pi_auth_store_safe,
             _assert_pi_live_transition_safe,
             _detect_pi_version,
@@ -1949,6 +1970,31 @@ def fix_sandbox_credentials(
                     details=(
                         f"pi agent config plan is invalid: {exc}. "
                         "No credentials were changed; fix the pi/provider config and retry."
+                    ),
+                )
+            ]
+
+    # The gateway attached the sandbox's providers and egress rules at
+    # creation time. Verify the live identity AND credential-variable
+    # ownership before any provider key is injected or config published:
+    #   * an endpoint/provider-identity change cannot be applied live (pi is
+    #     checked above; OpenCode's live config is checked here);
+    #   * reusing a live variable for a different provider could hand the new
+    #     key to the old endpoint if the config push then fails.
+    if profile is not None:
+        try:
+            _assert_live_provider_env_ownership(sandbox_name, config, profile, agent)
+            if agent == "opencode":
+                _assert_opencode_live_transition_safe(sandbox_name, config, profile)
+        except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix
+            return [
+                FixResult(
+                    success=False,
+                    name="provider identity",
+                    details=(
+                        f"{exc} No credentials were changed and no agent config was published; "
+                        "recreate the sandbox (or correct the provider configuration), then "
+                        "re-run `sandboxctl doctor --fix`."
                     ),
                 )
             ]
@@ -2084,7 +2130,6 @@ def fix_sandbox_credentials(
                         profile,
                         pi_version if pi_version is not None else "",
                     )
-                    _inject_pi_openai_account_secrets(sandbox_name, config, profile)
                 except PiConfigCommitError as exc:
                     if exc.outcome == "rolled-back":
                         outcome_text = (
@@ -2127,13 +2172,32 @@ def fix_sandbox_credentials(
                         )
                     )
                 else:
-                    results.append(
-                        FixResult(
-                            success=True,
-                            name="pi config",
-                            details="pi agent config re-staged",
+                    # The config files are live from here on. A failure in the
+                    # post-commit OpenAI account alias injection must be
+                    # reported as committed, never as "before commit".
+                    try:
+                        _inject_pi_openai_account_secrets(sandbox_name, config, profile)
+                    except Exception as exc:  # noqa: BLE001 — files already committed
+                        results.append(
+                            FixResult(
+                                success=False,
+                                name="pi config",
+                                details=(
+                                    f"pi config was committed, but the post-commit OpenAI account "
+                                    f"injection failed: {exc}. The live models.json/settings.json "
+                                    "already use the new config; re-run `sandboxctl doctor --fix` "
+                                    "after fixing the credential error."
+                                ),
+                            )
                         )
-                    )
+                    else:
+                        results.append(
+                            FixResult(
+                                success=True,
+                                name="pi config",
+                                details="pi agent config re-staged",
+                            )
+                        )
         else:
             if profile is None:
                 # Keep the existing OPENCODE_CONFIG_CONTENT untouched rather
@@ -2164,7 +2228,12 @@ def fix_sandbox_credentials(
                 else:
                     if go_result is not None:
                         results.append(go_result)
-                _refresh_opencode_configuration(sandbox_name, config, profile)
+                _refresh_opencode_configuration(
+                    sandbox_name,
+                    config,
+                    profile,
+                    check_live_transition=True,
+                )
                 results.append(
                     FixResult(
                         success=True,

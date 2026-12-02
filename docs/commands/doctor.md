@@ -126,12 +126,21 @@ on a running sandbox is refused before publishing — including a provider that
 was disabled at create: its block may already be declared in the live
 `OPENCODE_CONFIG_CONTENT`, but there is no gateway attachment or egress rule
 behind it. For a sandbox with no recorded attachment set (created before this
-record existed), the live config is only evidence that nothing changed; an
-absent or unreadable live config is **unknown**, not a first push, and also
-requires recreation. Before injecting any provider key, doctor also compares
-the live provider mapping: reusing a variable that a different live
-provider/endpoint owns is refused, because a later config-push failure could
-otherwise hand the new key to the old endpoint.
+record existed), the declared provider blocks alone are not attachment
+evidence; doctor filters them through the provider scope published with the
+live config (a provider disabled at create was never attached) and requires
+recreation for any change. An absent, unreadable, or scope-less live config is
+**unknown**, not a first push, and also requires recreation. Before injecting
+any provider key, doctor also compares the live provider mapping: reusing a
+variable that a different live provider/endpoint owns is refused, because a
+later config-push failure could otherwise hand the new key to the old endpoint.
+
+The profile's `[opencode.config]` fragment is deep-merged after the generated
+provider blocks, so doctor validates the merged identity before injecting a
+key. A fragment may rotate a provider's own credential reference or refine its
+own endpoint, but borrowing another provider's `baseURL` or `apiKey` variable
+is refused: that would route one provider's traffic to another provider's
+endpoint or send another provider's key.
 
 Agent identity comes from the agent persisted in the sandbox association at
 creation. Only an explicit `policy sync --profile <profile> --repair-agent`

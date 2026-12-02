@@ -39,7 +39,9 @@ identity on an existing sandbox requires recreation; see
 [pi provider credentials](../configuration/credentials.md#pi-provider-credentials-endpoint-versioned).
 OpenCode custom providers follow the same live rule: a provider id, `base_url`,
 or `api_key_env` change requires recreation, while same-endpoint key rotation
-does not.
+does not. A profile `[opencode.config]` override is validated after the deep
+merge: it may rotate a provider's own credential reference but may not borrow
+another provider's endpoint or `apiKey` variable.
 
 ## Preflight checks
 

@@ -3111,6 +3111,69 @@ class TestOpenCodeProviderIdentityTransition:
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
 
+    def test_account_custom_provider_id_collision_out_of_profile_scope_is_allowed(self, tmp_path: Path) -> None:
+        """Doctor --fix must use the profile scope, not every configured provider."""
+        provider = self._provider("https://custom.example/v1")
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                openai_accounts=["work"],
+                custom_providers={"openai-work": provider},
+            ),
+        )
+        profile = Profile(
+            name="mybox",
+            agent="opencode",
+            opencode=OpencodeProfileConfig(enabled_providers=["openai"]),
+        )
+        refresh = MagicMock()
+
+        results, scripts, _, refresh = self._fix(
+            tmp_path,
+            provider,
+            None,
+            checks=[],
+            refresh=refresh,
+            cfg=cfg,
+            profile=profile,
+        )
+
+        assert all(result.success for result in results)
+        refresh.assert_called_once_with("mybox", ANY, ANY, check_live_transition=True)
+        assert not any("collides with the provider id generated" in script for script in scripts)
+
+    def test_account_custom_provider_id_collision_both_in_profile_scope_is_refused(self, tmp_path: Path) -> None:
+        """Both providers active in the profile still fail closed before any write."""
+        provider = self._provider("https://custom.example/v1")
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                openai_accounts=["work"],
+                custom_providers={"openai-work": provider},
+            ),
+        )
+        profile = Profile(
+            name="mybox",
+            agent="opencode",
+            opencode=OpencodeProfileConfig(enabled_providers=["openai", "openai-work"]),
+        )
+
+        results, scripts, upsert, refresh = self._fix(
+            tmp_path,
+            provider,
+            None,
+            checks=[],
+            cfg=cfg,
+            profile=profile,
+        )
+
+        assert results[0].name == "provider identity"
+        assert results[0].success is False
+        assert "collides with the provider id generated" in results[0].details
+        upsert.assert_not_called()
+        refresh.assert_not_called()
+        assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
+
     def test_missing_record_last_provider_removal_requires_recreation_before_any_write(self, tmp_path: Path) -> None:
         """Removing the last provider must not leave its config/export behind."""
         gateway = self._provider("https://api.example/v1")

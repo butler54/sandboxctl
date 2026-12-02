@@ -806,10 +806,14 @@ class TestCustomProvidersCheck:
             result = CustomProvidersCheck().fix("mybox", config, profile)
         assert result.success is True
         assert "ENMAAS_KEY" in result.details
-        assert "MY_LLM_API_KEY" not in result.details
+        assert "MY_LLM_API_KEY" not in result.details.split("revoked")[0]
         scripts = [call.args[1] for call in mock_pipe.call_args_list]
         assert any("ENMAAS_KEY=" in s for s in scripts)
-        assert not any("MY_LLM_API_KEY" in s for s in scripts)
+        # The now-disabled provider's previously injected export is revoked
+        # (no key material is transported for it), while the enabled one is
+        # upserted normally.
+        assert any(r"export[[:space:]]\+MY_LLM_API_KEY=/d" in s for s in scripts)
+        assert not any("base64 -d" in s and "MY_LLM_API_KEY" in s for s in scripts)
 
 
 # ---------------------------------------------------------------------------

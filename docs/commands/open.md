@@ -27,7 +27,7 @@ sandboxctl open NAME [--new] [--shell | --code-only | --claude-only | --pi-only 
 | `--claude-only` | Open Claude Code (legacy, deprecated — prefer pi/OpenCode) |
 | `--pi-only` | Open the pi coding agent |
 | `--code` | Open VS Code and the profile's coding agent (OpenCode by default; pi for `agent = "pi"` profiles) |
-| `--opencode-server` | Start the OpenCode server (waits for readiness) and set up an SSH port-forward; optional basic auth via `OPENCODE_SERVER_PASSWORD` |
+| `--opencode-server` | Start the OpenCode server (waits for an authenticated 2xx) and set up an SSH port-forward; requires `OPENCODE_SERVER_PASSWORD` on OpenCode v2 |
 
 ## Session behavior
 
@@ -61,27 +61,39 @@ usable server:
 
 - **Readiness**: after starting `opencode serve`, the command probes
   `http://localhost:4096/api/info` inside the sandbox with backoff (up to
-  ~30s) and checks the HTTP status. Success is reported once the endpoint
-  answers 2xx — or 401/403, because OpenCode 2.x protects `/api/info` and
-  its auth challenge still proves the server is listening. When
-  `OPENCODE_SERVER_PASSWORD` is configured the probe sends basic auth
-  (`opencode` user) so it gets a 200. On timeout, the command stops the
-  server it started and prints a redacted log tail, then exits non-zero.
-- **Idempotency**: if a server already answers `/api/info`, no second
-  `opencode serve` is started — the tunnel is simply (re-)established.
+  ~30s) and requires a **2xx** before reporting success. OpenCode v2
+  protects `/api/info` and generates a server password by default, so an
+  unauthenticated 401/403 means the server is *listening* but not usable.
+  When `OPENCODE_SERVER_PASSWORD` is configured the probe sends basic auth
+  (`opencode` user) and a rejected auth challenge fails the command. With
+  no password configured, a 401/403 fails immediately with guidance to set
+  `OPENCODE_SERVER_PASSWORD` and re-run. On timeout, the command stops the
+  server it started, prints a redacted log tail, and exits non-zero.
+- **Idempotency**: if a server already answers `/api/info` with a usable
+  2xx response, no second `opencode serve` is started — the tunnel is
+  simply (re-)established. An existing server that rejects authentication
+  fails the command instead of starting a duplicate.
 - **Tunnel**: the forward uses `ExitOnForwardFailure=yes` and captures ssh
   stderr, so a failed forward is surfaced (with the failing command)
   instead of silently succeeding. If host port 4096 is already in use, the
   next free host port is selected automatically (the sandbox-side port
   stays 4096); the printed URL always matches the forwarded port.
+- **Cleanup on every failure path**: the server start, readiness poll,
+  tunnel setup, and connect hint all run inside a `try/finally`. Any
+  exception or non-zero exit stops the `opencode serve` process this
+  launch started and kills any tunnel it established — no daemon or
+  forward is left behind.
 - **Version-aware connect hint**: the command detects the sandbox's
   `opencode --version` and prints `opencode attach http://localhost:<port>`
   for v1 or `opencode --server http://localhost:<port>` for v2+. If version
   detection fails, both are printed.
-- **Optional basic auth**: if `OPENCODE_SERVER_PASSWORD` is set in the host
-  environment, it is staged into the sandbox's `.bashrc` (base64-encoded,
-  never echoed or logged) so `opencode serve` enables basic auth. By
-  default auth stays off.
+- **Authentication**: OpenCode v2's `opencode serve` generates a password
+  by default, so `--opencode-server` requires `OPENCODE_SERVER_PASSWORD`
+  for a usable connection. Set it in the host environment; it is staged
+  into the sandbox's `.bashrc` (base64-encoded, never echoed or logged) so
+  `opencode serve` uses it as the server password. sandboxctl never reads
+  or prints the generated password. On older builds where server auth is
+  off, an unauthenticated 2xx is still accepted.
 - **Stopping**: kill the tunnel (`pkill -f 'localhost:<port>:localhost:4096'`)
   and stop the sandbox (`openshell sandbox stop <name>`). See
   [SSH troubleshooting](../troubleshooting-ssh.md#opencode-server-tunnel).

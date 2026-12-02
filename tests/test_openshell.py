@@ -326,6 +326,167 @@ class TestUpdateLocalSshConfig:
         assert "HostName 127.0.0.8" in content
         assert "Host openshell-test\n" in content
 
+    def test_dotted_sibling_alias_is_not_treated_as_prefix(self, tmp_path: Path) -> None:
+        """Updating ``foo`` must not touch ``foo.bar``'s bare alias, and vice versa."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        config_path.write_text(
+            "Host openshell-foo\n"
+            "  HostName 127.0.0.1\n"
+            "  Port 1111\n"
+            "\n"
+            "Host openshell-foo.bar\n"
+            "  HostName 127.0.0.2\n"
+            "  Port 2222\n"
+        )
+
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-foo\n  HostName 127.0.0.1\n  Port 3333\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+        ):
+            update_local_ssh_config("foo")
+
+        content = config_path.read_text()
+        # foo refreshed in place; foo.bar untouched.
+        assert "Port 1111" not in content
+        assert "Port 3333" in content
+        assert "Host openshell-foo.bar" in content
+        assert "Port 2222" in content
+        assert content.count("Host openshell-foo\n") == 1
+        assert content.count("Host openshell-foo.bar") == 1
+
+        # Now update foo.bar: its own block is replaced, foo is untouched.
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-foo.bar\n  HostName 127.0.0.2\n  Port 4444\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+        ):
+            update_local_ssh_config("foo.bar")
+
+        content = config_path.read_text()
+        assert "Port 3333" in content
+        assert "Port 2222" not in content
+        assert "Port 4444" in content
+        assert content.count("Host openshell-foo\n") == 1
+        assert content.count("Host openshell-foo.bar") == 1
+
+    def test_appending_does_not_replace_dotted_sibling_alias(self, tmp_path: Path) -> None:
+        """With only ``foo.bar`` present, adding ``foo`` must not clobber it."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        sibling = "Host openshell-foo.bar\n  HostName 127.0.0.2\n  Port 2222\n"
+        config_path.write_text(sibling)
+
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-foo\n  HostName 127.0.0.1\n  Port 1111\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+        ):
+            update_local_ssh_config("foo")
+
+        content = config_path.read_text()
+        assert sibling in content
+        assert "Host openshell-foo\n" in content
+        assert "Port 1111" in content
+
+    @pytest.mark.parametrize("host_line", ["Host=openshell-test", "Host = openshell-test", "Host  openshell-test"])
+    def test_recognizes_host_equals_syntax(self, tmp_path: Path, host_line: str) -> None:
+        """``Host=value`` (and spaced ``Host = value``) is parsed, not rejected."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        config_path.write_text(f"{host_line}\n  HostName 127.0.0.1\n  Port 1111\n\nHost keepme\n  HostName 10.0.0.1\n")
+
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-test\n  HostName 127.0.0.1\n  Port 2222\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+        ):
+            update_local_ssh_config("test")
+
+        content = config_path.read_text()
+        assert "Port 1111" not in content
+        assert "Port 2222" in content
+        assert content.count("openshell-test") == 1
+        assert "Host keepme" in content
+
+    def test_host_equals_snippet_is_accepted(self, tmp_path: Path) -> None:
+        """A gateway snippet that itself uses ``Host=`` syntax is written safely."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host=openshell-test\n  HostName 127.0.0.1\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+        ):
+            update_local_ssh_config("test")
+
+        assert "Host=openshell-test" in config_path.read_text()
+
+    def test_multiple_patterns_on_one_host_line_are_managed(self, tmp_path: Path) -> None:
+        """Both alias shapes on one Host line are recognised and refreshed."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        config_path.write_text(
+            "Host openshell-test openshell-test.default\n"
+            "  HostName 127.0.0.1\n"
+            "  Port 1111\n"
+            "\n"
+            "Host keepme\n"
+            "  HostName 10.0.0.1\n"
+        )
+
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-test openshell-test.default\n  HostName 127.0.0.1\n  Port 2222\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+        ):
+            update_local_ssh_config("test")
+
+        content = config_path.read_text()
+        assert "Port 1111" not in content
+        assert "Port 2222" in content
+        assert content.count("Host openshell-test openshell-test.default") == 1
+        assert "Host keepme" in content
+
+    def test_ambiguous_host_equals_line_warns_and_leaves_file_untouched(self, tmp_path: Path) -> None:
+        """A ``Host=`` block mixing the alias with another pattern is ambiguous."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        original = "Host=openshell-test otherhost\n  HostName 127.0.0.1\n"
+        config_path.write_text(original)
+
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-test\n  HostName 127.0.0.2\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            pytest.warns(UserWarning, match="unrelated patterns"),
+        ):
+            update_local_ssh_config("test")
+
+        assert config_path.read_text() == original
+
     def test_duplicate_managed_blocks_warn_and_leave_file_untouched(self, tmp_path: Path) -> None:
         config_dir = tmp_path / ".config" / "openshell"
         config_dir.mkdir(parents=True)

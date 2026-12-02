@@ -9,6 +9,7 @@ import shlex
 import socket
 import subprocess
 import time
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import typer
@@ -264,8 +265,9 @@ OPENCODE_SERVER_LOG = "/sandbox/.opencode-server.log"
 _OPENCODE_SERVER_BACKOFF = (0.5, 1.0, 1.0, 2.0, 3.0, 5.0, 8.0, 10.0)
 
 # /api/info is unauthenticated on older builds and requires auth on newer
-# ones; a 401/403 still proves the server is listening and answering HTTP.
-_OPENCODE_SERVER_READY_STATUSES = frozenset({401, 403})
+# ones. A 401/403 proves only that the server is LISTENING — never that the
+# caller can use it, so readiness requires a 2xx.
+_OPENCODE_SERVER_AUTH_STATUSES = frozenset({401, 403})
 
 # Credential material that must never reach the terminal from the server log.
 _REDACT_AUTH_HEADER = re.compile(r"(?i)\b(Authorization\s*:\s*(?:Bearer|Basic)\s+)\S+")
@@ -301,26 +303,79 @@ def _opencode_server_status(name: str, *, authenticated: bool = False) -> int | 
     return int(match.group(1)) if match else None
 
 
-def _opencode_server_ready(status: int | None) -> bool:
-    """Return True for a listening server, including its auth challenge."""
-    if status is None:
-        return False
-    return 200 <= status < 300 or status in _OPENCODE_SERVER_READY_STATUSES
+@dataclass(frozen=True)
+class _OpenCodeProbe:
+    """Result of probing ``/api/info``, including whether auth was attempted."""
+
+    status: int | None
+    authenticated: bool
+
+    @property
+    def ready(self) -> bool:
+        """A usable server must answer 2xx; an auth challenge is not success."""
+        return self.status is not None and 200 <= self.status < 300
+
+    @property
+    def listening(self) -> bool:
+        """True when the server answered HTTP, even only with an auth challenge."""
+        return self.ready or (self.status is not None and self.status in _OPENCODE_SERVER_AUTH_STATUSES)
+
+    @property
+    def auth_required(self) -> bool:
+        """Listening, but an unauthenticated probe was rejected (no password set)."""
+        return not self.authenticated and self.status in _OPENCODE_SERVER_AUTH_STATUSES
+
+    @property
+    def auth_failed(self) -> bool:
+        """A probe using the configured password was rejected."""
+        return self.authenticated and self.status in _OPENCODE_SERVER_AUTH_STATUSES
+
+
+def _probe_opencode_server(name: str) -> _OpenCodeProbe:
+    """Probe ``/api/info``, authenticating when a host password is configured."""
+    authenticated = bool(os.environ.get("OPENCODE_SERVER_PASSWORD"))
+    status = _opencode_server_status(name, authenticated=authenticated)
+    return _OpenCodeProbe(status=status, authenticated=authenticated)
 
 
 def _opencode_server_healthy(name: str) -> bool:
-    """Return True when the sandbox's OpenCode server is listening."""
-    authenticated = bool(os.environ.get("OPENCODE_SERVER_PASSWORD"))
-    return _opencode_server_ready(_opencode_server_status(name, authenticated=authenticated))
+    """Return True only when the sandbox's OpenCode server is usable (2xx)."""
+    return _probe_opencode_server(name).ready
 
 
-def _wait_for_opencode_server(name: str) -> bool:
-    """Poll /api/info inside the sandbox with backoff (capped ~30s)."""
+def _wait_for_opencode_server(name: str) -> _OpenCodeProbe:
+    """Poll /api/info with backoff (capped ~30s), stopping early on auth results."""
+    probe = _probe_opencode_server(name)
     for delay in _OPENCODE_SERVER_BACKOFF:
-        if _opencode_server_healthy(name):
-            return True
+        if probe.ready or probe.auth_required or probe.auth_failed:
+            return probe
         time.sleep(delay)
-    return _opencode_server_healthy(name)
+        probe = _probe_opencode_server(name)
+    return probe
+
+
+def _raise_opencode_auth_failure(name: str, probe: _OpenCodeProbe) -> None:
+    """Fail with actionable guidance when the probe cannot authenticate.
+
+    A 401/403 is diagnostic evidence that the server is listening, never a
+    readiness success. The fix is to configure ``OPENCODE_SERVER_PASSWORD``;
+    a server-generated password is deliberately never scraped or printed.
+    """
+    if probe.auth_failed:
+        typer.echo(
+            f"ERROR: OpenCode server rejected authentication (HTTP {probe.status}) "
+            "using the configured OPENCODE_SERVER_PASSWORD."
+        )
+        typer.echo("  The running server was probably started with a different password. Restart it with:")
+    else:
+        typer.echo(f"ERROR: OpenCode server is listening (HTTP {probe.status}) but requires authentication.")
+        typer.echo(
+            "  OpenCode v2 generates a server password by default, so an unauthenticated connection is not usable."
+        )
+        typer.echo("  Set the server password and re-run:")
+    typer.echo("    export OPENCODE_SERVER_PASSWORD=<password>")
+    typer.echo(f"    sandboxctl open {name} --opencode-server")
+    raise typer.Exit(1)
 
 
 def _redact_server_log(text: str) -> str:
@@ -435,53 +490,77 @@ def _establish_tunnel(ssh_host: str, host_port: int, sandbox_port: int) -> None:
 
 
 def _open_opencode_server(name: str) -> None:
-    """Harden the --opencode-server flow: readiness, idempotency, tunnel."""
+    """Harden the --opencode-server flow: readiness, idempotency, tunnel.
+
+    The whole post-launch lifecycle is guarded by ``try/finally``: any
+    exception or failure path (readiness probe, tunnel setup, even the
+    connect hint) stops the server this launch started and kills any tunnel
+    it established. Success is the only path that leaves them running.
+    """
     sandbox_port = OPENCODE_SERVER_SANDBOX_PORT
-    ssh_host = _resolve_ssh_host_with_resync(name)
     started_server = False
     server_pid: int | None = None
+    host_port: int | None = None
+    launched_ok = False
 
-    # Idempotency: if a server already answers /api/info, do not start a
-    # second one — just (re-)establish the tunnel below.
-    if _opencode_server_healthy(name):
-        typer.echo(f"OpenCode server already running (sandbox port {sandbox_port}); ensuring tunnel")
-    else:
-        # Optional basic auth: stage OPENCODE_SERVER_PASSWORD into the sandbox
-        # .bashrc (base64 transport, never echoed) so `opencode serve` picks
-        # it up when the launch script sources .bashrc below.
-        password = os.environ.get("OPENCODE_SERVER_PASSWORD")
-        if password:
-            upsert_bashrc_export(name, "OPENCODE_SERVER_PASSWORD", password)
-            typer.echo("OpenCode server auth: enabled (OPENCODE_SERVER_PASSWORD staged in sandbox)")
-
-        server_pid = _launch_opencode_server(name, sandbox_port)
-        started_server = True
-        typer.echo("Waiting for OpenCode server to become ready...")
-        if not _wait_for_opencode_server(name):
-            # A failed launch must not leave the daemon (or a tunnel) behind.
-            _stop_opencode_server(name, server_pid, sandbox_port)
-            typer.echo("ERROR: OpenCode server did not become ready within 30s.")
-            typer.echo(f"--- tail of {OPENCODE_SERVER_LOG} (credentials redacted) ---")
-            log_tail = osh.sandbox_exec_pipe(name, f"tail -n 40 {OPENCODE_SERVER_LOG} 2>/dev/null")
-            typer.echo(_redact_server_log(log_tail) or "(no log output)")
-            raise typer.Exit(1)
-
-    # Tunnel: keep the sandbox-side port fixed; fall back to the next free
-    # host port when 4096 is already in use on the host.
     try:
+        ssh_host = _resolve_ssh_host_with_resync(name)
+
+        # Idempotency: probe before starting anything. A listening server that
+        # rejects us is a hard failure, not a second launch and not success.
+        probe = _probe_opencode_server(name)
+        if probe.auth_required or probe.auth_failed:
+            _raise_opencode_auth_failure(name, probe)
+        if probe.ready:
+            typer.echo(f"OpenCode server already running (sandbox port {sandbox_port}); ensuring tunnel")
+        else:
+            # Optional basic auth: stage OPENCODE_SERVER_PASSWORD into the
+            # sandbox .bashrc (base64 transport, never echoed) so `opencode
+            # serve` picks it up when the launch script sources .bashrc.
+            password = os.environ.get("OPENCODE_SERVER_PASSWORD")
+            if password:
+                upsert_bashrc_export(name, "OPENCODE_SERVER_PASSWORD", password)
+                typer.echo("OpenCode server auth: enabled (OPENCODE_SERVER_PASSWORD staged in sandbox)")
+
+            server_pid = _launch_opencode_server(name, sandbox_port)
+            started_server = True
+            typer.echo("Waiting for OpenCode server to become ready...")
+            probe = _wait_for_opencode_server(name)
+            if probe.auth_required or probe.auth_failed:
+                # OpenCode v2 generates a password by default; fail early with
+                # guidance instead of waiting out the backoff or claiming success.
+                _raise_opencode_auth_failure(name, probe)
+            if not probe.ready:
+                typer.echo("ERROR: OpenCode server did not become ready within 30s.")
+                typer.echo(f"--- tail of {OPENCODE_SERVER_LOG} (credentials redacted) ---")
+                log_tail = osh.sandbox_exec_pipe(name, f"tail -n 40 {OPENCODE_SERVER_LOG} 2>/dev/null")
+                typer.echo(_redact_server_log(log_tail) or "(no log output)")
+                raise typer.Exit(1)
+
+        # Tunnel: keep the sandbox-side port fixed; fall back to the next free
+        # host port when 4096 is already in use on the host.
         host_port = _pick_host_port()
         _establish_tunnel(ssh_host, host_port, sandbox_port)
-    except typer.Exit:
-        # No forward is usable; stop the server only when this launch started it.
-        if started_server:
-            _stop_opencode_server(name, server_pid, sandbox_port)
-        raise
 
-    typer.echo(f"OpenCode server ready at http://localhost:{host_port} (sandbox port {sandbox_port})")
-    typer.echo(f"  Log: {OPENCODE_SERVER_LOG}")
-    for hint in _connect_hint(name, f"http://localhost:{host_port}"):
-        typer.echo(f"  Connect with: {hint}")
-    typer.echo(f"  Stop: pkill -f 'localhost:{host_port}:localhost:{sandbox_port}' && openshell sandbox stop {name}")
+        # Resolve hints before printing the success banner: a failure here
+        # must not leave a "ready" message next to a cleaned-up server.
+        connect_hints = _connect_hint(name, f"http://localhost:{host_port}")
+        typer.echo(f"OpenCode server ready at http://localhost:{host_port} (sandbox port {sandbox_port})")
+        typer.echo(f"  Log: {OPENCODE_SERVER_LOG}")
+        for hint in connect_hints:
+            typer.echo(f"  Connect with: {hint}")
+        typer.echo(
+            f"  Stop: pkill -f 'localhost:{host_port}:localhost:{sandbox_port}' && openshell sandbox stop {name}"
+        )
+        launched_ok = True
+    finally:
+        if not launched_ok:
+            # Only stop a server this launch started; an existing server is
+            # left alone. Kill any tunnel this launch established.
+            if started_server:
+                _stop_opencode_server(name, server_pid, sandbox_port)
+            if host_port is not None:
+                _terminate_tunnel(host_port, sandbox_port)
 
 
 def open_sandbox(

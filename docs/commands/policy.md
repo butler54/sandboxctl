@@ -69,6 +69,13 @@ sandboxctl policy sync my-sandbox --profile dev --gateway k8s-prod
 so a sandbox on a non-active gateway is no longer left misrouted. This is also
 the manual repair path when an older create left only the profile association.
 
+When the sandbox was created on the active gateway and that gateway is not a
+configured `[gateways]` key, recovery does not invent a bogus key. It names
+the active gateway explicitly and tells you to remove any stale `gateway`
+entry for the sandbox from `sandboxes.json`; no association means "follow the
+active gateway". Add the gateway under `[gateways]` if you want to record it
+by key with `--gateway`.
+
 Only a missing `sandboxes.json` is treated as an empty store. If the file
 exists but cannot be read or parsed, commands fail with an actionable error
 and leave the file untouched — they never fall back to the name-matching

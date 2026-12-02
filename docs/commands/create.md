@@ -27,3 +27,18 @@ After creation the sandbox is auto-opened with that same agent (pass
 `--no-editor` to skip): a pi profile's sandbox auto-opens pi, an opencode
 profile's auto-opens OpenCode. `sandboxctl open` follows the profile's agent
 the same way.
+
+## Preflight checks
+
+Before provisioning anything, create validates the association store and the
+local SSH alias. If an existing unmarked `Host` block makes the sandbox's
+alias ambiguous (for example a legacy `openshell-<name>.<workspace>` block
+that could belong to another sandbox), create stops **before** creating the
+sandbox and tells you to remove the block or add a
+`# sandboxctl-managed-sandbox: <name>` ownership marker. This prevents a
+partially configured sandbox that would conflict on retry.
+
+If an ambiguity appears only after provisioning started (for example a
+concurrent edit to `~/.config/openshell/ssh_config`), create finishes the
+sandbox setup, warns that the SSH config was not updated, and skips auto-open.
+Fix the SSH config, then run `sandboxctl open <name>`.

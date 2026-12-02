@@ -69,6 +69,25 @@ class TestResolution:
         assert "nope" in message
         assert "k8s-prod" in message  # known keys listed (FR-008)
 
+    def test_gateway_key_for_name_resolves_key(self, tmp_path: Path) -> None:
+        config = _config(
+            tmp_path,
+            {
+                "k8s-prod": GatewayEntry(),
+                "remote": GatewayEntry(openshell_name="openshell-eu"),
+            },
+        )
+        assert gateways.gateway_key_for_name(config, "k8s-prod") == "k8s-prod"
+        assert gateways.gateway_key_for_name(config, "openshell-eu") == "remote"
+        assert gateways.gateway_key_for_name(config, "unconfigured") is None
+        assert gateways.gateway_key_for_name(config, None) is None
+
+    def test_gateway_key_for_name_tolerates_non_dict_gateways(self, tmp_path: Path) -> None:
+        """Recovery runs against test doubles too; never crash the error path."""
+        config = _config(tmp_path)
+        config.gateways = MagicMock()  # type: ignore[assignment]
+        assert gateways.gateway_key_for_name(config, "gw-active") is None
+
     def test_gateway_targets_include_active_and_keys(self, tmp_path: Path) -> None:
         config = _config(
             tmp_path,

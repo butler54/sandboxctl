@@ -2521,12 +2521,31 @@ def _association_failure_recovery(
         osh.sandbox_wait_deleted(name, gateway=gateway, resolve_association=False)
     except Exception as exc:  # noqa: BLE001 — report, never mask the write error
         sync_command = f"sandboxctl policy sync {name} --profile {profile_name}"
-        if gateway_key:
-            sync_command += f" --gateway {gateway_key}"
+        resolved_gateway_key = gateway_key
+        if resolved_gateway_key is None and gateway is not None:
+            from sandboxctl.gateways import gateway_key_for_name
+
+            resolved_gateway_key = gateway_key_for_name(config, gateway)
+        if resolved_gateway_key:
+            sync_command += f" --gateway {resolved_gateway_key}"
+            restore = f"restore its profile and gateway associations with '{sync_command}'"
+        else:
+            # The sandbox was created on the CLI's active gateway, which is not
+            # necessarily a configured key. Recommending `--gateway <name>`
+            # here would record an association that later resolution rejects,
+            # so spell out the active-gateway reset instead: dropping the stale
+            # entry restores the "no association = active gateway" default.
+            active = f"the active gateway '{gateway}'" if gateway else "the CLI's active gateway"
+            store = associations.path(config)
+            restore = (
+                f"restore its profile association with '{sync_command}' and reset its "
+                f"gateway association to {active} by removing any stale 'gateway' entry "
+                f"for '{name}' from {store} (or add that gateway under [gateways] and "
+                f"pass '--gateway <key>')"
+            )
         return (
             f"automatic cleanup failed ({exc}); sandbox '{name}' still exists. "
-            f"Repair the association store, then restore its profile and gateway associations with "
-            f"'{sync_command}', "
+            f"Repair the association store, then {restore}, "
             f"or delete and re-create it with 'sandboxctl create --profile {profile_name} --name {name}'"
         )
     # Only touch the gateway association when this create actually wrote one.
@@ -2552,6 +2571,27 @@ def _association_failure_recovery(
     )
 
 
+def _preflight_ssh_alias(name: str, profile_name: str) -> None:
+    """Fail before provisioning when the local SSH alias is ambiguous.
+
+    ``update_local_ssh_config`` runs after the sandbox exists and raises
+    :class:`~sandboxctl.openshell.SshAliasAmbiguityError` for a legacy unmarked
+    block it cannot attribute. Without this preflight the sandbox was created
+    and associated, then create aborted before setup and repository cloning —
+    leaving a partially configured sandbox that conflicted on retry. The
+    check is read-only and uses the same classifier as ``open``/health.
+    """
+    ambiguity = osh.ssh_alias_ambiguity(name)
+    if ambiguity is None:
+        return
+    raise SandboxError(
+        f"SSH alias for sandbox '{name}' is ambiguous: {ambiguity}. "
+        "Resolve the conflicting Host block in ~/.config/openshell/ssh_config "
+        "(remove it, or add a '# sandboxctl-managed-sandbox: <name>' ownership marker), "
+        f"then retry 'sandboxctl create --profile {profile_name} --name {name}'."
+    )
+
+
 def create_sandbox(
     profile: Profile,
     config: SandboxctlConfig,
@@ -2565,6 +2605,11 @@ def create_sandbox(
     # otherwise let create provision a sandbox it can never associate, leaving
     # a partially created, unassociated sandbox behind.
     associations.load(config)
+
+    # Likewise fail before provisioning when a legacy unmarked SSH block makes
+    # the alias ambiguous: the post-create SSH update would raise only after
+    # the sandbox exists, skipping setup and repo cloning.
+    _preflight_ssh_alias(name, profile.name)
 
     from sandboxctl import gateways
 
@@ -2728,8 +2773,20 @@ def create_sandbox(
         )
         raise SandboxError(f"could not record the profile association for sandbox '{name}': {exc}; {recovery}") from exc
 
-    osh.update_local_ssh_config(name, gateway=gateway_name)
-    typer.echo("  SSH config: updated")
+    ssh_config_updated = True
+    try:
+        osh.update_local_ssh_config(name, gateway=gateway_name)
+        typer.echo("  SSH config: updated")
+    except osh.SshAliasAmbiguityError as exc:
+        # Defense in depth for a block that appeared (or was not visible to the
+        # preflight) after provisioning started: the sandbox exists, so finish
+        # setting it up instead of aborting with a partially configured sandbox
+        # that conflicts on retry. `open` re-syncs the alias after the fix.
+        ssh_config_updated = False
+        typer.echo(f"  WARNING: SSH config not updated: {exc}")
+        typer.echo(
+            f"  The sandbox is fully configured; fix ~/.config/openshell/ssh_config, then run 'sandboxctl open {name}'."
+        )
 
     post_launch_setup(name, profile, config)
     repo_names = clone_repos(name, profile)
@@ -2742,9 +2799,11 @@ def create_sandbox(
     typer.echo(f"Shell:    sandboxctl open {name} --shell")
     typer.echo(f"Delete:   sandboxctl delete {name}")
 
-    if open_editor:
+    if open_editor and ssh_config_updated:
         from sandboxctl.open_cmd import open_sandbox
 
         open_sandbox(name, config)
+    elif open_editor:
+        typer.echo("Auto-open skipped while the SSH alias is ambiguous; fix the SSH config, then open the sandbox.")
 
     return name

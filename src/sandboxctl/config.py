@@ -6,6 +6,7 @@ import dataclasses
 import os
 import re
 import shutil
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -206,6 +207,33 @@ def validate_openai_account_aliases(accounts: list[str]) -> None:
         by_env[env_suffix] = account
 
 
+def validate_openai_provider_id_collisions(
+    accounts: list[str],
+    custom_provider_ids: Iterable[str],
+) -> None:
+    """Reject custom providers that collide with an OpenAI account's alias.
+
+    An account ``work`` generates the OpenCode provider id ``openai-work``.
+    A custom provider with the same id would be merged after the generated
+    account block and silently replace its endpoint, so that account's model
+    references would route to the custom endpoint while its key stayed in the
+    account's environment variable. Reject the collision before provisioning
+    or secret injection; renaming either the account or the provider keeps
+    both independently addressable.
+    """
+    custom_ids = set(custom_provider_ids or {})
+    for account in accounts:
+        provider_id, _ = normalized_openai_account_alias(account)
+        if provider_id in custom_ids:
+            raise ValueError(
+                f"opencode.custom_providers.{provider_id} collides with the provider id generated "
+                f"from opencode.openai_accounts entry {account!r}; both resolve to provider id "
+                f"{provider_id!r}, so the custom endpoint would silently receive that account's "
+                "provider traffic. Rename the custom provider or the OpenAI account so they remain "
+                "distinct before provisioning"
+            )
+
+
 class OpencodeConfig(_SubConfig):
     # Named OpenAI accounts. Each name maps to a host keychain entry
     # "sandboxctl-openai-<name>"; the key is injected into the sandbox as
@@ -268,6 +296,7 @@ class OpencodeConfig(_SubConfig):
         invalid_ids = [pid for pid in self.custom_providers if not id_pattern.fullmatch(pid)]
         if invalid_ids:
             raise ValueError(f"Invalid custom provider id(s): {', '.join(invalid_ids)}")
+        validate_openai_provider_id_collisions(self.openai_accounts, self.custom_providers)
         for pid, provider in self.custom_providers.items():
             parsed = urlparse(provider.base_url)
             if parsed.scheme != "https" or not parsed.hostname:

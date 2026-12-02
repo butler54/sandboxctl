@@ -1873,6 +1873,7 @@ def fix_sandbox_credentials(
             _assert_live_provider_env_ownership,
             _assert_opencode_live_transition_safe,
             _assert_opencode_merged_provider_ownership,
+            _assert_opencode_openai_provider_id_collisions,
             _assert_pi_auth_store_safe,
             _assert_pi_live_transition_safe,
             _detect_pi_version,
@@ -1990,6 +1991,10 @@ def fix_sandbox_credentials(
                 # the generated provider blocks. Reject an identity override
                 # before any credential check injects a key or a config push
                 # publishes a provider the gateway did not register/attach.
+                # An OpenAI account alias and a custom provider with the same
+                # id would also silently swap endpoints, so reject that before
+                # any credential is injected.
+                _assert_opencode_openai_provider_id_collisions(sandbox_name, config)
                 _assert_opencode_merged_provider_ownership(sandbox_name, config, profile)
                 _assert_opencode_live_transition_safe(sandbox_name, config, profile)
         except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix

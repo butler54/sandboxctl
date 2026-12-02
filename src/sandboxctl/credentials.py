@@ -278,9 +278,11 @@ def upsert_bashrc_export(sandbox_name: str, variable: str, value: str) -> None:
     while leaving a later user edit of the same variable untouched. Profile
     and registry updates are staged in private (0600) temporary files and
     committed with rollback; the profile keeps its original mode, so a
-    permissive process umask cannot expose other credentials. Failure raises
-    :class:`BashrcExportError` instead of silently leaving an unrecorded
-    secret.
+    permissive process umask cannot expose other credentials. A symlinked
+    profile (including a dangling link) is refused: ``stat`` would report the
+    link's own mode (typically 0777) and the replacement would publish it.
+    Failure raises :class:`BashrcExportError` instead of silently leaving an
+    unrecorded secret.
     """
     if not _ENV_VAR_PATTERN.fullmatch(variable):
         msg = f"Invalid environment variable name: {variable!r}"
@@ -306,6 +308,11 @@ def upsert_bashrc_export(sandbox_name: str, variable: str, value: str) -> None:
         'cleanup() { rm -f "$btmp" "$rtmp" "$bbak" "$rbak"; }; '
         "trap cleanup EXIT HUP INT TERM; "
         'fail() { echo "$1" >&2; exit 1; }; '
+        # Manage only a real profile. GNU stat reports a symlink's own mode
+        # (0777 on Linux), which must never be applied to the replacement;
+        # -L also catches a dangling link that -e would miss.
+        'if [ -L "$bashrc" ]; then '
+        'fail ".bashrc is a symlink; refusing to manage it (replace it with a regular file)"; fi; '
         # Both files are staged first. If the registry cannot be committed
         # after the profile rename, restore both snapshots so a freshly
         # injected secret can never remain untracked.
@@ -392,7 +399,9 @@ def remove_bashrc_export(sandbox_name: str, variable: str) -> ExportRemovalResul
       written, or verified;
     * rewrites the profile through a private staging file carrying the
       original mode, so revocation under a permissive umask cannot widen
-      access to credentials that remain.
+      access to credentials that remain;
+    * refuses a symlinked profile (including a dangling link), because the
+      link's own mode would otherwise be applied to the replacement.
 
     Idempotent: an absent managed line returns ``absent`` and still cleans a
     stale registry entry.
@@ -412,6 +421,11 @@ def remove_bashrc_export(sandbox_name: str, variable: str) -> ExportRemovalResul
         'rtmp="${registry}.tmp.$$"; '
         'cleanup() { rm -f "$btmp" "$rtmp"; }; '
         "trap cleanup EXIT HUP INT TERM; "
+        # Never stat a symlink: its own mode (0777 on Linux) would be applied
+        # to the replacement, and -L also catches a dangling link.
+        'if [ -L "$bashrc" ]; then '
+        'echo ".bashrc is a symlink; refusing to manage it (replace it with a regular file)" >&2; '
+        "exit 1; fi; "
         'if [ -e "$bashrc" ] && [ ! -r "$bashrc" ]; then '
         'echo ".bashrc is not readable" >&2; exit 1; fi; '
         'has_line() { [ -f "$bashrc" ] && grep -qE ' + f"'{_export_pattern(variable)}'" + ' "$bashrc"; }; '

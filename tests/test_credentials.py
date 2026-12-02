@@ -411,6 +411,47 @@ class TestUpsertBashrcExport:
 
         assert rc_path.stat().st_mode & 0o777 == 0o600
 
+    def test_symlinked_profile_is_rejected(self, tmp_path: Path) -> None:
+        """A symlinked .bashrc is refused instead of applying the link's 0777
+        mode to a regular replacement; the private target is left intact."""
+        from sandboxctl.credentials import BashrcExportError, upsert_bashrc_export
+
+        target = tmp_path / "real-bashrc"
+        original = "export OTHER_REMAINING=still-secret\n"
+        target.write_text(original)
+        target.chmod(0o600)
+        rc_path = tmp_path / ".bashrc"
+        rc_path.symlink_to(target)
+        registry_path = tmp_path / ".sandboxctl-managed-exports"
+
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=_real_exec(rc_path, registry_path)):
+            with pytest.raises(BashrcExportError, match="symlink"):
+                upsert_bashrc_export("mybox", "MY_LLM_API_KEY", "sk-x")
+
+        assert rc_path.is_symlink()
+        assert rc_path.resolve() == target
+        assert target.read_text() == original
+        assert target.stat().st_mode & 0o777 == 0o600
+        assert not registry_path.exists()
+
+    def test_dangling_symlinked_profile_is_rejected(self, tmp_path: Path) -> None:
+        """A dangling .bashrc symlink is refused, not silently replaced with a
+        regular profile (which -e alone would miss)."""
+        from sandboxctl.credentials import BashrcExportError, upsert_bashrc_export
+
+        target = tmp_path / "missing-bashrc"
+        rc_path = tmp_path / ".bashrc"
+        rc_path.symlink_to(target)
+        registry_path = tmp_path / ".sandboxctl-managed-exports"
+
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=_real_exec(rc_path, registry_path)):
+            with pytest.raises(BashrcExportError, match="symlink"):
+                upsert_bashrc_export("mybox", "MY_LLM_API_KEY", "sk-x")
+
+        assert rc_path.is_symlink()
+        assert not target.exists()
+        assert not registry_path.exists()
+
     def test_upsert_is_consistent_and_idempotent(self, tmp_path: Path) -> None:
         """Repeated upserts leave exactly one managed line and registry entry."""
         from sandboxctl.credentials import upsert_bashrc_export
@@ -518,6 +559,52 @@ class TestRemoveBashrcExport:
         assert 'export OTHER_REMAINING="still-secret"' in contents
         # No private staging artifacts survive the rename.
         assert list(tmp_path.glob(".*.tmp.*")) == []
+
+    def test_symlinked_profile_is_rejected_for_removal(self, tmp_path: Path) -> None:
+        """Revocation refuses a symlinked .bashrc rather than replacing the link
+        with a regular file carrying the link's 0777 mode."""
+        from sandboxctl.credentials import BashrcExportError, remove_bashrc_export
+
+        managed_line = 'export MY_LLM_API_KEY="managed"'
+        original = f'{managed_line}\nexport OTHER_REMAINING="still-secret"\n'
+        target = tmp_path / "real-bashrc"
+        target.write_text(original)
+        target.chmod(0o600)
+        rc_path = tmp_path / ".bashrc"
+        rc_path.symlink_to(target)
+        registry_path = tmp_path / ".sandboxctl-managed-exports"
+        original_registry = f"MY_LLM_API_KEY {_fingerprint(managed_line)}\n"
+        registry_path.write_text(original_registry)
+
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=_real_exec(rc_path, registry_path)):
+            with pytest.raises(BashrcExportError, match="symlink"):
+                remove_bashrc_export("mybox", "MY_LLM_API_KEY")
+
+        assert rc_path.is_symlink()
+        assert rc_path.resolve() == target
+        assert target.read_text() == original
+        assert target.stat().st_mode & 0o777 == 0o600
+        assert registry_path.read_text() == original_registry
+
+    def test_dangling_symlinked_profile_is_rejected_for_removal(self, tmp_path: Path) -> None:
+        """A dangling .bashrc symlink is refused instead of dropping its
+        ownership registry entry without touching a profile."""
+        from sandboxctl.credentials import BashrcExportError, remove_bashrc_export
+
+        target = tmp_path / "missing-bashrc"
+        rc_path = tmp_path / ".bashrc"
+        rc_path.symlink_to(target)
+        registry_path = tmp_path / ".sandboxctl-managed-exports"
+        original_registry = f"MY_LLM_API_KEY {_fingerprint('export MY_LLM_API_KEY="managed"')}\n"
+        registry_path.write_text(original_registry)
+
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=_real_exec(rc_path, registry_path)):
+            with pytest.raises(BashrcExportError, match="symlink"):
+                remove_bashrc_export("mybox", "MY_LLM_API_KEY")
+
+        assert rc_path.is_symlink()
+        assert not target.exists()
+        assert registry_path.read_text() == original_registry
 
     def test_removes_only_managed_named_exports_and_is_idempotent(self, tmp_path: Path) -> None:
         from sandboxctl.credentials import ExportRemovalStatus, remove_bashrc_exports

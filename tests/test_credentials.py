@@ -201,11 +201,17 @@ class TestModuleLevelFunctions:
         sandboxctl.credentials._backend = None
 
 
-def _run_upsert_script(script: str, rc_path: Path) -> None:
+def _localize_script(script: str, rc_path: Path, registry_path: Path) -> str:
+    """Point a generated script's sandbox paths at temporary test files."""
+    return script.replace("/sandbox/.bashrc", str(rc_path)).replace(
+        "/sandbox/.sandboxctl-managed-exports", str(registry_path)
+    )
+
+
+def _run_upsert_script(script: str, rc_path: Path, registry_path: Path) -> None:
     """Execute a generated upsert script against a temporary .bashrc."""
-    localized = script.replace("/sandbox/.bashrc", str(rc_path))
     subprocess.run(
-        ["bash", "-c", localized],
+        ["bash", "-c", _localize_script(script, rc_path, registry_path)],
         check=True,
         capture_output=True,
         text=True,
@@ -246,6 +252,9 @@ class TestUpsertBashrcExport:
         assert "sk-x" not in script
         assert "base64 -d" in script
         assert f"$(printf %%s {encoded} | base64 -d)" in script
+        # Ownership is recorded explicitly for later reconciliation.
+        assert "/sandbox/.sandboxctl-managed-exports" in script
+        assert "grep -qxF -- 'MY_LLM_API_KEY'" in script
 
     @pytest.mark.parametrize(
         "value",
@@ -267,11 +276,12 @@ class TestUpsertBashrcExport:
 
         rc_path = tmp_path / ".bashrc"
         rc_path.write_text("")
+        registry_path = tmp_path / ".sandboxctl-managed-exports"
         with patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe:
             upsert_bashrc_export("mybox", "MY_LLM_API_KEY", value)
         script = mock_pipe.call_args.args[1]
 
-        _run_upsert_script(script, rc_path)
+        _run_upsert_script(script, rc_path, registry_path)
 
         assert _source_var(rc_path, "MY_LLM_API_KEY") == value
         contents = rc_path.read_text()
@@ -287,11 +297,12 @@ class TestUpsertBashrcExport:
         rc_path.write_text(
             '  export MY_LLM_API_KEY="stale-indented"\nexport MY_LLM_API_KEY="stale-legacy"\nexport OTHER_VAR=keep-me\n'
         )
+        registry_path = tmp_path / ".sandboxctl-managed-exports"
         with patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe:
             upsert_bashrc_export("mybox", "MY_LLM_API_KEY", "fresh")
         script = mock_pipe.call_args.args[1]
 
-        _run_upsert_script(script, rc_path)
+        _run_upsert_script(script, rc_path, registry_path)
 
         contents = rc_path.read_text()
         assert "stale-indented" not in contents
@@ -308,21 +319,24 @@ class TestUpsertBashrcExport:
             upsert_bashrc_export("mybox", "EVIL; rm -rf", "sk-x")
 
 
-def _run_remove_script(script: str, rc_path: Path) -> None:
-    """Execute a generated removal script against a temporary .bashrc."""
-    localized = script.replace("/sandbox/.bashrc", str(rc_path))
+def _run_remove_script(script: str, rc_path: Path, registry_path: Path) -> None:
+    """Execute a generated removal script against temporary sandbox files."""
     subprocess.run(
-        ["bash", "-c", localized],
+        ["bash", "-c", _localize_script(script, rc_path, registry_path)],
         check=True,
         capture_output=True,
         text=True,
     )
 
 
+def _ok_outcome() -> MagicMock:
+    return MagicMock(exit_code=0, stdout="bashrc export: removed\n", stderr="")
+
+
 class TestRemoveBashrcExport:
     """Tests for revoking managed .bashrc exports (profile narrowing)."""
 
-    def test_removes_only_named_exports_and_is_idempotent(self, tmp_path: Path) -> None:
+    def test_removes_only_managed_named_exports_and_is_idempotent(self, tmp_path: Path) -> None:
         from sandboxctl.credentials import remove_bashrc_exports
 
         rc_path = tmp_path / ".bashrc"
@@ -332,26 +346,68 @@ class TestRemoveBashrcExport:
             'export OPENAI_API_KEY_BETA="revoke"\n'
             "export UNRELATED=keep-me\n"
         )
-        with patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe:
+        registry_path = tmp_path / ".sandboxctl-managed-exports"
+        registry_path.write_text("MY_LLM_API_KEY\nOPENAI_API_KEY_BETA\n")
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=_ok_outcome()) as mock_exec:
             removed = remove_bashrc_exports("mybox", ["MY_LLM_API_KEY", "OPENAI_API_KEY_BETA", "MY_LLM_API_KEY"])
 
         assert removed == ["MY_LLM_API_KEY", "OPENAI_API_KEY_BETA"]
-        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        scripts = [call.args[1] for call in mock_exec.call_args_list]
         assert len(scripts) == 2
         # Idempotent: running the same removals again changes nothing.
         for _ in range(2):
             for script in scripts:
-                _run_remove_script(script, rc_path)
+                _run_remove_script(script, rc_path, registry_path)
             contents = rc_path.read_text()
             assert 'export ENMAAS_KEY="keep"' in contents
             assert "export UNRELATED=keep-me" in contents
             assert "MY_LLM_API_KEY" not in contents
             assert "OPENAI_API_KEY_BETA" not in contents
+        assert registry_path.read_text() == ""
+
+    def test_user_owned_export_with_matching_name_is_never_removed(self, tmp_path: Path) -> None:
+        """Configured variable names do not establish ownership: only the
+        registry does."""
+        from sandboxctl.credentials import remove_bashrc_exports
+
+        rc_path = tmp_path / ".bashrc"
+        rc_path.write_text('export MY_LLM_API_KEY="user-owned"\nexport OTHER=keep\n')
+        registry_path = tmp_path / ".sandboxctl-managed-exports"
+        registry_path.write_text("SOME_OTHER_MANAGED_VAR\n")
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=_ok_outcome()) as mock_exec:
+            remove_bashrc_exports("mybox", ["MY_LLM_API_KEY"])
+
+        _run_remove_script(mock_exec.call_args.args[1], rc_path, registry_path)
+
+        assert 'export MY_LLM_API_KEY="user-owned"' in rc_path.read_text()
+        assert "export OTHER=keep" in rc_path.read_text()
+
+    def test_missing_registry_is_a_noop(self, tmp_path: Path) -> None:
+        from sandboxctl.credentials import remove_bashrc_exports
+
+        rc_path = tmp_path / ".bashrc"
+        rc_path.write_text('export MY_LLM_API_KEY="legacy"\n')
+        registry_path = tmp_path / ".sandboxctl-managed-exports"
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=_ok_outcome()) as mock_exec:
+            remove_bashrc_exports("mybox", ["MY_LLM_API_KEY"])
+
+        _run_remove_script(mock_exec.call_args.args[1], rc_path, registry_path)
+
+        assert 'export MY_LLM_API_KEY="legacy"' in rc_path.read_text()
+
+    def test_removal_exec_failure_is_visible(self) -> None:
+        """A non-zero removal command must raise, never report success."""
+        from sandboxctl.credentials import BashrcExportError, remove_bashrc_export
+
+        failed = MagicMock(exit_code=1, stdout="", stderr="permission denied")
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=failed):
+            with pytest.raises(BashrcExportError, match="permission denied"):
+                remove_bashrc_export("mybox", "MY_LLM_API_KEY")
 
     def test_invalid_variable_rejected_before_any_exec(self) -> None:
         from sandboxctl.credentials import remove_bashrc_exports
 
-        with patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe:
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result") as mock_exec:
             with pytest.raises(ValueError, match="Invalid environment variable name"):
                 remove_bashrc_exports("mybox", ["GOOD_VAR", "EVIL; rm -rf"])
-        mock_pipe.assert_not_called()
+        mock_exec.assert_not_called()

@@ -650,7 +650,68 @@ def validate_pi_models_json(models_src: Path, enmaas_env: str) -> dict:
     return models_data
 
 
-def stage_pi_config(stage_dir: Path, config: SandboxctlConfig) -> int:
+def _literal_pi_provider_ids(providers: dict) -> list[str]:
+    """Provider ids (other than the required enmaas entry) with a literal apiKey."""
+    return [
+        provider_id
+        for provider_id in providers
+        if provider_id != "enmaas" and _has_literal_api_key(providers[provider_id])
+    ]
+
+
+def _sanitize_pi_models_scope(
+    models_data: dict,
+    config: SandboxctlConfig,
+    profile: Profile | None,
+    models_src: Path,
+) -> bool:
+    """Keep staged pi providers inside the resolved credential scope.
+
+    Staging copies the host ``models.json``, so any provider it declares is
+    visible inside the sandbox. With a resolved profile, providers outside
+    the effective allowlist/denylist are dropped so a pi re-stage can never
+    widen credential availability. With no profile the scope is unknown: an
+    env-reference-only file is safe to stage, but a literal ``apiKey`` is an
+    actual provider secret and staging it would leak a credential with no
+    way to tell whether the sandbox is entitled to it. Refuse loudly instead.
+
+    Returns True when the models data was modified.
+    """
+    providers = models_data.get("providers")
+    if not isinstance(providers, dict):
+        return False
+
+    if profile is None:
+        literal = _literal_pi_provider_ids(providers)
+        if literal:
+            declared = ", ".join(sorted(literal))
+            msg = (
+                "pi credential scope is unknown; refusing to stage literal "
+                f"apiKey value(s) declared by {models_src} (providers: {declared}). "
+                "Associate a profile with the sandbox (or recreate it) so the "
+                "provider scope is known, or use env-var references such as "
+                "${MY_PROVIDER_API_KEY} instead of literal apiKey values."
+            )
+            raise ValueError(msg)
+        return False
+
+    allowlist, disabled = _provider_credential_scope(config, profile)
+    dropped = [
+        provider_id
+        for provider_id in providers
+        if provider_id != "enmaas" and not _in_scope({provider_id}, allowlist, disabled)
+    ]
+    for provider_id in dropped:
+        providers.pop(provider_id, None)
+    if dropped:
+        logger.warning(
+            "pi models.json provider(s) outside the profile credential scope were not staged: %s",
+            ", ".join(sorted(dropped)),
+        )
+    return bool(dropped)
+
+
+def stage_pi_config(stage_dir: Path, config: SandboxctlConfig, profile: Profile | None = None) -> int:
     """Stage host pi agent config into the sandbox (#247).
 
     Copies ~/.pi/agent/{models.json,settings.json,advisor.json,APPEND_SYSTEM.md}
@@ -672,10 +733,12 @@ def stage_pi_config(stage_dir: Path, config: SandboxctlConfig) -> int:
     Pi is EnMaaS-only: its models.json consumes the ENMAAS_KEY env var injected
     by the shared custom-provider machinery, so a host without the enmaas
     custom provider fails loud instead of staging config that can never
-    authenticate. Other providers in the file are copied as-is, but a literal
-    (non ``${VAR}``) apiKey there is reported with a non-fatal warning since
-    that secret would otherwise land in the sandbox. Returns the number of
-    staged files.
+    authenticate. Other providers in the file are copied as-is when they are
+    inside the resolved profile credential scope (see
+    ``_sanitize_pi_models_scope``); a literal (non ``${VAR}``) apiKey still
+    warns because that secret lands in the sandbox. With no resolved profile,
+    literal provider keys are refused outright. Returns the number of staged
+    files.
     """
     custom_providers = resolved_custom_providers(config.opencode)
     if "enmaas" not in custom_providers:
@@ -695,9 +758,13 @@ def stage_pi_config(stage_dir: Path, config: SandboxctlConfig) -> int:
     _reject_pi_symlink(models_src)
     models_data = validate_pi_models_json(models_src, enmaas_env)
     providers = models_data["providers"]
+    sanitized = _sanitize_pi_models_scope(models_data, config, profile, models_src)
     _warn_pi_literal_api_keys(providers, models_src)
     dest.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(models_src, dest / "models.json")
+    if sanitized:
+        (dest / "models.json").write_text(json.dumps(models_data, indent=2) + "\n")
+    else:
+        shutil.copy2(models_src, dest / "models.json")
     staged += 1
 
     settings_src = pi_src / "settings.json"
@@ -856,6 +923,40 @@ def _inject_opencode_auth_content(name: str, auth: dict) -> None:
         if details:
             msg = f"{msg}: {details[:200]}"
         raise SandboxError(msg)
+
+
+def _remove_opencode_auth_entry(name: str, provider_id: str) -> bool:
+    """Remove one sandboxctl-managed provider entry from opencode ``auth.json``.
+
+    Revoking a provider (for example turning ``go`` off or narrowing the
+    profile allowlist) must delete the previously injected credential from
+    the sandbox's real auth store, not just stop re-injecting it. Entries for
+    every other provider are preserved: the file is read with
+    :func:`_read_existing_opencode_auth` (which refuses to destroy an
+    unreadable store) and only ``provider_id`` is removed.
+
+    Returns ``True`` when an entry was removed; ``False`` when the file or
+    entry is absent (idempotent). A failed write raises ``SandboxError``.
+    """
+    existing = _read_existing_opencode_auth(name)
+    if provider_id not in existing:
+        return False
+    existing.pop(provider_id)
+    encoded = base64.b64encode(json.dumps(existing).encode()).decode()
+    script = (
+        "mkdir -p /sandbox/.local/share/opencode && "
+        f"echo {encoded} | base64 -d > /sandbox/.local/share/opencode/auth.json && "
+        "chmod 600 /sandbox/.local/share/opencode/auth.json && "
+        'echo "OpenCode authentication: revoked"'
+    )
+    outcome = osh.sandbox_exec_pipe_result(name, script)
+    if outcome.exit_code != 0 or "revoked" not in outcome.stdout:
+        details = outcome.stderr.strip() or outcome.stdout.strip()
+        msg = f"opencode auth.json revocation failed (rc={outcome.exit_code})"
+        if details:
+            msg = f"{msg}: {details[:200]}"
+        raise SandboxError(msg)
+    return True
 
 
 def _inject_env_secret(name: str, variable: str, value: str) -> None:
@@ -1844,7 +1945,7 @@ def _merge_pi_image_settings(name: str) -> None:
         raise SandboxError(msg)
 
 
-def push_pi_configuration(name: str, config: SandboxctlConfig) -> None:
+def push_pi_configuration(name: str, config: SandboxctlConfig, profile: Profile | None = None) -> None:
     """Re-push staged pi config into a running sandbox (doctor --fix, #247).
 
     Mirrors the opencode OPENCODE_CONFIG_CONTENT re-push: re-runs the host →
@@ -1854,11 +1955,16 @@ def push_pi_configuration(name: str, config: SandboxctlConfig) -> None:
     settings.json, re-asserts PI_OFFLINE/PI_TELEMETRY, and re-registers
     /sandbox/.mcp.json (no opencode config — pi reads it through
     pi-mcp-adapter), matching the opencode path's MCP re-push.
+
+    ``profile`` scopes the staged providers. Doctor refuses to call this at
+    all when the profile cannot be resolved; the optional argument keeps the
+    lower-level helper usable while still refusing literal provider keys when
+    no scope is supplied (see ``_sanitize_pi_models_scope``).
     """
     with tempfile.TemporaryDirectory() as stage_root:
         stage_dir = Path(stage_root) / "sandbox"
         stage_dir.mkdir()
-        stage_pi_config(stage_dir, config)
+        stage_pi_config(stage_dir, config, profile)
         osh.sandbox_exec_pipe(name, "mkdir -p /sandbox/.pi/agent")
         staged_dir = stage_dir / ".pi" / "agent"
         for item in sorted(staged_dir.iterdir()):
@@ -2261,7 +2367,7 @@ def create_sandbox(
         if profile.agent == "pi":
             # pi (#247): stage the host pi agent config; the sandbox image
             # owns the pi binary, npm packages, and extensions.
-            n_pi_files = stage_pi_config(stage_dir, config)
+            n_pi_files = stage_pi_config(stage_dir, config, profile)
             typer.echo(f"  pi agent config: {n_pi_files} staged")
         else:
             if stage_opencode_config(stage_dir, config):

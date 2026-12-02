@@ -184,6 +184,37 @@ def delete_credential(service: str, account: str) -> bool:
 
 _ENV_VAR_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
+#: Registry of environment variables sandboxctl itself injected into a
+#: sandbox's ``.bashrc``. It is the sole source of ownership: reconciliation
+#: must never remove a variable just because its name matches a configured
+#: provider, since the line could be user-authored. One variable per line.
+_MANAGED_EXPORTS_PATH = "/sandbox/.sandboxctl-managed-exports"
+
+
+class BashrcExportError(RuntimeError):
+    """A managed ``.bashrc`` export operation failed inside the sandbox."""
+
+
+def _checked_sandbox_exec(sandbox_name: str, script: str, *, action: str) -> None:
+    """Run a sandbox script and raise when it exits non-zero.
+
+    ``sandbox_exec_pipe`` returns stdout only and silently discards the exit
+    status, which made a failed revocation look successful. Revocation paths
+    must use this result-checking helper and surface the failure to the
+    caller instead of swallowing it.
+    """
+    # Deferred import to avoid a circular import: openshell (indirectly)
+    # imports this module, and tests patch ``sandboxctl.openshell``.
+    from sandboxctl import openshell as osh
+
+    outcome = osh.sandbox_exec_pipe_result(sandbox_name, script)
+    if outcome.exit_code != 0:
+        details = (outcome.stderr or outcome.stdout or "").strip()
+        message = f"{action} failed (rc={outcome.exit_code})"
+        if details:
+            message = f"{message}: {details[:200]}"
+        raise BashrcExportError(message)
+
 
 def upsert_bashrc_export(sandbox_name: str, variable: str, value: str) -> None:
     """Idempotently create or replace an export line in a sandbox's .bashrc.
@@ -212,7 +243,9 @@ def upsert_bashrc_export(sandbox_name: str, variable: str, value: str) -> None:
         f"sed -i '/^[[:space:]]*export[[:space:]]\\+{variable}=/d' "
         f"/sandbox/.bashrc 2>/dev/null; "
         f"printf 'export {variable}=\"$(printf %%s {encoded} | base64 -d)\"\\n' "
-        f">> /sandbox/.bashrc"
+        f">> /sandbox/.bashrc && "
+        f"{{ grep -qxF -- '{variable}' {_MANAGED_EXPORTS_PATH} 2>/dev/null || "
+        f"printf '%s\\n' '{variable}' >> {_MANAGED_EXPORTS_PATH}; }}"
     )
     osh.sandbox_exec_pipe(sandbox_name, script)
 
@@ -224,21 +257,43 @@ def remove_bashrc_export(sandbox_name: str, variable: str) -> bool:
     ``sed`` expression cannot be broadened into an arbitrary pattern. Like
     :func:`upsert_bashrc_export`, this matches indented and legacy forms and
     is idempotent: deleting an absent line succeeds without changing the
-    file. Callers must pass only variables sandboxctl itself injected; the
-    command never reads or writes the secret value.
+    file.
+
+    Ownership is tracked explicitly in ``_MANAGED_EXPORTS_PATH``: a variable
+    is only removed when the sandbox's registry records that sandboxctl
+    injected it. A matching, user-authored export line is therefore never
+    deleted. The registry entry is dropped in the same command after a
+    successful removal.
+
+    Unlike the old stdout-only implementation, the command is executed with
+    the result-checking helper: a failed ``sed`` or registry update raises
+    :class:`BashrcExportError` instead of being reported as success.
 
     Returns:
-        ``True`` once the removal command has been dispatched.
+        ``True`` once the removal command has succeeded.
     """
     if not _ENV_VAR_PATTERN.fullmatch(variable):
         msg = f"Invalid environment variable name: {variable!r}"
         raise ValueError(msg)
-    # Deferred import to avoid a circular import: openshell (indirectly)
-    # imports this module, and tests patch ``sandboxctl.openshell``.
-    from sandboxctl import openshell as osh
 
-    script = f"sed -i '/^[[:space:]]*export[[:space:]]\\+{variable}=/d' /sandbox/.bashrc 2>/dev/null || true"
-    osh.sandbox_exec_pipe(sandbox_name, script)
+    # The registry lookup gates the destructive step. Missing registry means
+    # no sandboxctl-owned exports are known (legacy sandbox or user profile).
+    script = (
+        f"registry={_MANAGED_EXPORTS_PATH}; "
+        f'if [ ! -f "$registry" ] || ! grep -qxF -- \'{variable}\' "$registry"; then '
+        'echo "bashrc export: not managed"; exit 0; fi; '
+        "if [ -f /sandbox/.bashrc ]; then "
+        f"sed -i '/^[[:space:]]*export[[:space:]]\\+{variable}=/d' /sandbox/.bashrc "
+        '|| { echo "failed to remove export line" >&2; exit 1; }; fi; '
+        'tmp="${registry}.tmp.$$"; '
+        f'grep -vxF -- \'{variable}\' "$registry" > "$tmp"; '
+        'status=$?; if [ "$status" -gt 1 ]; then rm -f "$tmp"; '
+        'echo "failed to update managed-exports registry" >&2; exit 1; fi; '
+        'mv "$tmp" "$registry" || { rm -f "$tmp"; '
+        'echo "failed to replace managed-exports registry" >&2; exit 1; }; '
+        'echo "bashrc export: removed"'
+    )
+    _checked_sandbox_exec(sandbox_name, script, action=f"removing managed export {variable}")
     return True
 
 

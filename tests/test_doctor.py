@@ -966,24 +966,41 @@ class _FakeBashrcSandbox:
 
     The real shell commands are single-purpose and deterministic, so a tiny
     interpreter is enough to verify reconciliation semantics (removal,
-    retention, idempotence) without needing a live sandbox.
+    retention, idempotence) without needing a live sandbox. ``managed`` is the
+    sandbox's ownership registry: only those variables may be removed.
     """
 
     _REMOVE_RE = re.compile(r"export\[\[:space:\]\]\\\+([A-Za-z0-9_]+)=")
     _UPSERT_RE = re.compile(r"printf 'export ([A-Za-z0-9_]+)=")
+    _MANAGED_RE = re.compile(r"grep -qxF -- '([A-Za-z0-9_]+)'")
 
-    def __init__(self, lines: list[str]) -> None:
+    def __init__(self, lines: list[str], managed: set[str] | None = None) -> None:
         self.lines = list(lines)
+        self.managed = set(managed or set())
 
     def exec(self, _name: str, script: str) -> str:
-        for match in self._REMOVE_RE.finditer(script):
+        for match in self._UPSERT_RE.finditer(script):
             variable = match.group(1)
             self.lines = [line for line in self.lines if not re.match(rf"^\s*export\s+{variable}=", line)]
-        for match in self._UPSERT_RE.finditer(script):
-            self.lines.append(f'export {match.group(1)}="$(managed)"')
+            self.lines.append(f'export {variable}="$(managed)"')
+            self.managed.add(variable)
         if "test -f /sandbox/.pi/agent/models.json" in script:
             return "opencode"
         return ""
+
+    def exec_result(self, _name: str, script: str) -> MagicMock:
+        # Managed-export removal: the script is gated on the registry.
+        if "bashrc export" in script:
+            match = self._MANAGED_RE.search(script)
+            if match and match.group(1) in self.managed:
+                variable = match.group(1)
+                self.lines = [line for line in self.lines if not re.match(rf"^\s*export\s+{variable}=", line)]
+                self.managed.discard(variable)
+            return MagicMock(exit_code=0, stdout="bashrc export: removed\n", stderr="")
+        # auth.json read: report an empty store unless a test overrides.
+        if "auth.json" in script and "cat " in script:
+            return MagicMock(exit_code=0, stdout="{}", stderr="")
+        return MagicMock(exit_code=0, stdout="configured\n", stderr="")
 
     def exported(self) -> set[str]:
         names: set[str] = set()
@@ -1039,22 +1056,33 @@ class TestProviderCredentialReconcile:
             tmp_path,
             '[opencode]\nenabled_providers = ["enmaas", "openai-alpha"]\n',
         )
-        sandbox = _FakeBashrcSandbox(_PROVIDER_EXPORTS)
+        sandbox = _FakeBashrcSandbox(
+            _PROVIDER_EXPORTS,
+            managed={
+                "ENMAAS_KEY",
+                "MY_LLM_API_KEY",
+                "OPENAI_API_KEY_ALPHA",
+                "OPENAI_API_KEY",
+                "OPENAI_API_KEY_BETA",
+            },
+        )
 
         with (
             patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
             patch("sandboxctl.doctor.get_credential", return_value="sk-provider-secret"),
             patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=sandbox.exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=sandbox.exec_result),
             patch("sandboxctl.create._refresh_opencode_configuration"),
         ):
             first = fix_sandbox_credentials("mybox", cfg, checks=[CustomProvidersCheck()])
             after_first = set(sandbox.lines)
             second = fix_sandbox_credentials("mybox", cfg, checks=[CustomProvidersCheck()])
 
+        # The first account's two aliases are reconciled independently:
+        # openai-alpha is enabled, the built-in openai provider is not.
         assert sandbox.exported() == {
             "ENMAAS_KEY",
             "OPENAI_API_KEY_ALPHA",
-            "OPENAI_API_KEY",
             "UNRELATED",
         }
         assert "export UNRELATED=keep-me" in sandbox.lines
@@ -1067,20 +1095,140 @@ class TestProviderCredentialReconcile:
         reconcile = next(r for r in first if r.name == "Provider credentials")
         assert reconcile.success is True
         assert "OPENAI_API_KEY_BETA" in reconcile.details
+        assert "OPENAI_API_KEY" in reconcile.details
         assert "ENMAAS_KEY" not in reconcile.details
         assert "MY_LLM_API_KEY" not in reconcile.details
         # The second run dispatches the same idempotent reconciliation.
         assert any(r.name == "Provider credentials" for r in second)
 
-    def test_unchanged_profile_keeps_all_managed_exports(self, tmp_path: Path) -> None:
-        """No allowlist ⇒ every configured provider stays in scope."""
-        cfg = _write_provider_config(tmp_path)
-        sandbox = _FakeBashrcSandbox(_PROVIDER_EXPORTS)
+    def test_first_account_aliases_reconcile_independently(self, tmp_path: Path) -> None:
+        """Disabling built-in openai must revoke OPENAI_API_KEY while keeping
+        the first account's openai-<name> export."""
+        cfg = _write_provider_config(tmp_path, '[opencode]\ndisabled_providers = ["openai"]\n')
+        sandbox = _FakeBashrcSandbox(
+            _PROVIDER_EXPORTS,
+            managed={"OPENAI_API_KEY", "OPENAI_API_KEY_ALPHA", "OPENAI_API_KEY_BETA"},
+        )
 
         with (
             patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
             patch("sandboxctl.doctor.get_credential", return_value="sk-provider-secret"),
             patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=sandbox.exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=sandbox.exec_result),
+            patch("sandboxctl.create._refresh_opencode_configuration"),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[CustomProvidersCheck()])
+
+        assert "OPENAI_API_KEY" not in sandbox.exported()
+        assert "OPENAI_API_KEY_ALPHA" in sandbox.exported()
+        reconcile = next(r for r in results if r.name == "Provider credentials")
+        assert "OPENAI_API_KEY" in reconcile.details
+        assert "OPENAI_API_KEY_ALPHA" not in reconcile.details
+
+    def test_user_owned_export_is_not_revoked_without_registry_ownership(self, tmp_path: Path) -> None:
+        """A configured variable name alone never authorizes deletion."""
+        cfg = _write_provider_config(
+            tmp_path,
+            '[opencode]\nenabled_providers = ["enmaas", "openai-alpha"]\n',
+        )
+        sandbox = _FakeBashrcSandbox(_PROVIDER_EXPORTS, managed=set())
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="sk-provider-secret"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=sandbox.exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=sandbox.exec_result),
+            patch("sandboxctl.create._refresh_opencode_configuration"),
+        ):
+            fix_sandbox_credentials("mybox", cfg, checks=[CustomProvidersCheck()])
+
+        # CustomProvidersCheck upserts its in-scope key; out-of-scope names
+        # that were never recorded as managed stay untouched.
+        assert "MY_LLM_API_KEY" in sandbox.exported()
+        assert "OPENAI_API_KEY_BETA" in sandbox.exported()
+        assert "OPENAI_API_KEY" in sandbox.exported()
+
+    def test_revoked_go_credential_is_removed_from_auth_json(self, tmp_path: Path) -> None:
+        """go = false removes only the managed opencode-go auth entry."""
+        cfg = _write_provider_config(tmp_path)
+        auth = {
+            "opencode-go": {"type": "api", "key": "go-secret"},
+            "anthropic": {"type": "api", "key": "user-anthropic"},
+        }
+
+        def fake_exec(_name: str, script: str) -> MagicMock:
+            if "cat /sandbox/.local/share/opencode/auth.json" in script:
+                return MagicMock(exit_code=0, stdout=json.dumps(auth), stderr="")
+            match = re.search(
+                r"echo ([A-Za-z0-9+/=]+) \| base64 -d > /sandbox/.local/share/opencode/auth\.json",
+                script,
+            )
+            if match:
+                written = json.loads(base64.b64decode(match.group(1)))
+                auth.clear()
+                auth.update(written)
+                return MagicMock(exit_code=0, stdout="OpenCode authentication: revoked\n", stderr="")
+            return MagicMock(exit_code=0, stdout="", stderr="")
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="sk-provider-secret"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="opencode"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec),
+            patch("sandboxctl.doctor._reconcile_provider_env_exports", return_value=None),
+            patch("sandboxctl.create._refresh_opencode_configuration"),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[])
+
+        assert "opencode-go" not in auth
+        assert auth == {"anthropic": {"type": "api", "key": "user-anthropic"}}
+        go_result = next(r for r in results if r.name == "OpenCode Go")
+        assert go_result.success is True
+        assert "opencode-go" in go_result.details
+
+    def test_in_scope_go_credential_is_preserved(self, tmp_path: Path) -> None:
+        """A resolved in-scope Go credential is not deleted."""
+        cfg = _write_provider_config(tmp_path)
+        cfg.opencode.go = True
+        auth = {"opencode-go": {"type": "api", "key": "go-secret"}}
+
+        def fake_exec(_name: str, script: str) -> MagicMock:
+            if "cat /sandbox/.local/share/opencode/auth.json" in script:
+                return MagicMock(exit_code=0, stdout=json.dumps(auth), stderr="")
+            return MagicMock(exit_code=0, stdout="", stderr="")
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="sk-provider-secret"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="opencode"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec),
+            patch("sandboxctl.doctor._reconcile_provider_env_exports", return_value=None),
+            patch("sandboxctl.create._refresh_opencode_configuration"),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[])
+
+        assert auth == {"opencode-go": {"type": "api", "key": "go-secret"}}
+        assert not any(r.name == "OpenCode Go" for r in results)
+
+    def test_unchanged_profile_keeps_all_managed_exports(self, tmp_path: Path) -> None:
+        """No allowlist ⇒ every configured provider stays in scope."""
+        cfg = _write_provider_config(tmp_path)
+        sandbox = _FakeBashrcSandbox(
+            _PROVIDER_EXPORTS,
+            managed={
+                "ENMAAS_KEY",
+                "MY_LLM_API_KEY",
+                "OPENAI_API_KEY_ALPHA",
+                "OPENAI_API_KEY",
+                "OPENAI_API_KEY_BETA",
+            },
+        )
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="sk-provider-secret"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=sandbox.exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=sandbox.exec_result),
             patch("sandboxctl.create._refresh_opencode_configuration"),
         ):
             results = fix_sandbox_credentials("mybox", cfg, checks=[CustomProvidersCheck()])
@@ -1095,6 +1243,23 @@ class TestProviderCredentialReconcile:
         }
         assert "export UNRELATED=keep-me" in sandbox.lines
         assert not any(r.name == "Provider credentials" for r in results)
+
+
+class TestProfileReadinessErrors:
+    def test_one_check_raising_does_not_abort_other_profiles(self, tmp_path: Path) -> None:
+        profiles = tmp_path / "profiles"
+        profiles.mkdir()
+        (profiles / "dev.toml").write_text("[sandbox]\n")
+        cfg = load_config(config_dir=tmp_path)
+
+        with (
+            patch.object(CustomProvidersCheck, "check", side_effect=RuntimeError("boom")),
+            patch("sandboxctl.doctor.get_credential", return_value=None),
+        ):
+            readiness = check_profile_readiness(cfg)
+
+        assert readiness["dev"]
+        assert any("Custom providers (check error)" in item for item in readiness["dev"])
 
 
 # =========================================================================

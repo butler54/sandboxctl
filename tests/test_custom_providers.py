@@ -997,9 +997,11 @@ class TestCustomProvidersCheck:
             opencode=OpencodeConfig(custom_providers={"enmaas": ENMAAS, "my-llm": MY_LLM}),
         )
         profile = Profile(name="test", opencode=OpencodeProfileConfig(disabled_providers=["my-llm"]))
+        ok = MagicMock(exit_code=0, stdout="bashrc export: removed\n", stderr="")
         with (
             patch("sandboxctl.doctor.get_credential", return_value="sk-x"),
             patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_result,
         ):
             result = CustomProvidersCheck().fix("mybox", config, profile)
         assert result.success is True
@@ -1008,10 +1010,11 @@ class TestCustomProvidersCheck:
         scripts = [call.args[1] for call in mock_pipe.call_args_list]
         assert any("ENMAAS_KEY=" in s for s in scripts)
         # The now-disabled provider's previously injected export is revoked
-        # (no key material is transported for it), while the enabled one is
-        # upserted normally.
-        assert any(r"export[[:space:]]\+MY_LLM_API_KEY=/d" in s for s in scripts)
-        assert not any("base64 -d" in s and "MY_LLM_API_KEY" in s for s in scripts)
+        # through the result-checking reconciler (no key material is
+        # transported for it), while the enabled one is upserted normally.
+        revoke_scripts = [call.args[1] for call in mock_result.call_args_list]
+        assert any(r"export[[:space:]]\+MY_LLM_API_KEY=/d" in s for s in revoke_scripts)
+        assert not any("base64 -d" in s and "MY_LLM_API_KEY" in s for s in scripts + revoke_scripts)
 
 
 # ---------------------------------------------------------------------------

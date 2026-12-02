@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.23 (2026-12-02)
+
+### Bug Fixes
+
+- **provider**: Reserve anthropic profile ids and scope name validation
+  ([`6bf9686`](https://github.com/butler54/sandboxctl/commit/6bf968670617ca0ff189e0d849ee7dc2d48a5a11))
+
+
 ## v2.8.22 (2026-12-02)
 
 ### Bug Fixes

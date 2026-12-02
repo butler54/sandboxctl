@@ -259,6 +259,7 @@ def open_sandbox(
 
     # ── Claude Code (legacy / explicit --claude-only) ─────────────────────────
     if mode == "claude":
+        typer.echo("WARNING: Claude Code support is legacy and deprecated; pi and OpenCode are the supported agents.")
         default_repo = _get_default_repo(name, config)
         base_dir = f"/sandbox/workspace/{default_repo}" if default_repo else "/sandbox"
         quoted_dir = shlex.quote(base_dir)

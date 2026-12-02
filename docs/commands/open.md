@@ -24,7 +24,7 @@ sandboxctl open NAME [--new] [--shell | --code-only | --claude-only | --pi-only 
 | `--new` | Start a fresh agent session instead of resuming the most recent one |
 | `--shell` | Open an interactive shell |
 | `--code-only` | Open VS Code only |
-| `--claude-only` | Open Claude Code (legacy) |
+| `--claude-only` | Open Claude Code (legacy, deprecated — prefer pi/OpenCode) |
 | `--pi-only` | Open the pi coding agent |
 | `--code` | Open VS Code and the profile's coding agent (OpenCode by default; pi for `agent = "pi"` profiles) |
 | `--opencode-server` | Start the OpenCode server and set up an SSH port-forward |

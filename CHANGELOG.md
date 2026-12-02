@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.19 (2026-12-02)
+
+### Bug Fixes
+
+- **provider**: Isolate profile ids and rotate or replace pinned providers
+  ([`176cffe`](https://github.com/butler54/sandboxctl/commit/176cffeb02e93d6a3c1c0b7e401b56707da87b59))
+
+
 ## v2.8.18 (2026-12-02)
 
 ### Bug Fixes

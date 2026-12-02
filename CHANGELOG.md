@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.6.20 (2026-12-02)
+
+### Bug Fixes
+
+- **cli**: Complete dry-run previews and preflight restart
+  ([`b242e7c`](https://github.com/butler54/sandboxctl/commit/b242e7c6ef259b65aa2e96043aba602694db077c))
+
+
 ## v2.6.19 (2026-12-02)
 
 ### Bug Fixes

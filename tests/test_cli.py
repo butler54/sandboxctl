@@ -401,6 +401,32 @@ class TestDoctorCommand:
             assert result.exit_code == 0
             assert "container_missing_needs_recreate" in result.output
 
+    def test_doctor_missing_sandbox_prints_unknown_vs_deleted_guidance(self) -> None:
+        """#236: doctor classifies a missing container as unknown or deleted."""
+        report = MagicMock(
+            healthy=False,
+            details=["Container not found (no matching podman container)"],
+            recovery_action="container_missing_needs_recreate",
+        )
+        guidance = [
+            "Sandbox 'ghost' is unknown — no profile, sandbox, or recorded association matches this name.",
+            "  List existing sandboxes: sandboxctl list",
+            "  Create a new one:          sandboxctl create ghost",
+        ]
+        with (
+            patch("sandboxctl.cli.load_config", return_value=MagicMock()),
+            patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
+            patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
+            patch("sandboxctl.health.diagnose", return_value=report),
+            patch("sandboxctl.health.resolve_ssh_host", return_value=None),
+            patch("sandboxctl.open_cmd.missing_sandbox_guidance", return_value=guidance) as mock_guidance,
+        ):
+            result = runner.invoke(app, ["doctor", "ghost"])
+            assert result.exit_code == 0
+            assert "unknown" in result.output
+            assert "sandboxctl list" in result.output
+            mock_guidance.assert_called_once()
+
     def test_doctor_no_recover(self) -> None:
         report = MagicMock(healthy=False, details=["Gateway: stopped"], recovery_action="gateway_not_running")
         with (

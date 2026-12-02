@@ -669,6 +669,31 @@ def setup() -> None:
     run_setup(cfg)
 
 
+@app.command("mcp-auth")
+def mcp_auth_cmd(
+    name: str = typer.Argument(help="Sandbox name.", callback=_validate_name),
+    server: str = typer.Argument(help="Remote MCP server name (as declared in the profile's opencode config)."),
+    timeout: int = typer.Option(180, "--timeout", help="Seconds to wait for OAuth completion."),
+    no_browser: bool = typer.Option(False, "--no-browser", help="Print the URL instead of opening a browser."),
+) -> None:
+    """Complete remote MCP server OAuth inside a sandbox (#242).
+
+    Runs 'opencode mcp auth' detached in the sandbox, forwards the host to
+    the ephemeral OAuth callback port with 'openshell forward service', and
+    waits until the server reports connected.
+    """
+    from sandboxctl.mcp_auth import McpAuthError, run_mcp_auth
+
+    cfg = load_config()
+    try:
+        ok = run_mcp_auth(name, server, cfg, timeout=timeout, open_browser=not no_browser)
+    except McpAuthError as exc:
+        typer.echo(f"✗ {exc}")
+        raise typer.Exit(1) from None
+    if not ok:
+        raise typer.Exit(1)
+
+
 @app.command()
 def restart(
     name: str = typer.Argument(help="Sandbox name (must match a profile).", callback=_validate_name),
@@ -852,6 +877,13 @@ def doctor(
                 typer.echo(f"      {detail}")
             if not report.healthy:
                 typer.echo(f"      Recovery: {report.recovery_action}")
+                if report.recovery_action == "container_missing_needs_recreate":
+                    # Unknown vs deleted sandbox (#236): same classification
+                    # as `open` — a name that never existed is a typo.
+                    from sandboxctl.open_cmd import missing_sandbox_guidance
+
+                    for line in missing_sandbox_guidance(sname, cfg):
+                        typer.echo(f"      {line}")
 
     # Section 2c: Inbound SSH (alias resolution from this host)
     if sandbox_names:

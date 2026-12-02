@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import typer
 
-from sandboxctl.open_cmd import _OPENCODE_SERVER_BACKOFF, open_sandbox
+from sandboxctl.open_cmd import _OPENCODE_SERVER_BACKOFF, missing_sandbox_guidance, open_sandbox
 
 
 class TestOpenSandboxHealth:
@@ -1062,3 +1062,141 @@ class TestSshHostResync:
         assert "sandboxctl doctor mybox" in out
         ssh_cmd = run_mock.call_args.args[0]
         assert ssh_cmd[-1] == "openshell-mybox"
+
+
+class TestMissingSandboxGuidance:
+    """#236: distinguish an unknown sandbox name from a known-but-deleted one."""
+
+    def test_unknown_name_says_unknown_with_list_and_create_hints(self) -> None:
+        config = MagicMock()
+        with (
+            patch("sandboxctl.policy.resolve_policy_profile", return_value=None),
+            patch("sandboxctl.gateways.lookup_gateway_association", return_value=None),
+            patch("sandboxctl.open_cmd.osh.sandbox_list", return_value=[{"name": "other", "phase": "Running"}]),
+            patch("sandboxctl.profile.list_profiles", return_value=["alpha"]),
+        ):
+            lines = missing_sandbox_guidance("mybox", config)
+
+        joined = "\n".join(lines)
+        assert "unknown" in joined
+        assert "sandboxctl list" in joined
+        assert "sandboxctl create mybox" in joined
+        # Not a loss: never claims the sandbox was deleted.
+        assert "deleted" not in joined
+
+    def test_unknown_name_includes_close_name_hints(self) -> None:
+        config = MagicMock()
+        with (
+            patch("sandboxctl.policy.resolve_policy_profile", return_value=None),
+            patch("sandboxctl.gateways.lookup_gateway_association", return_value=None),
+            patch("sandboxctl.open_cmd.osh.sandbox_list", return_value=[]),
+            patch("sandboxctl.profile.list_profiles", return_value=["alpha", "beta"]),
+        ):
+            lines = missing_sandbox_guidance("alfa", config)
+
+        joined = "\n".join(lines)
+        assert "Did you mean: alpha" in joined
+
+    def test_known_but_gone_keeps_recreate_guidance(self) -> None:
+        config = MagicMock()
+        with (
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.open_cmd.osh.sandbox_list", return_value=[]),
+        ):
+            lines = missing_sandbox_guidance("mybox", config)
+
+        joined = "\n".join(lines)
+        assert "known" in joined
+        assert "recreate" in joined.lower()
+        assert "sandboxctl create mybox" in joined
+        assert "unknown" not in joined
+
+    def test_gateway_association_counts_as_known(self) -> None:
+        config = MagicMock()
+        with (
+            patch("sandboxctl.policy.resolve_policy_profile", return_value=None),
+            patch("sandboxctl.gateways.lookup_gateway_association", return_value="gw-1"),
+            patch("sandboxctl.open_cmd.osh.sandbox_list", return_value=[]),
+        ):
+            lines = missing_sandbox_guidance("mybox", config)
+
+        joined = "\n".join(lines)
+        assert "gateway association" in joined
+        assert "sandboxctl create mybox" in joined
+
+    def test_guidance_never_raises_when_lookups_fail(self) -> None:
+        config = MagicMock()
+        with (
+            patch("sandboxctl.policy.resolve_policy_profile", side_effect=RuntimeError("boom")),
+            patch("sandboxctl.gateways.lookup_gateway_association", side_effect=RuntimeError("boom")),
+            patch("sandboxctl.open_cmd.osh.sandbox_list", side_effect=RuntimeError("boom")),
+            patch("sandboxctl.profile.list_profiles", side_effect=RuntimeError("boom")),
+        ):
+            lines = missing_sandbox_guidance("mybox", config)
+
+        joined = "\n".join(lines)
+        assert "unknown" in joined
+        assert "sandboxctl create mybox" in joined
+
+
+class TestOpenMissingSandbox:
+    def test_open_unknown_sandbox_prints_unknown_guidance(self, capsys: pytest.CaptureFixture[str]) -> None:
+        report = MagicMock(
+            healthy=False,
+            details=["Container not found (no matching podman container)"],
+            recovery_action="container_missing_needs_recreate",
+        )
+        config = MagicMock()
+        with (
+            pytest.raises((SystemExit, RuntimeError)),
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.missing_sandbox_guidance") as mock_guidance,
+        ):
+            mock_guidance.return_value = [
+                "Sandbox 'ghost' is unknown — no profile, sandbox, or recorded association matches this name.",
+                "  List existing sandboxes: sandboxctl list",
+                "  Create a new one:          sandboxctl create ghost",
+            ]
+            open_sandbox("ghost", config)
+
+        out = capsys.readouterr().out
+        assert "unknown" in out
+        assert "sandboxctl list" in out
+        mock_guidance.assert_called_once_with("ghost", config)
+
+    def test_open_known_but_gone_keeps_recreate_guidance(self, capsys: pytest.CaptureFixture[str]) -> None:
+        report = MagicMock(
+            healthy=False,
+            details=["Container not found (no matching podman container)"],
+            recovery_action="container_missing_needs_recreate",
+        )
+        config = MagicMock()
+        with (
+            pytest.raises((SystemExit, RuntimeError)),
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.missing_sandbox_guidance") as mock_guidance,
+        ):
+            mock_guidance.return_value = [
+                "Sandbox 'mybox' is known (profile 'mybox') but its container is gone — it was deleted or lost.",
+                "  Recreate it with: sandboxctl create mybox",
+            ]
+            open_sandbox("mybox", config)
+
+        out = capsys.readouterr().out
+        assert "Recreate it with: sandboxctl create mybox" in out
+
+    def test_open_other_failure_does_not_print_missing_guidance(self, capsys: pytest.CaptureFixture[str]) -> None:
+        report = MagicMock(
+            healthy=False,
+            details=["Container: stopped"],
+            recovery_action="container_recovery_failed",
+        )
+        config = MagicMock()
+        with (
+            pytest.raises((SystemExit, RuntimeError)),
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.missing_sandbox_guidance") as mock_guidance,
+        ):
+            open_sandbox("mybox", config)
+
+        mock_guidance.assert_not_called()

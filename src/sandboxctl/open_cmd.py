@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import os
 import re
 import shlex
@@ -20,6 +21,71 @@ from sandboxctl.health import diagnose, resolve_ssh_host
 
 if TYPE_CHECKING:
     from sandboxctl.models import Profile
+
+
+def _close_sandbox_name_hints(name: str, config: SandboxctlConfig, limit: int = 3) -> list[str]:
+    """Close-name suggestions for an unknown sandbox (best-effort, never raises)."""
+    candidates: list[str] = []
+    try:
+        from sandboxctl.profile import list_profiles
+
+        candidates.extend(list_profiles(config))
+    except Exception:  # noqa: BLE001, S110 — hints are optional
+        pass
+    try:
+        candidates.extend(entry["name"] for entry in osh.sandbox_list() if entry.get("name"))
+    except Exception:  # noqa: BLE001, S110 — hints are optional
+        pass
+    return difflib.get_close_matches(name, candidates, n=limit)
+
+
+def missing_sandbox_guidance(name: str, config: SandboxctlConfig) -> list[str]:
+    """Distinguish an UNKNOWN sandbox from a DELETED one (#236).
+
+    UNKNOWN (no profile, no sandbox on the gateway, no recorded
+    association) reads as a typo rather than a loss — suggest `list` and
+    `create`, plus close-name hints when cheap. KNOWN-BUT-GONE (a profile or
+    association exists, or the gateway still lists it) keeps the recreate
+    guidance. Every lookup is defensive: guidance must never raise.
+    """
+    known_sources: list[str] = []
+    try:
+        from sandboxctl.policy import resolve_policy_profile
+
+        profile_name = resolve_policy_profile(name, config)
+        if profile_name is not None:
+            known_sources.append(f"profile '{profile_name}'")
+    except Exception:  # noqa: BLE001, S110
+        pass
+    try:
+        from sandboxctl.gateways import lookup_gateway_association
+
+        if lookup_gateway_association(config, name) is not None:
+            known_sources.append("a recorded gateway association")
+    except Exception:  # noqa: BLE001, S110
+        pass
+    try:
+        if any(entry.get("name") == name for entry in osh.sandbox_list()):
+            known_sources.append("the gateway sandbox list")
+    except Exception:  # noqa: BLE001, S110
+        pass
+
+    if known_sources:
+        return [
+            f"Sandbox '{name}' is known ({', '.join(known_sources)}) but its container is gone — "
+            "it was deleted or lost.",
+            f"  Recreate it with: sandboxctl create {name}",
+        ]
+
+    lines = [
+        f"Sandbox '{name}' is unknown — no profile, sandbox, or recorded association matches this name.",
+        "  List existing sandboxes: sandboxctl list",
+        f"  Create a new one:          sandboxctl create {name}",
+    ]
+    close = _close_sandbox_name_hints(name, config)
+    if close:
+        lines.append(f"  Did you mean: {', '.join(close)}?")
+    return lines
 
 
 def _resolve_sandbox_profile(name: str, config: SandboxctlConfig) -> Profile | None:
@@ -282,6 +348,11 @@ def open_sandbox(
     if not report.healthy:
         for detail in report.details:
             typer.echo(f"  {detail}")
+        # Unknown vs deleted sandbox (#236): a name that never existed is a
+        # typo, not a loss — don't tell the user to "recreate" it.
+        if report.recovery_action == "container_missing_needs_recreate":
+            for line in missing_sandbox_guidance(name, config):
+                typer.echo(line)
         typer.echo(f"Sandbox '{name}' is not healthy: {report.recovery_action}")
         raise typer.Exit(1)
 

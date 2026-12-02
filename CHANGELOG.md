@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v2.4.0 (2026-12-02)
+
+### Bug Fixes
+
+- **recover**: Unwedge Starting sandboxes and clarify unknown-sandbox errors
+  ([`68401a2`](https://github.com/butler54/sandboxctl/commit/68401a2efb9a4d2e7e86b56f25bec771697fcc89))
+
+### Features
+
+- **config**: Retire opencode model override fields
+  ([`ef1e2c9`](https://github.com/butler54/sandboxctl/commit/ef1e2c99784e35faa2c1674cd586c7a3bbea88f7))
+
+
 ## v2.3.0 (2026-12-02)
 
 ### Features

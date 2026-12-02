@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v2.8.13 (2026-12-02)
+
+### Bug Fixes
+
+- **pi**: Allowlist /usr/bin/node in pi egress policies
+  ([#336](https://github.com/butler54/sandboxctl/pull/336),
+  [`5980137`](https://github.com/butler54/sandboxctl/commit/5980137075088cb1735f5fb9511b675f27adbf73))
+
+
 ## v2.8.12 (2026-12-02)
 
 ### Bug Fixes

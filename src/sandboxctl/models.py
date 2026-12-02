@@ -44,8 +44,27 @@ class WorkspaceConfig(BaseModel):
     model_config = {"extra": "ignore"}
 
 
+SSH_DEPRECATION_MESSAGE = (
+    "[ssh] profile blocks are deprecated and ignored: the generated "
+    "ProxyCommand targeted a CONNECT proxy (10.200.0.1:3128) that no longer "
+    "exists on OpenShell >= 0.1.7, where port 22 routes transparently for "
+    "policy-approved hosts. Move Host entries into the host ~/.ssh/config "
+    "(staged into every sandbox) and keep port-22 endpoints and binaries in "
+    "the profile policy. The [ssh] fields still parse for compatibility and "
+    "will be removed in a future major release."
+)
+
+
 class SshHostConfig(BaseModel):
-    """SSH host proxy configuration."""
+    """SSH host proxy configuration.
+
+    .. deprecated::
+        ``[ssh]`` profile blocks are deprecated and ignored at create time
+        (the CONNECT proxy they targeted no longer exists on OpenShell
+        >= 0.1.7). Kept only so existing profiles keep parsing; see
+        ``SSH_DEPRECATION_MESSAGE``. Will be removed in a future major
+        release.
+    """
 
     user: str = "root"
     proxy_host: str = ""
@@ -157,6 +176,9 @@ class Profile(BaseModel):
     gateway: str | None = None
     workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
     repos: dict[str, list[str]] = Field(default_factory=dict)
+    # Deprecated (#198): parsed for compatibility but ignored at create
+    # time; see SSH_DEPRECATION_MESSAGE. Removal planned for a future
+    # major release.
     ssh: dict[str, SshHostConfig] = Field(default_factory=dict)
     credentials: CredentialConfig = Field(default_factory=CredentialConfig)
     extensions: Extensions = Field(default_factory=Extensions)

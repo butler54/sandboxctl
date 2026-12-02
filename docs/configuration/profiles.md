@@ -25,8 +25,8 @@ sandboxctl create --profile ai-dev
 
 ## Profile Structure
 
-A profile has four sections: `[sandbox]`, `[workspace]`, `[repos]`, and `[ssh]`.
-All sections and keys are optional.
+A profile has four sections: `[sandbox]`, `[workspace]`, `[repos]`, and `[ssh]`
+(deprecated — see below). All sections and keys are optional.
 
 ```toml
 # Sandbox profile: my-project
@@ -58,7 +58,7 @@ github = [
 #     "team/internal-repo",
 # ]
 
-# [ssh]
+# [ssh] — DEPRECATED: parsed but ignored; see "Section Reference" below
 # "hostname.example.com" = { user = "root" }
 ```
 
@@ -105,21 +105,45 @@ github = [
 - Use the GitLab server hostname as the key for GitLab repositories.
 - Private GitLab instances are supported by using their hostname directly.
 
-#### `[ssh]`
+#### `[ssh]` (deprecated)
 
-Configure SSH host access for the sandbox. Each key is a hostname, with
-connection parameters as values.
+> **Deprecated.** `[ssh]` blocks are parsed for compatibility but **ignored** at
+> create time — `sandboxctl create` prints a deprecation warning and emits no SSH
+> configuration. The section will be removed in a future major release.
 
-```toml
-[ssh]
-"bastion.example.com" = { user = "admin" }
-"node01.example.com" = { user = "root", proxy_host = "bastion.example.com" }
+The generated config was already broken on OpenShell >= 0.1.7: it routed each
+host through `ProxyCommand nc -X connect -x 10.200.0.1:3128 ...`, and that
+CONNECT proxy no longer exists — port 22 now routes transparently for
+policy-approved hosts.
+
+**Migration:** move your `Host` entries into the host `~/.ssh/config` — it is
+staged into every sandbox automatically — and keep port-22 endpoints and
+binaries allowlisted in the profile policy. For example, replace an
+`[ssh]` entry like `"node01.example.com" = { user = "root", proxy_host =
+"bastion.example.com" }` with the equivalent host config:
+
+```ssh-config
+# ~/.ssh/config (on the host; staged into every sandbox)
+Host node01.example.com
+  User root
+  ProxyJump bastion.example.com
 ```
 
-| Key | Default | Description |
-|---|---|---|
-| `user` | `"root"` | SSH username |
-| `proxy_host` | `""` | Jump host for ProxyJump connections |
+And allow port-22 egress to the host (and any jump host) plus the `ssh`
+binary in the sandbox policy (`policy.yaml`, referenced from
+`[sandbox] policy = "policy.yaml"`):
+
+```yaml
+network_policies:
+  ssh:
+    endpoints:
+      - host: node01.example.com
+        port: 22
+      - host: bastion.example.com
+        port: 22
+    binaries:
+      - path: /usr/bin/ssh
+```
 
 #### `skills` and `agents`
 

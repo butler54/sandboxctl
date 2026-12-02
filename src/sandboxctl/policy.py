@@ -83,8 +83,10 @@ def _patterns_overlap(left: str, right: str) -> bool:
 
     When both sides are patterns, fall back to a fixed prefix/suffix check so
     ``*-aiplatform.googleapis.com`` does not falsely overlap ``*.example.com``
-    while genuinely intersecting patterns are still rejected. Anything left
-    ambiguous is treated as an overlap (fail closed).
+    while genuinely intersecting patterns are still rejected. That check only
+    understands ``*``: a ``?`` or character class can match inside the literal
+    prefix/suffix, so any such pair is uncertain and treated as an overlap
+    (fail closed).
     """
     left, right = left.lower(), right.lower()
     if left == right:
@@ -96,8 +98,13 @@ def _patterns_overlap(left: str, right: str) -> bool:
         return fnmatch.fnmatchcase(left, right)
     if not right_glob:
         return fnmatch.fnmatchcase(right, left)
-    # Both are patterns: their literal prefixes/suffixes must be compatible,
-    # otherwise the wildcard languages cannot intersect.
+    # Both are patterns. `?` and `[...]` can match characters inside the
+    # literal-looking prefix/suffix, so the star-only reasoning below cannot
+    # prove them disjoint. Conservatively treat them as overlapping.
+    if any(char in left or char in right for char in "?["):
+        return True
+    # Their literal prefixes/suffixes must be compatible, otherwise the
+    # wildcard languages cannot intersect.
     left_prefix, right_prefix = left.split("*", 1)[0], right.split("*", 1)[0]
     if not (left_prefix.startswith(right_prefix) or right_prefix.startswith(left_prefix)):
         return False
@@ -452,9 +459,18 @@ def _store_associations(config: SandboxctlConfig, sandboxes: dict[str, dict[str,
 
 
 def record_policy_association(config: SandboxctlConfig, sandbox_name: str, profile_name: str) -> None:
-    """Persist which profile a sandbox was created from."""
+    """Persist which profile a sandbox was created from.
+
+    The association store is shared with gateway routing (005), so writing the
+    profile must preserve the existing gateway field rather than replacing the
+    whole entry.
+    """
     sandboxes = _load_associations(config)
-    sandboxes[sandbox_name] = {"profile": profile_name}
+    entry = sandboxes.get(sandbox_name)
+    if not isinstance(entry, dict):
+        entry = {}
+    entry["profile"] = profile_name
+    sandboxes[sandbox_name] = entry
     _store_associations(config, sandboxes)
 
 
@@ -468,10 +484,15 @@ def lookup_policy_association(config: SandboxctlConfig, sandbox_name: str) -> st
 
 
 def remove_policy_association(config: SandboxctlConfig, sandbox_name: str) -> None:
-    """Drop a sandbox's association (e.g. after deletion)."""
+    """Drop a sandbox's profile association, preserving gateway routing."""
     sandboxes = _load_associations(config)
-    if sandbox_name in sandboxes:
-        del sandboxes[sandbox_name]
+    entry = sandboxes.get(sandbox_name)
+    if isinstance(entry, dict) and "profile" in entry:
+        del entry["profile"]
+        if entry:
+            sandboxes[sandbox_name] = entry
+        else:
+            del sandboxes[sandbox_name]
         _store_associations(config, sandboxes)
 
 

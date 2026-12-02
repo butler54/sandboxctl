@@ -15,6 +15,7 @@ from sandboxctl.health import (
     GatewayApiState,
     GatewayState,
     HealthReport,
+    _target_gateway_env,
     check_compute_state,
     check_container_state,
     check_disk_usage,
@@ -376,6 +377,15 @@ class TestDiagnose:
             assert report.healthy is True
             assert report.recovery_action == "none"
 
+    def test_gateway_resolution_error_is_explicit_not_an_active_gateway_fallback(self) -> None:
+        """A stale/unresolvable association must raise, never silently use the active gateway."""
+        with patch(
+            "sandboxctl.openshell.gateway_env_for_sandbox",
+            side_effect=SandboxError("gateway 'gone' is not configured"),
+        ):
+            with pytest.raises(SandboxError, match="not configured"):
+                _target_gateway_env("test")
+
     def test_starting_wedge_with_running_container_enters_recovery(self) -> None:
         """#236 review: RUNNING stale containers + Starting/SupervisorNotConnected must recover."""
         with (
@@ -412,6 +422,25 @@ class TestDiagnose:
 
         assert report.recovery_action == "starting_wedge_recovery_failed"
         assert not report.healthy
+
+    def test_starting_wedge_recovery_failure_stays_unhealthy_with_ssh_ok(self) -> None:
+        """A failed wedge recovery must not be masked by a successful SSH probe."""
+        with (
+            patch("sandboxctl.health.check_gateway_state", return_value=GatewayState.RUNNING),
+            patch("sandboxctl.health.check_compute_state", return_value=ComputeState.RUNNING),
+            patch("sandboxctl.health.check_gateway_api_state", return_value=GatewayApiState.RUNNING),
+            patch("sandboxctl.health.check_container_state", return_value=ContainerState.RUNNING),
+            patch("sandboxctl.health._is_starting_wedge", return_value=True),
+            patch("sandboxctl.health._recover_starting_wedge", return_value=False),
+            patch("sandboxctl.health.check_ssh_connectivity", return_value=True),
+        ):
+            report = diagnose("test", auto_recover=True)
+
+        assert report.recovery_action == "starting_wedge_recovery_failed"
+        assert report.ssh_reachable is True
+        assert report.wedge_recovery_failed is True
+        assert report.healthy is False
+        assert any("manual recovery" in detail for detail in report.details)
 
     def test_starting_wedge_phase_output_with_running_container_enters_recovery(self) -> None:
         """End-to-end detector: real Starting/SupervisorNotConnected output routes to recovery."""
@@ -906,6 +935,39 @@ class TestRecoverStartingWedge:
         assert containers == [self.SANDBOX_CONTAINER, self.SUPERVISOR_CONTAINER]
         assert other_container not in containers
 
+    def test_uuid_shaped_sandbox_name_uses_only_the_container_uuid_suffix(self) -> None:
+        """A UUID-shaped NAME must not be mistaken for the container's UUID suffix."""
+        uuid_name = self.UUID
+        real_uuid = self.UUID_OTHER
+        other_uuid = "99999999-8888-7777-6666-555555555555"
+        target = f"openshell-default--{uuid_name}-{real_uuid}"
+        other = f"openshell-other--{uuid_name}-{other_uuid}"
+        get = MagicMock(returncode=0, stdout=f"Name: {uuid_name}\nID: {real_uuid}\n", stderr="")
+        with (
+            patch("sandboxctl.health._container_candidates", return_value=[target, other]),
+            patch("sandboxctl.health._openshell_cli", return_value=get),
+            patch("sandboxctl.health._run") as mock_run,
+        ):
+            mock_run.return_value = MagicMock(returncode=0, stdout=f"openshell-supervisor-{real_uuid}")
+            containers = resolve_wedge_containers(uuid_name)
+
+        assert containers == [target, f"openshell-supervisor-{real_uuid}"]
+        assert other not in containers
+
+    def test_same_named_workspace_containers_without_a_gateway_id_refuse(self) -> None:
+        """Two workspace containers share a name and no ID is readable: refuse."""
+        other_container = f"openshell-other--mybox-{self.UUID_OTHER}"
+        get = MagicMock(returncode=0, stdout="Name: mybox\nPhase: Starting\n", stderr="")
+        with (
+            patch(
+                "sandboxctl.health._container_candidates",
+                return_value=[self.SANDBOX_CONTAINER, other_container],
+            ),
+            patch("sandboxctl.health._openshell_cli", return_value=get),
+            patch("sandboxctl.health._run"),
+        ):
+            assert resolve_wedge_containers("mybox") == []
+
     def test_ambiguous_duplicate_names_refuse_and_report_candidates(self, capsys: pytest.CaptureFixture[str]) -> None:
         """Ambiguous name + no resolvable UUID: never guess, report candidates, no podman stop."""
         other_container = f"openshell-other--mybox-{self.UUID_OTHER}"
@@ -931,6 +993,33 @@ class TestRecoverStartingWedge:
         assert other_container in err
         for call in mock_run.call_args_list:
             assert call.args[0][:2] != ["podman", "stop"]
+
+    def test_ambiguous_wedge_refusal_never_falls_back_to_raw_start(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """After refusing to guess, do not raw-start the first same-named match."""
+        other_container = f"openshell-other--mybox-{self.UUID_OTHER}"
+        with (
+            patch(
+                "sandboxctl.health._container_candidates",
+                return_value=[self.SANDBOX_CONTAINER, other_container],
+            ),
+            # Even if the legacy resolver would pick a name, the wedge path
+            # must return failure rather than start it.
+            patch("sandboxctl.health.resolve_container_name", return_value=self.SANDBOX_CONTAINER),
+            patch("sandboxctl.health._openshell_cli") as mock_cli,
+            patch("sandboxctl.health._run") as mock_run,
+        ):
+            mock_cli.side_effect = [
+                MagicMock(returncode=1, stderr="Podman sandbox is already running generation 3", stdout=""),
+                MagicMock(returncode=0, stdout="Name: mybox\nPhase: Starting\n", stderr=""),
+            ]
+            assert recover_container("mybox") is False
+
+        err = capsys.readouterr().err
+        assert "refusing to guess" in err
+        for call in mock_run.call_args_list:
+            cmd = call.args[0]
+            assert cmd[:2] != ["podman", "start"]
+            assert cmd[:2] != ["podman", "stop"]
 
 
 class TestPodmanEnv:

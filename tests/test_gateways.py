@@ -119,6 +119,29 @@ class TestAssociationStore:
         data = json.loads((tmp_path / "sandboxes.json").read_text())
         assert data["sandboxes"]["box"] == {"profile": "my-profile"}
 
+    def test_policy_write_preserves_gateway_association(self, tmp_path: Path) -> None:
+        """Writing the profile must not erase an existing gateway association."""
+        from sandboxctl.policy import record_policy_association
+
+        config = _config(tmp_path, {"k8s-prod": GatewayEntry()})
+        gateways.record_gateway_association(config, "box", "k8s-prod")
+        record_policy_association(config, "box", "my-profile")
+
+        data = json.loads((tmp_path / "sandboxes.json").read_text())
+        assert data["sandboxes"]["box"] == {"gateway": "k8s-prod", "profile": "my-profile"}
+        assert gateways.resolve_gateway_for_sandbox("box", config) == "k8s-prod"
+
+    def test_policy_removal_preserves_gateway_association(self, tmp_path: Path) -> None:
+        from sandboxctl.policy import record_policy_association, remove_policy_association
+
+        config = _config(tmp_path, {"k8s-prod": GatewayEntry()})
+        gateways.record_gateway_association(config, "box", "k8s-prod")
+        record_policy_association(config, "box", "my-profile")
+        remove_policy_association(config, "box")
+
+        data = json.loads((tmp_path / "sandboxes.json").read_text())
+        assert data["sandboxes"]["box"] == {"gateway": "k8s-prod"}
+
     def test_unknown_association_key_is_loud(self, tmp_path: Path) -> None:
         """A recorded association whose key was removed fails loudly (FR-008)."""
         config = _config(tmp_path, {"k8s-prod": GatewayEntry()})
@@ -164,6 +187,16 @@ class TestFacadeRouting:
             osh.sandbox_delete("box")  # no association in the real config
 
         assert run.call_args.kwargs["env"] is None
+
+    def test_unloadable_config_fails_closed(self) -> None:
+        """Cannot know the gateway: raise instead of silently using the active one."""
+        with (
+            patch("sandboxctl.config.load_config", side_effect=RuntimeError("unreadable config")),
+            patch("sandboxctl.openshell._run") as run,
+        ):
+            with pytest.raises(SandboxError, match="could not load configuration"):
+                osh.sandbox_delete("box")
+        run.assert_not_called()
 
     def test_association_drives_env(self, tmp_path: Path) -> None:
         config = _config(tmp_path, {"k8s-prod": GatewayEntry()})

@@ -13,11 +13,23 @@ from enum import Enum
 
 # Legacy naming (pre-workspace scoping): openshell-sandbox-{name}
 _CONTAINER_PREFIX = "openshell-sandbox-"
+# A sandbox UUID is fixed-width; do not treat an arbitrary dashed token (or a
+# UUID-shaped sandbox NAME embedded in the container name) as the UUID.
+_UUID_PATTERN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 # Workspace-scoped naming (OpenShell 0.0.9x+): openshell-{workspace}--{name}-{uuid}
-_WORKSPACE_SCOPED_RE = r"^openshell-[^-]+--{name}-[0-9a-f-]+$"
+# Double braces keep the fixed-width UUID quantifiers intact through .format().
+_WORKSPACE_SCOPED_RE = (
+    r"^openshell-[^-]+--{name}-"
+    r"(?P<uuid>[0-9a-fA-F]{{8}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{12}})$"
+)
 # Supervisor sidecar (OpenShell >= 0.1.7): openshell-supervisor-{sandbox-uuid}
 _SUPERVISOR_PREFIX = "openshell-supervisor-"
-_UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_UUID_RE = re.compile(_UUID_PATTERN)
+# The gateway's sandbox ID field (not any UUID-shaped token in `sandbox get`).
+_SANDBOX_ID_RE = re.compile(
+    rf"^\s*(?:sandbox\s*)?(?:id|uuid|sandbox[_-]?id)\s*(?::|=|\s)\s*({_UUID_PATTERN})\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
 # Bounded wait for a wedged sandbox to leave the Starting phase (#236).
 _WEDGE_PHASE_TIMEOUT = 60.0
 _WEDGE_POLL_INTERVAL = 2.0
@@ -98,6 +110,9 @@ class HealthReport:
     ssh_reachable: bool
     recovery_action: str
     details: list[str]
+    # A failed Starting-phase wedge recovery must stay unhealthy even when a
+    # later SSH liveness probe succeeds: the supervisor is still disconnected.
+    wedge_recovery_failed: bool = False
 
     @property
     def healthy(self) -> bool:
@@ -107,6 +122,7 @@ class HealthReport:
             and self.gateway_api_state == GatewayApiState.RUNNING
             and self.container_state == ContainerState.RUNNING
             and self.ssh_reachable
+            and not self.wedge_recovery_failed
         )
 
 
@@ -503,13 +519,13 @@ def _target_gateway_env(sandbox_name: str) -> dict[str, str] | None:
     Delegates to the single gateway seam in ``openshell`` so recovery targets
     the sandbox's gateway rather than whichever gateway happens to be active.
     ``None`` means "inherit the environment untouched".
-    """
-    try:
-        from sandboxctl import openshell as osh
 
-        return osh.gateway_env_for_sandbox(sandbox_name)
-    except Exception:  # noqa: BLE001 — gateway resolution must never break recovery
-        return None
+    Gateway-resolution failures propagate (``SandboxError``): silently falling
+    back to the active gateway could recover/stop the wrong sandbox.
+    """
+    from sandboxctl import openshell as osh
+
+    return osh.gateway_env_for_sandbox(sandbox_name)
 
 
 # ---------------------------------------------------------------------------
@@ -612,16 +628,54 @@ def _container_candidates(sandbox_name: str) -> list[str]:
     ]
 
 
+def _container_uuid(container_name: str, sandbox_name: str) -> str | None:
+    """The UUID suffix of a workspace-scoped container, or None for legacy names.
+
+    Only the *suffix* of the known workspace-scoped form is a container UUID.
+    A legacy ``openshell-sandbox-{uuid-shaped-name}`` has no UUID suffix, and a
+    UUID-shaped sandbox name embedded earlier in the container name must never
+    be mistaken for the sandbox's identity.
+    """
+    if container_name == f"{_CONTAINER_PREFIX}{sandbox_name}":
+        return None
+    match = re.match(_WORKSPACE_SCOPED_RE.format(name=re.escape(sandbox_name)), container_name)
+    if match is None:
+        return None
+    return match.group("uuid").lower()
+
+
 def _gateway_uuids(sandbox_name: str, env: dict[str, str] | None = None) -> list[str]:
-    """Sandbox UUID(s) reported by the associated gateway for ``sandbox_name``."""
+    """Sandbox ID(s) reported by the associated gateway for ``sandbox_name``.
+
+    Read the explicit ID field rather than every UUID-shaped token: a sandbox
+    whose NAME is UUID-shaped appears in the ``Name:`` field, and treating it
+    as the ID would select containers from the wrong workspace.
+    """
     output = _sandbox_output(sandbox_name, ["sandbox", "get", sandbox_name], env=env)
     if output is None:
         return []
     uuids: list[str] = []
-    for match in _UUID_RE.finditer(output):
-        uuid = match.group(0).lower()
+
+    def _add(value: str) -> None:
+        uuid = value.lower()
         if uuid not in uuids:
             uuids.append(uuid)
+
+    for match in _SANDBOX_ID_RE.finditer(output):
+        _add(match.group(1))
+
+    if not uuids:
+        # Some gateway versions emit structured output. Accept only explicit
+        # ID-shaped keys here as well, never arbitrary UUID-valued fields.
+        try:
+            parsed = json.loads(output)
+        except (TypeError, ValueError):
+            parsed = None
+        if isinstance(parsed, dict):
+            for key in ("id", "uuid", "sandbox_id", "sandboxId"):
+                value = parsed.get(key)
+                if isinstance(value, str) and _UUID_RE.fullmatch(value):
+                    _add(value)
     return uuids
 
 
@@ -634,8 +688,8 @@ def resolve_wedge_containers(
     Safety (#236 review): a duplicate sandbox name across workspaces must not
     let recovery stop an unrelated container or supervisor. The gateway
     association selects the gateway, ``sandbox get`` yields the exact sandbox
-    UUID, and only containers carrying that UUID are targeted. When the UUID
-    cannot be resolved and the name is ambiguous, return an empty list so the
+    ID, and only containers carrying that exact UUID *suffix* are targeted.
+    When the target cannot be uniquely identified, return an empty list so the
     caller reports the candidates and refuses to guess.
 
     The sandbox container (legacy or workspace-scoped naming) plus the
@@ -647,10 +701,13 @@ def resolve_wedge_containers(
         return []
 
     by_uuid: dict[str, list[str]] = {}
+    unscoped: list[str] = []
     for candidate in candidates:
-        match = _UUID_RE.search(candidate)
-        if match:
-            by_uuid.setdefault(match.group(0).lower(), []).append(candidate)
+        candidate_uuid = _container_uuid(candidate, sandbox_name)
+        if candidate_uuid is None:
+            unscoped.append(candidate)
+        else:
+            by_uuid.setdefault(candidate_uuid, []).append(candidate)
 
     gateway_uuids = _gateway_uuids(sandbox_name, env=env)
     uuid: str | None = None
@@ -658,16 +715,16 @@ def resolve_wedge_containers(
 
     if gateway_uuids:
         matched = [candidate_uuid for candidate_uuid in gateway_uuids if candidate_uuid in by_uuid]
-        if len(matched) == 1:
+        if len(matched) == 1 and len(by_uuid[matched[0]]) == 1:
             uuid = matched[0]
             sandbox_containers = list(by_uuid[uuid])
-        elif not matched and len(candidates) == 1 and not by_uuid:
-            # Legacy container name has no UUID; the gateway's UUID is exact.
+        elif not matched and len(unscoped) == 1 and not by_uuid and len(gateway_uuids) == 1:
+            # Legacy container name has no UUID; a single gateway ID is exact.
             uuid = gateway_uuids[0]
-            sandbox_containers = list(candidates)
+            sandbox_containers = list(unscoped)
         # Anything else is ambiguous or a UUID mismatch: refuse to guess.
     elif len(candidates) == 1:
-        # No gateway UUID available, but a single candidate is unambiguous.
+        # No gateway ID available, but a single candidate is unambiguous.
         uuid = next(iter(by_uuid), None)
         sandbox_containers = list(candidates)
 
@@ -819,8 +876,10 @@ def recover_container(sandbox_name: str, env: dict[str, str] | None = None) -> b
     # generation). Stop the stale containers, wait (bounded) for the phase
     # to move, then stop → start through the gateway.
     if result is not None and result.returncode != 0 and _is_starting_wedge(sandbox_name, result, env=env):
-        if _recover_starting_wedge(sandbox_name, env=env):
-            return True
+        # Never fall through to the raw start: it picks the first name match
+        # and can "succeed" against an unrelated same-named workspace
+        # container after wedge resolution deliberately refused to guess.
+        return _recover_starting_wedge(sandbox_name, env=env)
 
     # Fallback: raw container start (pre-0.1.7 gateways, gateway unreachable).
     container_name = resolve_container_name(sandbox_name)
@@ -925,6 +984,7 @@ def diagnose(sandbox_name: str, auto_recover: bool = True) -> HealthReport:
     container_state = check_container_state(sandbox_name)
     details.append(f"Container: {container_state.value}")
     gateway_env = _target_gateway_env(sandbox_name)
+    wedge_recovery_failed = False
 
     # Starting-phase wedge (#236 review): the stale sandbox/supervisor
     # containers are still UP while the supervisor is disconnected, so a
@@ -941,8 +1001,15 @@ def diagnose(sandbox_name: str, auto_recover: bool = True) -> HealthReport:
             details.append("Starting-phase wedge recovered")
             recovery_action = "starting_wedge_recovered"
         else:
-            details.append("Starting-phase wedge recovery failed")
+            # The container and SSH may still answer while the supervisor is
+            # disconnected. Keep this unhealthy and tell the user what to do.
+            wedge_recovery_failed = True
             recovery_action = "starting_wedge_recovery_failed"
+            details.append(
+                "Starting-phase wedge recovery failed; the supervisor is still disconnected. "
+                f"Run 'sandboxctl doctor {sandbox_name}' and follow the manual recovery steps "
+                "(volumes are preserved)."
+            )
 
     if container_state == ContainerState.STOPPED and auto_recover:
         details.append("Attempting container recovery (safe — no data loss)...")
@@ -977,4 +1044,5 @@ def diagnose(sandbox_name: str, auto_recover: bool = True) -> HealthReport:
         ssh_reachable=ssh_ok,
         recovery_action=recovery_action,
         details=details,
+        wedge_recovery_failed=wedge_recovery_failed,
     )

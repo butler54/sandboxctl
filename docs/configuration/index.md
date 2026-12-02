@@ -192,9 +192,34 @@ keychain_service = "sandboxctl-my-llm-api-key" # optional, default shown
 |---|---|---|
 | `base_url` | *(required)* | Endpoint base URL. HTTPS only — configuration is rejected otherwise |
 | `display_name` | provider id | Friendly name shown in OpenCode's model picker |
-| `models` | `[]` | Optional allowlist of model IDs selectable as `<provider-id>/<model-id>` |
+| `models` | `[]` | Fallback model allowlist (see *Single source for model lists* below) selectable as `<provider-id>/<model-id>` |
 | `api_key_env` | `<ID>_API_KEY` (uppercased id, symbols → `_`) | Env var exported into the sandbox holding the API key |
 | `keychain_service` | `sandboxctl-<id>-api-key` | Credential-store service name |
+
+**Single source for model lists.** The host OpenCode config
+(`~/.config/opencode/config.json`, `opencode.jsonc`, or `opencode.json` —
+the same file staged into the sandbox) is the **single source of truth** for
+a custom provider's model list *and* its per-model metadata (`limit`,
+`capabilities`, names, …) whenever it declares that provider under
+`provider.<id>` (or the plural `providers.<id>`). `config.toml` remains
+responsible for credentials, `base_url`, and keychain wiring, and its
+`models` allowlist is only a **fallback** for providers the host OpenCode
+config does not declare.
+
+Precedence and warnings:
+
+- Host OpenCode config declares the provider → its model list and per-model
+  metadata are injected verbatim; `config.toml`'s `models` and
+  `context_windows` for that provider are ignored.
+- Host OpenCode config does not declare the provider → the `config.toml`
+  `models` allowlist applies, with `context_windows` supplying per-model
+  context limits.
+- Both declare the provider with *different* model lists → sandbox creation
+  emits a warning naming the provider (the host OpenCode config wins) and
+  `sandboxctl doctor` flags the drift under *Provider model drift*.
+- An unparsable host config is never fatal: sandboxctl warns and falls back
+  to the `config.toml` model lists. JSONC (comments, trailing commas) is
+  tolerated.
 
 **Per-model context windows.** The optional `context_windows` table declares a
 context window size (in tokens) per model ID:

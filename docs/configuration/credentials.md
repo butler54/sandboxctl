@@ -139,7 +139,11 @@ Accounts without a stored key are skipped. A configured default model for an
 
 Each `[opencode.custom_providers.<id>]` entry reads its API key from the
 credential store (default service `sandboxctl-<id>-api-key`) and stages it as
-the provider's `api_key_env` (default `<ID>_API_KEY`).
+the provider's `api_key_env` (default `<ID>_API_KEY`). Model lists and
+per-model metadata come from the host OpenCode config when it declares the
+provider — see *Single source for model lists* in the
+[configuration reference](index.md#custom-openai-compatible-providers);
+`config.toml` only supplies a fallback model list.
 
 > **Migration note:** the `matilda = true` shorthand was removed (the service
 > is no longer free). Declare any OpenAI-compatible provider under

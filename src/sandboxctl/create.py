@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import logging
 import os
@@ -264,6 +265,107 @@ def _stage_stripped_opencode_config(host_file: Path, dest: Path, filename: str) 
         return
     dest.write_text(json.dumps(data, indent=2) + "\n")
     typer.echo("  OpenCode config: stripped @mlflow plugin entries")
+
+
+def _strip_jsonc(text: str) -> str:
+    """Remove // and /* */ comments plus trailing commas from JSONC text.
+
+    A small state machine that never touches characters inside string
+    literals, so values containing ``//`` or ``/*`` survive verbatim. Used
+    only to *read* host configs (never to rewrite them), so a mis-stripped
+    file degrades to a parse warning rather than a mangled config.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_string = False
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and text[i : i + 2] == "//":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and text[i : i + 2] == "/*":
+            i += 2
+            while i + 1 < n and text[i : i + 2] != "*/":
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    # Trailing commas before a closing brace/bracket (JSONC tolerance).
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+
+def load_host_opencode_config() -> dict | None:
+    """Parse the host opencode config that stage_opencode_config would stage (#231).
+
+    Returns the parsed object, or None when no host config exists or it cannot
+    be parsed. A parse failure emits a warning — callers fall back to the
+    config.toml model lists rather than failing the create.
+    """
+    opencode_config_dir = Path.home() / ".config" / "opencode"
+    for filename in ("config.json", "opencode.jsonc", "opencode.json"):
+        host_file = opencode_config_dir / filename
+        if not host_file.exists():
+            continue
+        try:
+            data = json.loads(_strip_jsonc(host_file.read_text()))
+        except (OSError, json.JSONDecodeError):
+            typer.echo(
+                f"  Warning: could not parse host opencode config {host_file}; falling back to config.toml model lists"
+            )
+            return None
+        return data if isinstance(data, dict) else None
+    return None
+
+
+def host_provider_model_entries(host_config: dict | None) -> dict[str, dict[str, dict]]:
+    """Per-provider model maps from a parsed host opencode config (#231).
+
+    Returns ``{provider_id: {model_id: per-model metadata}}`` for every
+    provider that declares a non-empty ``models`` object. Per-model values are
+    deep-copied so callers can embed them in the injected patch without
+    aliasing the parsed host config. Non-dict metadata is normalized to {}
+    (it cannot be expressed in the patch shape).
+    """
+    if not isinstance(host_config, dict):
+        return {}
+    # opencode accepts both spellings in the wild (the injected patch uses
+    # "provider"; ocode-managed host configs use "providers"), so both are
+    # honored, "provider" first.
+    providers = host_config.get("provider")
+    if not isinstance(providers, dict):
+        providers = host_config.get("providers")
+    if not isinstance(providers, dict):
+        return {}
+    entries: dict[str, dict[str, dict]] = {}
+    for provider_id, provider in providers.items():
+        if not isinstance(provider, dict):
+            continue
+        models = provider.get("models")
+        if not isinstance(models, dict) or not models:
+            continue
+        entries[provider_id] = {
+            model: (copy.deepcopy(meta) if isinstance(meta, dict) else {}) for model, meta in models.items()
+        }
+    return entries
 
 
 def stage_opencode_plugins(stage_dir: Path, mlflow_enabled: bool = False) -> int:
@@ -818,17 +920,27 @@ def _opencode_runtime_config(config: SandboxctlConfig, profile: Profile | None =
                 raise ValueError(msg)
     # Custom OpenAI-compatible providers: when a provider declares a models
     # allowlist, only listed models may be referenced as <provider>/<model> (#178).
-    custom_model_lists = {
-        provider_id: provider.models
-        for provider_id, provider in resolved_custom_providers(host_opencode).items()
-        if provider.models
-    }
+    # The allowlist follows the single-source rule (#231): the host opencode
+    # config's model list is authoritative for providers it declares;
+    # config.toml models gate only providers the host config does not declare.
+    host_model_lists = host_provider_model_entries(load_host_opencode_config())
+    custom_model_lists: dict[str, set[str]] = {}
+    for provider_id, provider in resolved_custom_providers(host_opencode).items():
+        if provider_id in host_model_lists:
+            custom_model_lists[provider_id] = set(host_model_lists[provider_id])
+        elif provider.models:
+            custom_model_lists[provider_id] = set(provider.models)
     for model_name in (model, build_model, plan_model):
         if not isinstance(model_name, str) or "/" not in model_name:
             continue
         custom_id, custom_model_id = model_name.split("/", 1)
         if custom_id in custom_model_lists and custom_model_id not in custom_model_lists[custom_id]:
-            msg = f"OpenCode model '{model_name}' is not listed in opencode.custom_providers.{custom_id}.models"
+            source = (
+                "the host opencode config"
+                if custom_id in host_model_lists
+                else f"opencode.custom_providers.{custom_id}.models"
+            )
+            msg = f"OpenCode model '{model_name}' is not listed in {source}"
             raise ValueError(msg)
     if isinstance(enabled_providers, list) and enabled_providers:
         patch["enabled_providers"] = enabled_providers
@@ -1198,6 +1310,12 @@ def _inject_custom_provider_secrets(name: str, config: SandboxctlConfig) -> dict
     must not silently degrade (#205).
     """
     account_user = os.environ.get("USER", "sandboxctl")
+    # Single source of truth for model lists (#231): when the host opencode
+    # config (the same file staged into the sandbox) declares a provider's
+    # models, that list — with its per-model metadata (limit, capabilities,
+    # ...) — is injected verbatim; config.toml's models/context_windows are
+    # only a fallback for providers the host config does not declare.
+    host_models = host_provider_model_entries(load_host_opencode_config())
     opencode_providers: dict[str, dict] = {}
     for provider_id, provider in resolved_custom_providers(config.opencode).items():
         key = get_credential(provider.keychain_service, account_user)
@@ -1205,21 +1323,34 @@ def _inject_custom_provider_secrets(name: str, config: SandboxctlConfig) -> dict
             raise RuntimeError(_missing_credential_message(provider_id, provider.keychain_service))
         _inject_env_secret(name, provider.api_key_env, key)
         typer.echo(f"  {provider.display_name}: {provider.api_key_env} configured")
+        declared = host_models.get(provider_id)
+        if declared:
+            # Host opencode config wins. Drift between the two declarations is
+            # surfaced, not fatal — the injected list matches what the staged
+            # host config already says.
+            if provider.models and set(provider.models) != set(declared):
+                typer.echo(
+                    f"  Warning: custom provider '{provider_id}' declares different models in "
+                    "config.toml and the host opencode config; the host opencode config wins"
+                )
+            models = declared
+        else:
+            # Fallback: config.toml models with explicit context limits where
+            # configured. opencode's fallback for unknown models assumes 200k,
+            # truncating large-context models (EnMaaS free tier is 1M).
+            models = {
+                model: (
+                    {"limit": {"context": provider.context_windows[model]}} if model in provider.context_windows else {}
+                )
+                for model in provider.models
+            }
         # apiKey uses opencode's {env:VAR} interpolation so the secret stays in
         # the env var and never lands in the injected config text.
         opencode_providers[provider_id] = {
             "npm": "@ai-sdk/openai-compatible",
             "name": provider.display_name,
             "options": {"baseURL": provider.base_url, "apiKey": f"{{env:{provider.api_key_env}}}"},
-            "models": {
-                # Explicit context limits where configured: opencode's fallback
-                # for unknown models assumes 200k, truncating large-context
-                # models (EnMaaS free tier is 1M).
-                model: (
-                    {"limit": {"context": provider.context_windows[model]}} if model in provider.context_windows else {}
-                )
-                for model in provider.models
-            },
+            "models": models,
         }
     return opencode_providers
 

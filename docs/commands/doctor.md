@@ -26,6 +26,14 @@ sandboxctl doctor NAME [OPTIONS]
 exports in the sandbox profile, so rotated credentials are refreshed without
 recreating the sandbox.
 
+The host checks include *Provider model drift*: for every custom provider
+declared in both `config.toml` and the host OpenCode config, differing model
+lists are flagged (the host OpenCode config wins at create time — see *Single
+source for model lists* in the [configuration
+reference](../configuration/index.md#custom-openai-compatible-providers)).
+The check is informational and never fails; with no host OpenCode config it
+passes silently.
+
 For profiles with `agent = "pi"`, the profile readiness section also validates
 the host pi configuration that `create` needs at staging time: a readable,
 valid-JSON `~/.pi/agent/models.json` declaring a `providers.enmaas` entry

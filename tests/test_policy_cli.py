@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from typer.testing import CliRunner
 
+from sandboxctl import gateways
 from sandboxctl.associations import AssociationStoreError
 from sandboxctl.cli import app
 from sandboxctl.config import SandboxctlConfig
@@ -355,6 +356,31 @@ class TestPolicySyncCommand:
         assert result.exit_code == 0
         assert lookup_policy_association(config, "custom") == "dev"
 
+    def test_sync_with_gateway_restores_both_associations(self, tmp_path: Path) -> None:
+        """R5: recovery must restore the gateway half, not just the profile."""
+        config = _config_with_policy(tmp_path)
+        with (
+            patch("sandboxctl.cli.load_config", return_value=config),
+            patch("sandboxctl.policy.osh.policy_get_base", return_value=_CURRENT),
+        ):
+            result = runner.invoke(
+                app,
+                [
+                    "policy",
+                    "sync",
+                    "custom",
+                    "--profile",
+                    "dev",
+                    "--gateway",
+                    "k8s-prod",
+                    "--yes",
+                ],
+            )
+        assert result.exit_code == 0
+        assert "gateway association recorded (k8s-prod)" in result.output
+        assert lookup_policy_association(config, "custom") == "dev"
+        assert gateways.lookup_gateway_association(config, "custom") == "k8s-prod"
+
 
 class TestLifecycleIntegration:
     def test_list_shows_policy_column(self, tmp_path: Path) -> None:
@@ -389,6 +415,7 @@ class TestLifecycleIntegration:
         with (
             patch("sandboxctl.cli.load_config", return_value=config),
             patch("sandboxctl.openshell.sandbox_delete"),
+            patch("sandboxctl.openshell.sandbox_wait_deleted"),
             patch("sandboxctl.context.backup_claude_context", return_value=None),
         ):
             result = runner.invoke(app, ["delete", "dev"], input="y\n")
@@ -400,6 +427,7 @@ class TestLifecycleIntegration:
         with (
             patch("sandboxctl.cli.load_config", return_value=config),
             patch("sandboxctl.openshell.sandbox_delete"),
+            patch("sandboxctl.openshell.sandbox_wait_deleted"),
             patch("sandboxctl.context.backup_claude_context", return_value=None),
             patch("sandboxctl.policy.remove_policy_association", side_effect=OSError("disk full")),
         ):

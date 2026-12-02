@@ -2345,7 +2345,11 @@ class TestAssociationPreflight:
 
     @contextmanager
     def _patched_create(
-        self, tmp_path: Path, *, delete_side_effect: Exception | None = None
+        self,
+        tmp_path: Path,
+        *,
+        delete_side_effect: Exception | None = None,
+        active_gateway: str | None = None,
     ) -> Iterator[tuple[MagicMock, MagicMock, MagicMock, MagicMock]]:
         """Patch provisioning/launch dependencies and expose the key mocks."""
         with ExitStack() as stack:
@@ -2366,6 +2370,7 @@ class TestAssociationPreflight:
             ):
                 stack.enter_context(patch(target, return_value=value))
             stack.enter_context(patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"))
+            stack.enter_context(patch("sandboxctl.gateways.active_gateway_name", return_value=active_gateway))
             stack.enter_context(patch("sandboxctl.create.resolve_build_context", return_value=(tmp_path, None)))
             stack.enter_context(
                 patch("sandboxctl.create.prepare_policy_for_apply", return_value=tmp_path / "policy.yaml")
@@ -2419,7 +2424,7 @@ class TestAssociationPreflight:
             create_sandbox(profile, config, open_editor=False)
 
         mock_create.assert_called_once()
-        mock_delete.assert_called_once_with("test", gateway=None)
+        mock_delete.assert_called_once_with("test", gateway=None, resolve_association=False)
         message = str(excinfo.value)
         assert "sandbox 'test'" in message
         assert "was deleted" in message
@@ -2445,7 +2450,7 @@ class TestAssociationPreflight:
             create_sandbox(profile, config, open_editor=False)
 
         mock_create.assert_called_once()
-        mock_delete.assert_called_once_with("test", gateway="k8s-prod")
+        mock_delete.assert_called_once_with("test", gateway="k8s-prod", resolve_association=False)
         message = str(excinfo.value)
         assert "sandbox 'test'" in message
         assert "was deleted" in message
@@ -2469,11 +2474,90 @@ class TestAssociationPreflight:
         ):
             create_sandbox(profile, config, open_editor=False)
 
-        mock_delete.assert_called_once_with("test", gateway=None)
+        mock_delete.assert_called_once_with("test", gateway=None, resolve_association=False)
         message = str(excinfo.value)
         assert "sandbox 'test' still exists" in message
         assert "automatic cleanup failed" in message
         assert "sandboxctl policy sync test --profile test" in message
+
+    def test_cleanup_targets_creation_gateway_not_same_name_association(self, tmp_path: Path) -> None:
+        """R5: cleanup must not re-resolve a stale association on another gateway."""
+        config = self._config(tmp_path)
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))
+        store = tmp_path / "sandboxes.json"
+        original = {"sandboxes": {"test": {"gateway": "gw-a"}}}
+        store.write_text(json.dumps(original))
+
+        with (
+            self._patched_create(tmp_path, active_gateway="gw-b") as (
+                _mock_create,
+                mock_delete,
+                _mock_ssh,
+                _mock_post,
+            ),
+            patch(
+                "sandboxctl.create.record_policy_association",
+                side_effect=AssociationStoreError("store became unwritable"),
+            ),
+            pytest.raises(SandboxError, match="could not record the profile association"),
+        ):
+            create_sandbox(profile, config, open_editor=False)
+
+        # Creation targeted gw-b (the active gateway); cleanup must target it
+        # explicitly instead of resolving test→gw-a from the store.
+        mock_delete.assert_called_once_with("test", gateway="gw-b", resolve_association=False)
+        # No gateway association was written by this create, so gw-a's record
+        # (and sandbox) must be left untouched.
+        assert json.loads(store.read_text()) == original
+
+    def test_gateway_association_recovery_restores_gateway(self, tmp_path: Path) -> None:
+        """A failed gateway association reports a command that restores both halves."""
+        config = self._config(tmp_path)
+        config.gateways = {"k8s-prod": GatewayEntry()}
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"), gateway="k8s-prod")
+
+        with (
+            self._patched_create(tmp_path, delete_side_effect=SandboxError("delete failed")) as (
+                _mock_create,
+                mock_delete,
+                _mock_ssh,
+                _mock_post,
+            ),
+            patch("sandboxctl.create.osh.gateway_status"),
+            patch(
+                "sandboxctl.gateways.record_gateway_association",
+                side_effect=AssociationStoreError("store became unwritable"),
+            ),
+            pytest.raises(SandboxError, match="could not record the gateway association") as excinfo,
+        ):
+            create_sandbox(profile, config, open_editor=False)
+
+        mock_delete.assert_called_once_with("test", gateway="k8s-prod", resolve_association=False)
+        message = str(excinfo.value)
+        assert "sandboxctl policy sync test --profile test --gateway k8s-prod" in message
+
+    def test_cleanup_restores_previous_same_name_gateway_association(self, tmp_path: Path) -> None:
+        """Replacing a stale same-name association must not erase it on cleanup."""
+        config = self._config(tmp_path)
+        config.gateways = {"gw-b": GatewayEntry()}
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"), gateway="gw-b")
+        store = tmp_path / "sandboxes.json"
+        store.write_text(json.dumps({"sandboxes": {"test": {"gateway": "gw-a", "profile": "dev"}}}))
+
+        with (
+            self._patched_create(tmp_path) as (_mock_create, mock_delete, _mock_ssh, _mock_post),
+            patch("sandboxctl.create.osh.gateway_status"),
+            patch(
+                "sandboxctl.create.record_policy_association",
+                side_effect=AssociationStoreError("store became unwritable"),
+            ),
+            pytest.raises(SandboxError, match="could not record the profile association"),
+        ):
+            create_sandbox(profile, config, open_editor=False)
+
+        mock_delete.assert_called_once_with("test", gateway="gw-b", resolve_association=False)
+        sandboxes = json.loads(store.read_text())["sandboxes"]
+        assert sandboxes["test"] == {"gateway": "gw-a", "profile": "dev"}
 
     def test_valid_store_preserves_existing_associations(self, tmp_path: Path) -> None:
         config = self._config(tmp_path)

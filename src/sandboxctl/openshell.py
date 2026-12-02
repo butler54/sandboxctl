@@ -53,7 +53,7 @@ def _dispatch[T](sdk_op: Callable[[], T], cli_op: Callable[[], T]) -> T:
 # ---------------------------------------------------------------------------
 
 
-def _target_gateway(name: str, gateway: str | None) -> str | None:
+def _target_gateway(name: str, gateway: str | None, *, resolve_association: bool = True) -> str | None:
     """Resolve the openshell gateway name for a sandbox operation (005).
 
     An explicit ``gateway`` (already an openshell name, resolved by the
@@ -61,9 +61,16 @@ def _target_gateway(name: str, gateway: str | None) -> str | None:
     association resolves through the seam; no association = None (the
     CLI-active gateway, FR-001). A recorded-but-unconfigured key raises
     loudly (FR-008) — never a silent redirect to the active gateway.
+
+    ``resolve_association=False`` is for cleanup of a sandbox this process
+    just created: the caller already knows the actual gateway and must not
+    re-resolve the name, which may still carry a stale same-name association
+    from a different gateway.
     """
     if gateway is not None:
         return gateway
+    if not resolve_association:
+        return None
     from sandboxctl import gateways
 
     try:
@@ -142,6 +149,24 @@ def _run(
         input=stdin_data,
         env=env,
     )
+
+
+_NOT_FOUND_RE = re.compile(
+    r"(?:no such sandbox|unknown sandbox|sandbox[^\n]{0,200}\b(?:not found|does not exist)\b|^\s*not found\s*$)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _is_confirmed_not_found(result: subprocess.CompletedProcess[str]) -> bool:
+    """True only when a failed call explicitly reports a missing sandbox.
+
+    A non-zero exit with any other error (gateway unreachable, auth failure)
+    does not prove the sandbox is gone, so callers must not report it as
+    deleted.
+    """
+    if result.returncode == 0:
+        return False
+    return bool(_NOT_FOUND_RE.search(f"{result.stdout}\n{result.stderr}"))
 
 
 def sandbox_create(
@@ -294,8 +319,8 @@ def sandbox_stop(name: str, *, gateway: str | None = None) -> bool:
     return result.returncode == 0
 
 
-def sandbox_delete(name: str, *, gateway: str | None = None) -> None:
-    gw = _target_gateway(name, gateway)
+def sandbox_delete(name: str, *, gateway: str | None = None, resolve_association: bool = True) -> None:
+    gw = _target_gateway(name, gateway, resolve_association=resolve_association)
 
     def sdk_op() -> None:
         from sandboxctl import openshell_sdk as sdk
@@ -303,19 +328,37 @@ def sandbox_delete(name: str, *, gateway: str | None = None) -> None:
         sdk.delete_sandbox(name, gateway=gw)
 
     def cli_op() -> None:
-        _run(
+        result = _run(
             ["openshell", "sandbox", "delete", name],
             check=False,
-            capture=False,
+            capture=True,
             env=_cli_env(gw),
         )
+        if result.returncode == 0 or _is_confirmed_not_found(result):
+            return
+        details = result.stderr.strip() or result.stdout.strip()
+        message = f"sandbox delete failed (exit {result.returncode})"
+        if details:
+            message = f"{message}: {details}"
+        raise SandboxError(message)
 
     _dispatch(sdk_op, cli_op)
 
 
-def sandbox_wait_deleted(name: str, timeout_seconds: float = 60.0, *, gateway: str | None = None) -> None:
-    """Block until a sandbox is gone (restart re-creates after this)."""
-    gw = _target_gateway(name, gateway)
+def sandbox_wait_deleted(
+    name: str,
+    timeout_seconds: float = 60.0,
+    *,
+    gateway: str | None = None,
+    resolve_association: bool = True,
+) -> None:
+    """Block until a sandbox is gone (restart re-creates after this).
+
+    A failed ``sandbox get`` is only evidence of deletion when it confirms
+    the sandbox does not exist. Any other failure is raised: claiming
+    deletion after an unreachable gateway would orphan the sandbox.
+    """
+    gw = _target_gateway(name, gateway, resolve_association=resolve_association)
 
     def sdk_op() -> None:
         from sandboxctl import openshell_sdk as sdk
@@ -331,9 +374,16 @@ def sandbox_wait_deleted(name: str, timeout_seconds: float = 60.0, *, gateway: s
                 capture=True,
                 env=_cli_env(gw),
             )
-            if result.returncode != 0:
+            if result.returncode == 0:
+                time.sleep(1.0)
+                continue
+            if _is_confirmed_not_found(result):
                 return
-            time.sleep(1.0)
+            details = result.stderr.strip() or result.stdout.strip()
+            message = f"could not confirm deletion of sandbox '{name}' (exit {result.returncode})"
+            if details:
+                message = f"{message}: {details}"
+            raise SandboxError(message)
         raise SandboxError(f"wait for deletion of sandbox '{name}' failed: timed out after {timeout_seconds:.0f}s")
 
     _dispatch(sdk_op, cli_op)

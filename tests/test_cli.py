@@ -136,12 +136,27 @@ class TestDeleteCommand:
     def test_delete_confirmed(self) -> None:
         with (
             patch("sandboxctl.openshell.sandbox_delete") as mock_del,
+            patch("sandboxctl.openshell.sandbox_wait_deleted"),
             patch("sandboxctl.context.backup_claude_context", return_value=None),
         ):
             result = runner.invoke(app, ["delete", "mybox"], input="y\n")
             assert result.exit_code == 0
             assert "Deleted" in result.output
             mock_del.assert_called_once_with("mybox")
+
+    def test_delete_failure_is_reported_not_claimed(self) -> None:
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_delete",
+                side_effect=SandboxError("sandbox delete failed (exit 1): gateway unavailable"),
+            ),
+            patch("sandboxctl.context.backup_claude_context", return_value=None),
+        ):
+            result = runner.invoke(app, ["delete", "mybox"], input="y\n")
+            assert result.exit_code == 1
+            assert "Could not confirm deletion" in result.output
+            assert "may still exist" in result.output
+            assert "Deleted sandbox" not in result.output
 
     def test_delete_aborted(self) -> None:
         with patch("sandboxctl.openshell.sandbox_delete") as mock_del:
@@ -152,6 +167,7 @@ class TestDeleteCommand:
     def test_delete_backs_up_context(self, tmp_path: Path) -> None:
         with (
             patch("sandboxctl.openshell.sandbox_delete"),
+            patch("sandboxctl.openshell.sandbox_wait_deleted"),
             patch("sandboxctl.context.backup_claude_context", return_value=tmp_path) as mock_backup,
         ):
             result = runner.invoke(app, ["delete", "mybox"], input="y\n")

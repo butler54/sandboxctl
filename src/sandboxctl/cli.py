@@ -152,6 +152,14 @@ def policy_sync(
         help="Profile to reconcile from (recorded for future opens/syncs).",
         callback=lambda v: _validate_name(v) if v else v,
     ),
+    gateway: str | None = typer.Option(
+        None,
+        "--gateway",
+        help=(
+            "Gateway key to record for this sandbox (repairs routing after a failed "
+            "association write; restores the gateway half of a create's associations)."
+        ),
+    ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show the pending changes without mutating."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip the confirmation prompt."),
 ) -> None:
@@ -164,6 +172,11 @@ def policy_sync(
     )
 
     cfg = load_config()
+    if gateway:
+        from sandboxctl.gateways import record_gateway_association
+
+        record_gateway_association(cfg, name, gateway)
+        typer.echo(f"{name}: gateway association recorded ({gateway})")
     if profile:
         record_policy_association(cfg, name, profile)
     profile_name = profile or resolve_policy_profile(name, cfg)
@@ -390,7 +403,13 @@ def delete_cmd(name: str = typer.Argument(help="Sandbox name.", callback=_valida
             typer.echo(f"  Claude context backed up to {backup_path}")
     except Exception:  # noqa: BLE001
         typer.echo("  Claude context backup skipped (sandbox may not be running)")
-    osh.sandbox_delete(name)
+    try:
+        osh.sandbox_delete(name)
+        osh.sandbox_wait_deleted(name)
+    except osh.SandboxError as exc:
+        typer.echo(f"✗ Could not confirm deletion of sandbox '{name}': {exc}")
+        typer.echo("The sandbox may still exist; profile and gateway associations were left intact.")
+        raise typer.Exit(1) from None
     try:
         remove_policy_association(cfg, name)
     except Exception:  # noqa: BLE001, S110
@@ -738,10 +757,15 @@ def restart(
         )
 
     typer.echo(f"Restarting sandbox: {name}")
-    osh.sandbox_delete(name)
-    # 004: SDK deletion can be asynchronous (ACCEPTED outcome) — wait for the
-    # name to be free before re-creating so restart never races deletion.
-    osh.sandbox_wait_deleted(name)
+    try:
+        osh.sandbox_delete(name)
+        # 004: SDK deletion can be asynchronous (ACCEPTED outcome) — wait for the
+        # name to be free before re-creating so restart never races deletion.
+        osh.sandbox_wait_deleted(name)
+    except osh.SandboxError as exc:
+        typer.echo(f"✗ Could not delete sandbox '{name}': {exc}")
+        typer.echo("The sandbox may still exist; it was not re-created.")
+        raise typer.Exit(1) from None
     # 005: drop the gateway association before re-creating — the new sandbox's
     # gateway comes from the (possibly changed) profile, and a stale
     # association would route operations to the wrong gateway (FR-008).

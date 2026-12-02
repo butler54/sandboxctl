@@ -271,6 +271,42 @@ class TestFacadeRouting:
         assert env is not None
         assert env["OPENSHELL_GATEWAY"] == "k8s-prod"
 
+    def test_explicit_cleanup_gateway_ignores_stale_association(self, tmp_path: Path) -> None:
+        """Cleanup of a just-created sandbox targets its creation gateway.
+
+        A same-name association on another gateway must never be re-resolved
+        during cleanup (R5: it deleted the wrong gateway's sandbox).
+        """
+        config = _config(tmp_path, {"k8s-prod": GatewayEntry()})
+        gateways.record_gateway_association(config, "box", "k8s-prod")
+
+        run = self._run_mock()
+        with (
+            patch.dict("os.environ", {"OPENSHELL_GATEWAY": "gw-active"}),
+            patch("sandboxctl.config.load_config", return_value=config),
+            patch("sandboxctl.openshell._run", run),
+        ):
+            osh.sandbox_delete("box", gateway="gw-created", resolve_association=False)
+
+        env = run.call_args.kwargs["env"]
+        assert env is not None
+        assert env["OPENSHELL_GATEWAY"] == "gw-created"  # not k8s-prod
+
+    def test_cleanup_without_gateway_never_resolves_association(self, tmp_path: Path) -> None:
+        """No explicit gateway still means the CLI default, never a stale association."""
+        config = _config(tmp_path, {"k8s-prod": GatewayEntry()})
+        gateways.record_gateway_association(config, "box", "k8s-prod")
+
+        run = self._run_mock()
+        with (
+            patch.dict("os.environ", {"OPENSHELL_GATEWAY": "gw-active"}),
+            patch("sandboxctl.config.load_config", side_effect=AssertionError("must not resolve")),
+            patch("sandboxctl.openshell._run", run),
+        ):
+            osh.sandbox_delete("box", gateway=None, resolve_association=False)
+
+        assert run.call_args.kwargs["env"] is None  # active/CLI default, not k8s-prod
+
     def test_stale_association_is_loud_not_redirected(self, tmp_path: Path) -> None:
         config = _config(tmp_path, {"k8s-prod": GatewayEntry()})
         gateways.record_gateway_association(config, "box", "k8s-prod")
@@ -372,6 +408,7 @@ class TestAssociationCleanup:
             patch("sandboxctl.cli.load_config", return_value=config),
             patch("sandboxctl.context.backup_claude_context", return_value=None),
             patch("sandboxctl.openshell.sandbox_delete") as mock_delete,
+            patch("sandboxctl.openshell.sandbox_wait_deleted"),
         ):
             result = runner.invoke(app, ["delete", "box"], input="y\n")
 

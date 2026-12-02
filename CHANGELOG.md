@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.11 (2026-12-02)
+
+### Bug Fixes
+
+- **opencode**: Reject managed provider identity overrides
+  ([`2141209`](https://github.com/butler54/sandboxctl/commit/21412090280c6b259f8a313ea312477f9d82f03f))
+
+
 ## v2.8.10 (2026-12-02)
 
 ### Bug Fixes

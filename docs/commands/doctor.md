@@ -131,8 +131,11 @@ registered, is trusted. A missing, older-schema, or damaged record is
 **unknown**. Declared provider blocks, the live provider scope, and the live
 config are mutable and are never accepted as attachment evidence. For an
 unknown state, any re-push that would declare a gateway-attached custom
-provider requires recreation, and a push that declares no custom providers has
-no attachment transition to prove. Before injecting any provider key, doctor
+provider requires recreation. A push that declares no custom providers has no
+attachment *addition* to prove, but it may only proceed if it also removes no
+endpoint-bearing provider declared in the live config: without the record, a
+removal cannot be proven safe, and the gateway attachment/egress rule (plus
+its credential export) would remain behind. Before injecting any provider key, doctor
 also compares the live provider mapping: reusing a variable that a different
 live provider/endpoint owns is refused, because a later config-push failure
 could otherwise hand the new key to the old endpoint.

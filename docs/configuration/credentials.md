@@ -122,8 +122,12 @@ OpenCode provider `openai-<name>`. Account names must remain distinct after
 normalization: the provider id lowercases the name and maps non-alphanumerics
 to `-`, while the env suffix uppercases it and maps non-alphanumerics to `_`.
 Names such as `work-us` and `work_us` therefore collide and are rejected
-before provisioning instead of silently overwriting each other. Without an
-explicit model list, it retains the legacy GPT-5.6 curated list. To expose
+before provisioning instead of silently overwriting each other. An account id
+is also reserved against `[opencode.custom_providers]`: account `work`
+generates `openai-work`, so a custom provider with that id is rejected before
+provisioning (the custom endpoint would otherwise silently replace the
+account's provider block while its key stayed in the account variable). Without
+an explicit model list, it retains the legacy GPT-5.6 curated list. To expose
 models available to a specific account, maintain the account's list in
 `[opencode.openai_models]`; sandboxctl does not call the OpenAI API or assume
 account entitlements. The OpenCode model catalog supplies metadata for the

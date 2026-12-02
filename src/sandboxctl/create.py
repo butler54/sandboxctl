@@ -28,6 +28,7 @@ from sandboxctl.config import (
     SandboxctlConfig,
     resolved_custom_providers,
     validate_openai_account_aliases,
+    validate_openai_provider_id_collisions,
 )
 from sandboxctl.credentials import get_credential, upsert_bashrc_export
 from sandboxctl.models import (
@@ -2493,6 +2494,24 @@ def _openai_account_provider_ids(account: str, index: int) -> set[str]:
     return ids
 
 
+def _assert_opencode_openai_provider_id_collisions(name: str, config: SandboxctlConfig) -> None:
+    """Refuse a custom provider id that an OpenAI account alias would shadow.
+
+    The generated ``openai-<account>`` block is merged before custom provider
+    blocks, so a custom provider with the same id replaces its endpoint while
+    the account's model references and key remain. Reject before provisioning
+    or any secret injection; ``OpencodeConfig`` validates loaded config, but a
+    mutated in-memory config must fail the same way.
+    """
+    try:
+        validate_openai_provider_id_collisions(
+            list(config.opencode.openai_accounts),
+            config.opencode.custom_providers,
+        )
+    except ValueError as exc:
+        raise SandboxError(f"sandbox '{name}': {exc}. No credentials or config were written.") from exc
+
+
 def _in_scope(provider_ids: set[str], allowlist: set[str] | None, disabled: set[str]) -> bool:
     """Whether a credential serving these provider ids should be injected (#240).
 
@@ -3193,6 +3212,7 @@ def _refresh_opencode_configuration(
         validate_openai_account_aliases(list(config.opencode.openai_accounts))
     except ValueError as exc:
         raise SandboxError(f"sandbox '{name}': {exc}. No credentials or config were written.") from exc
+    _assert_opencode_openai_provider_id_collisions(name, config)
     if check_live_transition and profile is not None:
         _assert_live_provider_env_ownership(name, config, profile, profile.agent)
         _assert_opencode_live_transition_safe(name, config, profile)
@@ -4088,6 +4108,54 @@ def _assert_opencode_provider_transition_safe(
             raise SandboxError(msg)
 
 
+def _assert_opencode_no_unproven_removal(
+    name: str,
+    planned: dict[str, tuple[str | None, str | None]],
+    *,
+    reason: str,
+) -> None:
+    """Refuse a live push that would remove endpoint-bearing providers.
+
+    Without a trusted attachment record, a removal cannot be proven safe: the
+    gateway attachment and its egress rule (and the provider's credential
+    export) were created with the sandbox and are not rewritten by a config
+    re-push. Comparing the live declared blocks against the next planned set
+    is only a *removal signal*, never attachment evidence — the previous
+    section already refuses any potential addition. A live block that is
+    absent from the next patch means the re-push would delete its endpoint
+    reference while the gateway attachment could remain, leaving a stale
+    config/export behind. That requires recreation.
+    """
+    planned_endpoints = {provider_id for provider_id, (base_url, _env) in planned.items() if base_url is not None}
+    status, live, _scope = _read_opencode_provider_identity(name)
+    if status == "absent":
+        # No generated config exists, so there is no live provider block to
+        # remove (and nothing the gateway could have attached through it).
+        return
+    if status != "ok":
+        msg = (
+            f"sandbox '{name}': {reason}, so the gateway's attached providers cannot be verified. "
+            "The live OpenCode config could not be read, so sandboxctl cannot rule out that this "
+            "push removes an endpoint-bearing provider whose gateway attachment/egress rule would "
+            "remain. No config was written. Recreate the sandbox, then re-run."
+        )
+        raise SandboxError(msg)
+
+    live_endpoints = {provider_id for provider_id, (base_url, _env) in live.items() if base_url is not None}
+    removed = sorted(live_endpoints - planned_endpoints)
+    if not removed:
+        return
+
+    msg = (
+        f"sandbox '{name}': {reason}, and the live config declares endpoint-bearing provider(s) "
+        f"{', '.join(removed)} that this push would remove. Without a trusted attachment record, "
+        "sandboxctl cannot prove those providers were never attached to the gateway; removing them "
+        "live would leave the gateway attachment/egress rule (and its credential export) behind. "
+        "No config was written. Recreate the sandbox, then re-run."
+    )
+    raise SandboxError(msg)
+
+
 def _assert_opencode_live_transition_safe(
     name: str,
     config: SandboxctlConfig,
@@ -4107,16 +4175,23 @@ def _assert_opencode_live_transition_safe(
     Without a trusted record there is no baseline to compare against. Any
     desired gateway-attached provider is therefore treated as a potential
     addition and requires recreation. A push that publishes no
-    endpoint-bearing custom provider needs no attachment and remains safe.
+    endpoint-bearing custom provider still needs no attachment, but it may
+    only proceed when it removes no previously declared endpoint-bearing
+    provider: a removal cannot be proven safe without the record, and would
+    leave the gateway attachment, egress rule, and credential export behind.
     """
     desired = _planned_opencode_attachment_identity(config, profile)
     needs_attachment = any(identity[0] is not None for identity in desired.values())
+    planned = _planned_opencode_provider_identity(config, profile)
     try:
         attachments = lookup_opencode_provider_attachments(config, name)
     except ProviderAttachmentStateError as exc:
         if not needs_attachment:
-            # Nothing endpoint-bearing would be published, so no gateway
-            # attachment (and no provider identity change) is at stake.
+            _assert_opencode_no_unproven_removal(
+                name,
+                planned,
+                reason=f"the OpenCode provider attachment state is unknown ({exc})",
+            )
             return
         msg = (
             f"sandbox '{name}': the OpenCode provider attachment state is unknown ({exc}). "
@@ -4131,8 +4206,11 @@ def _assert_opencode_live_transition_safe(
         return
 
     if not needs_attachment:
-        # Nothing endpoint-bearing would be published, so there is no gateway
-        # attachment transition to prove.
+        _assert_opencode_no_unproven_removal(
+            name,
+            planned,
+            reason="no trusted creation-time OpenCode provider attachment record exists",
+        )
         return
 
     msg = (
@@ -4929,6 +5007,7 @@ def create_sandbox(
         validate_openai_account_aliases(list(config.opencode.openai_accounts))
     except ValueError as exc:
         raise SandboxError(f"sandbox '{name}': {exc}. No credentials or config were written.") from exc
+    _assert_opencode_openai_provider_id_collisions(name, config)
 
     # Likewise fail before provisioning when a legacy unmarked SSH block makes
     # the alias ambiguous: the post-create SSH update would raise only after

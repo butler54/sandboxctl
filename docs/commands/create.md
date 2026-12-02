@@ -39,7 +39,10 @@ identity on an existing sandbox requires recreation; see
 [pi provider credentials](../configuration/credentials.md#pi-provider-credentials-endpoint-versioned).
 OpenCode custom providers follow the same live rule: a provider id, `base_url`,
 or `api_key_env` change requires recreation, while same-endpoint key rotation
-does not. A profile `[opencode.config]` override is validated before any
+does not. An OpenAI account's generated provider id (for example `work` →
+`openai-work`) is reserved: a custom provider with the same id is rejected
+before provisioning so its endpoint cannot silently shadow the account block.
+A profile `[opencode.config]` override is validated before any
 provider registration or credential injection. The `baseURL` and `apiKey` of a
 managed provider (custom providers and generated OpenAI account blocks) are
 owned by sandboxctl: a fragment may change non-identity settings such as model

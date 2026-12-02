@@ -3091,6 +3091,43 @@ class TestOpenCodeProviderIdentityTransition:
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
 
+    def test_account_custom_provider_id_collision_is_refused_before_injection(self, tmp_path: Path) -> None:
+        """An account alias may not be shadowed by a custom provider on re-push."""
+        provider = self._provider("https://custom.example/v1")
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(openai_accounts=["work"]),
+        )
+        # Mutate after construction: doctor must not rely on load-time validation.
+        cfg.opencode.custom_providers["openai-work"] = provider
+        live = {"openai-work": {"baseURL": provider.base_url, "env": "GATEWAY_KEY"}}
+
+        results, scripts, upsert, refresh = self._fix(tmp_path, provider, live, cfg=cfg, checks=[])
+
+        assert results[0].name == "provider identity"
+        assert results[0].success is False
+        assert "collides with the provider id generated" in results[0].details
+        upsert.assert_not_called()
+        refresh.assert_not_called()
+        assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
+
+    def test_missing_record_last_provider_removal_requires_recreation_before_any_write(self, tmp_path: Path) -> None:
+        """Removing the last provider must not leave its config/export behind."""
+        gateway = self._provider("https://api.example/v1")
+        cfg = SandboxctlConfig(config_dir=tmp_path, opencode=OpencodeConfig())
+        live = {"gateway": {"baseURL": gateway.base_url, "env": "GATEWAY_KEY"}}
+
+        results, scripts, upsert, refresh = self._fix(tmp_path, gateway, live, cfg=cfg)
+
+        assert len(results) == 1
+        assert results[0].name == "provider identity"
+        assert results[0].success is False
+        assert "gateway that this push would remove" in results[0].details
+        assert "Recreate the sandbox" in results[0].details
+        upsert.assert_not_called()
+        refresh.assert_not_called()
+        assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
+
     def test_no_trusted_record_rejects_provider_declared_in_live_patch(self, tmp_path: Path) -> None:
         """Without an attachment record, a declared live block is not evidence.
 
@@ -3162,31 +3199,124 @@ class TestOpenCodeProviderIdentityTransition:
                 _assert_opencode_live_transition_safe("mybox", cfg, profile)
 
     def test_no_trusted_record_without_custom_providers_is_safe(self, tmp_path: Path) -> None:
-        """No endpoint-bearing provider means there is no attachment transition."""
+        """No live endpoint-bearing provider means there is nothing to remove."""
         from sandboxctl.create import _assert_opencode_live_transition_safe
 
         cfg = SandboxctlConfig(config_dir=tmp_path, opencode=OpencodeConfig())
         profile = Profile(name="mybox", agent="opencode")
 
-        with patch(
-            "sandboxctl.create.lookup_opencode_provider_attachments",
-            return_value=None,
+        with (
+            patch(
+                "sandboxctl.create.lookup_opencode_provider_attachments",
+                return_value=None,
+            ),
+            patch(
+                "sandboxctl.create._read_opencode_provider_identity",
+                return_value=("ok", {}, None),
+            ),
         ):
             _assert_opencode_live_transition_safe("mybox", cfg, profile)
 
     def test_untrusted_record_without_custom_providers_is_safe(self, tmp_path: Path) -> None:
-        """An untrusted record only blocks a push that declares a provider."""
+        """An untrusted record only blocks a push that adds or removes a provider."""
         from sandboxctl.create import _assert_opencode_live_transition_safe
         from sandboxctl.policy import ProviderAttachmentStateError
 
         cfg = SandboxctlConfig(config_dir=tmp_path, opencode=OpencodeConfig())
         profile = Profile(name="mybox", agent="opencode")
 
-        with patch(
-            "sandboxctl.create.lookup_opencode_provider_attachments",
-            side_effect=ProviderAttachmentStateError("legacy schema"),
+        with (
+            patch(
+                "sandboxctl.create.lookup_opencode_provider_attachments",
+                side_effect=ProviderAttachmentStateError("legacy schema"),
+            ),
+            patch(
+                "sandboxctl.create._read_opencode_provider_identity",
+                return_value=("ok", {}, None),
+            ),
         ):
             _assert_opencode_live_transition_safe("mybox", cfg, profile)
+
+    def test_missing_record_last_provider_removal_requires_recreation(self, tmp_path: Path) -> None:
+        """Removing the last endpoint-bearing provider cannot be proven safe."""
+        from sandboxctl.create import _assert_opencode_live_transition_safe
+        from sandboxctl.openshell import SandboxError
+
+        cfg = SandboxctlConfig(config_dir=tmp_path, opencode=OpencodeConfig())
+        profile = Profile(name="mybox", agent="opencode")
+        live = {"gateway": ("https://old.example/v1", "GATEWAY_KEY")}
+
+        with (
+            patch(
+                "sandboxctl.create.lookup_opencode_provider_attachments",
+                return_value=None,
+            ),
+            patch(
+                "sandboxctl.create._read_opencode_provider_identity",
+                return_value=("ok", live, None),
+            ),
+            pytest.raises(SandboxError, match=r"would remove.*gateway"),
+        ):
+            _assert_opencode_live_transition_safe("mybox", cfg, profile)
+
+    def test_untrusted_record_last_provider_removal_requires_recreation(self, tmp_path: Path) -> None:
+        """A legacy record is unknown, so removing its provider still needs a recreate."""
+        from sandboxctl.create import _assert_opencode_live_transition_safe
+        from sandboxctl.openshell import SandboxError
+        from sandboxctl.policy import ProviderAttachmentStateError
+
+        cfg = SandboxctlConfig(config_dir=tmp_path, opencode=OpencodeConfig())
+        profile = Profile(name="mybox", agent="opencode")
+        live = {"gateway": ("https://old.example/v1", "GATEWAY_KEY")}
+
+        with (
+            patch(
+                "sandboxctl.create.lookup_opencode_provider_attachments",
+                side_effect=ProviderAttachmentStateError("untrusted schema"),
+            ),
+            patch(
+                "sandboxctl.create._read_opencode_provider_identity",
+                return_value=("ok", live, None),
+            ),
+            pytest.raises(SandboxError, match=r"attachment state is unknown.*would remove.*gateway"),
+        ):
+            _assert_opencode_live_transition_safe("mybox", cfg, profile)
+
+    def test_missing_record_unreadable_live_state_requires_recreation(self, tmp_path: Path) -> None:
+        """An unreadable live config cannot rule out an unproven removal."""
+        from sandboxctl.create import _assert_opencode_live_transition_safe
+        from sandboxctl.openshell import SandboxError
+
+        cfg = SandboxctlConfig(config_dir=tmp_path, opencode=OpencodeConfig())
+        profile = Profile(name="mybox", agent="opencode")
+
+        with (
+            patch(
+                "sandboxctl.create.lookup_opencode_provider_attachments",
+                return_value=None,
+            ),
+            patch(
+                "sandboxctl.create._read_opencode_provider_identity",
+                return_value=("invalid", {}, None),
+            ),
+            pytest.raises(SandboxError, match="live OpenCode config could not be read"),
+        ):
+            _assert_opencode_live_transition_safe("mybox", cfg, profile)
+
+    def test_trusted_record_allows_removing_non_attachment_entry(self, tmp_path: Path) -> None:
+        """A trusted record still permits dropping an entry with no gateway endpoint.
+
+        Only endpoint-bearing providers are gateway-attached. Removing an
+        OpenAI-account/credential-only entry does not change an attachment, so
+        the normal transition rules keep it a supported live operation.
+        """
+        from sandboxctl.create import _assert_opencode_live_transition_safe
+
+        cfg = SandboxctlConfig(config_dir=tmp_path, opencode=OpencodeConfig())
+        profile = Profile(name="mybox", agent="opencode")
+        self._record(cfg, {"account": (None, "OPENAI_API_KEY_WORK")})
+
+        _assert_opencode_live_transition_safe("mybox", cfg, profile)
 
     def test_legacy_attachment_record_is_untrusted_and_requires_recreation(self, tmp_path: Path) -> None:
         """An unversioned record may hold a pre-fix (overridden) endpoint.
@@ -3236,6 +3366,47 @@ class TestOpenCodeProviderIdentityTransition:
         assert "Recreate the sandbox" in results[0].details
         upsert.assert_not_called()
         refresh.assert_not_called()
+
+    def test_legacy_record_last_provider_removal_requires_recreation(self, tmp_path: Path) -> None:
+        """An untrusted legacy record cannot prove a last-provider removal safe."""
+        provider = self._provider("https://api.example/v1")
+        cfg = SandboxctlConfig(config_dir=tmp_path, opencode=OpencodeConfig())
+        store = tmp_path / "sandboxes.json"
+        store.write_text(
+            json.dumps(
+                {
+                    "sandboxes": {
+                        "mybox": {
+                            "profile": "mybox",
+                            "agent": "opencode",
+                            "opencode_provider_attachments": json.dumps(
+                                {"gateway": {"baseURL": provider.base_url, "env": "GATEWAY_KEY"}}
+                            ),
+                        }
+                    }
+                }
+            )
+        )
+        live = {"gateway": {"baseURL": provider.base_url, "env": "GATEWAY_KEY"}}
+        refresh = MagicMock()
+
+        results, scripts, upsert, refresh = self._fix(
+            tmp_path,
+            provider,
+            live,
+            checks=[],
+            refresh=refresh,
+            cfg=cfg,
+        )
+
+        assert results[0].name == "provider identity"
+        assert results[0].success is False
+        assert "attachment state is unknown" in results[0].details
+        assert "gateway that this push would remove" in results[0].details
+        assert "Recreate the sandbox" in results[0].details
+        upsert.assert_not_called()
+        refresh.assert_not_called()
+        assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
 
     def test_profile_identity_override_is_refused_before_injection(self, tmp_path: Path) -> None:
         """The merged-fragment identity check runs before any credential write."""

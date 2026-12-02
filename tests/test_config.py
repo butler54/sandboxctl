@@ -152,6 +152,31 @@ def test_opencode_allows_distinct_normalized_account_aliases() -> None:
     assert cfg.openai_accounts == ["work-us", "home_us"]
 
 
+def test_opencode_rejects_account_generated_custom_provider_id_collision() -> None:
+    """A custom id may not shadow an account's generated provider block."""
+    from sandboxctl.config import CustomProviderConfig, OpencodeConfig
+
+    provider = CustomProviderConfig(base_url="https://custom.example/v1", models=["m"])
+    with pytest.raises(ValueError, match="collides with the provider id generated"):
+        OpencodeConfig(openai_accounts=["work"], custom_providers={"openai-work": provider})
+
+    # The collision is checked on the normalized id, not the raw account name.
+    with pytest.raises(ValueError, match="collides with the provider id generated"):
+        OpencodeConfig(openai_accounts=["work.us"], custom_providers={"openai-work-us": provider})
+
+
+def test_opencode_allows_account_and_unrelated_custom_provider() -> None:
+    from sandboxctl.config import CustomProviderConfig, OpencodeConfig
+
+    cfg = OpencodeConfig(
+        openai_accounts=["work"],
+        custom_providers={
+            "acme": CustomProviderConfig(base_url="https://acme.example/v1", models=["m"]),
+        },
+    )
+    assert list(cfg.custom_providers) == ["acme"]
+
+
 def test_extra_fields_ignored(tmp_path: Path) -> None:
     """Unknown TOML fields don't cause errors."""
     config_file = tmp_path / "config.toml"

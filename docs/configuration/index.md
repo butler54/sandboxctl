@@ -210,6 +210,13 @@ change without re-reading credentials, so allowing two providers to share one
 variable would let a provider switch reuse the previous provider's exported key
 for the new endpoint. Reuse is rejected before any credential is injected.
 
+Custom provider ids are also validated against sandboxctl's built-in gateway
+provider names. `github`, `google-vertex-ai`, `vertex-claude`, and
+`anthropic-direct` are reserved for the managed GitHub/Vertex/Anthropic
+integrations: a custom provider that generates one of those names is rejected
+before setup or create writes a provider profile. pi's agent-scoped spelling of
+the same id is distinct and remains valid.
+
 `doctor --fix` publishes a provider change in a safe order: it injects the new
 provider keys, pushes the regenerated agent config, and only then revokes
 out-of-scope exports. If any injection fails, no config is pushed and nothing is

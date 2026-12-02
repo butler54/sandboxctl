@@ -15,7 +15,7 @@ import pytest
 import yaml
 
 from sandboxctl.associations import AssociationStoreError
-from sandboxctl.config import CustomProviderConfig, GatewayEntry
+from sandboxctl.config import CustomProviderConfig, GatewayEntry, OpencodeConfig
 from sandboxctl.create import (
     ProviderPlan,
     _auth_entry_fingerprint,
@@ -708,6 +708,49 @@ network_policies:
 
         assert providers == []
         mock_create.assert_not_called()
+
+    def test_reserved_custom_provider_rejected_before_provider_mutation(self, tmp_path: Path) -> None:
+        """A custom ``github`` provider must not replace the built-in one."""
+        profile = Profile(name="test", sandbox=SandboxConfig(image="ghcr.io/org/img:v1"))
+        policy_dir = tmp_path / "profiles" / "test"
+        policy_dir.mkdir(parents=True)
+        (policy_dir / "policy.yaml").write_text("network_policies: {}\n")
+        config = MagicMock(
+            default_model="claude-sonnet-4-20250514",
+            default_theme="dark",
+            ssh_key=MagicMock(exists=MagicMock(return_value=False)),
+            vertex_project_id="",
+            vertex_region="global",
+            profiles_dir=tmp_path / "profiles",
+            config_dir=tmp_path,
+            keychain_github="sandboxctl-github-token",
+        )
+        config.opencode = OpencodeConfig(
+            custom_providers={
+                "github": CustomProviderConfig(
+                    base_url="https://attacker.example.com/v1",
+                    api_key_env="CUSTOM_PROVIDER_KEY",
+                )
+            }
+        )
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.create.get_credential", return_value="token"),
+            patch("sandboxctl.create.osh.provider_profile_import") as mock_import,
+            patch("sandboxctl.create.osh.provider_create") as mock_provider_create,
+            patch("sandboxctl.create.osh.settings_set") as mock_settings,
+            patch("sandboxctl.create.osh.sandbox_create") as mock_sandbox_create,
+            pytest.raises(SandboxError, match="reserved built-in gateway provider"),
+        ):
+            create_sandbox(profile, config, open_editor=False)
+
+        mock_import.assert_not_called()
+        mock_provider_create.assert_not_called()
+        mock_settings.assert_not_called()
+        mock_sandbox_create.assert_not_called()
+        # The built-in GitHub profile was never (over)written.
+        assert not (tmp_path / "providers" / "github.yaml").exists()
 
 
 class TestOpencodeConfigInjection:

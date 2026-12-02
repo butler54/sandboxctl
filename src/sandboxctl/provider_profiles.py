@@ -86,6 +86,55 @@ def kebab_provider_id(provider_id: str) -> str:
     return bounded_provider_id(normalized, suffix=f"-{digest}")
 
 
+#: Gateway provider names and provider-profile ids owned by sandboxctl's
+#: built-in integrations. A custom provider must never plan a gateway name in
+#: this set: its profile import and provider create would rewrite the built-in
+#: endpoint/credential (or fail identity verification when a pinned built-in
+#: provider is reused). ``vertex-claude`` is a provider *name* created from the
+#: ``google-vertex-ai`` profile, and ``anthropic-direct`` is the upstream
+#: Anthropic provider registered when no Vertex project is configured.
+RESERVED_GATEWAY_PROVIDER_NAMES = frozenset(
+    {
+        "github",  # GITHUB_PROFILE id and built-in provider name
+        "google-vertex-ai",  # GOOGLE_VERTEX_AI_PROFILE id
+        "vertex-claude",  # provider name created from google-vertex-ai
+        "anthropic-direct",  # upstream Anthropic provider name
+    }
+)
+
+
+def validate_reserved_provider_names(
+    custom_gateway_names: dict[str, str],
+    *,
+    context: str = "custom provider",
+) -> None:
+    """Reject custom providers that shadow a built-in gateway provider name.
+
+    ``custom_gateway_names`` maps each configured provider id to the gateway
+    provider/profile id provisioning would create for it. Agent-scoped names
+    (pi's versioned ids) are distinct from the built-ins and therefore allowed;
+    a canonical OpenCode id that equals a built-in name is not.
+
+    Validation happens while building the provider plan and before setup's
+    first gateway mutation, so a rejected configuration writes no provider
+    profile and imports nothing.
+    """
+    collisions = [
+        (provider_id, gateway_name)
+        for provider_id, gateway_name in sorted(custom_gateway_names.items())
+        if gateway_name in RESERVED_GATEWAY_PROVIDER_NAMES
+    ]
+    if not collisions:
+        return
+    details = ", ".join(f"{provider_id!r} -> {gateway_name!r}" for provider_id, gateway_name in collisions)
+    reserved = ", ".join(sorted(RESERVED_GATEWAY_PROVIDER_NAMES))
+    raise ValueError(
+        f"{context}: custom provider id(s) {details} collide with reserved built-in gateway "
+        f"provider name(s) ({reserved}). Rename the custom provider so it generates a distinct "
+        "gateway id; reserved names belong to sandboxctl's managed GitHub/Vertex/Anthropic providers"
+    )
+
+
 # OpenShell 0.1 no longer ships the Vertex profile with the local gateway. Keep
 # this profile in sync with OpenShell's documented google-vertex-ai profile so
 # --from-gcloud-adc has the credential schema it requires.

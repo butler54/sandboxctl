@@ -427,6 +427,33 @@ class TestPiCredentialIsolation:
 
         assert excinfo.value.markers == ["pi-env-first", "pi-env-second"]
 
+    @pytest.mark.parametrize(
+        "variable",
+        ["GITLAB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "MLFLOW_TRACKING_URI", "PI_OFFLINE"],
+    )
+    def test_provider_env_cannot_shadow_managed_variable(self, tmp_path: Path, variable: str) -> None:
+        """A provider key must never alias a sandboxctl-managed credential/env."""
+        colliding = CustomProviderConfig(
+            base_url="https://acme.example/v1",
+            models=["turbo"],
+            api_key_env=variable,
+        )
+
+        with pytest.raises(PiProviderError, match=f"{variable}.*sandboxctl-managed") as excinfo:
+            _stage_pi(tmp_path, _pi_config(tmp_path, {"acme": colliding}), models=None)
+
+        assert excinfo.value.markers == ["pi-env-acme"]
+
+    def test_managed_env_names_cover_static_provider_and_account_keys(self, tmp_path: Path) -> None:
+        from sandboxctl.config import resolved_custom_providers
+        from sandboxctl.create import _managed_credential_env_names
+
+        config = _pi_config(tmp_path, {"acme": ACME}, openai_accounts=["work"])
+        names = _managed_credential_env_names(config, resolved_custom_providers(config.opencode))
+
+        assert {"GITLAB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "MLFLOW_TRACKING_URI"} <= names
+        assert {"OPENAI_API_KEY", "OPENAI_API_KEY_WORK", "ACME_KEY"} <= names
+
     def test_builtin_env_collision_is_rejected(self, tmp_path: Path) -> None:
         colliding = CustomProviderConfig(
             base_url="https://acme.example/v1",
@@ -486,7 +513,7 @@ class TestPiCredentialIsolation:
             opencode=OpencodeConfig(
                 custom_providers={"acme": ACME},
                 openai_accounts=["work"],
-                openai_models={"work": ["gpt-6.2-sol", "gpt-6.2-terra"]},
+                openai_models={"work": ["gpt-6.2-sol", "gpt-6.2-astra"]},
             ),
         )
         _, models, settings, _, _ = _stage_pi(
@@ -499,10 +526,10 @@ class TestPiCredentialIsolation:
         assert models["providers"]["openai"] == {"name": "OpenAI", "apiKey": "${OPENAI_API_KEY}"}
         assert settings["defaultProvider"] == "openai"
         assert settings["defaultModel"] == "gpt-6.2-sol"
-        assert settings["enabledModels"] == ["openai/gpt-6.2-sol", "openai/gpt-6.2-terra"]
+        assert settings["enabledModels"] == ["openai/gpt-6.2-sol", "openai/gpt-6.2-astra"]
 
-    def test_openai_default_without_scoped_models_falls_back_to_generated_provider(self, tmp_path: Path) -> None:
-        """An unvalidated OpenAI default must never be left for pi to resolve."""
+    def test_openai_default_without_scoped_models_uses_pinned_catalog(self, tmp_path: Path) -> None:
+        """A catalog-valid OpenAI default is kept without a scoped model list."""
         _, models, settings, _, _ = _stage_pi(
             tmp_path,
             _pi_config(tmp_path, {"acme": ACME}, openai_accounts=["work"]),
@@ -511,9 +538,37 @@ class TestPiCredentialIsolation:
         )
 
         assert "openai" in models["providers"]
-        assert settings["defaultProvider"] == "acme"
-        assert settings["defaultModel"] == "turbo"
-        assert settings["enabledModels"] == ["acme/turbo"]
+        assert settings["defaultProvider"] == "openai"
+        assert settings["defaultModel"] == "gpt-6.2-sol"
+        assert settings["enabledModels"] == ["openai/gpt-6.2-sol"]
+
+    def test_unavailable_openai_default_model_fails_explicitly(self, tmp_path: Path) -> None:
+        """An unknown OpenAI model must not be left for pi to reselect silently."""
+        with pytest.raises(PiSettingsError, match="not in the pinned pi 1.7.0 OpenAI catalog"):
+            _stage_pi(
+                tmp_path,
+                _pi_config(tmp_path, {"acme": ACME}, openai_accounts=["work"]),
+                models=None,
+                settings={"defaultProvider": "openai", "defaultModel": "gpt-5.6"},
+            )
+
+    def test_unavailable_scoped_openai_model_fails_explicitly(self, tmp_path: Path) -> None:
+        """A configured account list is validated in full against the catalog."""
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                custom_providers={"acme": ACME},
+                openai_accounts=["work"],
+                openai_models={"work": ["gpt-6.2-sol", "gpt-6.2-terra"]},
+            ),
+        )
+        with pytest.raises(PiSettingsError, match="OpenAI catalog: gpt-6.2-terra"):
+            _stage_pi(
+                tmp_path,
+                config,
+                models=None,
+                settings={"defaultProvider": "openai", "defaultModel": "gpt-6.2-sol"},
+            )
 
     def test_openai_default_model_outside_scoped_list_uses_scoped_model(self, tmp_path: Path) -> None:
         config = SandboxctlConfig(
@@ -933,6 +988,91 @@ class TestPiPinnedSchema:
 
         with pytest.raises(PiProviderError, match="tiers must be a list"):
             _stage_pi(tmp_path, _pi_config(tmp_path, {"enmaas": ENMAAS}), models=host_models)
+
+    def test_cost_tiers_null_is_rejected(self, tmp_path: Path) -> None:
+        """An explicit null is invalid (the schema requires an array)."""
+        model_id = ENMAAS_MODELS[0]
+        host_models = json.dumps(
+            {
+                "providers": {
+                    "enmaas": {
+                        "models": [
+                            {
+                                "id": model_id,
+                                "cost": {
+                                    "input": 1.0,
+                                    "output": 2.0,
+                                    "cacheRead": 0.5,
+                                    "cacheWrite": 0.25,
+                                    "tiers": None,
+                                },
+                            }
+                        ]
+                    }
+                }
+            }
+        )
+
+        with pytest.raises(PiProviderError, match="tiers must be a list"):
+            _stage_pi(tmp_path, _pi_config(tmp_path, {"enmaas": ENMAAS}), models=host_models)
+
+    def test_nested_compat_is_filtered_to_the_pinned_schema(self, tmp_path: Path) -> None:
+        """Invalid nested compat values are dropped before the generated file."""
+        model_id = ENMAAS_MODELS[0]
+        host_models = json.dumps(
+            {
+                "providers": {
+                    "enmaas": {
+                        "models": [
+                            {
+                                "id": model_id,
+                                "compat": {
+                                    # Valid pi-controlled variable.
+                                    "chatTemplateKwargs": {
+                                        "budget": {"$var": "thinking.budget", "omitWhenOff": True},
+                                    },
+                                    # Invalid: requires provider/model/cost objects.
+                                    "allowedFallbackModels": ["not-an-object"],
+                                    # Invalid nested routing shape.
+                                    "openRouterRouting": {"sort": {"by": 42}},
+                                },
+                            }
+                        ]
+                    }
+                }
+            }
+        )
+
+        _, models, _, _, _ = _stage_pi(
+            tmp_path,
+            _pi_config(tmp_path, {"enmaas": ENMAAS}),
+            models=host_models,
+        )
+
+        compat = models["providers"]["enmaas"]["models"][0]["compat"]
+        assert compat == {"chatTemplateKwargs": {"budget": {"$var": "thinking.budget", "omitWhenOff": True}}}
+
+        import jsonschema
+
+        jsonschema.validate(models, self._schema("pi-1.7.0-models.schema.json"))
+
+    def test_generated_nested_compat_validator_rejects_invalid_shapes(self) -> None:
+        from sandboxctl.create import _pi_validate_generated_compat
+
+        with pytest.raises(PiProviderError, match="allowedFallbackModels"):
+            _pi_validate_generated_compat(
+                {"allowedFallbackModels": ["not-an-object"]},
+                "providers.enmaas.compat",
+                ["pi-provider-enmaas"],
+            )
+
+    def test_openai_catalog_fixture_matches_pinned_module(self) -> None:
+        from sandboxctl.pi_catalog import PI_1_7_0_OPENAI_MODEL_IDS, PI_VERSION
+
+        fixture = json.loads((Path(__file__).with_name("data") / "pi-1.7.0-openai-models.json").read_text())
+        assert fixture["version"] == PI_VERSION == "1.7.0"
+        assert fixture["provider"] == "openai"
+        assert set(fixture["models"]) == PI_1_7_0_OPENAI_MODEL_IDS
 
 
 # ---------------------------------------------------------------------------
@@ -1672,8 +1812,8 @@ class TestOpenDefaultModeAssociation:
 
 
 class TestDoctorAgentAwarePush:
-    """F4: the sandbox filesystem probe is the primary agent signal; the
-    profile is only a fallback for inconclusive probes."""
+    """The association/profile is persisted identity; the filesystem probe is
+    supporting evidence and ambiguity fails closed."""
 
     def _run_fix(self, cfg: MagicMock, *, probe: str | Exception, profile: MagicMock | None) -> tuple:
         from sandboxctl.doctor import fix_sandbox_credentials
@@ -1714,12 +1854,11 @@ class TestDoctorAgentAwarePush:
         assert "left untouched" in results[-1].details
         assert "no profile" in results[-1].details
 
-    def test_opencode_filesystem_keeps_opencode_repush(self) -> None:
-        """F4: opencode sandbox unchanged — the probe wins even when the
-        profile was edited to pi after creation."""
+    def test_opencode_profile_keeps_opencode_repush(self) -> None:
+        """An explicit OpenCode profile keeps the OpenCode config re-push."""
         cfg = MagicMock()
         profile = MagicMock()
-        profile.agent = "pi"  # profile says pi, sandbox filesystem says opencode
+        profile.agent = "opencode"
 
         results, mock_push, mock_inject, mock_refresh = self._run_fix(cfg, probe="opencode", profile=profile)
 
@@ -1729,8 +1868,84 @@ class TestDoctorAgentAwarePush:
         assert results[-1].name == "opencode config"
         assert "OPENCODE_CONFIG_CONTENT re-injected" in results[-1].details
 
+    def test_persisted_pi_identity_fixes_without_models_json(self) -> None:
+        """Missing models.json must not turn a persisted pi sandbox into OpenCode."""
+        cfg = MagicMock()
+        profile = MagicMock()
+        profile.agent = "pi"
+        profile.name = "pi-profile"
+
+        # "opencode" here is what the old probe returned when models.json was
+        # missing; persisted pi identity must still validate and re-stage pi.
+        results, mock_push, mock_inject, mock_refresh = self._run_fix(cfg, probe="opencode", profile=profile)
+
+        mock_push.assert_called_once_with("mybox", cfg, profile)
+        mock_inject.assert_called_once_with("mybox", cfg, profile)
+        mock_refresh.assert_not_called()
+        assert results[-1].name == "pi config"
+        assert results[-1].success is True
+
+    def test_conflicting_persisted_opencode_and_pi_files_fails_closed(self) -> None:
+        """A persisted OpenCode profile contradicted by pi files changes nothing."""
+        cfg = MagicMock()
+        profile = MagicMock()
+        profile.agent = "opencode"
+        check = MagicMock()
+        check.check_name = "GitLab PAT"
+
+        from sandboxctl.doctor import fix_sandbox_credentials
+
+        health_report = MagicMock(healthy=True)
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=health_report),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
+            patch("sandboxctl.create.push_pi_configuration") as mock_push,
+            patch("sandboxctl.create._refresh_opencode_configuration") as mock_refresh,
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[check])
+
+        check.fix.assert_not_called()
+        mock_push.assert_not_called()
+        mock_refresh.assert_not_called()
+        assert len(results) == 1
+        assert results[0].name == "agent identity"
+        assert results[0].success is False
+        assert "ambiguous" in results[0].details
+        assert "No credentials were changed" in results[0].details
+
+    def test_doctor_provider_env_collision_skips_credential_fixes(self, tmp_path: Path) -> None:
+        """doctor must not overwrite GITLAB_TOKEN with a provider key (or vice versa)."""
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                custom_providers={
+                    "acme": CustomProviderConfig(
+                        base_url="https://acme.example/v1",
+                        models=["turbo"],
+                        api_key_env="GITLAB_TOKEN",
+                    )
+                }
+            ),
+        )
+        check = MagicMock()
+        check.check_name = "GitLab PAT"
+
+        from sandboxctl.doctor import fix_sandbox_credentials
+
+        with patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[check])
+
+        check.fix.assert_not_called()
+        assert len(results) == 1
+        assert results[0].name == "provider credential isolation"
+        assert results[0].success is False
+        assert "GITLAB_TOKEN" in results[0].details
+        assert "No credentials were changed" in results[0].details
+
     def test_probe_failure_falls_back_to_profile(self) -> None:
-        """F4: exec failure reads as unknown → the profile's agent wins."""
+        """Exec failure reads as unknown → the persisted profile agent wins."""
         cfg = MagicMock()
         profile = MagicMock()
         profile.agent = "pi"
@@ -1744,18 +1959,27 @@ class TestDoctorAgentAwarePush:
         mock_refresh.assert_not_called()
         assert results[-1].name == "pi config"
 
-    def test_unknown_probe_without_profile_defaults_to_opencode(self) -> None:
+    def test_ambiguous_probe_without_profile_skips_credential_fixes(self) -> None:
         cfg = MagicMock()
-        results, mock_push, mock_inject, mock_refresh = self._run_fix(cfg, probe="", profile=None)
+        check = MagicMock()
+        check.check_name = "GitLab PAT"
+        check.requires_resolved_profile = False
 
-        # The agent classification still defaults to opencode, but with no
-        # loadable profile the re-injection is skipped (never a blind
-        # fragment-free upsert) and surfaced as a failure.
-        mock_refresh.assert_not_called()
-        mock_push.assert_not_called()
-        assert results[-1].name == "opencode config"
-        assert results[-1].success is False
-        assert "left untouched" in results[-1].details
+        from sandboxctl.doctor import fix_sandbox_credentials
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=""),
+            patch("sandboxctl.policy.resolve_policy_profile", side_effect=FileNotFoundError("no profile")),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[check])
+
+        check.fix.assert_not_called()
+        assert len(results) == 1
+        assert results[0].name == "agent identity"
+        assert results[0].success is False
+        assert "ambiguous" in results[0].details
+        assert "No credentials were changed" in results[0].details
 
     def test_probe_substring_does_not_match_pi(self) -> None:
         """A probe line like "pip 24.3" must NOT read as the pi agent — the
@@ -1765,15 +1989,16 @@ class TestDoctorAgentAwarePush:
 
         mock_push.assert_not_called()
         mock_refresh.assert_not_called()
-        assert results[-1].name == "opencode config"
+        assert results[-1].name == "agent identity"
         assert results[-1].success is False
+        assert "ambiguous" in results[-1].details
 
     def test_probe_with_motd_noise_still_matches(self) -> None:
         """Leading MOTD/noise lines don't defeat the probe: the last
         non-empty line is the agent signal."""
         cfg = MagicMock()
         profile = MagicMock()
-        profile.agent = "opencode"
+        profile.agent = "pi"
         noisy_probe = "Welcome to the sandbox\nLast login: yesterday\npi"
         results, mock_push, mock_inject, mock_refresh = self._run_fix(cfg, probe=noisy_probe, profile=profile)
 

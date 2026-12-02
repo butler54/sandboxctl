@@ -757,6 +757,7 @@ class TestOrchestration:
             patch("sandboxctl.doctor.list_profiles", return_value=[]),
             patch("sandboxctl.create.get_credential", return_value=None),
             patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.doctor._probe_sandbox_agent", return_value="opencode"),
         ):
             results = fix_sandbox_credentials("mybox", cfg)
         # All credential checks plus the opencode-config re-injection step.
@@ -781,6 +782,7 @@ class TestOrchestration:
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.create.get_credential", return_value=None),
             patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.doctor._probe_sandbox_agent", return_value="opencode"),
         ):
             results = fix_sandbox_credentials("mybox", cfg, checks=[ok_check, fail_check])
 

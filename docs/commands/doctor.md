@@ -43,27 +43,38 @@ schema. Missing models fail with `pi-models-<id>`; a broken host metadata
 file fails with `pi-models-json`.
 
 Credential-isolation failures use the same markers as create: duplicate
-`api_key_env` values across enabled providers and account-alias collisions
-report `pi-env-<id>`; a variable that would authenticate a built-in pi
-provider reports `pi-builtin-<id>` (shared built-in variables are always
-rejected). Host providers are never copied, so a host endpoint or literal
-key cannot make readiness fail; only matching per-model metadata is read.
+`api_key_env` values across enabled providers, account-alias collisions, and
+`api_key_env` values that collide with a sandboxctl-managed credential
+(`GITLAB_TOKEN`, `GITHUB_TOKEN`, ...) report `pi-env-<id>`; a variable that
+would authenticate a built-in pi provider reports `pi-builtin-<id>` (shared
+built-in variables are always rejected). The managed-variable collision check
+also runs for OpenCode sandboxes before any credential fix, so doctor cannot
+overwrite a provider key with the GitLab PAT (or vice versa). Host providers
+are never copied, so a host endpoint or literal key cannot make readiness
+fail; only matching per-model metadata is read.
 
 Settings are validated through the same plan: a stale host `defaultProvider`
-is replaced by a generated enabled provider, a scoped OpenAI account can keep
-a built-in `openai` default only when its model is in
-`[opencode.openai_models].<account>` (otherwise the default is explicitly
-replaced), and symlinked or unreadable `settings.json`, `advisor.json`, or
-`APPEND_SYSTEM.md` files are rejected. A missing scoped OpenAI account
-credential reports `pi-credential-openai`, matching create's pre-provisioning
-check. `doctor --fix` validates the complete pi plan (providers, env-var
-uniqueness, models, defaults, and the scoped account credential) before it
-mutates any credential; an invalid plan fails without changing secrets. A
-valid plan is re-staged and the scoped custom-provider and OpenAI account
-credentials are re-injected, so rotated keys reach a running pi sandbox.
-`doctor` also logs a warning for a pi profile that sets `[opencode.config]` —
-pi reads its own staged `~/.pi/agent` configuration, so that fragment is
-silently ignored.
+is replaced by a generated enabled provider, a built-in `openai` default must
+resolve in the pinned pi 1.7.0 OpenAI catalog (with or without a scoped
+`[opencode.openai_models].<account>` list), and symlinked or unreadable
+`settings.json`, `advisor.json`, or `APPEND_SYSTEM.md` files are rejected. A
+missing scoped OpenAI account credential reports `pi-credential-openai`,
+matching create's pre-provisioning check. `doctor --fix` validates the
+complete pi plan (providers, env-var uniqueness/collisions, models, defaults,
+and the scoped account credential) before it mutates any credential; an
+invalid plan fails without changing secrets. A valid plan is re-staged and
+the scoped custom-provider and OpenAI account credentials are re-injected, so
+rotated keys reach a running pi sandbox.
+
+Agent identity comes from persisted state (the association/profile), not from
+the absence of `/sandbox/.pi/agent/models.json`: a partially staged pi sandbox
+still validates and re-stages the pi plan instead of being treated as
+OpenCode. When the persisted profile and explicit filesystem markers
+disagree, or when no profile resolves and no unambiguous marker exists,
+`doctor --fix` fails closed with an `agent identity` result and changes no
+credentials. `doctor` also logs a warning for a pi profile that sets
+`[opencode.config]` — pi reads its own staged `~/.pi/agent` configuration, so
+that fragment is silently ignored.
 
 Config refresh is profile-association-aware: the profile is resolved exactly
 like `open` does (association store first, sandbox-name-as-profile second).

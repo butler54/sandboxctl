@@ -2898,8 +2898,7 @@ class TestProviderOverlapRejection:
         message = str(excinfo.value)
         assert "_provider_enmaas" in message
         assert "'enmaas'" in message
-        assert "api.enmaas.devshift.net" in message
-        assert ":443" in message
+        assert re.search(r"api\.enmaas\.devshift\.net:443", message)
 
     def test_no_overlap_creates_normally(self, tmp_path: Path) -> None:
         profile, config = self._environment(

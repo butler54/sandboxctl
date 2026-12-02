@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.18 (2026-12-02)
+
+### Bug Fixes
+
+- **provider**: Verify reuse, isolate agent identities, and rotate pinned credentials
+  ([`3854571`](https://github.com/butler54/sandboxctl/commit/3854571be2e02e53106dd68276dc4ba34c7dd0c0))
+
+
 ## v2.8.17 (2026-12-02)
 
 ### Bug Fixes

@@ -58,12 +58,22 @@ class CredentialCheck(ABC):
         """Human-readable name for this check."""
 
     @abstractmethod
-    def check(self, config: SandboxctlConfig) -> CheckResult:
-        """Validate the credential on the host side."""
+    def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
+        """Validate the credential on the host side.
+
+        ``profile`` (#240): when provided, checks may scope themselves to the
+        providers the profile actually enables (see
+        ``sandboxctl.create._provider_credential_scope``); ``None`` means
+        "every configured credential" (host-level doctor runs).
+        """
 
     @abstractmethod
-    def fix(self, sandbox_name: str, config: SandboxctlConfig) -> FixResult:
-        """Inject / repair the credential inside a running sandbox."""
+    def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
+        """Inject / repair the credential inside a running sandbox.
+
+        ``profile`` (#240): when provided, fixes may skip credentials for
+        providers the profile does not enable instead of injecting them.
+        """
 
     def required_by(self, cred_config: CredentialConfig) -> bool:
         """Return True if this check is required by the given config."""
@@ -82,7 +92,7 @@ class GitHubPATCheck(CredentialCheck):
     def check_name(self) -> str:
         return "GitHub PAT"
 
-    def check(self, config: SandboxctlConfig) -> CheckResult:
+    def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
         account = os.environ.get("USER", "")
         token = get_credential(config.keychain_github, account)
         if not token:
@@ -108,7 +118,7 @@ class GitHubPATCheck(CredentialCheck):
             fix_hint="Token may be expired — re-run: sandboxctl setup --github-token",
         )
 
-    def fix(self, sandbox_name: str, config: SandboxctlConfig) -> FixResult:
+    def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
         account = os.environ.get("USER", "")
         token = get_credential(config.keychain_github, account)
         if not token:
@@ -159,7 +169,7 @@ class GitLabPATCheck(CredentialCheck):
                 servers.add(srv)
         return sorted(servers)
 
-    def check(self, config: SandboxctlConfig) -> CheckResult:
+    def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
         account = os.environ.get("USER", "")
         token = get_credential(config.keychain_gitlab, account)
         if not token:
@@ -195,7 +205,7 @@ class GitLabPATCheck(CredentialCheck):
             details=f"Validated against {len(servers)} server(s)",
         )
 
-    def fix(self, sandbox_name: str, config: SandboxctlConfig) -> FixResult:
+    def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
         account = os.environ.get("USER", "")
         token = get_credential(config.keychain_gitlab, account)
         if not token:
@@ -238,7 +248,7 @@ class GCloudADCCheck(CredentialCheck):
     def check_name(self) -> str:
         return "gcloud ADC"
 
-    def check(self, config: SandboxctlConfig) -> CheckResult:
+    def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
         if not self._ADC_PATH.exists():
             return CheckResult(
                 passed=False,
@@ -281,7 +291,7 @@ class GCloudADCCheck(CredentialCheck):
                 fix_hint="Check network connectivity to Google Cloud",
             )
 
-    def fix(self, sandbox_name: str, config: SandboxctlConfig) -> FixResult:
+    def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
         if not self._ADC_PATH.exists():
             return FixResult(
                 success=False,
@@ -319,7 +329,7 @@ class GWSCredentialCheck(CredentialCheck):
     def check_name(self) -> str:
         return "GWS credentials"
 
-    def check(self, config: SandboxctlConfig) -> CheckResult:
+    def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
         client_secret = self._GWS_DIR / "client_secret.json"
         creds_json = self._GWS_DIR / "credentials.json"
         creds_enc = self._GWS_DIR / "credentials.enc"
@@ -394,7 +404,7 @@ class GWSCredentialCheck(CredentialCheck):
             fix_hint="Run: gws auth login",
         )
 
-    def fix(self, sandbox_name: str, config: SandboxctlConfig) -> FixResult:
+    def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
         client_secret = self._GWS_DIR / "client_secret.json"
         if not client_secret.exists():
             return FixResult(
@@ -541,7 +551,7 @@ class SSHKeyCheck(CredentialCheck):
     def check_name(self) -> str:
         return "SSH key"
 
-    def check(self, config: SandboxctlConfig) -> CheckResult:
+    def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
         key_path = config.ssh_key
         pub_path = key_path.with_suffix(".pub")
         if not key_path.exists():
@@ -564,7 +574,7 @@ class SSHKeyCheck(CredentialCheck):
             details=f"Key pair present: {key_path}",
         )
 
-    def fix(self, sandbox_name: str, config: SandboxctlConfig) -> FixResult:
+    def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
         key_path = config.ssh_key
         pub_path = key_path.with_suffix(".pub")
         if not key_path.exists():
@@ -600,7 +610,7 @@ class CABundleCheck(CredentialCheck):
     def check_name(self) -> str:
         return "CA bundle"
 
-    def check(self, config: SandboxctlConfig) -> CheckResult:
+    def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
         missing: list[str] = []
         if config.ca_bundle and not config.ca_bundle.exists():
             missing.append(str(config.ca_bundle))
@@ -630,7 +640,7 @@ class CABundleCheck(CredentialCheck):
             details=f"{len(sources)} CA source(s) present",
         )
 
-    def fix(self, sandbox_name: str, config: SandboxctlConfig) -> FixResult:
+    def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
         return build_and_inject_ca_bundle(sandbox_name, config)
 
     def required_by(self, cred_config: CredentialConfig) -> bool:
@@ -736,7 +746,7 @@ class MCPOAuthCheck(CredentialCheck):
             servers.update(profile.credentials.mcp.servers)
         return sorted(servers)
 
-    def check(self, config: SandboxctlConfig) -> CheckResult:
+    def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
         from sandboxctl.mcp_credentials import extract_mcp_credentials
 
         configured = self._get_configured_servers(config)
@@ -762,7 +772,7 @@ class MCPOAuthCheck(CredentialCheck):
             details=f"{len(available)} server(s) have credentials",
         )
 
-    def fix(self, sandbox_name: str, config: SandboxctlConfig) -> FixResult:
+    def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
         from sandboxctl.mcp_credentials import stage_mcp_credentials
 
         configured = self._get_configured_servers(config)
@@ -789,13 +799,22 @@ class MCPOAuthCheck(CredentialCheck):
 
 
 class CustomProvidersCheck(CredentialCheck):
-    """Validate and inject API keys for custom OpenAI-compatible providers (#178, #205)."""
+    """Validate and inject API keys for custom OpenAI-compatible providers (#178, #205).
+
+    Scoped to the profile's provider allowlist (#240): when ``profile`` is
+    given and its effective ``enabled_providers`` (or the host's) is
+    non-empty, only the enabled providers' credentials are validated and
+    injected; ``disabled_providers`` wins over the allowlist. Providers left
+    out of the scope are reported as skipped, not missing. Without a profile
+    (host-level doctor) or with an empty allowlist, every configured provider
+    is checked — the pre-#240 behavior.
+    """
 
     @property
     def check_name(self) -> str:
         return "Custom providers"
 
-    def check(self, config: SandboxctlConfig) -> CheckResult:
+    def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
         providers = resolved_custom_providers(config.opencode)
         if not providers:
             return CheckResult(
@@ -803,12 +822,17 @@ class CustomProvidersCheck(CredentialCheck):
                 name=self.check_name,
                 details="No custom providers configured",
             )
+        from sandboxctl.create import _in_scope, _provider_credential_scope
+
+        allowlist, disabled = _provider_credential_scope(config, profile)
         account = os.environ.get("USER", "")
+        scoped = {provider_id for provider_id in providers if _in_scope({provider_id}, allowlist, disabled)}
+        skipped = sorted(set(providers) - scoped)
         # Credential values are used for presence checks only — never reported.
         missing = [
             f"{provider.id} ({provider.keychain_service})"
-            for provider in providers.values()
-            if not get_credential(provider.keychain_service, account)
+            for provider_id, provider in providers.items()
+            if provider_id in scoped and not get_credential(provider.keychain_service, account)
         ]
         if missing:
             return CheckResult(
@@ -817,13 +841,16 @@ class CustomProvidersCheck(CredentialCheck):
                 details=f"Missing credential store entries: {', '.join(missing)}",
                 fix_hint="Run: sandboxctl setup",
             )
+        details = f"{len(scoped)} custom provider credential(s) present"
+        if skipped:
+            details += f"; skipped (not enabled for this profile): {', '.join(skipped)}"
         return CheckResult(
             passed=True,
             name=self.check_name,
-            details=f"{len(providers)} custom provider credential(s) present",
+            details=details,
         )
 
-    def fix(self, sandbox_name: str, config: SandboxctlConfig) -> FixResult:
+    def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
         providers = resolved_custom_providers(config.opencode)
         if not providers:
             return FixResult(
@@ -831,10 +858,17 @@ class CustomProvidersCheck(CredentialCheck):
                 name=self.check_name,
                 details="No custom providers configured",
             )
+        from sandboxctl.create import _in_scope, _provider_credential_scope
+
+        allowlist, disabled = _provider_credential_scope(config, profile)
+        scoped = {provider_id for provider_id in providers if _in_scope({provider_id}, allowlist, disabled)}
+        skipped = sorted(set(providers) - scoped)
         account = os.environ.get("USER", "")
         injected: list[str] = []
         missing: list[str] = []
-        for provider in providers.values():
+        for provider_id, provider in providers.items():
+            if provider_id not in scoped:
+                continue
             key = get_credential(provider.keychain_service, account)
             if not key:
                 missing.append(provider.keychain_service)
@@ -849,10 +883,13 @@ class CustomProvidersCheck(CredentialCheck):
                 name=self.check_name,
                 details=f"Missing credential store entries: {', '.join(missing)}",
             )
+        details = f"Injected env var(s): {', '.join(injected)}"
+        if skipped:
+            details += f"; skipped (not enabled for this profile): {', '.join(skipped)}"
         return FixResult(
             success=True,
             name=self.check_name,
-            details=f"Injected env var(s): {', '.join(injected)}",
+            details=details,
         )
 
     def required_by(self, cred_config: CredentialConfig) -> bool:
@@ -875,7 +912,7 @@ class ProviderModelDriftCheck(CredentialCheck):
     def check_name(self) -> str:
         return "Provider model drift"
 
-    def check(self, config: SandboxctlConfig) -> CheckResult:
+    def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
         from sandboxctl.create import host_provider_model_entries, load_host_opencode_config
 
         providers = resolved_custom_providers(config.opencode)
@@ -913,7 +950,7 @@ class ProviderModelDriftCheck(CredentialCheck):
             details="Custom provider model lists agree with the host opencode config",
         )
 
-    def fix(self, sandbox_name: str, config: SandboxctlConfig) -> FixResult:
+    def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
         # Informational only: drift is resolved by editing the host config or
         # config.toml, never by an automated sandbox mutation.
         return FixResult(
@@ -950,7 +987,7 @@ class MlflowCheck(CredentialCheck):
                 profiles.append(profile)
         return profiles
 
-    def check(self, config: SandboxctlConfig) -> CheckResult:
+    def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
         enabled = self._enabled_profiles(config)
         if not enabled:
             return CheckResult(
@@ -998,7 +1035,7 @@ class MlflowCheck(CredentialCheck):
             fix_hint="Start the external MLflow server or fix its [mlflow] tracking_uri",
         )
 
-    def fix(self, sandbox_name: str, config: SandboxctlConfig) -> FixResult:
+    def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
         # The tracking server is host-side; doctor cannot inject it. The
         # env var itself is (re)written by create/doctor's opencode config
         # refresh path.
@@ -1159,7 +1196,9 @@ def check_profile_readiness(config: SandboxctlConfig) -> dict[str, list[str]]:
         missing: list[str] = []
         for chk in ALL_CHECKS:
             if chk.required_by(cred_config):
-                result = chk.check(config)
+                # Pass the profile so provider-scoped checks (#240) only
+                # demand the credentials this profile actually enables.
+                result = chk.check(config, profile)
                 if not result.passed:
                     missing.append(chk.check_name)
         if profile.agent == "pi":
@@ -1219,10 +1258,50 @@ def fix_sandbox_credentials(
         ]
 
     target_checks = checks if checks is not None else ALL_CHECKS
+
+    # Resolve the profile the same way `open` does (#247): sandboxes
+    # created with --name/-n may be associated to a profile whose name
+    # differs from the sandbox name, so the association store is
+    # consulted first and the name-as-profile convention second
+    # (`policy.resolve_policy_profile`). The resolved profile is passed to
+    # the fixes below so provider-scoped checks (#240) only inject the
+    # credentials this profile actually enables, and reused for the
+    # config re-push. A failed resolution must not fall through to a
+    # blind re-inject of the OPENCODE_CONFIG_CONTENT (the injection is an
+    # upsert and would silently drop the profile's [opencode.config]
+    # fragment); the live value is left untouched and the failure is
+    # surfaced instead.
+    profile: Profile | None = None
+    profile_error: str | None = None
+    try:
+        from sandboxctl.policy import resolve_policy_profile
+        from sandboxctl.profile import load_profile
+
+        try:
+            profile_name = resolve_policy_profile(sandbox_name, config)
+        except Exception as exc:  # noqa: BLE001
+            profile_name = None
+            profile_error = f"profile could not be resolved: {exc}"
+        if profile_name is not None:
+            try:
+                profile = load_profile(profile_name, config)
+            except Exception as exc:  # noqa: BLE001 — FileNotFoundError,
+                # ValidationError, TOMLDecodeError, ... — any load failure.
+                profile_error = f"profile {profile_name!r} could not be loaded: {exc}"
+                profile = None
+    except Exception as exc:  # noqa: BLE001 — import failure only
+        profile_error = f"profile resolution unavailable: {exc}"
+    if profile_error is not None:
+        logger.warning(
+            "Could not resolve profile for %r during credential fixes: %s",
+            sandbox_name,
+            profile_error,
+        )
+
     results: list[FixResult] = []
     for chk in target_checks:
         try:
-            results.append(chk.fix(sandbox_name, config))
+            results.append(chk.fix(sandbox_name, config, profile))
         except Exception as exc:  # noqa: BLE001
             results.append(
                 FixResult(
@@ -1240,40 +1319,6 @@ def fix_sandbox_credentials(
     agent: str | None = None
     try:
         from sandboxctl.create import _refresh_opencode_configuration, push_pi_configuration
-        from sandboxctl.policy import resolve_policy_profile
-        from sandboxctl.profile import load_profile
-
-        # Resolve the profile the same way `open` does (#247): sandboxes
-        # created with --name/-n may be associated to a profile whose name
-        # differs from the sandbox name, so the association store is
-        # consulted first and the name-as-profile convention second
-        # (`policy.resolve_policy_profile`). Re-injecting without the
-        # profile would REPLACE the sandbox's OPENCODE_CONFIG_CONTENT with
-        # a host-config-only patch (the injection is an upsert), silently
-        # dropping the profile's [opencode.config] fragment and
-        # profile-level [opencode] settings — so a failed resolution must
-        # not fall through to a blind re-inject; the live value is left
-        # untouched and the failure is surfaced instead.
-        profile = None
-        profile_error: str | None = None
-        try:
-            profile_name = resolve_policy_profile(sandbox_name, config)
-        except Exception as exc:  # noqa: BLE001
-            profile_name = None
-            profile_error = f"profile could not be resolved: {exc}"
-        if profile_name is not None:
-            try:
-                profile = load_profile(profile_name, config)
-            except Exception as exc:  # noqa: BLE001 — FileNotFoundError,
-                # ValidationError, TOMLDecodeError, ... — any load failure.
-                profile_error = f"profile {profile_name!r} could not be loaded: {exc}"
-                profile = None
-        if profile_error is not None:
-            logger.warning(
-                "Could not resolve profile for %r during config re-injection: %s",
-                sandbox_name,
-                profile_error,
-            )
 
         # Probe the sandbox as the primary agent signal (#247): the profile
         # may have been renamed, deleted, or edited to another agent after

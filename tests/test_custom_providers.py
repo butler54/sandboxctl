@@ -20,7 +20,7 @@ from sandboxctl.config import (
 )
 from sandboxctl.create import post_launch_setup, setup_providers
 from sandboxctl.doctor import CustomProvidersCheck
-from sandboxctl.models import Profile
+from sandboxctl.models import OpencodeProfileConfig, Profile
 from sandboxctl.provider_profiles import custom_provider_profile
 
 
@@ -461,6 +461,148 @@ class TestPostLaunchSetup:
 
 
 # ---------------------------------------------------------------------------
+# Credential scoping to profile-enabled providers (#240)
+# ---------------------------------------------------------------------------
+
+ENMAAS = CustomProviderConfig(
+    base_url="https://enmaas.example.com/api/v1",
+    display_name="EnMaaS",
+    models=["glm-5"],
+    api_key_env="ENMAAS_KEY",
+)
+
+
+def _scoped_config(tmp_path: Path) -> SandboxctlConfig:
+    """Host config with two custom providers and two OpenAI accounts."""
+    return _post_launch_config(
+        tmp_path,
+        OpencodeConfig(
+            custom_providers={"enmaas": ENMAAS, "my-llm": MY_LLM},
+            openai_accounts=["work", "personal"],
+        ),
+    )
+
+
+def _all_credentials_present(service: str, account: str) -> str | None:
+    """Every configured service has a key — absence in the sandbox proves scoping."""
+    return {
+        "sandboxctl-enmaas-api-key": "sk-enmaas",
+        "sandboxctl-my-llm-api-key": "sk-llm",
+        "sandboxctl-openai-work": "sk-work",
+        "sandboxctl-openai-personal": "sk-personal",
+    }.get(service)
+
+
+class TestCredentialScoping:
+    """#240: only credentials for profile-enabled providers reach the sandbox."""
+
+    def test_allowlist_scopes_secrets_but_not_provider_blocks(self, tmp_path: Path) -> None:
+        """enabled_providers=["enmaas"] → only ENMAAS_KEY injected (#240)."""
+        config = _scoped_config(tmp_path)
+        profile = Profile(
+            name="test",
+            mlflow=False,
+            opencode=OpencodeProfileConfig(enabled_providers=["enmaas"]),
+        )
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="configured\n", stderr=""),
+            ) as mock_result,
+            patch("sandboxctl.create.get_credential", side_effect=_all_credentials_present) as mock_get,
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        env_scripts = [s for s in scripts if "ENMAAS_KEY=" in s]
+        assert len(env_scripts) == 1
+        # Out-of-scope secrets never reach any exec script.
+        assert not any("MY_LLM_API_KEY=" in s for s in scripts)
+        assert not any("OPENAI_API_KEY_WORK=" in s for s in scripts)
+        assert not any("OPENAI_API_KEY_PERSONAL=" in s for s in scripts)
+        assert not any("OPENAI_API_KEY=" in s for s in scripts)
+        # Their keychain entries are never even read.
+        requested = [call.args[0] for call in mock_get.call_args_list]
+        assert "sandboxctl-my-llm-api-key" not in requested
+        assert "sandboxctl-openai-work" not in requested
+        assert "sandboxctl-openai-personal" not in requested
+        # Provider-block generation is unchanged: every configured provider
+        # still lands in the patch (visibility is the runtime allowlist's job).
+        cfg_script = next(c.args[1] for c in mock_result.call_args_list if "OPENCODE_CONFIG_CONTENT" in str(c))
+        encoded = next(tok for tok in cfg_script.split() if tok.startswith("eyJ"))
+        providers = json.loads(base64.b64decode(encoded))["provider"]
+        assert set(providers) == {"enmaas", "my-llm", "openai-work", "openai-personal"}
+
+    def test_disabled_providers_win_over_allowlist(self, tmp_path: Path) -> None:
+        """A provider listed in both enabled and disabled is excluded (#240)."""
+        config = _scoped_config(tmp_path)
+        profile = Profile(
+            name="test",
+            mlflow=False,
+            opencode=OpencodeProfileConfig(enabled_providers=["enmaas", "my-llm"], disabled_providers=["my-llm"]),
+        )
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.create.get_credential", side_effect=_all_credentials_present),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        assert any("ENMAAS_KEY=" in s for s in scripts)
+        assert not any("MY_LLM_API_KEY=" in s for s in scripts)
+
+    def test_empty_allowlist_injects_everything(self, tmp_path: Path) -> None:
+        """Empty enabled_providers keeps the pre-#240 behavior: inject all."""
+        config = _scoped_config(tmp_path)
+        profile = Profile(name="test", mlflow=False, opencode=OpencodeProfileConfig(enabled_providers=[]))
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.create.get_credential", side_effect=_all_credentials_present),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        assert any("ENMAAS_KEY=" in s for s in scripts)
+        assert any("MY_LLM_API_KEY=" in s for s in scripts)
+        assert any("OPENAI_API_KEY_WORK=" in s for s in scripts)
+        assert any("OPENAI_API_KEY_PERSONAL=" in s for s in scripts)
+        assert any("OPENAI_API_KEY=" in s and "base64" in s for s in scripts)
+
+    def test_out_of_scope_missing_credential_does_not_fail(self, tmp_path: Path) -> None:
+        """Fail-closed (#205) only applies to providers the profile enables."""
+        config = _scoped_config(tmp_path)
+        profile = Profile(
+            name="test",
+            mlflow=False,
+            opencode=OpencodeProfileConfig(enabled_providers=["enmaas"]),
+        )
+
+        def only_enmaas(service: str, account: str) -> str | None:
+            return "sk-enmaas" if service == "sandboxctl-enmaas-api-key" else None
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.create.get_credential", side_effect=only_enmaas),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)  # must not raise
+
+        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        assert any("ENMAAS_KEY=" in s for s in scripts)
+
+
+# ---------------------------------------------------------------------------
 # setup_cmd provider registration mirror
 # ---------------------------------------------------------------------------
 
@@ -616,6 +758,58 @@ class TestCustomProvidersCheck:
         from sandboxctl.models import CredentialConfig
 
         assert CustomProvidersCheck().required_by(CredentialConfig()) is True
+
+    def test_check_respects_profile_allowlist(self, tmp_path: Path) -> None:
+        """A disabled provider's missing credential is not demanded (#240)."""
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"enmaas": ENMAAS, "my-llm": MY_LLM}),
+        )
+        profile = Profile(
+            name="test",
+            opencode=OpencodeProfileConfig(enabled_providers=["enmaas", "my-llm"], disabled_providers=["my-llm"]),
+        )
+
+        def only_enmaas(service: str, account: str) -> str | None:
+            return "sk-enmaas" if service == "sandboxctl-enmaas-api-key" else None
+
+        with patch("sandboxctl.doctor.get_credential", side_effect=only_enmaas):
+            result = CustomProvidersCheck().check(config, profile)
+        assert result.passed is True
+        assert "my-llm" not in result.details.split("skipped")[0]
+        assert "skipped" in result.details and "my-llm" in result.details
+
+    def test_check_fails_for_enabled_provider_with_missing_credential(self, tmp_path: Path) -> None:
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"enmaas": ENMAAS, "my-llm": MY_LLM}),
+        )
+        profile = Profile(name="test", opencode=OpencodeProfileConfig(enabled_providers=["enmaas"]))
+        with patch("sandboxctl.doctor.get_credential", return_value=None):
+            result = CustomProvidersCheck().check(config, profile)
+        assert result.passed is False
+        assert "sandboxctl-enmaas-api-key" in result.details
+        # The out-of-scope provider is reported as skipped, not missing.
+        assert "sandboxctl-my-llm-api-key" not in result.details
+
+    def test_fix_skips_disabled_provider(self, tmp_path: Path) -> None:
+        """fix() injects only the profile-enabled provider's key (#240)."""
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"enmaas": ENMAAS, "my-llm": MY_LLM}),
+        )
+        profile = Profile(name="test", opencode=OpencodeProfileConfig(disabled_providers=["my-llm"]))
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value="sk-x"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+        ):
+            result = CustomProvidersCheck().fix("mybox", config, profile)
+        assert result.success is True
+        assert "ENMAAS_KEY" in result.details
+        assert "MY_LLM_API_KEY" not in result.details
+        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        assert any("ENMAAS_KEY=" in s for s in scripts)
+        assert not any("MY_LLM_API_KEY" in s for s in scripts)
 
 
 # ---------------------------------------------------------------------------

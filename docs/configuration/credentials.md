@@ -165,6 +165,27 @@ disabled_providers = ["github-copilot"]
 `enabled_providers` is an allowlist. `disabled_providers` takes precedence if a
 provider is listed in both settings. Leave either list empty to omit that filter.
 
+**Credential scoping (#240):** these lists do double duty. Besides restricting
+the model picker, a non-empty `enabled_providers` also scopes *credential
+injection*: a sandbox only receives API keys for the providers its profile
+enables — the matching custom-provider `api_key_env` (e.g. `ENMAAS_KEY`) and the
+`OPENAI_API_KEY_<NAME>` keys of the enabled OpenAI accounts. Keys for
+out-of-scope providers are never read from the credential store or injected.
+`disabled_providers` always wins over the allowlist. When the effective
+allowlist is empty (neither host nor profile sets `enabled_providers`), every
+configured credential is injected — the backward-compatible behavior.
+
+For least privilege, set an explicit allowlist per profile:
+
+```toml
+[opencode]
+enabled_providers = ["enmaas"]  # only ENMAAS_KEY reaches this sandbox
+```
+
+Note: opencode's built-in `openai` provider consumes `OPENAI_API_KEY`, which is
+injected from the first `openai_accounts` entry; an allowlist containing
+`openai` therefore enables that account's key.
+
 > **Migration note (#203 item 3):** the `model`, `build_model`, and
 > `plan_model` overrides were removed. The staged host OpenCode config
 > (`~/.config/opencode/opencode.jsonc`) is the single source for provider

@@ -584,6 +584,15 @@ def _ok_result() -> MagicMock:
     return MagicMock(exit_code=0, stdout="configured\n", stderr="")
 
 
+def _live_absent_result(_name: str, script: str) -> MagicMock:
+    """Live provider identity probe: no generated config yet (first push)."""
+    if "sandboxctl-opencode-identity-probe" in script:
+        return MagicMock(exit_code=0, stdout=json.dumps({"status": "absent"}), stderr="")
+    if "/sandbox/.pi/agent/models.json" in script:
+        return MagicMock(exit_code=0, stdout="__sandboxctl_pi_file_absent__\n", stderr="")
+    return _ok_result()
+
+
 def _all_scripts(mock_pipe: MagicMock, mock_result: MagicMock) -> list[str]:
     """Upserts now go through the checked result helper; collect both."""
     return [call.args[1] for call in mock_pipe.call_args_list] + [call.args[1] for call in mock_result.call_args_list]
@@ -993,7 +1002,7 @@ class TestCustomProvidersCheck:
         with (
             patch("sandboxctl.doctor.get_credential", return_value="sk-x"),
             patch("sandboxctl.openshell.sandbox_exec_pipe"),
-            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=_ok_result()) as mock_result,
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=_live_absent_result) as mock_result,
         ):
             result = CustomProvidersCheck().fix("mybox", config, profile)
 
@@ -1065,10 +1074,16 @@ class TestCustomProvidersCheck:
         )
         profile = Profile(name="test", opencode=OpencodeProfileConfig(disabled_providers=["my-llm"]))
         ok = MagicMock(exit_code=0, stdout="bashrc export: removed\n", stderr="")
+
+        def exec_result(_name: str, script: str) -> MagicMock:
+            if "sandboxctl-opencode-identity-probe" in script:
+                return MagicMock(exit_code=0, stdout=json.dumps({"status": "absent"}), stderr="")
+            return ok
+
         with (
             patch("sandboxctl.doctor.get_credential", return_value="sk-x"),
             patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
-            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_result,
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=exec_result) as mock_result,
         ):
             result = CustomProvidersCheck().fix("mybox", config, profile)
         assert result.success is True
@@ -1329,3 +1344,75 @@ class TestProviderModelDriftCheck:
         result = ProviderModelDriftCheck().fix("mybox", SandboxctlConfig(config_dir=tmp_path))
         assert result.success is True
         assert "No automated fix" in result.details
+
+
+class TestCustomProvidersLiveOwnership:
+    """Injection is refused when the live config assigns the variable elsewhere."""
+
+    def test_reused_live_env_from_another_provider_is_refused(self, tmp_path: Path) -> None:
+        provider = CustomProviderConfig(
+            base_url="https://new.example/v1",
+            models=["m"],
+            api_key_env="SHARED_KEY",
+            keychain_service="sandboxctl-shared-key",
+        )
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"new-provider": provider}),
+        )
+        profile = Profile(name="test", agent="opencode")
+
+        def exec_result(_name: str, script: str) -> MagicMock:
+            if "sandboxctl-opencode-identity-probe" in script:
+                payload = {
+                    "status": "ok",
+                    "providers": {"old-provider": {"baseURL": "https://old.example/v1", "env": "SHARED_KEY"}},
+                }
+                return MagicMock(exit_code=0, stdout=json.dumps(payload), stderr="")
+            return _ok_result()
+
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value="sk-new"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=exec_result) as mock_result,
+        ):
+            result = CustomProvidersCheck().fix("mybox", config, profile)
+
+        assert result.success is False
+        assert "owned by live provider 'old-provider'" in result.details
+        assert "Recreate the sandbox" in result.details
+        # Refused before the key was injected.
+        scripts = _all_scripts(mock_pipe, mock_result)
+        assert not any("SHARED_KEY=" in script for script in scripts)
+
+    def test_same_owner_reuse_is_allowed(self, tmp_path: Path) -> None:
+        provider = CustomProviderConfig(
+            base_url="https://api.example/v1",
+            models=["m"],
+            api_key_env="SHARED_KEY",
+            keychain_service="sandboxctl-shared-key",
+        )
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": provider}),
+        )
+        profile = Profile(name="test", agent="opencode")
+
+        def exec_result(_name: str, script: str) -> MagicMock:
+            if "sandboxctl-opencode-identity-probe" in script:
+                payload = {
+                    "status": "ok",
+                    "providers": {"gateway": {"baseURL": provider.base_url, "env": "SHARED_KEY"}},
+                }
+                return MagicMock(exit_code=0, stdout=json.dumps(payload), stderr="")
+            return _ok_result()
+
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value="sk-rotated"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=exec_result),
+        ):
+            result = CustomProvidersCheck().fix("mybox", config, profile)
+
+        assert result.success is True
+        assert "SHARED_KEY" in result.details

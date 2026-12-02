@@ -1069,6 +1069,46 @@ class TestOpencodeConfigInjection:
         assert block["options"]["baseURL"] == "https://api.example.com/v1"
         assert "m-1m" in block["models"]
 
+    def test_profile_fragment_mlflow_plugins_are_filtered(self) -> None:
+        """A [opencode.config] fragment cannot reintroduce the v1 @mlflow plugin."""
+        from sandboxctl.models import OpencodeProfileConfig
+
+        config = MagicMock()
+        config.opencode.openai_accounts = []
+        config.opencode.go = False
+        profile = Profile(
+            name="test",
+            mlflow=False,
+            opencode=OpencodeProfileConfig(
+                config={
+                    "plugin": ["@mlflow/opencode", "keep-v1"],
+                    "plugins": ["@mlflow/opencode", "keep-v2"],
+                    "model": "enmaas/rits/test",
+                }
+            ),
+        )
+        ok = MagicMock(exit_code=0, stdout="configured\n", stderr="")
+        with (
+            patch("sandboxctl.create.resolved_custom_providers", return_value={}),
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec,
+            patch("sandboxctl.create.Path.home", return_value=Path("/nonexistent-home")),
+        ):
+            _refresh_opencode_configuration("mybox", config, profile)
+
+        config_scripts = [
+            call.args[1] for call in mock_exec.call_args_list if "OPENCODE_CONFIG_CONTENT" in call.args[1]
+        ]
+        assert config_scripts, "OPENCODE_CONFIG_CONTENT was not injected"
+        import re as _re
+
+        b64 = _re.search(r"printf %%s ([A-Za-z0-9+/=]+) \| base64 -d", config_scripts[0]).group(1)
+        patch_obj = json.loads(base64.b64decode(b64))
+        assert patch_obj["plugin"] == ["keep-v1"]
+        assert patch_obj["plugins"] == ["keep-v2"]
+        # Unrelated fragment keys still merge normally.
+        assert patch_obj["model"] == "enmaas/rits/test"
+
 
 class TestPostLaunchSetup:
     def _make_config(self, tmp_path: Path, vertex: bool = False, gitlab: bool = False) -> MagicMock:
@@ -2473,6 +2513,88 @@ def test_stage_opencode_config_strips_mlflow_entries_structurally_from_jsonc(tmp
     assert staged["name"] == "@mlflow/opencode"
     assert staged["note"] == "commas, braces } and brackets ] survive"
     assert staged["pattern"] == ",}"
+
+
+def test_stage_opencode_config_strips_unicode_escaped_mlflow_plugins(tmp_path: Path) -> None:
+    """A \\u0040-escaped @mlflow entry is decoded and removed, not copied through."""
+    from sandboxctl.config import SandboxctlConfig
+
+    host_config_dir = tmp_path / "home" / ".config" / "opencode"
+    host_config_dir.mkdir(parents=True)
+    # Raw JSON: the package name is escaped, so a literal "@mlflow/" text
+    # check misses it. JSON decoding resolves it to "@mlflow/opencode".
+    host_config_dir.joinpath("config.json").write_text(
+        "{\n"
+        '  "plugin": ["\\u0040mlflow/opencode", "keep-v1"],\n'
+        '  "plugins": ["\\u0040mlflow/opencode", "keep-v2"],\n'
+        '  "agent": {"build": {"plugins": ["\\u0040mlflow/other", "keep-agent"]}},\n'
+        '  "theme": "dark"\n'
+        "}\n"
+    )
+
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    config = SandboxctlConfig(config_dir=tmp_path / "sandboxctl")
+
+    with patch("sandboxctl.create.Path.home", return_value=tmp_path / "home"):
+        result = stage_opencode_config(stage_dir, config)
+
+    assert result is True
+    staged = json.loads((stage_dir / ".config" / "opencode" / "config.json").read_text())
+    assert staged["plugin"] == ["keep-v1"]
+    assert staged["plugins"] == ["keep-v2"]
+    assert staged["agent"]["build"]["plugins"] == ["keep-agent"]
+    assert staged["theme"] == "dark"
+
+
+def test_stage_opencode_config_strips_mixed_escaped_and_literal_mlflow_plugins(tmp_path: Path) -> None:
+    """Mixed escaped/literal arrays lose every @mlflow entry and keep the rest."""
+    from sandboxctl.config import SandboxctlConfig
+
+    host_config_dir = tmp_path / "home" / ".config" / "opencode"
+    host_config_dir.mkdir(parents=True)
+    host_config_dir.joinpath("opencode.jsonc").write_text(
+        "{\n"
+        "  // mixed spellings of the same package\n"
+        '  "plugin": ["@mlflow/opencode", "\\u0040mlflow/opencode", "keep",],\n'
+        '  "plugins": ["\\u0040mlflow/opencode", "@mlflow/opencode", "other"],\n'
+        "}\n"
+    )
+
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    config = SandboxctlConfig(config_dir=tmp_path / "sandboxctl")
+
+    with patch("sandboxctl.create.Path.home", return_value=tmp_path / "home"):
+        result = stage_opencode_config(stage_dir, config)
+
+    assert result is True
+    staged = json.loads((stage_dir / ".config" / "opencode" / "opencode.jsonc").read_text())
+    assert staged["plugin"] == ["keep"]
+    assert staged["plugins"] == ["other"]
+
+
+def test_stage_opencode_config_malformed_escaped_jsonc_warns_and_stages_unchanged(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Unparseable JSONC with an escaped entry still warns and is never mangled."""
+    from sandboxctl.config import SandboxctlConfig
+
+    host_config_dir = tmp_path / "home" / ".config" / "opencode"
+    host_config_dir.mkdir(parents=True)
+    original = '{\n  "plugins": ["\\u0040mlflow/opencode",\n  "broken":\n}\n'
+    host_config_dir.joinpath("opencode.jsonc").write_text(original)
+
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    config = SandboxctlConfig(config_dir=tmp_path / "sandboxctl")
+
+    with patch("sandboxctl.create.Path.home", return_value=tmp_path / "home"):
+        result = stage_opencode_config(stage_dir, config)
+
+    assert result is True
+    assert (stage_dir / ".config" / "opencode" / "opencode.jsonc").read_text() == original
+    assert "could not parse opencode.jsonc as JSONC" in capsys.readouterr().out
 
 
 def test_stage_opencode_config_strips_mlflow_plugins_even_when_mlflow_enabled(tmp_path: Path) -> None:

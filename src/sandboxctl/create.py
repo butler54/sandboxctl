@@ -235,9 +235,9 @@ def _stage_stripped_opencode_config(host_file: Path, dest: Path, filename: str) 
     config is not.
     """
     text = host_file.read_text()
-    if "@mlflow/" not in text:
-        shutil.copy2(host_file, dest)
-        return
+    # Always parse before looking for plugin names: JSON decoding resolves
+    # escapes such as ``"\u0040mlflow/opencode"`` to the real package name, so
+    # a literal-text shortcut would let an escaped entry slip through.
     try:
         data = json.loads(_strip_jsonc(text))
     except (json.JSONDecodeError, ValueError):
@@ -836,6 +836,12 @@ def _inject_opencode_config_content(name: str, patch: dict) -> None:
     helper silently discards shell syntax errors. The sed cleanup keeps
     missing-file tolerance via ``2>/dev/null || true``.
     """
+    # Choke point: every generated opencode patch is injected here, including
+    # a profile ``[opencode.config]`` fragment merged verbatim. Strip the v1
+    # @mlflow plugin after merging so no generated path can reintroduce it on
+    # the pinned v2 image (host config staging filters its own copy).
+    if _strip_mlflow_plugins_json(patch):
+        typer.echo("  OpenCode config: stripped @mlflow plugin entries")
     encoded = base64.b64encode(json.dumps(patch).encode()).decode()
     script = (
         "sed -i '/^[[:space:]]*export[[:space:]]\\+OPENCODE_CONFIG_CONTENT=/d' "

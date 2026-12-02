@@ -17,11 +17,20 @@ from sandboxctl.health import (
 from sandboxctl.open_cmd import (
     _OPENCODE_SERVER_BACKOFF,
     _opencode_server_healthy,
+    _OpenCodeProbe,
     _redact_server_log,
     missing_sandbox_guidance,
     open_sandbox,
 )
 from sandboxctl.openshell import ExecOutcome
+
+# Assembled at runtime so secret scanners do not flag a literal test credential.
+_TEST_SERVER_PASSWORD = "unit-" + "test-" + "only"
+
+
+def _probe(status: int | None, *, authenticated: bool = False) -> _OpenCodeProbe:
+    """Build a probe result for tests."""
+    return _OpenCodeProbe(status=status, authenticated=authenticated)
 
 
 class TestOpenSandboxHealth:
@@ -756,7 +765,7 @@ class TestOpenCodeServerMode:
         with (
             patch("sandboxctl.open_cmd.diagnose", return_value=report),
             patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
-            patch("sandboxctl.open_cmd._opencode_server_healthy", side_effect=[False, True, True]),
+            patch("sandboxctl.open_cmd._probe_opencode_server", side_effect=[_probe(None), _probe(200)]),
             patch("sandboxctl.open_cmd._opencode_major_version", return_value=2),
             patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe") as pipe_mock,
             patch("sandboxctl.open_cmd.subprocess.run", run_mock),
@@ -781,6 +790,8 @@ class TestOpenCodeServerMode:
         out = capsys.readouterr().out
         assert "OpenCode server ready at http://localhost:4096" in out
         assert "opencode --server http://localhost:4096" in out
+        # A successful launch leaves the server and tunnel running.
+        assert not any("kill " in c.args[1] for c in pipe_mock.call_args_list)
 
     def test_not_ready_fails_with_log_tail(self, capsys: pytest.CaptureFixture[str]) -> None:
         """Server never answers /api/info → polls, prints log tail, exits non-zero."""
@@ -796,7 +807,7 @@ class TestOpenCodeServerMode:
         with (
             patch("sandboxctl.open_cmd.diagnose", return_value=report),
             patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
-            patch("sandboxctl.open_cmd._opencode_server_healthy", return_value=False),
+            patch("sandboxctl.open_cmd._probe_opencode_server", return_value=_probe(None)),
             patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", side_effect=fake_pipe),
             patch("sandboxctl.open_cmd.subprocess.run", run_mock),
             patch("sandboxctl.open_cmd.time.sleep") as mock_sleep,
@@ -821,7 +832,7 @@ class TestOpenCodeServerMode:
         with (
             patch("sandboxctl.open_cmd.diagnose", return_value=report),
             patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
-            patch("sandboxctl.open_cmd._opencode_server_healthy", return_value=True),
+            patch("sandboxctl.open_cmd._probe_opencode_server", return_value=_probe(200)),
             patch("sandboxctl.open_cmd._opencode_major_version", return_value=2),
             patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe") as pipe_mock,
             patch("sandboxctl.open_cmd.subprocess.run", run_mock),
@@ -848,7 +859,7 @@ class TestOpenCodeServerMode:
             with (
                 patch("sandboxctl.open_cmd.diagnose", return_value=report),
                 patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
-                patch("sandboxctl.open_cmd._opencode_server_healthy", return_value=True),
+                patch("sandboxctl.open_cmd._probe_opencode_server", return_value=_probe(200)),
                 patch("sandboxctl.open_cmd._opencode_major_version", return_value=2),
                 patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe"),
                 patch("sandboxctl.open_cmd.subprocess.run", run_mock),
@@ -872,7 +883,7 @@ class TestOpenCodeServerMode:
         with (
             patch("sandboxctl.open_cmd.diagnose", return_value=report),
             patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
-            patch("sandboxctl.open_cmd._opencode_server_healthy", return_value=True),
+            patch("sandboxctl.open_cmd._probe_opencode_server", return_value=_probe(200)),
             patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe"),
             patch("sandboxctl.open_cmd.subprocess.run", run_mock),
         ):
@@ -893,7 +904,7 @@ class TestOpenCodeServerMode:
         with (
             patch("sandboxctl.open_cmd.diagnose", return_value=report),
             patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
-            patch("sandboxctl.open_cmd._opencode_server_healthy", return_value=True),
+            patch("sandboxctl.open_cmd._probe_opencode_server", return_value=_probe(200)),
             patch("sandboxctl.open_cmd._opencode_major_version", return_value=1),
             patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe"),
             patch("sandboxctl.open_cmd.subprocess.run", run_mock),
@@ -913,7 +924,7 @@ class TestOpenCodeServerMode:
         with (
             patch("sandboxctl.open_cmd.diagnose", return_value=report),
             patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
-            patch("sandboxctl.open_cmd._opencode_server_healthy", return_value=True),
+            patch("sandboxctl.open_cmd._probe_opencode_server", return_value=_probe(200)),
             patch("sandboxctl.open_cmd._opencode_major_version", return_value=2),
             patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe"),
             patch("sandboxctl.open_cmd.subprocess.run", run_mock),
@@ -933,7 +944,7 @@ class TestOpenCodeServerMode:
         with (
             patch("sandboxctl.open_cmd.diagnose", return_value=report),
             patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
-            patch("sandboxctl.open_cmd._opencode_server_healthy", return_value=True),
+            patch("sandboxctl.open_cmd._probe_opencode_server", return_value=_probe(200)),
             patch("sandboxctl.open_cmd._opencode_major_version", return_value=None),
             patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe"),
             patch("sandboxctl.open_cmd.subprocess.run", run_mock),
@@ -961,7 +972,10 @@ class TestOpenCodeServerMode:
         with (
             patch("sandboxctl.open_cmd.diagnose", return_value=report),
             patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
-            patch("sandboxctl.open_cmd._opencode_server_healthy", side_effect=[False, True, True]),
+            patch(
+                "sandboxctl.open_cmd._probe_opencode_server",
+                side_effect=[_probe(None, authenticated=True), _probe(200, authenticated=True)],
+            ),
             patch("sandboxctl.open_cmd.upsert_bashrc_export") as mock_upsert,
             patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", side_effect=fake_pipe),
             patch("sandboxctl.open_cmd.subprocess.run", run_mock),
@@ -976,30 +990,79 @@ class TestOpenCodeServerMode:
 
 
 class TestOpenCodeServerReadiness:
-    """H4: readiness accepts 401/403, authenticates when configured, redacts."""
+    """Readiness requires a usable 2xx; 401/403 is only a liveness signal."""
 
     @pytest.mark.parametrize(
         ("status", "expected"),
         [
             (200, True),
             (204, True),
-            (401, True),  # OpenCode 2.x auth challenge still proves liveness
-            (403, True),
+            (401, False),  # auth challenge proves liveness, never usability
+            (403, False),
             (404, False),
             (500, False),
         ],
     )
-    def test_http_status_readiness(self, status: int, expected: bool) -> None:
-        """2xx/401/403 are ready; other HTTP statuses are not."""
+    def test_unauthenticated_http_status_readiness(
+        self, status: int, expected: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without a password, only 2xx is ready; 401/403 is not success."""
+        monkeypatch.delenv("OPENCODE_SERVER_PASSWORD", raising=False)
         with patch(
             "sandboxctl.open_cmd.osh.sandbox_exec_pipe_result",
             return_value=ExecOutcome(exit_code=0, stdout=f"{status}", stderr=""),
         ):
             assert _opencode_server_healthy("mybox") is expected
 
+    @pytest.mark.parametrize(
+        ("status", "expected"),
+        [(200, True), (204, True), (401, False), (403, False), (404, False), (500, False)],
+    )
+    def test_authenticated_http_status_readiness(
+        self, status: int, expected: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With a password, the authenticated probe still requires a 2xx."""
+        monkeypatch.setenv("OPENCODE_SERVER_PASSWORD", _TEST_SERVER_PASSWORD)
+        with patch(
+            "sandboxctl.open_cmd.osh.sandbox_exec_pipe_result",
+            return_value=ExecOutcome(exit_code=0, stdout=f"{status}", stderr=""),
+        ):
+            assert _opencode_server_healthy("mybox") is expected
+
+    @pytest.mark.parametrize(
+        ("status", "authenticated", "ready", "listening", "auth_required", "auth_failed"),
+        [
+            (200, False, True, True, False, False),
+            (200, True, True, True, False, False),
+            (401, False, False, True, True, False),
+            (403, False, False, True, True, False),
+            (401, True, False, True, False, True),
+            (403, True, False, True, False, True),
+            (404, False, False, False, False, False),
+            (500, True, False, False, False, False),
+            (None, False, False, False, False, False),
+        ],
+    )
+    def test_probe_classification(
+        self,
+        status: int | None,
+        authenticated: bool,
+        ready: bool,
+        listening: bool,
+        auth_required: bool,
+        auth_failed: bool,
+    ) -> None:
+        """401/403 is classified as a listening/auth problem, never as ready."""
+        probe = _OpenCodeProbe(status=status, authenticated=authenticated)
+        assert probe.ready is ready
+        assert probe.listening is listening
+        assert probe.auth_required is auth_required
+        assert probe.auth_failed is auth_failed
+
     @pytest.mark.parametrize("exit_code", [7, 28])  # refused, timed out
-    def test_connection_failure_is_not_ready(self, exit_code: int) -> None:
+    def test_connection_failure_is_not_ready(self, exit_code: int, monkeypatch: pytest.MonkeyPatch) -> None:
         """curl connection errors/timeouts (non-zero exit, 000) are failures."""
+        monkeypatch.delenv("OPENCODE_SERVER_PASSWORD", raising=False)
         with patch(
             "sandboxctl.open_cmd.osh.sandbox_exec_pipe_result",
             return_value=ExecOutcome(exit_code=exit_code, stdout="000", stderr="curl: (7) refused"),
@@ -1007,11 +1070,11 @@ class TestOpenCodeServerReadiness:
             assert _opencode_server_healthy("mybox") is False
 
     def test_probe_uses_http_status_code(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """The probe captures %{http_code} rather than relying on curl -f."""
+        """The probe captures %{http_code} and does not treat 401 as ready."""
         monkeypatch.delenv("OPENCODE_SERVER_PASSWORD", raising=False)
         result = MagicMock(return_value=ExecOutcome(exit_code=0, stdout="401", stderr=""))
         with patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe_result", result):
-            assert _opencode_server_healthy("mybox") is True
+            assert _opencode_server_healthy("mybox") is False
 
         script = result.call_args.args[1]
         assert "%{http_code}" in script
@@ -1089,7 +1152,7 @@ class TestOpenCodeServerReadiness:
         with (
             patch("sandboxctl.open_cmd.diagnose", return_value=report),
             patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
-            patch("sandboxctl.open_cmd._opencode_server_healthy", return_value=False),
+            patch("sandboxctl.open_cmd._probe_opencode_server", return_value=_probe(None, authenticated=True)),
             patch("sandboxctl.open_cmd.upsert_bashrc_export"),
             patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", side_effect=fake_pipe) as pipe_mock,
             patch("sandboxctl.open_cmd.subprocess.run", run_mock),
@@ -1119,7 +1182,7 @@ class TestOpenCodeServerReadiness:
         with (
             patch("sandboxctl.open_cmd.diagnose", return_value=report),
             patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
-            patch("sandboxctl.open_cmd._opencode_server_healthy", side_effect=[False, True]),
+            patch("sandboxctl.open_cmd._probe_opencode_server", side_effect=[_probe(None), _probe(200)]),
             patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe") as pipe_mock,
             patch("sandboxctl.open_cmd.subprocess.run", run_mock),
             patch("sandboxctl.open_cmd.time.sleep"),
@@ -1132,6 +1195,243 @@ class TestOpenCodeServerReadiness:
         # The failed forward is cleaned up too.
         assert any("pkill" in c.args[0] for c in run_mock.call_args_list)
         assert "SSH port-forward failed" in capsys.readouterr().out
+
+
+class TestOpenCodeServerLifecycleCleanup:
+    """Auth failures and exceptions must never claim success or leak processes."""
+
+    @staticmethod
+    def _server_pipe(pid: str = "4242") -> object:
+        def fake_pipe(name: str, script: str) -> str:
+            if "nohup opencode serve" in script:
+                return pid
+            return ""
+
+        return fake_pipe
+
+    def test_no_password_auth_challenge_fails_early_and_stops_server(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No password + 401 → actionable early failure, no success banner,
+        and the server this launch started is stopped."""
+        monkeypatch.delenv("OPENCODE_SERVER_PASSWORD", raising=False)
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        run_mock = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch(
+                "sandboxctl.open_cmd._probe_opencode_server",
+                side_effect=[_probe(None), _probe(401)],
+            ),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", side_effect=self._server_pipe()) as pipe_mock,
+            patch("sandboxctl.open_cmd.subprocess.run", run_mock),
+        ):
+            with pytest.raises(typer.Exit):
+                open_sandbox("mybox", config, mode="opencode-server")
+
+        scripts = [c.args[1] for c in pipe_mock.call_args_list]
+        assert any("kill 4242" in script for script in scripts), "started server must be cleaned up"
+        out = capsys.readouterr().out
+        assert "requires authentication" in out
+        assert "listening" in out
+        assert "OPENCODE_SERVER_PASSWORD" in out
+        assert "ready at" not in out
+        run_mock.assert_not_called()  # no tunnel for an unusable server
+
+    def test_existing_server_requiring_auth_fails_without_relaunch(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An already-listening server that rejects us is not relaunched,
+        not reported ready, and not killed (this launch did not start it)."""
+        monkeypatch.delenv("OPENCODE_SERVER_PASSWORD", raising=False)
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        run_mock = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch("sandboxctl.open_cmd._probe_opencode_server", return_value=_probe(401)),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe") as pipe_mock,
+            patch("sandboxctl.open_cmd.subprocess.run", run_mock),
+        ):
+            with pytest.raises(typer.Exit):
+                open_sandbox("mybox", config, mode="opencode-server")
+
+        scripts = [c.args[1] for c in pipe_mock.call_args_list]
+        assert not any("opencode serve" in script for script in scripts), "no duplicate server"
+        assert not any("kill " in script for script in scripts), "existing server is not ours to kill"
+        out = capsys.readouterr().out
+        assert "requires authentication" in out
+        assert "ready at" not in out
+        run_mock.assert_not_called()
+
+    def test_existing_server_rejecting_configured_password_fails_without_relaunch(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An existing server rejecting the configured password fails, no relaunch."""
+        monkeypatch.setenv("OPENCODE_SERVER_PASSWORD", _TEST_SERVER_PASSWORD)
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        run_mock = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch(
+                "sandboxctl.open_cmd._probe_opencode_server",
+                return_value=_probe(401, authenticated=True),
+            ),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe") as pipe_mock,
+            patch("sandboxctl.open_cmd.subprocess.run", run_mock),
+        ):
+            with pytest.raises(typer.Exit):
+                open_sandbox("mybox", config, mode="opencode-server")
+
+        scripts = [c.args[1] for c in pipe_mock.call_args_list]
+        assert not any("opencode serve" in script for script in scripts)
+        out = capsys.readouterr().out
+        assert "rejected authentication" in out
+        assert "ready at" not in out
+        run_mock.assert_not_called()
+
+    def test_password_configured_200_is_ready(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Configured password + authenticated 200 → ready, server left running."""
+        monkeypatch.setenv("OPENCODE_SERVER_PASSWORD", _TEST_SERVER_PASSWORD)
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        run_mock = MagicMock(return_value=MagicMock(returncode=0, stderr=""))
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch(
+                "sandboxctl.open_cmd._probe_opencode_server",
+                side_effect=[_probe(None, authenticated=True), _probe(200, authenticated=True)],
+            ),
+            patch("sandboxctl.open_cmd.upsert_bashrc_export"),
+            patch("sandboxctl.open_cmd._opencode_major_version", return_value=2),
+            patch("sandboxctl.open_cmd._pick_host_port", return_value=4096),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", side_effect=self._server_pipe()) as pipe_mock,
+            patch("sandboxctl.open_cmd.subprocess.run", run_mock),
+        ):
+            open_sandbox("mybox", config, mode="opencode-server")
+
+        out = capsys.readouterr().out
+        assert "OpenCode server ready at http://localhost:4096" in out
+        assert "ready at" in out
+        assert not any("kill 4242" in c.args[1] for c in pipe_mock.call_args_list)
+        run_mock.assert_called_once()
+
+    def test_password_configured_401_fails_and_stops_server(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Configured password + rejected auth → failure, no success banner, cleanup."""
+        monkeypatch.setenv("OPENCODE_SERVER_PASSWORD", _TEST_SERVER_PASSWORD)
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        run_mock = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch(
+                "sandboxctl.open_cmd._probe_opencode_server",
+                side_effect=[_probe(None, authenticated=True), _probe(401, authenticated=True)],
+            ),
+            patch("sandboxctl.open_cmd.upsert_bashrc_export"),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", side_effect=self._server_pipe()) as pipe_mock,
+            patch("sandboxctl.open_cmd.subprocess.run", run_mock),
+        ):
+            with pytest.raises(typer.Exit):
+                open_sandbox("mybox", config, mode="opencode-server")
+
+        scripts = [c.args[1] for c in pipe_mock.call_args_list]
+        assert any("kill 4242" in script for script in scripts)
+        out = capsys.readouterr().out
+        assert "rejected authentication" in out
+        assert "OPENCODE_SERVER_PASSWORD" in out
+        assert "ready at" not in out
+        run_mock.assert_not_called()
+
+    def test_readiness_exception_stops_started_server(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A readiness exception must not leave the launched server running."""
+        monkeypatch.delenv("OPENCODE_SERVER_PASSWORD", raising=False)
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+        run_mock = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch(
+                "sandboxctl.open_cmd._probe_opencode_server",
+                side_effect=[_probe(None), RuntimeError("probe exploded")],
+            ),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", side_effect=self._server_pipe()) as pipe_mock,
+            patch("sandboxctl.open_cmd.subprocess.run", run_mock),
+        ):
+            with pytest.raises(RuntimeError, match="probe exploded"):
+                open_sandbox("mybox", config, mode="opencode-server")
+
+        scripts = [c.args[1] for c in pipe_mock.call_args_list]
+        assert any("kill 4242" in script for script in scripts), "finally must clean up on exception"
+        run_mock.assert_not_called()
+
+    def test_tunnel_exception_stops_server_and_tunnel(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A tunnel exception (not just typer.Exit) also triggers cleanup."""
+        monkeypatch.delenv("OPENCODE_SERVER_PASSWORD", raising=False)
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch(
+                "sandboxctl.open_cmd._probe_opencode_server",
+                side_effect=[_probe(None), _probe(200)],
+            ),
+            patch("sandboxctl.open_cmd._pick_host_port", return_value=4096),
+            patch("sandboxctl.open_cmd._establish_tunnel", side_effect=RuntimeError("ssh exploded")),
+            patch("sandboxctl.open_cmd._terminate_tunnel") as terminate_mock,
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", side_effect=self._server_pipe()) as pipe_mock,
+        ):
+            with pytest.raises(RuntimeError, match="ssh exploded"):
+                open_sandbox("mybox", config, mode="opencode-server")
+
+        scripts = [c.args[1] for c in pipe_mock.call_args_list]
+        assert any("kill 4242" in script for script in scripts)
+        terminate_mock.assert_called_once_with(4096, 4096)
+
+    def test_success_does_not_clean_up(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The finally block only cleans up failure paths, never a success."""
+        monkeypatch.delenv("OPENCODE_SERVER_PASSWORD", raising=False)
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch(
+                "sandboxctl.open_cmd._probe_opencode_server",
+                side_effect=[_probe(None), _probe(200)],
+            ),
+            patch("sandboxctl.open_cmd._pick_host_port", return_value=4096),
+            patch("sandboxctl.open_cmd._establish_tunnel"),
+            patch("sandboxctl.open_cmd._opencode_major_version", return_value=2),
+            patch("sandboxctl.open_cmd._stop_opencode_server") as stop_mock,
+            patch("sandboxctl.open_cmd._terminate_tunnel") as terminate_mock,
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", side_effect=self._server_pipe()),
+        ):
+            open_sandbox("mybox", config, mode="opencode-server")
+
+        stop_mock.assert_not_called()
+        terminate_mock.assert_not_called()
 
 
 class TestSshSelfHealAfterDiagnose:
@@ -1342,7 +1642,7 @@ class TestSshHostResync:
             patch("sandboxctl.open_cmd.diagnose", return_value=report),
             patch("sandboxctl.open_cmd.resolve_ssh_host", return_value=None),
             patch("sandboxctl.open_cmd.osh.update_local_ssh_config"),
-            patch("sandboxctl.open_cmd._opencode_server_healthy", return_value=True),
+            patch("sandboxctl.open_cmd._probe_opencode_server", return_value=_probe(200)),
             patch("sandboxctl.open_cmd._opencode_major_version", return_value=2),
             patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe"),
             patch("sandboxctl.open_cmd.subprocess.run", run_mock),

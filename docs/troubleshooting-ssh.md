@@ -123,15 +123,18 @@ block). The tunnel itself is an `ssh -fNL` forward from a host port to
 `localhost:4096` inside the sandbox:
 
 - **Readiness**: the command only reports success after the server answers
-  `/api/info` inside the sandbox (polled with backoff, ~30s cap). An HTTP
-  401/403 counts as "listening": OpenCode 2.x protects `/api/info`, and the
-  auth challenge still proves the server is up. When
-  `OPENCODE_SERVER_PASSWORD` is configured the probe also sends basic auth
-  so a 200 is returned. If the server never comes up, the command stops the
+  `/api/info` inside the sandbox with a **2xx** (polled with backoff, ~30s
+  cap). OpenCode v2 protects `/api/info` and generates a password by
+  default, so an HTTP 401/403 means "listening" but **not usable**. When
+  `OPENCODE_SERVER_PASSWORD` is configured the probe sends basic auth; a
+  rejected challenge fails the command. Without a configured password, a
+  401/403 fails immediately with guidance to set `OPENCODE_SERVER_PASSWORD`
+  and re-run. If the server never comes up, the command stops the
   `opencode serve` process it started and prints a **redacted** tail of
   `/sandbox/.opencode-server.log` — read it for the actual startup error
   (bad port, missing binary, crashed startup). Credentials are never
-  printed.
+  printed. Any exception during readiness or tunnel setup also stops the
+  server/tunnel this launch created.
 - **Idempotency**: re-running `open --opencode-server` against a sandbox
   whose server is already healthy does **not** start a second server; it
   just re-establishes the tunnel. "Port already in use" errors from the
@@ -144,10 +147,13 @@ block). The tunnel itself is an `ssh -fNL` forward from a host port to
   the failing command, instead of printing a success banner. A failed launch
   also stops any `opencode serve` process it started, so no daemon is left
   behind.
-- **Auth**: set `OPENCODE_SERVER_PASSWORD` in the host environment before
-  running `open --opencode-server` to enable basic auth on the server. The
+- **Auth**: OpenCode v2's `opencode serve` generates a password by default,
+  so set `OPENCODE_SERVER_PASSWORD` in the host environment before running
+  `open --opencode-server`; the command requires an authenticated 2xx. The
   password is staged into the sandbox's `.bashrc` (base64-encoded) and is
-  never printed or logged. It is off by default.
+  never printed or logged. sandboxctl never reads or prints the generated
+  password. On older builds where server auth is off, an unauthenticated
+  2xx is still accepted.
 
 ### Stopping the server
 

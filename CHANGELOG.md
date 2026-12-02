@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.6.12 (2026-12-02)
+
+### Bug Fixes
+
+- **credentials**: Verified ownership and atomic auth updates
+  ([`125b5de`](https://github.com/butler54/sandboxctl/commit/125b5de1358fa1fe4d23054c15b9c84290d4c205))
+
+
 ## v2.6.11 (2026-12-02)
 
 ### Bug Fixes

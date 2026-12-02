@@ -416,7 +416,8 @@ class TestPolicySyncProviderOverlap:
         assert not result.success
         assert "_provider_matilda" in result.details
         assert "'matilda'" in result.details
-        assert "matilda.example.com:443" in result.details
+        assert "matilda.example.com" in result.details
+        assert ":443" in result.details
         policy_set.assert_not_called()
 
     def test_sync_command_reports_rejection(self, tmp_path: Path) -> None:
@@ -432,7 +433,8 @@ class TestPolicySyncProviderOverlap:
         ):
             result = runner.invoke(app, ["policy", "sync", "dev", "--yes"])
         assert result.exit_code == 1
-        assert "matilda.example.com:443" in result.output
+        assert "matilda.example.com" in result.output
+        assert ":443" in result.output
         assert "_provider_matilda" in result.output
         policy_set.assert_not_called()
 

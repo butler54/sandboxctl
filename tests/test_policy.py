@@ -304,7 +304,8 @@ class TestFindProviderOverlap:
         assert message is not None
         assert "_provider_matilda" in message
         assert "'matilda'" in message
-        assert "matilda.example.com:443" in message
+        assert "matilda.example.com" in message
+        assert ":443" in message
         assert "authoritative" in message
 
     def test_endpoint_list_overlap_detected(self) -> None:

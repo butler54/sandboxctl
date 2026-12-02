@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.6.0 (2026-12-02)
+
+### Features
+
+- **doctor**: Surface remote MCP auth status
+  ([`63acb04`](https://github.com/butler54/sandboxctl/commit/63acb044a87ffc45aeae7bb85f05b0be44d0dd5a))
+
+
 ## v2.5.0 (2026-12-02)
 
 ### Features

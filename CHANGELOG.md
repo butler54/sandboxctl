@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.6 (2026-12-02)
+
+### Bug Fixes
+
+- **pi**: Version credentials per endpoint and upload config atomically
+  ([`7133b2f`](https://github.com/butler54/sandboxctl/commit/7133b2f395c02956b147382235fe80dca60d2977))
+
+
 ## v2.8.5 (2026-12-02)
 
 ### Bug Fixes

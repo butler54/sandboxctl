@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.7.1 (2026-12-02)
+
+### Bug Fixes
+
+- **pi**: Stage only validated in-scope providers with usable models
+  ([`dd1ce9b`](https://github.com/butler54/sandboxctl/commit/dd1ce9be0c6182c19b9652992491f20e0dd25082))
+
+
 ## v2.7.0 (2026-12-02)
 
 ### Features

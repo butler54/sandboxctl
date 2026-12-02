@@ -2,6 +2,17 @@
 
 <!-- version list -->
 
+## v2.0.0 (2026-12-02)
+
+### Features
+
+- **config**: Remove the built-in matilda provider shorthand
+  ([`506f037`](https://github.com/butler54/sandboxctl/commit/506f03709feee87e01fd5aaadbc76098f01752bd))
+
+- **ssh**: Deprecate generated [ssh] profile blocks
+  ([`e1c5fae`](https://github.com/butler54/sandboxctl/commit/e1c5fae0220783867946dc743eb990d4cb6a2932))
+
+
 ## v1.37.0 (2026-12-02)
 
 ### Continuous Integration

@@ -2,6 +2,26 @@
 
 <!-- version list -->
 
+## v2.6.14 (2026-12-02)
+
+### Bug Fixes
+
+- **create**: Validate associations before provisioning and handle write failures
+  ([`322336b`](https://github.com/butler54/sandboxctl/commit/322336b32029af69ff0935ac4d8bed7111bfc4b2))
+
+- **credentials**: Make export updates atomic and private
+  ([`c4ad52e`](https://github.com/butler54/sandboxctl/commit/c4ad52e6dad6e686d266e8b909a7956b59c39788))
+
+- **mcp**: Redact the full auth log before tailing
+  ([`a2c8fae`](https://github.com/butler54/sandboxctl/commit/a2c8faef624bcf7838a9ac194873fb2cd514a52d))
+
+- **recover**: Require independent container identity evidence
+  ([`f678e57`](https://github.com/butler54/sandboxctl/commit/f678e571f5d15dfbf40a4006141f7d055091858a))
+
+- **ssh**: Treat unmarked dotted aliases as ambiguous in both directions
+  ([`1d286db`](https://github.com/butler54/sandboxctl/commit/1d286dbb53ad145b4d193a00f153ed0b3a32290e))
+
+
 ## v2.6.13 (2026-12-02)
 
 ### Bug Fixes

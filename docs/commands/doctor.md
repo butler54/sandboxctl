@@ -60,9 +60,10 @@ fail; only matching per-model metadata is read.
 
 Settings are validated through the same plan: a stale host `defaultProvider`
 is replaced by a generated enabled provider, a built-in `openai` default must
-resolve in the OpenAI catalog for the sandbox's detected pi release (the
-default image pins 1.7.0; an unknown release validates model shape only and
-warns rather than rejecting against the wrong catalog), with or without a
+resolve in the OpenAI catalog for the sandbox's detected pi release (a
+profile-local Containerfile is unverified before launch, so an unknown
+release validates model shape only and warns rather than rejecting against
+the wrong catalog), with or without a
 scoped `[opencode.openai_models].<account>` list, and symlinked or unreadable
 `settings.json`, `advisor.json`, or `APPEND_SYSTEM.md` files are rejected. A
 missing scoped OpenAI account credential reports `pi-credential-openai`,
@@ -71,19 +72,29 @@ complete pi plan (providers, env-var uniqueness/collisions, models, defaults,
 and the scoped account credential) before it mutates any credential; an
 invalid plan fails without changing secrets. A valid plan is re-staged and
 the scoped custom-provider and OpenAI account credentials are re-injected, so
-rotated keys reach a running pi sandbox.
+rotated keys reach a running pi sandbox. Every in-scope custom-provider
+credential is read before any mutation: if a newly selected provider is
+missing its key, the fix is refused (no export changes, no config push) even
+when it reuses an env var that still holds the previous provider's key. If
+the config upload fails after credentials were refreshed, doctor reports the
+credential/config mismatch and tells you to re-run after fixing the upload
+error or recreate the sandbox.
 
 Agent identity comes from the agent persisted in the sandbox association at
-creation (or an explicit `policy sync --profile` repair), not from the
-absence of `/sandbox/.pi/agent/models.json` and not from the profile's
+creation. Only an explicit `policy sync --profile <profile> --repair-agent`
+may replace it; an ordinary `policy sync --profile` preserves the recorded
+identity even when the profile was edited. Identity is not inferred from the
+absence of `/sandbox/.pi/agent/models.json` and never follows the profile's
 current, user-editable `agent` value: a partially staged pi sandbox still
 validates and re-stages the pi plan instead of being treated as OpenCode.
 Editing a profile from opencode to pi (or back) contradicts the recorded
 identity and makes `doctor --fix` fail closed with an `agent identity` result
 without changing credentials. Legacy associations without a recorded identity
-fall back to the profile. When the recorded/profile identity and explicit
-filesystem markers disagree, or when no identity resolves and no unambiguous
-marker exists, `doctor --fix` also fails closed and changes no credentials. `doctor` also logs a warning for a pi profile that sets
+fall back to the profile, except that explicit OpenCode markers contradicting
+a pi profile fail closed until the sandbox is recreated or explicitly
+repaired. When the recorded/profile identity and explicit filesystem markers
+disagree, or when no identity resolves and no unambiguous marker exists,
+`doctor --fix` also fails closed and changes no credentials. `doctor` also logs a warning for a pi profile that sets
 `[opencode.config]` — pi reads its own staged `~/.pi/agent` configuration, so
 that fragment is silently ignored.
 

@@ -1,9 +1,13 @@
 # sandboxctl open
 
-Open an existing sandbox. By default this launches the coding agent selected
-by the sandbox's profile (`agent` key — OpenCode unless the profile sets
-`agent = "pi"`), resuming the most recent session in the sandbox's default
-workspace.
+Open an existing sandbox. By default this launches the coding agent recorded
+when the sandbox was created (OpenCode unless the association says `pi`),
+resuming the most recent session in the sandbox's default workspace. The
+recorded identity wins over the profile's current `agent` key; the profile is
+only used for legacy associations with no recorded identity. If a profile was
+edited to a different agent, `open` keeps the recorded agent and prints
+`--repair-agent` guidance instead of launching an agent the sandbox was not
+configured for.
 
 ## Usage
 
@@ -26,22 +30,23 @@ sandboxctl open NAME [--new] [--shell | --code-only | --claude-only | --pi-only 
 | `--code-only` | Open VS Code only |
 | `--claude-only` | Open Claude Code (legacy, deprecated — prefer pi/OpenCode) |
 | `--pi-only` | Open the pi coding agent |
-| `--code` | Open VS Code and the profile's coding agent (OpenCode by default; pi for `agent = "pi"` profiles) |
+| `--code` | Open VS Code and the sandbox's recorded coding agent (OpenCode by default; pi for pi sandboxes) |
 | `--opencode-server` | Start the OpenCode server (waits for an authenticated 2xx) and set up an SSH port-forward; requires `OPENCODE_SERVER_PASSWORD` on OpenCode v2 |
 
 ## Session behavior
 
-- **Default** (`sandboxctl open NAME`): the profile's coding agent resumes
+- **Default** (`sandboxctl open NAME`): the recorded coding agent resumes
   the most recent session in the sandbox's default workspace — OpenCode runs
-  `opencode -c` unless the profile sets `agent = "pi"`, in which case pi
-  runs. If there is no prior session (for example on a freshly created
+  `opencode -c` unless the sandbox was created as pi, in which case pi
+  runs. An edited profile does not change this; use `--repair-agent` only
+  after verifying the sandbox's real agent. If there is no prior session (for example on a freshly created
   sandbox), a new session starts automatically. Claude Code mode behaves the
   same way (`claude --continue`, falling back to a fresh session), and so
   does pi mode (`pi --continue`, falling back to a fresh session).
 - **`--code`** (`sandboxctl open NAME --code`): opens VS Code and then the
-  profile's coding agent in the current terminal — OpenCode by default, pi
-  for profiles with `agent = "pi"`. Explicit agent flags (`--pi-only`,
-  `--claude-only`) override the profile default and launch only that agent;
+  sandbox's recorded coding agent in the current terminal — OpenCode by
+  default, pi for pi sandboxes. Explicit agent flags (`--pi-only`,
+  `--claude-only`) override the recorded agent and launch only that agent;
   `--code-only` launches VS Code alone.
 - **`--new`** (`sandboxctl open NAME --new`): a fresh session starts and the
   most recent session is left untouched for later resumption. With

@@ -1937,6 +1937,25 @@ class TestOpenDefaultModeAssociation:
 
         assert _resolve_default_mode("mybox", config) == "opencode"
 
+    def test_recorded_identity_overrides_edited_profile(self, tmp_path: Path) -> None:
+        """Editing piagent.toml to pi must not launch pi in an OpenCode sandbox."""
+        config = self._config_with_profile(tmp_path, agent="pi")
+        record_policy_association(config, "mybox", "piagent", "opencode")
+
+        assert _resolve_default_mode("mybox", config) == "opencode"
+
+    def test_profile_edit_mismatch_prints_repair_guidance(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        config = self._config_with_profile(tmp_path, agent="pi")
+        record_policy_association(config, "mybox", "piagent", "opencode")
+
+        assert _resolve_default_mode("mybox", config) == "opencode"
+        out = capsys.readouterr().out
+        assert "created with agent 'opencode'" in out
+        assert "--repair-agent" in out
+        assert "verifying" in out
+
     def test_association_resolves_default_repo(self, tmp_path: Path) -> None:
         """default_repo comes from the SAME association-resolved profile as
         the launch mode (not from a profile loaded by sandbox name)."""
@@ -1988,6 +2007,41 @@ class TestOpenDefaultModeAssociation:
         record_policy_association(config, "mybox", "piagent")
 
         assert _resolve_default_mode("mybox", config) == "opencode"
+
+
+class TestPiVersionAssumption:
+    def test_profile_local_containerfile_is_unknown(self) -> None:
+        """A profile-local Containerfile can ship any pi release; never assume 1.7.0."""
+        from sandboxctl.create import _pi_effective_pi_version
+        from sandboxctl.pi_catalog import PI_VERSION
+
+        profile = Profile(name="pi", agent="pi")
+        assert profile.sandbox.containerfile == "Containerfile"
+        assert _pi_effective_pi_version(profile, None) is None
+        # Host-only staging (no profile) keeps the documented pinned default.
+        assert _pi_effective_pi_version(None, None) == PI_VERSION
+        # An explicit detected version always wins.
+        assert _pi_effective_pi_version(profile, "1.8.4") == "1.8.4"
+        # An explicit empty string means unknown.
+        assert _pi_effective_pi_version(profile, "") == ""
+
+    def test_profile_containerfile_validates_openai_models_shape_only(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Create-time staging must not reject an unverified image against 1.7.0."""
+        profile = Profile(name="pi", agent="pi")
+        with caplog.at_level("WARNING"):
+            _, models, settings, _, _ = _stage_pi(
+                tmp_path,
+                _pi_config(tmp_path, {"acme": ACME}, openai_accounts=["work"]),
+                profile,
+                models=None,
+                settings={"defaultProvider": "openai", "defaultModel": "gpt-5.6"},
+            )
+
+        assert "openai" in models["providers"]
+        assert settings["defaultModel"] == "gpt-5.6"
+        assert any("shape only" in record.message for record in caplog.records)
 
 
 # ---------------------------------------------------------------------------
@@ -2061,12 +2115,70 @@ class TestDoctorAgentAwarePush:
 
         # "opencode" here is what the old probe returned when models.json was
         # missing; persisted pi identity must still validate and re-stage pi.
-        results, mock_push, mock_inject, mock_refresh = self._run_fix(cfg, probe="opencode", profile=profile)
+        with patch("sandboxctl.doctor.lookup_policy_agent", return_value="pi"):
+            results, mock_push, mock_inject, mock_refresh = self._run_fix(cfg, probe="opencode", profile=profile)
 
-        mock_push.assert_called_once_with("mybox", cfg, profile)
+        mock_push.assert_called_once_with("mybox", cfg, profile, "")
         mock_inject.assert_called_once_with("mybox", cfg, profile)
         mock_refresh.assert_not_called()
         assert results[-1].name == "pi config"
+        assert results[-1].success is True
+
+    def test_legacy_pi_profile_with_opencode_markers_fails_closed(self) -> None:
+        """A pre-identity association must not trust an edited profile when the
+        sandbox has explicit OpenCode markers."""
+        cfg = MagicMock()
+        profile = MagicMock()
+        profile.agent = "pi"
+        profile.name = "pi-profile"
+        check = MagicMock()
+        check.check_name = "GitLab PAT"
+
+        from sandboxctl.doctor import fix_sandbox_credentials
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="opencode"),
+            patch("sandboxctl.create.push_pi_configuration") as mock_push,
+            patch("sandboxctl.create._refresh_opencode_configuration") as mock_refresh,
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+            patch("sandboxctl.doctor.lookup_policy_agent", return_value=None),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[check])
+
+        check.fix.assert_not_called()
+        mock_push.assert_not_called()
+        mock_refresh.assert_not_called()
+        assert len(results) == 1
+        assert results[0].name == "agent identity"
+        assert results[0].success is False
+        assert "explicit OpenCode markers" in results[0].details
+        assert "No credentials were changed" in results[0].details
+
+    def test_doctor_passes_detected_pi_version_to_repush(self) -> None:
+        """A detected release is forwarded explicitly, never re-derived."""
+        from sandboxctl.doctor import fix_sandbox_credentials
+
+        cfg = MagicMock()
+        profile = MagicMock()
+        profile.agent = "pi"
+        profile.name = "pi-profile"
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
+            patch("sandboxctl.create._detect_pi_version", return_value="1.8.4"),
+            patch("sandboxctl.create._plan_pi_staging", return_value=MagicMock()),
+            patch("sandboxctl.create._require_pi_openai_account_credential"),
+            patch("sandboxctl.create.push_pi_configuration") as mock_push,
+            patch("sandboxctl.create._inject_pi_openai_account_secrets"),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[])
+
+        mock_push.assert_called_once_with("mybox", cfg, profile, "1.8.4")
         assert results[-1].success is True
 
     def test_doctor_scopes_provider_collision_check_to_the_profile(self, tmp_path: Path) -> None:
@@ -2192,7 +2304,7 @@ class TestDoctorAgentAwarePush:
             cfg, probe=RuntimeError("sandbox unreachable"), profile=profile
         )
 
-        mock_push.assert_called_once_with("mybox", cfg, profile)
+        mock_push.assert_called_once_with("mybox", cfg, profile, "")
         mock_inject.assert_called_once_with("mybox", cfg, profile)
         mock_refresh.assert_not_called()
         assert results[-1].name == "pi config"
@@ -2240,7 +2352,7 @@ class TestDoctorAgentAwarePush:
         noisy_probe = "Welcome to the sandbox\nLast login: yesterday\npi"
         results, mock_push, mock_inject, mock_refresh = self._run_fix(cfg, probe=noisy_probe, profile=profile)
 
-        mock_push.assert_called_once_with("mybox", cfg, profile)
+        mock_push.assert_called_once_with("mybox", cfg, profile, "")
         mock_inject.assert_called_once_with("mybox", cfg, profile)
         mock_refresh.assert_not_called()
         assert results[-1].name == "pi config"
@@ -2280,6 +2392,7 @@ class TestDoctorAgentAwarePush:
         assert results[-1].success is False
         assert results[-1].name == "pi config"
         assert "upload failed" in results[-1].details
+        assert "credential/config mismatch" in results[-1].details
 
     def test_pi_fix_reinjects_rotated_openai_account_key(self) -> None:
         """doctor --fix must refresh the scoped OpenAI alias, not just the files."""
@@ -2302,7 +2415,7 @@ class TestDoctorAgentAwarePush:
         ):
             results = fix_sandbox_credentials("mybox", cfg, checks=[])
 
-        mock_push.assert_called_once_with("mybox", cfg, profile)
+        mock_push.assert_called_once_with("mybox", cfg, profile, "")
         mock_inject.assert_called_once_with("mybox", cfg, profile)
         assert results[-1].success is True
 

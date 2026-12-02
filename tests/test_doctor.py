@@ -40,7 +40,7 @@ from sandboxctl.doctor import (
     fix_sandbox_credentials,
     remote_mcp_servers_from_fragment,
 )
-from sandboxctl.models import CredentialConfig
+from sandboxctl.models import CredentialConfig, OpencodeProfileConfig, Profile
 from sandboxctl.openshell import SshAliasAmbiguityError
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -1058,6 +1058,60 @@ class _FakeBashrcSandbox:
 
 
 class TestProviderCredentialReconcile:
+    def test_provider_switch_missing_shared_env_credential_aborts_before_mutation(self, tmp_path: Path) -> None:
+        """A -> B sharing an env var must not push B's config with A's key."""
+        alpha = CustomProviderConfig(
+            base_url="https://alpha.example/v1",
+            models=["m"],
+            api_key_env="SHARED_KEY",
+            keychain_service="alpha-key",
+        )
+        beta = CustomProviderConfig(
+            base_url="https://beta.example/v1",
+            models=["m"],
+            api_key_env="SHARED_KEY",
+            keychain_service="beta-key",
+        )
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"alpha": alpha, "beta": beta}),
+        )
+        profile = Profile(
+            name="mybox",
+            opencode=OpencodeProfileConfig(enabled_providers=["beta"]),
+        )
+        check = MagicMock()
+        check.check_name = "Custom providers"
+        check.requires_resolved_profile = True
+        scripts: list[str] = []
+
+        def fake_exec(_name: str, script: str) -> str:
+            scripts.append(script)
+            return "opencode"
+
+        def credential(service: str, _account: str) -> str | None:
+            return "old-alpha-secret" if service == "alpha-key" else None
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", side_effect=credential),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.doctor._probe_sandbox_agent", return_value="opencode"),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[check])
+
+        check.fix.assert_not_called()
+        assert not any("OPENCODE_CONFIG_CONTENT" in script for script in scripts)
+        assert not any("SHARED_KEY" in script or "bashrc" in script for script in scripts)
+        assert len(results) == 1
+        assert results[0].name == "Custom providers"
+        assert results[0].success is False
+        assert "beta (beta-key)" in results[0].details
+        assert "No credentials were changed" in results[0].details
+        assert "no agent config was pushed" in results[0].details
+
     def test_unresolved_profile_never_injects_provider_secrets(self, tmp_path: Path) -> None:
         """H2: unknown scope must not fall back to injecting every provider key."""
         cfg = _write_provider_config(tmp_path)

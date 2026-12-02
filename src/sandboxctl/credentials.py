@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 
 
 class CredentialBackend(ABC):
@@ -214,3 +215,48 @@ def upsert_bashrc_export(sandbox_name: str, variable: str, value: str) -> None:
         f">> /sandbox/.bashrc"
     )
     osh.sandbox_exec_pipe(sandbox_name, script)
+
+
+def remove_bashrc_export(sandbox_name: str, variable: str) -> bool:
+    """Remove a sandboxctl-managed ``export VARIABLE=`` line from ``.bashrc``.
+
+    Only valid environment variable names are accepted, so the generated
+    ``sed`` expression cannot be broadened into an arbitrary pattern. Like
+    :func:`upsert_bashrc_export`, this matches indented and legacy forms and
+    is idempotent: deleting an absent line succeeds without changing the
+    file. Callers must pass only variables sandboxctl itself injected; the
+    command never reads or writes the secret value.
+
+    Returns:
+        ``True`` once the removal command has been dispatched.
+    """
+    if not _ENV_VAR_PATTERN.fullmatch(variable):
+        msg = f"Invalid environment variable name: {variable!r}"
+        raise ValueError(msg)
+    # Deferred import to avoid a circular import: openshell (indirectly)
+    # imports this module, and tests patch ``sandboxctl.openshell``.
+    from sandboxctl import openshell as osh
+
+    script = f"sed -i '/^[[:space:]]*export[[:space:]]\\+{variable}=/d' /sandbox/.bashrc 2>/dev/null || true"
+    osh.sandbox_exec_pipe(sandbox_name, script)
+    return True
+
+
+def remove_bashrc_exports(sandbox_name: str, variables: Iterable[str]) -> list[str]:
+    """Remove several sandboxctl-managed exports from a sandbox's ``.bashrc``.
+
+    Names are validated and de-duplicated first, so a bad name fails before
+    any sandbox command runs. Removal is idempotent and secret-safe; see
+    :func:`remove_bashrc_export`.
+
+    Returns:
+        The sorted variable names whose removal was dispatched.
+    """
+    names = sorted(set(variables))
+    for variable in names:
+        if not _ENV_VAR_PATTERN.fullmatch(variable):
+            msg = f"Invalid environment variable name: {variable!r}"
+            raise ValueError(msg)
+    for variable in names:
+        remove_bashrc_export(sandbox_name, variable)
+    return names

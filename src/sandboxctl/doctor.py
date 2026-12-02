@@ -6,6 +6,7 @@ import base64
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -15,7 +16,7 @@ from pathlib import Path
 
 from sandboxctl import openshell as osh
 from sandboxctl.config import SandboxctlConfig, resolved_custom_providers
-from sandboxctl.credentials import get_credential, upsert_bashrc_export
+from sandboxctl.credentials import get_credential, remove_bashrc_exports, upsert_bashrc_export
 from sandboxctl.health import diagnose
 from sandboxctl.models import SSH_DEPRECATION_MESSAGE, CredentialConfig, Profile
 from sandboxctl.policy import (
@@ -51,6 +52,13 @@ class DoctorReport:
 
 class CredentialCheck(ABC):
     """Single credential check with host validation and sandbox injection."""
+
+    #: Whether this check injects provider-scoped secrets. When True, a
+    #: sandbox fix must not run without a resolved profile: ``profile=None``
+    #: means "every configured provider" in the provider-scope helpers, which
+    #: would widen credentials exactly when the sandbox's real scope is
+    #: unknown (#240 follow-up).
+    requires_resolved_profile: bool = False
 
     @property
     @abstractmethod
@@ -810,6 +818,8 @@ class CustomProvidersCheck(CredentialCheck):
     is checked — the pre-#240 behavior.
     """
 
+    requires_resolved_profile = True
+
     @property
     def check_name(self) -> str:
         return "Custom providers"
@@ -863,6 +873,15 @@ class CustomProvidersCheck(CredentialCheck):
         allowlist, disabled = _provider_credential_scope(config, profile)
         scoped = {provider_id for provider_id in providers if _in_scope({provider_id}, allowlist, disabled)}
         skipped = sorted(set(providers) - scoped)
+        # Revoke previously injected exports for providers the resolved scope
+        # no longer enables (#240 follow-up). Only configured providers'
+        # api_key_env names are considered, so unrelated .bashrc lines are
+        # untouched; a shared env name retained by an in-scope provider is not
+        # removed.
+        scoped_env_vars = {providers[provider_id].api_key_env for provider_id in scoped}
+        revoked_env_vars = sorted({provider.api_key_env for provider in providers.values()} - scoped_env_vars)
+        if revoked_env_vars:
+            remove_bashrc_exports(sandbox_name, revoked_env_vars)
         account = os.environ.get("USER", "")
         injected: list[str] = []
         missing: list[str] = []
@@ -886,6 +905,8 @@ class CustomProvidersCheck(CredentialCheck):
         details = f"Injected env var(s): {', '.join(injected)}"
         if skipped:
             details += f"; skipped (not enabled for this profile): {', '.join(skipped)}"
+        if revoked_env_vars:
+            details += f"; revoked out-of-scope export(s): {', '.join(revoked_env_vars)}"
         return FixResult(
             success=True,
             name=self.check_name,
@@ -1346,6 +1367,94 @@ def check_profile_readiness(config: SandboxctlConfig) -> dict[str, list[str]]:
     return readiness
 
 
+def _provider_secret_env_scope(
+    config: SandboxctlConfig,
+    profile: Profile | None,
+    *,
+    include_custom: bool = True,
+) -> tuple[list[str], list[str]]:
+    """Return ``(managed, in_scope)`` env var names for provider secrets.
+
+    ``managed`` is every variable sandboxctl injects for a configured custom
+    provider or OpenAI account. ``in_scope`` is the subset the profile's
+    effective allowlist/denylist keeps. Only these names are ever considered
+    for reconciliation, so unrelated ``.bashrc`` exports are never touched.
+
+    ``include_custom=False`` skips custom providers because the caller runs
+    the custom-provider check itself (avoiding a duplicate removal command).
+
+    ``_in_scope`` mirrors create-time injection exactly: an OpenAI account's
+    generated ``openai-<name>`` provider and (for the first account) the
+    built-in ``openai`` provider are evaluated as a set, because create
+    injects the account's env var when any of its provider ids is enabled.
+    """
+    from sandboxctl.create import (
+        _in_scope,
+        _openai_account_provider_ids,
+        _provider_credential_scope,
+    )
+
+    allowlist, disabled = _provider_credential_scope(config, profile)
+    managed: set[str] = set()
+    in_scope: set[str] = set()
+
+    if include_custom:
+        for provider_id, provider in resolved_custom_providers(config.opencode).items():
+            managed.add(provider.api_key_env)
+            if _in_scope({provider_id}, allowlist, disabled):
+                in_scope.add(provider.api_key_env)
+
+    accounts = getattr(config.opencode, "openai_accounts", [])
+    if isinstance(accounts, list):
+        for index, account in enumerate(accounts):
+            if not isinstance(account, str):
+                continue
+            suffix = re.sub(r"[^A-Z0-9]", "_", account.upper())
+            names = {f"OPENAI_API_KEY_{suffix}"}
+            if index == 0:
+                names.add("OPENAI_API_KEY")
+            managed.update(names)
+            if _in_scope(_openai_account_provider_ids(account, index), allowlist, disabled):
+                in_scope.update(names)
+
+    return sorted(managed), sorted(in_scope)
+
+
+def _reconcile_provider_env_exports(
+    sandbox_name: str,
+    config: SandboxctlConfig,
+    profile: Profile | None,
+    *,
+    include_custom: bool = True,
+) -> FixResult | None:
+    """Remove managed provider exports the resolved profile no longer enables.
+
+    Narrowing a profile (adding ``enabled_providers`` or ``disabled_providers``)
+    previously left the old secret exported in a running sandbox: the fixes
+    skipped re-injecting it but never revoked it. This reconciles only the
+    variables sandboxctl manages for configured providers/OpenAI accounts,
+    retaining in-scope exports and leaving every unrelated line untouched.
+
+    A ``None`` profile means the effective scope is unknown. In that case no
+    export is removed (and no fix should have injected one); the caller
+    reports the unresolved-profile skip instead.
+    """
+    if profile is None:
+        return None
+
+    managed, in_scope = _provider_secret_env_scope(config, profile, include_custom=include_custom)
+    revoked = sorted(set(managed) - set(in_scope))
+    if not revoked:
+        return None
+
+    removed = remove_bashrc_exports(sandbox_name, revoked)
+    return FixResult(
+        success=True,
+        name="Provider credentials",
+        details=f"Removed out-of-scope managed export(s): {', '.join(removed)}",
+    )
+
+
 def fix_sandbox_credentials(
     sandbox_name: str,
     config: SandboxctlConfig,
@@ -1418,6 +1527,26 @@ def fix_sandbox_credentials(
 
     results: list[FixResult] = []
     for chk in target_checks:
+        # A provider-scoped fix with no resolved profile would read the scope
+        # as "everything configured" (profile=None) and inject a broader
+        # credential set than the sandbox is entitled to. Refuse instead and
+        # surface the missing association; ambient credentials (GitHub,
+        # GitLab, SSH, ...) still fix normally.
+        if profile is None and chk.requires_resolved_profile is True:
+            results.append(
+                FixResult(
+                    success=False,
+                    name=chk.check_name,
+                    details=(
+                        "Skipped provider credential injection: "
+                        f"{profile_error or 'no profile is associated with this sandbox'}. "
+                        "Refusing to inject an unrestricted provider secret set; run "
+                        f"`sandboxctl policy sync {sandbox_name} --profile <profile>` "
+                        "(or recreate the sandbox) to associate a profile."
+                    ),
+                )
+            )
+            continue
         try:
             results.append(chk.fix(sandbox_name, config, profile))
         except Exception as exc:  # noqa: BLE001
@@ -1428,6 +1557,31 @@ def fix_sandbox_credentials(
                     details=f"Injection failed: {exc}",
                 )
             )
+
+    # Reconcile managed provider exports after the fixes: a profile that was
+    # narrowed since the sandbox was created must revoke the now out-of-scope
+    # secrets (and a missing key must not leave a previously injected one
+    # behind). Only resolved profiles have a knowable scope.
+    try:
+        # CustomProvidersCheck revokes its own out-of-scope exports; only
+        # account for them here when that check is not part of this run.
+        runs_custom_check = any(isinstance(chk, CustomProvidersCheck) for chk in target_checks)
+        provider_reconcile = _reconcile_provider_env_exports(
+            sandbox_name,
+            config,
+            profile,
+            include_custom=not runs_custom_check,
+        )
+        if provider_reconcile is not None:
+            results.append(provider_reconcile)
+    except Exception as exc:  # noqa: BLE001
+        results.append(
+            FixResult(
+                success=False,
+                name="Provider credentials",
+                details=f"Scope reconciliation failed: {exc}",
+            )
+        )
 
     # Re-push the sandbox's agent configuration (#247): the regenerated
     # OPENCODE_CONFIG_CONTENT patch for opencode sandboxes, the staged pi

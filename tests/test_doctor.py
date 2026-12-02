@@ -18,6 +18,7 @@ from sandboxctl.doctor import (
     ALL_CHECKS,
     CABundleCheck,
     CheckResult,
+    CustomProvidersCheck,
     FixResult,
     GCloudADCCheck,
     GitHubPATCheck,
@@ -918,6 +919,182 @@ class TestOrchestration:
         assert result.success is False
         assert "could not be resolved" in result.details
         assert "left untouched" in result.details
+
+
+# =========================================================================
+# Provider credential scope reconciliation (H2/H3)
+# =========================================================================
+
+_PROVIDER_CONFIG = """\
+[opencode]
+openai_accounts = ["alpha", "beta"]
+
+[opencode.custom_providers.enmaas]
+base_url = "https://enmaas.example.com/v1"
+models = ["glm"]
+api_key_env = "ENMAAS_KEY"
+keychain_service = "sandboxctl-enmaas-api-key"
+
+[opencode.custom_providers.my-llm]
+base_url = "https://llm.example.com/v1"
+models = ["llm-1"]
+api_key_env = "MY_LLM_API_KEY"
+keychain_service = "sandboxctl-my-llm-api-key"
+"""
+
+_PROVIDER_EXPORTS = [
+    'export ENMAAS_KEY="$(old)"',
+    'export MY_LLM_API_KEY="$(old)"',
+    'export OPENAI_API_KEY_ALPHA="$(old)"',
+    'export OPENAI_API_KEY="$(old)"',
+    'export OPENAI_API_KEY_BETA="$(old)"',
+    "export UNRELATED=keep-me",
+]
+
+
+def _write_provider_config(tmp_path: Path, profile_body: str = "[opencode]\n") -> SandboxctlConfig:
+    """Write a provider-heavy host config and a ``mybox`` profile."""
+    (tmp_path / "config.toml").write_text(_PROVIDER_CONFIG)
+    profiles = tmp_path / "profiles"
+    profiles.mkdir(exist_ok=True)
+    (profiles / "mybox.toml").write_text(profile_body)
+    return load_config(config_dir=tmp_path)
+
+
+class _FakeBashrcSandbox:
+    """Apply generated sed/upsert scripts to an in-memory .bashrc.
+
+    The real shell commands are single-purpose and deterministic, so a tiny
+    interpreter is enough to verify reconciliation semantics (removal,
+    retention, idempotence) without needing a live sandbox.
+    """
+
+    _REMOVE_RE = re.compile(r"export\[\[:space:\]\]\\\+([A-Za-z0-9_]+)=")
+    _UPSERT_RE = re.compile(r"printf 'export ([A-Za-z0-9_]+)=")
+
+    def __init__(self, lines: list[str]) -> None:
+        self.lines = list(lines)
+
+    def exec(self, _name: str, script: str) -> str:
+        for match in self._REMOVE_RE.finditer(script):
+            variable = match.group(1)
+            self.lines = [line for line in self.lines if not re.match(rf"^\s*export\s+{variable}=", line)]
+        for match in self._UPSERT_RE.finditer(script):
+            self.lines.append(f'export {match.group(1)}="$(managed)"')
+        if "test -f /sandbox/.pi/agent/models.json" in script:
+            return "opencode"
+        return ""
+
+    def exported(self) -> set[str]:
+        names: set[str] = set()
+        for line in self.lines:
+            match = re.match(r"^\s*export\s+([A-Za-z0-9_]+)=", line)
+            if match:
+                names.add(match.group(1))
+        return names
+
+
+class TestProviderCredentialReconcile:
+    def test_unresolved_profile_never_injects_provider_secrets(self, tmp_path: Path) -> None:
+        """H2: unknown scope must not fall back to injecting every provider key."""
+        cfg = _write_provider_config(tmp_path)
+        scripts: list[str] = []
+
+        def capture(_name: str, script: str) -> str:
+            scripts.append(script)
+            return "opencode" if "test -f /sandbox/.pi" in script else ""
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="sk-provider-secret"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=capture),
+            patch(
+                "sandboxctl.policy.resolve_policy_profile",
+                side_effect=RuntimeError("association store unreadable"),
+            ),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[CustomProvidersCheck()])
+
+        protocol_scripts = [s for s in scripts if "OPENCODE_CONFIG_CONTENT" in s]
+        assert protocol_scripts == []
+        for script in scripts:
+            assert "ENMAAS_KEY" not in script
+            assert "MY_LLM_API_KEY" not in script
+            assert "OPENAI_API_KEY" not in script
+            assert base64.b64encode(b"sk-provider-secret").decode() not in script
+
+        provider_result = next(r for r in results if r.name == "Custom providers")
+        assert provider_result.success is False
+        assert "Skipped provider credential injection" in provider_result.details
+        assert "could not be resolved" in provider_result.details
+
+        config_result = results[-1]
+        assert config_result.name == "opencode config"
+        assert config_result.success is False
+        assert "left untouched" in config_result.details
+
+    def test_narrowed_profile_revokes_out_of_scope_exports_and_is_idempotent(self, tmp_path: Path) -> None:
+        """H3: dropping providers removes their old exports, retains the rest."""
+        cfg = _write_provider_config(
+            tmp_path,
+            '[opencode]\nenabled_providers = ["enmaas", "openai-alpha"]\n',
+        )
+        sandbox = _FakeBashrcSandbox(_PROVIDER_EXPORTS)
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="sk-provider-secret"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=sandbox.exec),
+            patch("sandboxctl.create._refresh_opencode_configuration"),
+        ):
+            first = fix_sandbox_credentials("mybox", cfg, checks=[CustomProvidersCheck()])
+            after_first = set(sandbox.lines)
+            second = fix_sandbox_credentials("mybox", cfg, checks=[CustomProvidersCheck()])
+
+        assert sandbox.exported() == {
+            "ENMAAS_KEY",
+            "OPENAI_API_KEY_ALPHA",
+            "OPENAI_API_KEY",
+            "UNRELATED",
+        }
+        assert "export UNRELATED=keep-me" in sandbox.lines
+        assert set(sandbox.lines) == after_first  # second run changes nothing
+
+        custom_result = next(r for r in first if r.name == "Custom providers")
+        assert custom_result.success is True
+        assert "MY_LLM_API_KEY" in custom_result.details
+
+        reconcile = next(r for r in first if r.name == "Provider credentials")
+        assert reconcile.success is True
+        assert "OPENAI_API_KEY_BETA" in reconcile.details
+        assert "ENMAAS_KEY" not in reconcile.details
+        assert "MY_LLM_API_KEY" not in reconcile.details
+        # The second run dispatches the same idempotent reconciliation.
+        assert any(r.name == "Provider credentials" for r in second)
+
+    def test_unchanged_profile_keeps_all_managed_exports(self, tmp_path: Path) -> None:
+        """No allowlist ⇒ every configured provider stays in scope."""
+        cfg = _write_provider_config(tmp_path)
+        sandbox = _FakeBashrcSandbox(_PROVIDER_EXPORTS)
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="sk-provider-secret"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=sandbox.exec),
+            patch("sandboxctl.create._refresh_opencode_configuration"),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[CustomProvidersCheck()])
+
+        assert sandbox.exported() == {
+            "ENMAAS_KEY",
+            "MY_LLM_API_KEY",
+            "OPENAI_API_KEY_ALPHA",
+            "OPENAI_API_KEY",
+            "OPENAI_API_KEY_BETA",
+            "UNRELATED",
+        }
+        assert "export UNRELATED=keep-me" in sandbox.lines
+        assert not any(r.name == "Provider credentials" for r in results)
 
 
 # =========================================================================

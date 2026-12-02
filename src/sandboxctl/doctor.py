@@ -29,6 +29,7 @@ from sandboxctl.policy import (
     FixResult,
     check_policy_drift,  # noqa: F401
     fix_policy_drift,  # noqa: F401
+    lookup_policy_agent,
 )
 from sandboxctl.profile import list_profiles, load_profile
 
@@ -1662,29 +1663,48 @@ def _probe_sandbox_agent(sandbox_name: str) -> str:
     return result if result in {"pi", "opencode", "ambiguous"} else "unknown"
 
 
-def _resolve_sandbox_agent(profile: Profile | None, probe_result: str) -> tuple[str | None, str | None]:
-    """Resolve the persisted agent identity, failing closed on ambiguity.
+def _resolve_sandbox_agent(
+    profile: Profile | None,
+    probe_result: str,
+    recorded_agent: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Resolve the immutable agent identity, failing closed on ambiguity.
 
-    The association/profile resolved by ``policy.resolve_policy_profile`` is
-    persisted identity. A pi profile therefore stays pi even when
-    ``models.json`` is missing (the probe may only have OpenCode markers or
-    nothing at all) — doctor validates/re-stages the pi plan instead of
-    silently treating the sandbox as OpenCode and overwriting credentials.
-    An OpenCode profile contradicted by explicit pi files is ambiguous: no
-    credential may be changed until the association is repaired. With no
-    resolved profile, only an explicit filesystem marker identifies the agent;
-    an inconclusive probe is ambiguous and fails closed.
+    ``recorded_agent`` is the identity persisted in the association at
+    create/repair time; it is authoritative over the current profile, whose
+    ``agent`` key is user-editable. Editing a profile from opencode to pi must
+    not let doctor re-stage/mutate the wrong agent's credentials: a recorded
+    identity that contradicts the loaded profile fails closed. Legacy
+    associations without a recorded identity fall back to the profile value.
+
+    A pi identity therefore stays pi even when ``models.json`` is missing (the
+    probe may only have OpenCode markers or nothing at all) — doctor
+    validates/re-stages the pi plan instead of silently treating the sandbox
+    as OpenCode and overwriting credentials. An OpenCode identity contradicted
+    by explicit pi files is ambiguous: no credential may be changed until the
+    association is repaired. With no identity, only an explicit filesystem
+    marker identifies the agent; an inconclusive probe fails closed.
     """
-    if profile is None:
+    if recorded_agent is not None and recorded_agent not in {"pi", "opencode"}:
+        return None, f"the recorded agent identity {recorded_agent!r} is invalid"
+    if recorded_agent is not None and profile is not None and profile.agent != recorded_agent:
+        return None, (
+            f"the recorded agent identity {recorded_agent!r} contradicts the current profile "
+            f"agent {profile.agent!r}; the profile was edited after creation. No credentials "
+            "were changed. Restore the profile's agent or re-associate explicitly with "
+            "`sandboxctl policy sync <name> --profile <profile>` after recreating the sandbox"
+        )
+
+    identity = recorded_agent if recorded_agent is not None else (profile.agent if profile is not None else None)
+    if identity is None:
         if probe_result in {"pi", "opencode"}:
             return probe_result, None
         if probe_result == "ambiguous":
             return None, "the sandbox contains both pi and OpenCode markers"
         return None, "no resolved profile/association and no unambiguous agent marker in the sandbox"
-    profile_agent = profile.agent
-    if profile_agent == "pi":
+    if identity == "pi":
         if probe_result == "ambiguous":
-            return None, "the persisted pi profile and sandbox filesystem disagree (both pi and OpenCode markers)"
+            return None, "the persisted pi identity and sandbox filesystem disagree (both pi and OpenCode markers)"
         if probe_result == "opencode":
             logger.warning(
                 "sandbox %s has persisted pi identity but no pi marker; treating it as pi "
@@ -1692,15 +1712,13 @@ def _resolve_sandbox_agent(profile: Profile | None, probe_result: str) -> tuple[
                 profile.name if profile is not None else "<unknown>",
             )
         return "pi", None
-    if profile_agent == "opencode":
+    if identity == "opencode":
         if probe_result in {"pi", "ambiguous"}:
-            return None, (f"the persisted OpenCode profile contradicts the sandbox filesystem ({probe_result} marker)")
+            return None, (f"the persisted OpenCode identity contradicts the sandbox filesystem ({probe_result} marker)")
         return "opencode", None
-    if probe_result in {"pi", "opencode"}:
-        return probe_result, None
-    if probe_result == "ambiguous":
-        return None, "the sandbox contains both pi and OpenCode markers"
-    return None, "no resolved profile/association and no unambiguous agent marker in the sandbox"
+    # A profile with an unsupported agent value never reaches here (pydantic
+    # rejects it at load); treat it as unresolved rather than guessing.
+    return None, f"the recorded agent identity {identity!r} is invalid"
 
 
 def fix_sandbox_credentials(
@@ -1773,8 +1791,21 @@ def fix_sandbox_credentials(
             profile_error,
         )
 
+    # The recorded agent identity is authoritative over the mutable profile.
+    # Association-store errors are already surfaced above when the profile was
+    # resolved; for a legacy/corrupt store fall back to the profile value so
+    # ambient credential fixes keep working, but never treat a failed read as
+    # a new identity.
+    try:
+        recorded_agent = lookup_policy_agent(config, sandbox_name)
+    except Exception as exc:  # noqa: BLE001 — profile resolution reports store damage
+        recorded_agent = None
+        logger.warning("Could not read the recorded agent identity for %r: %s", sandbox_name, exc)
+
     try:
         from sandboxctl.create import (
+            _detect_pi_version,
+            _effective_custom_providers,
             _inject_pi_openai_account_secrets,
             _plan_pi_staging,
             _refresh_opencode_configuration,
@@ -1796,7 +1827,7 @@ def fix_sandbox_credentials(
     # credential fix: otherwise doctor could overwrite a provider key with the
     # GitLab PAT even when the agent identity is OpenCode.
     try:
-        _validate_provider_env_collisions(config, resolved_custom_providers(config.opencode))
+        _validate_provider_env_collisions(config, _effective_custom_providers(config, profile))
     except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix
         return [
             FixResult(
@@ -1814,7 +1845,7 @@ def fix_sandbox_credentials(
     # is not proof of OpenCode; an unresolved/contradictory identity must not
     # let a credential fix overwrite a secret owned by the other agent.
     probe_result = _probe_sandbox_agent(sandbox_name)
-    agent, identity_error = _resolve_sandbox_agent(profile, probe_result)
+    agent, identity_error = _resolve_sandbox_agent(profile, probe_result, recorded_agent)
     if agent is None:
         return [
             FixResult(
@@ -1834,10 +1865,21 @@ def fix_sandbox_credentials(
     # credential check mutates the sandbox. Two providers sharing an
     # api_key_env used to overwrite each other here, then the later staging
     # push failed — leaving the wrong key exported. An invalid plan must never
-    # change a credential.
+    # change a credential. The running sandbox's actual pi release selects the
+    # catalog; an undetectable release validates model shape only.
+    pi_version: str | None = None
     if agent == "pi" and profile is not None:
+        pi_version = _detect_pi_version(sandbox_name)
         try:
-            _plan_pi_staging(Path.home() / ".pi" / "agent", config, profile)
+            _plan_pi_staging(
+                Path.home() / ".pi" / "agent",
+                config,
+                profile,
+                # An explicit empty string means "unknown" rather than
+                # "derive from profile": doctor must not validate a custom
+                # image's release against the pinned catalog.
+                pi_version=pi_version if pi_version is not None else "",
+            )
             _require_pi_openai_account_credential(config, profile)
         except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix
             return [
@@ -1942,7 +1984,10 @@ def fix_sandbox_credentials(
                 # alias is part of the generated models.json, so a missing key
                 # fails the fix instead of leaving an unauthenticated entry.
                 try:
-                    push_pi_configuration(sandbox_name, config, profile)
+                    if pi_version is None:
+                        push_pi_configuration(sandbox_name, config, profile)
+                    else:
+                        push_pi_configuration(sandbox_name, config, profile, pi_version)
                     _inject_pi_openai_account_secrets(sandbox_name, config, profile)
                 except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix
                     results.append(

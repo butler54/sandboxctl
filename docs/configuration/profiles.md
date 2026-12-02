@@ -283,10 +283,12 @@ agent = "pi"
 ```
 
 pi sandboxes work with any **enabled custom provider** — EnMaaS is the
-default example, not a requirement. `models.json` is **generated**, not
-copied from the host: it contains exactly the profile's effective enabled
-custom providers (per `enabled_providers`/`disabled_providers`) and nothing
-else. Creation fails loudly unless at least one custom provider is enabled.
+default example, not a requirement — or with an in-scope configured OpenAI
+account as the sole provider. `models.json` is **generated**, not copied from
+the host: it contains exactly the profile's effective enabled custom
+providers (per `enabled_providers`/`disabled_providers`) plus the scoped
+built-in `openai` entry and nothing else. Creation fails loudly unless at
+least one custom provider or in-scope OpenAI account is enabled.
 
 Each generated provider entry uses the configured provider id and display
 name, the configured `base_url` **verbatim** (including any path and query),
@@ -320,9 +322,14 @@ is registered for **every** agent, not just pi):
   configuration variable (`GITLAB_TOKEN`, `GITHUB_TOKEN`/`GH_TOKEN`, MLflow,
   pi/OpenCode switches, Vertex variables, ...). Otherwise the provider key
   and the managed secret overwrite each other and the agent sends the wrong
-  value to the provider endpoint.
-- `api_key_env` values must be unique across enabled providers and may not
-  borrow an OpenAI account alias (`OPENAI_API_KEY[_<NAME>]`).
+  value to the provider endpoint. This includes the legacy direct-Anthropic
+  `ANTHROPIC_API_KEY` and the optional `OPENCODE_SERVER_PASSWORD`.
+- `api_key_env` values must be unique across this profile's effective enabled
+  providers. Providers isolated in different profiles may reuse a name,
+  because only the effective set is injected into a given sandbox.
+- Account aliases are tracked separately from custom-provider ids: a custom
+  provider may not borrow `OPENAI_API_KEY[_<NAME>]`, even when its id is
+  literally `openai` (the generated account alias is a different owner).
 - A variable that also authenticates a pi built-in provider is rejected
   unless the provider id **is** that built-in provider (an intentional
   override).
@@ -342,13 +349,17 @@ and model that were generated here. A stale host default is explicitly
 replaced with an enabled provider (EnMaaS first when available, otherwise
 the first sorted provider) and its own models; `enabledModels` is rewritten
 for that provider. A built-in `openai` default is validated against the
-pinned pi 1.7.0 OpenAI model catalog: a configured
-`[opencode.openai_models].<account>` list is checked in full, and without a
-scoped list the host `defaultModel` itself must be a catalog model. Unavailable
-models fail closed (`pi-settings`) rather than letting pi silently select a
-different model/provider; the validated default/list is written to
-`enabledModels`. When the host has no settings file, a minimal one is
-written.
+OpenAI model catalog for the sandbox's pi release: the default image pins
+1.7.0, a 1.7.x custom image reuses that catalog, and an unknown release
+validates model id shape only with a warning (never a false rejection against
+1.7.0). A configured `[opencode.openai_models].<account>` list is checked in
+full, and without a scoped list the host `defaultModel` itself must be a
+catalog model when the release is known. Unavailable models fail closed
+(`pi-settings`) rather than letting pi silently select a different
+model/provider; the validated default/list is written to `enabledModels`.
+`sandboxctl create` detects `pi --version` after launch (and doctor does so
+for a running sandbox) and re-validates custom images against their actual
+release. When the host has no settings file, a minimal one is written.
 
 `sandboxctl create` writes the generated `models.json` and `settings.json`
 plus the optional `~/.pi/agent/{advisor.json,APPEND_SYSTEM.md}` files into

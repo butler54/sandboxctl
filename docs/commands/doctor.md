@@ -36,27 +36,34 @@ passes silently.
 
 For profiles with `agent = "pi"`, the profile readiness section runs the
 same generation plan as `create`, so doctor cannot report ready when create
-would fail. It checks that at least one custom provider is enabled, that
-every enabled provider has models (configured or from the optional host
-`~/.pi/agent/models.json`), and that generated config validates against pi's
-schema. Missing models fail with `pi-models-<id>`; a broken host metadata
+would fail. It checks that at least one custom provider or in-scope OpenAI
+account is enabled, that every enabled provider has models (configured or
+from the optional host `~/.pi/agent/models.json`), and that generated config
+validates against pi's schema. Missing models fail with `pi-models-<id>`; a broken host metadata
 file fails with `pi-models-json`.
 
 Credential-isolation failures use the same markers as create: duplicate
-`api_key_env` values across enabled providers, account-alias collisions, and
-`api_key_env` values that collide with a sandboxctl-managed credential
-(`GITLAB_TOKEN`, `GITHUB_TOKEN`, ...) report `pi-env-<id>`; a variable that
-would authenticate a built-in pi provider reports `pi-builtin-<id>` (shared
-built-in variables are always rejected). The managed-variable collision check
-also runs for OpenCode sandboxes before any credential fix, so doctor cannot
-overwrite a provider key with the GitLab PAT (or vice versa). Host providers
+`api_key_env` values across this profile's effective enabled providers,
+account-alias collisions (account aliases are tracked separately from custom
+provider ids, so a custom provider named `openai` cannot borrow an account
+key), and `api_key_env` values that collide with a sandboxctl-managed
+credential (`GITLAB_TOKEN`, `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`,
+`OPENCODE_SERVER_PASSWORD`, ...) report `pi-env-<id>`; a variable that would
+authenticate a built-in pi provider reports `pi-builtin-<id>` (shared built-in
+variables are always rejected). Because the check is scoped to the profile,
+two profiles may safely use the same `api_key_env` for providers that are
+isolated from one another. The managed-variable collision check also runs for
+OpenCode sandboxes before any credential fix, so doctor cannot overwrite a
+provider key with the GitLab PAT (or vice versa). Host providers
 are never copied, so a host endpoint or literal key cannot make readiness
 fail; only matching per-model metadata is read.
 
 Settings are validated through the same plan: a stale host `defaultProvider`
 is replaced by a generated enabled provider, a built-in `openai` default must
-resolve in the pinned pi 1.7.0 OpenAI catalog (with or without a scoped
-`[opencode.openai_models].<account>` list), and symlinked or unreadable
+resolve in the OpenAI catalog for the sandbox's detected pi release (the
+default image pins 1.7.0; an unknown release validates model shape only and
+warns rather than rejecting against the wrong catalog), with or without a
+scoped `[opencode.openai_models].<account>` list, and symlinked or unreadable
 `settings.json`, `advisor.json`, or `APPEND_SYSTEM.md` files are rejected. A
 missing scoped OpenAI account credential reports `pi-credential-openai`,
 matching create's pre-provisioning check. `doctor --fix` validates the
@@ -66,13 +73,17 @@ invalid plan fails without changing secrets. A valid plan is re-staged and
 the scoped custom-provider and OpenAI account credentials are re-injected, so
 rotated keys reach a running pi sandbox.
 
-Agent identity comes from persisted state (the association/profile), not from
-the absence of `/sandbox/.pi/agent/models.json`: a partially staged pi sandbox
-still validates and re-stages the pi plan instead of being treated as
-OpenCode. When the persisted profile and explicit filesystem markers
-disagree, or when no profile resolves and no unambiguous marker exists,
-`doctor --fix` fails closed with an `agent identity` result and changes no
-credentials. `doctor` also logs a warning for a pi profile that sets
+Agent identity comes from the agent persisted in the sandbox association at
+creation (or an explicit `policy sync --profile` repair), not from the
+absence of `/sandbox/.pi/agent/models.json` and not from the profile's
+current, user-editable `agent` value: a partially staged pi sandbox still
+validates and re-stages the pi plan instead of being treated as OpenCode.
+Editing a profile from opencode to pi (or back) contradicts the recorded
+identity and makes `doctor --fix` fail closed with an `agent identity` result
+without changing credentials. Legacy associations without a recorded identity
+fall back to the profile. When the recorded/profile identity and explicit
+filesystem markers disagree, or when no identity resolves and no unambiguous
+marker exists, `doctor --fix` also fails closed and changes no credentials. `doctor` also logs a warning for a pi profile that sets
 `[opencode.config]` — pi reads its own staged `~/.pi/agent` configuration, so
 that fragment is silently ignored.
 

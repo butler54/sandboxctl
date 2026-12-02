@@ -194,7 +194,15 @@ def policy_sync(
             record_gateway_association(cfg, name, gateway)
             typer.echo(f"{name}: gateway association recorded ({gateway})")
     if profile and not dry_run:
-        record_policy_association(cfg, name, profile)
+        # Re-association is an explicit repair of the recorded identity: the
+        # profile named here is authoritative for this sandbox from now on.
+        from sandboxctl.profile import load_profile
+
+        try:
+            profile_agent = load_profile(profile, cfg).agent
+        except Exception:  # noqa: BLE001 — drift reporting surfaces the bad profile
+            profile_agent = None
+        record_policy_association(cfg, name, profile, profile_agent)
     elif profile:
         # The whole dry run must leave the association store byte-identical,
         # not just the gateway half.

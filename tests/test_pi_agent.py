@@ -263,6 +263,7 @@ def _stage_pi(
     tmp_path: Path,
     config: SandboxctlConfig,
     profile: Profile | None = None,
+    pi_version: str | None = None,
     **host_kwargs: object,
 ) -> tuple[int, dict, dict, Path, Path]:
     """Stage pi config against a fake home; return (count, models, settings, dir, home)."""
@@ -270,7 +271,7 @@ def _stage_pi(
     stage_dir = tmp_path / "stage"
     stage_dir.mkdir()
     with patch("sandboxctl.create.Path.home", return_value=home):
-        staged = stage_pi_config(stage_dir, config, profile)
+        staged = stage_pi_config(stage_dir, config, profile, pi_version)
     models = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
     settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
     return staged, models, settings, stage_dir, home
@@ -390,6 +391,29 @@ class TestGeneratePiModels:
         with pytest.raises(PiProviderError, match="at least one enabled custom provider"):
             _stage_pi(tmp_path, _pi_config(tmp_path), profile)
 
+    def test_openai_account_can_be_the_only_provider(self, tmp_path: Path) -> None:
+        """An in-scope OpenAI account is a valid sole pi provider (#finding 6)."""
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                openai_accounts=["work"],
+                openai_models={"work": ["gpt-6.2-sol"]},
+            ),
+        )
+
+        _, models, settings, _, _ = _stage_pi(
+            tmp_path,
+            config,
+            Profile(name="pi", agent="pi"),
+            pi_version="1.7.0",
+        )
+
+        assert set(models["providers"]) == {"openai"}
+        assert models["providers"]["openai"] == {"name": "OpenAI", "apiKey": "${OPENAI_API_KEY}"}
+        assert settings["defaultProvider"] == "openai"
+        assert settings["defaultModel"] == "gpt-6.2-sol"
+        assert settings["enabledModels"] == ["openai/gpt-6.2-sol"]
+
     def test_malformed_matching_host_models_fails(self, tmp_path: Path) -> None:
         host_models = json.dumps({"providers": {"enmaas": {"models": "not-a-list"}}})
 
@@ -429,7 +453,15 @@ class TestPiCredentialIsolation:
 
     @pytest.mark.parametrize(
         "variable",
-        ["GITLAB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "MLFLOW_TRACKING_URI", "PI_OFFLINE"],
+        [
+            "GITLAB_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "MLFLOW_TRACKING_URI",
+            "PI_OFFLINE",
+            "ANTHROPIC_API_KEY",
+            "OPENCODE_SERVER_PASSWORD",
+        ],
     )
     def test_provider_env_cannot_shadow_managed_variable(self, tmp_path: Path, variable: str) -> None:
         """A provider key must never alias a sandboxctl-managed credential/env."""
@@ -452,7 +484,28 @@ class TestPiCredentialIsolation:
         names = _managed_credential_env_names(config, resolved_custom_providers(config.opencode))
 
         assert {"GITLAB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "MLFLOW_TRACKING_URI"} <= names
+        assert {"ANTHROPIC_API_KEY", "OPENCODE_SERVER_PASSWORD"} <= names
         assert {"OPENAI_API_KEY", "OPENAI_API_KEY_WORK", "ACME_KEY"} <= names
+
+    def test_separate_profiles_may_share_an_env_name(self, tmp_path: Path) -> None:
+        """Only this profile's effective providers can collide (#finding 5)."""
+        first = CustomProviderConfig(base_url="https://alpha.example/v1", models=["m"], api_key_env="SHARED_KEY")
+        second = CustomProviderConfig(base_url="https://beta.example/v1", models=["m"], api_key_env="SHARED_KEY")
+        config = _pi_config(tmp_path, {"alpha": first, "beta": second})
+        profile = Profile(name="pi", opencode=OpencodeProfileConfig(enabled_providers=["alpha"]))
+
+        _, models, _, _, _ = _stage_pi(tmp_path, config, profile, models=None)
+
+        assert set(models["providers"]) == {"alpha"}
+
+    def test_same_profile_shared_env_is_rejected(self, tmp_path: Path) -> None:
+        first = CustomProviderConfig(base_url="https://alpha.example/v1", models=["m"], api_key_env="SHARED_KEY")
+        second = CustomProviderConfig(base_url="https://beta.example/v1", models=["m"], api_key_env="SHARED_KEY")
+        config = _pi_config(tmp_path, {"alpha": first, "beta": second})
+        profile = Profile(name="pi", opencode=OpencodeProfileConfig(enabled_providers=["alpha", "beta"]))
+
+        with pytest.raises(PiProviderError, match="owned by multiple"):
+            _stage_pi(tmp_path, config, profile, models=None)
 
     def test_builtin_env_collision_is_rejected(self, tmp_path: Path) -> None:
         colliding = CustomProviderConfig(
@@ -506,6 +559,35 @@ class TestPiCredentialIsolation:
 
         assert "pi-env-acme" in excinfo.value.markers
         assert "pi-env-openai" in excinfo.value.markers
+
+    def test_custom_provider_named_openai_cannot_borrow_account_alias(self, tmp_path: Path) -> None:
+        """The generated ``openai`` account alias and a custom provider with the
+        same id are distinct owners; the custom provider may not reuse the
+        account env (#finding 1)."""
+        borrower = CustomProviderConfig(
+            base_url="https://acme.example/v1",
+            models=["turbo"],
+            api_key_env="OPENAI_API_KEY_WORK",
+        )
+
+        with pytest.raises(PiProviderError, match="owned by multiple"):
+            _stage_pi(
+                tmp_path,
+                _pi_config(tmp_path, {"openai": borrower}, openai_accounts=["work"]),
+                models=None,
+            )
+
+    def test_openai_account_alias_works_without_custom_provider(self, tmp_path: Path) -> None:
+        """The legitimate generated alias still stages and validates."""
+        _, models, settings, _, _ = _stage_pi(
+            tmp_path,
+            _pi_config(tmp_path, {"acme": ACME}, openai_accounts=["work"]),
+            models=None,
+            settings={"defaultProvider": "openai", "defaultModel": "gpt-6.2-sol"},
+        )
+
+        assert models["providers"]["openai"] == {"name": "OpenAI", "apiKey": "${OPENAI_API_KEY}"}
+        assert settings["defaultProvider"] == "openai"
 
     def test_openai_account_in_scope_adds_provider_and_keeps_default(self, tmp_path: Path) -> None:
         config = SandboxctlConfig(
@@ -1056,6 +1138,20 @@ class TestPiPinnedSchema:
 
         jsonschema.validate(models, self._schema("pi-1.7.0-models.schema.json"))
 
+    def test_cache_control_format_must_be_the_anthropic_constant(self) -> None:
+        from sandboxctl.create import _pi_sanitize_compat
+
+        assert _pi_sanitize_compat({"cacheControlFormat": "bogus"}) == {}
+        assert _pi_sanitize_compat({"cacheControlFormat": "anthropic"}) == {"cacheControlFormat": "anthropic"}
+
+    def test_unhashable_or_wrong_type_var_is_filtered_without_typeerror(self) -> None:
+        from sandboxctl.create import _pi_sanitize_compat
+
+        # A list is unhashable; membership testing it directly raised TypeError
+        # instead of filtering the invalid host metadata.
+        assert _pi_sanitize_compat({"chatTemplateKwargs": {"budget": {"$var": ["thinking.budget"]}}}) == {}
+        assert _pi_sanitize_compat({"chatTemplateArgs": {"budget": {"$var": 42}}}) == {}
+
     def test_generated_nested_compat_validator_rejects_invalid_shapes(self) -> None:
         from sandboxctl.create import _pi_validate_generated_compat
 
@@ -1065,6 +1161,94 @@ class TestPiPinnedSchema:
                 "providers.enmaas.compat",
                 ["pi-provider-enmaas"],
             )
+
+    def test_unknown_pi_version_validates_shape_only_and_warns(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A custom image's pi release must not be rejected against 1.7.0."""
+        with caplog.at_level("WARNING"):
+            _, models, settings, _, _ = _stage_pi(
+                tmp_path,
+                _pi_config(tmp_path, {"acme": ACME}, openai_accounts=["work"]),
+                pi_version="1.8.4",
+                models=None,
+                settings={"defaultProvider": "openai", "defaultModel": "gpt-5.6"},
+            )
+
+        assert "openai" in models["providers"]
+        assert settings["defaultModel"] == "gpt-5.6"
+        assert any("no vendored OpenAI model catalog" in record.message for record in caplog.records)
+        assert any("shape only" in record.message for record in caplog.records)
+
+    def test_known_pi_series_uses_matching_catalog(self, tmp_path: Path) -> None:
+        """A 1.7.x patch release reuses the vendored 1.7.0 catalog."""
+        with pytest.raises(
+            PiSettingsError, match=r"not in the vendored pi 1\.7\.0 OpenAI catalog \(used for pi 1\.7\.3\)"
+        ):
+            _stage_pi(
+                tmp_path,
+                _pi_config(tmp_path, {"acme": ACME}, openai_accounts=["work"]),
+                pi_version="1.7.3",
+                models=None,
+                settings={"defaultProvider": "openai", "defaultModel": "gpt-5.6"},
+            )
+
+    def test_pi_version_detection_parses_prefixed_and_suffixed_output(self) -> None:
+        from sandboxctl.create import _detect_pi_version
+
+        for output in ("1.7.0\n", "pi 1.7.0\n", "v2.1.3\n", "pi version 1.8.0-beta.2\n"):
+            with patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=output):
+                assert _detect_pi_version("mybox") in {"1.7.0", "2.1.3", "1.8.0"}
+
+    def test_post_launch_revalidates_against_detected_release(self, tmp_path: Path) -> None:
+        """A custom image running 1.8 must not be rejected against 1.7.0."""
+        from sandboxctl.create import _validate_pi_version_for_sandbox
+
+        home = _write_pi_host(
+            tmp_path,
+            settings={"defaultProvider": "openai", "defaultModel": "gpt-5.6"},
+        )
+        config = _pi_config(tmp_path, {"acme": ACME}, openai_accounts=["work"])
+        profile = Profile(name="pi", agent="pi", sandbox={"image": "custom:pi18"})  # type: ignore[arg-type]
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi 1.8.0\n"),
+        ):
+            assert _validate_pi_version_for_sandbox("mybox", config, profile) == "1.8.0"
+
+    def test_post_launch_rejects_catalog_miss_for_pinned_release(self, tmp_path: Path) -> None:
+        from sandboxctl.create import _validate_pi_version_for_sandbox
+
+        home = _write_pi_host(
+            tmp_path,
+            settings={"defaultProvider": "openai", "defaultModel": "gpt-5.6"},
+        )
+        config = _pi_config(tmp_path, {"acme": ACME}, openai_accounts=["work"])
+        # A custom image makes the pre-launch catalog unknown, so the detected
+        # release triggers re-validation against its matching catalog.
+        profile = Profile(name="pi", agent="pi", sandbox={"image": "custom:pi17"})  # type: ignore[arg-type]
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi 1.7.0\n"),
+            pytest.raises(SandboxError, match="not in the pinned pi 1.7.0 OpenAI catalog"),
+        ):
+            _validate_pi_version_for_sandbox("mybox", config, profile)
+
+    def test_pi_version_detection_failure_is_unknown_not_fatal(self) -> None:
+        from sandboxctl.create import _detect_pi_version
+
+        with patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=RuntimeError("unreachable")):
+            assert _detect_pi_version("mybox") is None
+        with patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="no version here"):
+            assert _detect_pi_version("mybox") is None
+
+    def test_invalid_openai_model_shape_fails_for_any_version(self) -> None:
+        from sandboxctl.create import _pi_validate_openai_model_ids
+
+        with pytest.raises(PiSettingsError, match="empty/invalid model id"):
+            _pi_validate_openai_model_ids("work", ["  "], pi_version="1.8.0")
 
     def test_openai_catalog_fixture_matches_pinned_module(self) -> None:
         from sandboxctl.pi_catalog import PI_1_7_0_OPENAI_MODEL_IDS, PI_VERSION
@@ -1884,6 +2068,60 @@ class TestDoctorAgentAwarePush:
         mock_refresh.assert_not_called()
         assert results[-1].name == "pi config"
         assert results[-1].success is True
+
+    def test_doctor_scopes_provider_collision_check_to_the_profile(self, tmp_path: Path) -> None:
+        """Two profiles may share an env name; doctor only checks the effective set."""
+        first = CustomProviderConfig(base_url="https://alpha.example/v1", models=["m"], api_key_env="SHARED_KEY")
+        second = CustomProviderConfig(base_url="https://beta.example/v1", models=["m"], api_key_env="SHARED_KEY")
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"alpha": first, "beta": second}),
+        )
+        profile = Profile(
+            name="mybox",
+            agent="opencode",
+            opencode=OpencodeProfileConfig(enabled_providers=["alpha"]),
+        )
+
+        results, _mock_push, _mock_inject, _mock_refresh = self._run_fix(cfg, probe="opencode", profile=profile)
+
+        assert not any(result.name == "provider credential isolation" for result in results)
+
+    def test_recorded_opencode_identity_blocks_profile_flip_to_pi(self, tmp_path: Path) -> None:
+        """Editing a profile to pi must not make doctor mutate an opencode sandbox."""
+        cfg = SandboxctlConfig(config_dir=tmp_path)
+        record_policy_association(cfg, "mybox", "mybox", "opencode")
+        profile = MagicMock()
+        profile.agent = "pi"
+        profile.name = "mybox"
+
+        results, mock_push, mock_inject, mock_refresh = self._run_fix(cfg, probe="opencode", profile=profile)
+
+        mock_push.assert_not_called()
+        mock_inject.assert_not_called()
+        mock_refresh.assert_not_called()
+        assert len(results) == 1
+        assert results[0].name == "agent identity"
+        assert results[0].success is False
+        assert "contradicts" in results[0].details
+        assert "No credentials were changed" in results[0].details
+
+    def test_recorded_pi_identity_blocks_profile_flip_to_opencode(self, tmp_path: Path) -> None:
+        """The reverse edit (pi → opencode) also fails closed before any mutation."""
+        cfg = SandboxctlConfig(config_dir=tmp_path)
+        record_policy_association(cfg, "mybox", "mybox", "pi")
+        profile = MagicMock()
+        profile.agent = "opencode"
+        profile.name = "mybox"
+
+        results, mock_push, mock_inject, mock_refresh = self._run_fix(cfg, probe="pi", profile=profile)
+
+        mock_push.assert_not_called()
+        mock_inject.assert_not_called()
+        mock_refresh.assert_not_called()
+        assert len(results) == 1
+        assert results[0].name == "agent identity"
+        assert "contradicts" in results[0].details
 
     def test_conflicting_persisted_opencode_and_pi_files_fails_closed(self) -> None:
         """A persisted OpenCode profile contradicted by pi files changes nothing."""

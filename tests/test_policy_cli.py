@@ -19,6 +19,7 @@ from sandboxctl.config import GatewayEntry, SandboxctlConfig
 from sandboxctl.open_cmd import open_sandbox
 from sandboxctl.policy import (
     fix_policy_drift,
+    lookup_policy_agent,
     lookup_policy_association,
     policy_drift_state,
     record_policy_association,
@@ -49,6 +50,25 @@ class TestAssociationStore:
         assert lookup_policy_association(config, "box") == "dev"
         remove_policy_association(config, "box")
         assert lookup_policy_association(config, "box") is None
+        assert lookup_policy_agent(config, "box") is None
+
+    def test_agent_identity_round_trip_and_remove(self, tmp_path: Path) -> None:
+        config = _config_with_policy(tmp_path)
+        record_policy_association(config, "box", "dev", "pi")
+        assert lookup_policy_association(config, "box") == "dev"
+        assert lookup_policy_agent(config, "box") == "pi"
+
+        # A repair re-association replaces the recorded identity.
+        record_policy_association(config, "box", "dev", "opencode")
+        assert lookup_policy_agent(config, "box") == "opencode"
+
+        remove_policy_association(config, "box")
+        assert lookup_policy_agent(config, "box") is None
+
+    def test_legacy_association_has_no_agent_identity(self, tmp_path: Path) -> None:
+        config = _config_with_policy(tmp_path)
+        record_policy_association(config, "box", "dev")
+        assert lookup_policy_agent(config, "box") is None
 
     def test_missing_file_reads_empty(self, tmp_path: Path) -> None:
         config = _config_with_policy(tmp_path)
@@ -356,6 +376,8 @@ class TestPolicySyncCommand:
             result = runner.invoke(app, ["policy", "sync", "custom", "--profile", "dev", "--yes"])
         assert result.exit_code == 0
         assert lookup_policy_association(config, "custom") == "dev"
+        # Explicit re-association also records the profile's agent identity.
+        assert lookup_policy_agent(config, "custom") == "opencode"
 
     def test_sync_dry_run_keeps_all_associations_and_previews_both_flags(self, tmp_path: Path) -> None:
         """R7: a dry run writes neither half; its rerun hint repeats both flags."""

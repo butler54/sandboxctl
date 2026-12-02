@@ -147,12 +147,65 @@ def stage_claude_state(stage_dir: Path) -> None:
     (stage_dir / ".claude.json").write_text(json.dumps(state.model_dump(), indent=2) + "\n")
 
 
-def stage_opencode_config(stage_dir: Path, config: SandboxctlConfig) -> bool:
+_MLFLOW_PLUGIN_PATTERN = re.compile(r"^@mlflow/")
+
+_MLFLOW_PLUGIN_ENTRY_PATTERN = re.compile(r",\s*\"@mlflow/[^\"]*\"|\"@mlflow/[^\"]*\"\s*,|\"@mlflow/[^\"]*\"")
+
+
+def _strip_mlflow_plugin_entries(value: object) -> object:
+    """Remove @mlflow/* entries from a plugin/plugins array value.
+
+    Returns the cleaned value, or the original object untouched when the
+    value is not a plain list of strings (mangling a user's structured
+    plugin config would be worse than leaving it alone).
+    """
+    if not isinstance(value, list):
+        return value
+    if not all(isinstance(item, str) for item in value):
+        return value
+    kept = [item for item in value if not _MLFLOW_PLUGIN_PATTERN.match(item)]
+    return kept if len(kept) != len(value) else value
+
+
+def _strip_mlflow_plugins_json(data: object) -> bool:
+    """Strip @mlflow/* entries from parsed JSON opencode config in place.
+
+    Walks every dict looking for the v1 ``plugin`` and v2 ``plugins`` keys
+    (both top-level and nested per-agent blocks). Returns True when
+    something was removed.
+    """
+    removed = False
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if key in ("plugin", "plugins"):
+                cleaned = _strip_mlflow_plugin_entries(value)
+                if cleaned is not value:
+                    data[key] = cleaned
+                    removed = True
+            elif _strip_mlflow_plugins_json(value):
+                removed = True
+    elif isinstance(data, list):
+        for item in data:
+            if _strip_mlflow_plugins_json(item):
+                removed = True
+    return removed
+
+
+def stage_opencode_config(stage_dir: Path, config: SandboxctlConfig, mlflow_enabled: bool = False) -> bool:
     """Stage opencode config from host if present.
 
     Checks config.json, opencode.jsonc, and opencode.json (opencode reads all three).
     Vertex auth is handled purely via GOOGLE_VERTEX_PROJECT / GOOGLE_VERTEX_LOCATION env
     vars injected by post_launch_setup — no generated config file needed for that path.
+
+    When ``mlflow_enabled`` is false, @mlflow/* plugin entries are stripped
+    from the staged copy (both v1 ``plugin`` and v2 ``plugins`` arrays): the
+    upstream ``@mlflow/opencode`` plugin implements the v1 plugin API and
+    does not run on the opencode v2 binary the sandbox pins, so leaving the
+    entry in place only produces boot-time resolution retries. Stripping is
+    conservative — plain JSON is cleaned structurally, JSONC falls back to
+    removing the exact string entries, and anything ambiguous is left
+    untouched with a warning rather than mangled.
     """
     opencode_config_dir = Path.home() / ".config" / "opencode"
     for filename in ("config.json", "opencode.jsonc", "opencode.json"):
@@ -160,20 +213,86 @@ def stage_opencode_config(stage_dir: Path, config: SandboxctlConfig) -> bool:
         if host_file.exists():
             dest_dir = stage_dir / ".config" / "opencode"
             dest_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(host_file, dest_dir / filename)
+            dest = dest_dir / filename
+            if mlflow_enabled:
+                # The plugin entry is kept (a custom opencode 1.x image may
+                # legitimately use it), but the user should know the stock
+                # sandbox pins v2, which the upstream plugin does not support.
+                text = host_file.read_text()
+                if "@mlflow/" in text:
+                    typer.echo(
+                        "  Note: @mlflow/opencode plugin kept in staged config — "
+                        "the upstream plugin targets opencode v1 and does not run "
+                        "on the v2 binary this sandbox pins"
+                    )
+                shutil.copy2(host_file, dest)
+            else:
+                _stage_stripped_opencode_config(host_file, dest, filename)
             return True
     return False
 
 
-def stage_opencode_plugins(stage_dir: Path) -> int:
-    """Stage opencode plugins from host ~/.config/opencode/plugins/."""
+def _stage_stripped_opencode_config(host_file: Path, dest: Path, filename: str) -> None:
+    """Copy an opencode config with @mlflow/* plugin entries removed (#194)."""
+    text = host_file.read_text()
+    if "@mlflow/" not in text:
+        shutil.copy2(host_file, dest)
+        return
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        # JSONC (comments / trailing commas): strip the exact string entries
+        # at regex level. The pattern only removes whole quoted "@mlflow/..."
+        # tokens and their adjacent comma, so it cannot corrupt unrelated
+        # values; if nothing can be safely matched, warn and stage as-is.
+        stripped, n = _MLFLOW_PLUGIN_ENTRY_PATTERN.subn("", text)
+        if n == 0:
+            typer.echo(
+                f"  Warning: could not safely strip @mlflow plugin entries from {filename}; staging it unchanged"
+            )
+            shutil.copy2(host_file, dest)
+            return
+        dest.write_text(stripped)
+        typer.echo(f"  OpenCode config: stripped {n} @mlflow plugin entr{'y' if n == 1 else 'ies'}")
+        return
+    if not _strip_mlflow_plugins_json(data):
+        shutil.copy2(host_file, dest)
+        return
+    dest.write_text(json.dumps(data, indent=2) + "\n")
+    typer.echo("  OpenCode config: stripped @mlflow plugin entries")
+
+
+def stage_opencode_plugins(stage_dir: Path, mlflow_enabled: bool = False) -> int:
+    """Stage opencode plugins from host ~/.config/opencode/plugins/.
+
+    When ``mlflow_enabled`` is false, host plugin directories named
+    ``@mlflow*`` are skipped (the upstream plugin does not run on the
+    pinned opencode v2). When true they are staged with a warning about
+    the v2 incompatibility.
+    """
     plugins_src = Path.home() / ".config" / "opencode" / "plugins"
     if not plugins_src.exists():
         return 0
     plugins_dst = stage_dir / ".config" / "opencode" / "plugins"
     plugins_dst.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(plugins_src, plugins_dst, symlinks=False, dirs_exist_ok=True)
-    return len(list(plugins_dst.iterdir()))
+    count = 0
+    for entry in sorted(plugins_src.iterdir()):
+        if entry.name.startswith("@mlflow"):
+            if mlflow_enabled:
+                typer.echo(
+                    f"  Note: staging plugin {entry.name} — the upstream "
+                    "@mlflow/opencode plugin targets opencode v1 and does not "
+                    "run on the v2 binary this sandbox pins"
+                )
+            else:
+                continue
+        dest_entry = plugins_dst / entry.name
+        if entry.is_dir():
+            shutil.copytree(entry, dest_entry, symlinks=False, dirs_exist_ok=True)
+        else:
+            shutil.copy2(entry, dest_entry)
+        count += 1
+    return count
 
 
 def stage_opencode_agents(stage_dir: Path) -> int:
@@ -1482,8 +1601,14 @@ def post_launch_setup(
                 f'echo "  GitLab git ({server}): configured"',
             )
 
-    # MLflow tracking server integration (MLFLOW-05: validate-then-start + fail-closed URI injection)
-    if profile.mlflow:
+    # MLflow tracking server integration (MLFLOW-05: validate-then-start +
+    # fail-closed URI injection). opencode-only (#194): MLflow tracing is
+    # wired through env vars the opencode agent reads; pi has no MLflow
+    # integration, so a pi profile with mlflow = true gets a notice and
+    # nothing is injected.
+    if profile.mlflow and profile.agent == "pi":
+        typer.echo("MLflow tracking requires opencode; skipping for pi agent")
+    elif profile.mlflow:
         if config.mlflow.managed:
             # Managed mode: health-check localhost, (re)start if down, fail if still down
             tracking_uri_check = f"http://localhost:{config.mlflow.port}"
@@ -1510,13 +1635,11 @@ def post_launch_setup(
                 raise RuntimeError(msg)
             injected_uri = config.mlflow.tracking_uri
 
-        # Idempotent bashrc injection (D-08)
-        osh.sandbox_exec_pipe(
-            name,
-            "grep -q MLFLOW_TRACKING_URI /sandbox/.bashrc 2>/dev/null || "
-            f'echo "export MLFLOW_TRACKING_URI={injected_uri}" >> /sandbox/.bashrc; '
-            'echo "MLflow tracking: configured"',
-        )
+        # Upsert injection (D-08): a changed managed port or external URI
+        # must propagate on re-create, matching the GITLAB_TOKEN semantics
+        # of credentials.upsert_bashrc_export.
+        upsert_bashrc_export(name, "MLFLOW_TRACKING_URI", injected_uri)
+        osh.sandbox_exec_pipe(name, 'echo "MLflow tracking: configured"')
 
     # Stage gcloud ADC for Vertex AI
     adc_path = Path.home() / ".config" / "gcloud" / "application_default_credentials.json"
@@ -1710,9 +1833,9 @@ def create_sandbox(
             n_pi_files = stage_pi_config(stage_dir, config)
             typer.echo(f"  pi agent config: {n_pi_files} staged")
         else:
-            if stage_opencode_config(stage_dir, config):
+            if stage_opencode_config(stage_dir, config, mlflow_enabled=profile.mlflow):
                 typer.echo("  OpenCode config: staged")
-            n_oc_plugins = stage_opencode_plugins(stage_dir)
+            n_oc_plugins = stage_opencode_plugins(stage_dir, mlflow_enabled=profile.mlflow)
             if n_oc_plugins:
                 typer.echo(f"  OpenCode plugins: {n_oc_plugins} staged")
             n_oc_agents = stage_opencode_agents(stage_dir)

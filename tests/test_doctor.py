@@ -629,6 +629,82 @@ class TestMCPOAuthCheck:
 # =========================================================================
 
 
+class TestMlflowCheck:
+    """MlflowCheck (#194): opencode-only MLflow server validation."""
+
+    def _config(
+        self, tmp_path: Path, *, managed: bool = True, tracking_uri: str = "http://localhost:5050"
+    ) -> SandboxctlConfig:
+        from sandboxctl.config import MlflowConfig, SandboxctlConfig
+
+        return SandboxctlConfig(
+            config_dir=tmp_path,
+            profiles_dir=tmp_path / "profiles",
+            mlflow=MlflowConfig(managed=managed, tracking_uri=tracking_uri, port=5050),
+        )
+
+    def _write_profile(self, tmp_path: Path, body: str) -> None:
+        profiles = tmp_path / "profiles"
+        profiles.mkdir(exist_ok=True)
+        (profiles / "dev.toml").write_text(body)
+
+    def test_passes_when_not_enabled(self, tmp_path: Path) -> None:
+        from sandboxctl.doctor import MlflowCheck
+
+        self._write_profile(tmp_path, "mlflow = false\n\n[sandbox]\n")
+        result = MlflowCheck().check(self._config(tmp_path))
+
+        assert result.passed is True
+        assert "Not enabled" in result.details
+
+    def test_warns_managed_down(self, tmp_path: Path) -> None:
+        from sandboxctl.doctor import MlflowCheck
+
+        self._write_profile(tmp_path, "mlflow = true\n\n[sandbox]\n")
+        with patch("sandboxctl.mlflow_cmd.is_mlflow_running", return_value=False):
+            result = MlflowCheck().check(self._config(tmp_path))
+
+        assert result.passed is False
+        assert "down" in result.details
+        assert result.fix_hint == "Run: sandboxctl mlflow start"
+
+    def test_passes_managed_running(self, tmp_path: Path) -> None:
+        from sandboxctl.doctor import MlflowCheck
+
+        self._write_profile(tmp_path, "mlflow = true\n\n[sandbox]\n")
+        with patch("sandboxctl.mlflow_cmd.is_mlflow_running", return_value=True):
+            result = MlflowCheck().check(self._config(tmp_path))
+
+        assert result.passed is True
+
+    def test_warns_external_unreachable(self, tmp_path: Path) -> None:
+        from sandboxctl.doctor import MlflowCheck
+
+        self._write_profile(tmp_path, "mlflow = true\n\n[sandbox]\n")
+        with patch("sandboxctl.mlflow_cmd.check_mlflow_health", return_value=False):
+            result = MlflowCheck().check(
+                self._config(tmp_path, managed=False, tracking_uri="https://mlflow.example.com")
+            )
+
+        assert result.passed is False
+        assert "not reachable" in result.details
+
+    def test_warns_pi_profile_with_mlflow(self, tmp_path: Path) -> None:
+        from sandboxctl.doctor import MlflowCheck
+
+        self._write_profile(tmp_path, 'agent = "pi"\nmlflow = true\n\n[sandbox]\n')
+        result = MlflowCheck().check(self._config(tmp_path))
+
+        assert result.passed is False
+        assert "requires opencode" in result.details
+        assert "pi" in result.details
+
+    def test_not_required_for_profile_readiness(self) -> None:
+        from sandboxctl.doctor import MlflowCheck
+
+        assert MlflowCheck().required_by(CredentialConfig()) is False
+
+
 class TestOrchestration:
     def test_check_host_credentials_runs_all(self) -> None:
         """Verify check_host_credentials returns results for all 6 checks."""

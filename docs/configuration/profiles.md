@@ -334,7 +334,9 @@ using `!include` so their shared fragments can be reviewed manually.
 
 Whether to wire this sandbox up to MLflow tracking. Defaults to `false`. When
 enabled, `sandboxctl create` validates (and, in managed mode, starts) the MLflow
-server and injects `MLFLOW_TRACKING_URI` into the sandbox. Set to `false` to opt
+server and injects `MLFLOW_TRACKING_URI` into the sandbox. This is an
+**opencode-only** feature: pi profiles ignore the `mlflow` toggle entirely
+(no env var, no health check). Set to `false` to opt
 a profile out entirely. See the
 [`mlflow` command](../commands/mlflow.md) and the `[mlflow]` section of
 `config.toml`.

@@ -38,13 +38,34 @@ port = 5050
   sandboxctl only validates and injects it — it never starts or stops a
   container.
 
-At `sandboxctl create`, when a profile has `mlflow = true`, sandboxctl validates
+At `sandboxctl create`, when an **opencode** profile has `mlflow = true`, sandboxctl validates
 the server is healthy (starting the managed container and polling with backoff
-if needed), then injects `MLFLOW_TRACKING_URI` and Claude Code tracing env vars
-into the sandbox. If the server can't be made healthy, create fails closed with
-a clear error.
+if needed), then injects `MLFLOW_TRACKING_URI` into the sandbox. If the server
+can't be made healthy, create fails closed with a clear error. pi profiles
+ignore the `mlflow` toggle (see [Tracing support](#tracing-support) below).
 
 See [Profiles](../configuration/profiles.md) for the per-profile `mlflow` toggle.
+
+## Tracing support
+
+MLflow tracking is **opencode-only and env-only**: sandboxctl injects
+`MLFLOW_TRACKING_URI` (plus the server lifecycle above) and nothing else.
+Any tool inside the sandbox that reads that env var — the `mlflow` Python
+client, your own scripts — logs to the configured server.
+
+Automatic session tracing is currently blocked upstream: the official
+[`@mlflow/opencode`](https://www.npmjs.com/package/@mlflow/opencode) plugin
+(0.5.0) implements the opencode **v1** plugin API, and the sandbox image pins
+`@opencode/cli` 2.3.2 (v2), which does not run v1 plugin implementations.
+sandboxctl therefore does not stage the plugin or set `MLFLOW_EXPERIMENT_ID`
+(their only consumers would be the unstaged plugin).
+
+The upstream requirement is a port of the plugin to the v2 plugin API
+(`Plugin.define` / `setup` entry points). When that ships, sandboxctl will
+wire plugin staging and `MLFLOW_EXPERIMENT_ID` injection. Until then, host
+`@mlflow/*` plugin entries are stripped from staged opencode configs for
+profiles with `mlflow = false`, and kept (with a warning) for `mlflow = true`
+in case a custom opencode 1.x image uses them.
 
 ## Status
 

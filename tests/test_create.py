@@ -2014,12 +2014,14 @@ def test_create_injects_mlflow_uri() -> None:
             # Health check was called
             mock_health.assert_called_once_with("http://localhost:5050")
 
-            # Injection script contains grep-q check and the host-gateway hostname
+            # Injection script upserts (sed-delete + append) the
+            # host-gateway hostname, base64-transported like other secrets
             injection_calls = [c for c in mock_exec.call_args_list if "MLFLOW_TRACKING_URI" in str(c)]
             assert len(injection_calls) == 1
             script = injection_calls[0][0][1]
-            assert "grep -q MLFLOW_TRACKING_URI /sandbox/.bashrc" in script
-            assert "export MLFLOW_TRACKING_URI=http://host.openshell.internal:5050" in script
+            assert "export[[:space:]]\\+MLFLOW_TRACKING_URI=" in script
+            encoded = base64.b64encode(b"http://host.openshell.internal:5050").decode()
+            assert f"printf %%s {encoded} | base64 -d" in script
 
     # Scenario 2: managed mode, down-then-recovered → start called, injection proceeds
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -2131,11 +2133,12 @@ def test_create_injects_mlflow_uri() -> None:
             # No start call
             mock_start.assert_not_called()
 
-            # Injection with user URI
+            # Injection with user URI (base64-transported upsert)
             injection_calls = [c for c in mock_exec.call_args_list if "MLFLOW_TRACKING_URI" in str(c)]
             assert len(injection_calls) == 1
             script = injection_calls[0][0][1]
-            assert f"export MLFLOW_TRACKING_URI={external_uri}" in script
+            encoded = base64.b64encode(external_uri.encode()).decode()
+            assert f"printf %%s {encoded} | base64 -d" in script
 
     # Scenario 6: external mode, down → create fails
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -2164,6 +2167,218 @@ def test_create_injects_mlflow_uri() -> None:
             # No injection
             injection_calls = [c for c in mock_exec.call_args_list if "MLFLOW_TRACKING_URI" in str(c)]
             assert len(injection_calls) == 0
+
+
+def test_mlflow_upsert_rewrites_changed_uri() -> None:
+    """Create with a changed managed port rewrites the export line (no duplicates)."""
+    import tempfile
+    from unittest.mock import patch
+
+    from sandboxctl.config import MlflowConfig, SandboxctlConfig
+    from sandboxctl.create import post_launch_setup
+    from sandboxctl.models import Profile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        config_dir = Path(tmpdir)
+        profile = Profile(name="test", mlflow=True)
+
+        def _run(port: int) -> str:
+            mlflow_cfg = MlflowConfig(managed=True, port=port, tracking_uri=f"http://localhost:{port}")
+            config = SandboxctlConfig(config_dir=config_dir, mlflow=mlflow_cfg)
+            with (
+                patch("sandboxctl.create.mlflow_cmd.check_mlflow_health", return_value=True),
+                patch("sandboxctl.create.mlflow_cmd.start_mlflow_container"),
+                patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_exec,
+                patch("sandboxctl.openshell.sandbox_upload"),
+                patch("sandboxctl.context.restore_claude_context", return_value=False),
+                patch("sandboxctl.create.get_credential", return_value=None),
+                patch("sandboxctl.create.shutil.which", return_value=None),
+                patch("sandboxctl.create.Path.home", return_value=Path(tmpdir) / "nonexistent"),
+            ):
+                post_launch_setup("test-sandbox", profile, config)
+            injection_calls = [c for c in mock_exec.call_args_list if "MLFLOW_TRACKING_URI" in str(c)]
+            assert len(injection_calls) == 1
+            return injection_calls[0][0][1]
+
+        # First create: port 5050
+        script_first = _run(5050)
+        # Upsert semantics: delete any existing export line, then append the
+        # new value — a changed port propagates instead of being skipped by
+        # a stale "skip if present" guard, and duplicates are impossible.
+        assert "sed -i '/^[[:space:]]*export[[:space:]]\\+MLFLOW_TRACKING_URI=/d'" in script_first
+        assert "grep -q MLFLOW_TRACKING_URI" not in script_first
+        encoded_first = base64.b64encode(b"http://host.openshell.internal:5050").decode()
+        assert f"printf %%s {encoded_first} | base64 -d" in script_first
+
+        # Second create with a changed port: the script rewrites the line
+        script_second = _run(5051)
+        encoded_second = base64.b64encode(b"http://host.openshell.internal:5051").decode()
+        assert f"printf %%s {encoded_second} | base64 -d" in script_second
+        assert f"printf %%s {encoded_first} | base64 -d" not in script_second
+
+
+def test_pi_mlflow_notice_no_injection(capsys: pytest.CaptureFixture[str]) -> None:
+    """pi + mlflow=True: notice emitted, no health check, nothing injected."""
+    import tempfile
+    from unittest.mock import patch
+
+    from sandboxctl.config import MlflowConfig, SandboxctlConfig
+    from sandboxctl.create import post_launch_setup
+    from sandboxctl.models import Profile
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        mlflow_cfg = MlflowConfig(managed=True, port=5050)
+        config = SandboxctlConfig(config_dir=Path(tmpdir), mlflow=mlflow_cfg)
+        profile = Profile(name="test", mlflow=True, agent="pi")
+
+        with (
+            patch("sandboxctl.create.mlflow_cmd.check_mlflow_health") as mock_health,
+            patch("sandboxctl.create.mlflow_cmd.start_mlflow_container") as mock_start,
+            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_exec,
+            patch("sandboxctl.openshell.sandbox_upload"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+            patch("sandboxctl.create.get_credential", return_value=None),
+            patch("sandboxctl.create.shutil.which", return_value=None),
+            patch("sandboxctl.create.Path.home", return_value=Path(tmpdir) / "nonexistent"),
+        ):
+            post_launch_setup("test-sandbox", profile, config)
+
+        # No health check, no start, no MLFLOW_TRACKING_URI in any exec script
+        mock_health.assert_not_called()
+        mock_start.assert_not_called()
+        assert not [c for c in mock_exec.call_args_list if "MLFLOW_TRACKING_URI" in str(c)]
+        # Notice emitted exactly once
+        assert capsys.readouterr().out.count("MLflow tracking requires opencode; skipping for pi agent") == 1
+
+
+def test_stage_opencode_config_strips_mlflow_plugins_when_disabled(tmp_path: Path) -> None:
+    """mlflow=false: @mlflow entries removed from both v1 plugin and v2 plugins arrays."""
+    from sandboxctl.config import SandboxctlConfig
+
+    host_config_dir = tmp_path / "home" / ".config" / "opencode"
+    host_config_dir.mkdir(parents=True)
+    host_config_dir.joinpath("config.json").write_text(
+        json.dumps(
+            {
+                "plugin": ["@mlflow/opencode", "keep-me"],
+                "plugins": ["@mlflow/opencode"],
+                "theme": "dark",
+            }
+        )
+    )
+
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    config = SandboxctlConfig(config_dir=tmp_path / "sandboxctl")
+
+    with patch("sandboxctl.create.Path.home", return_value=tmp_path / "home"):
+        result = stage_opencode_config(stage_dir, config, mlflow_enabled=False)
+
+    assert result is True
+    staged = json.loads((stage_dir / ".config" / "opencode" / "config.json").read_text())
+    assert staged["plugin"] == ["keep-me"]
+    assert staged["plugins"] == []
+    assert staged["theme"] == "dark"
+
+
+def test_stage_opencode_config_strips_mlflow_entries_from_jsonc(tmp_path: Path) -> None:
+    """mlflow=false: JSONC configs get regex-level stripping of exact entries."""
+    from sandboxctl.config import SandboxctlConfig
+
+    host_config_dir = tmp_path / "home" / ".config" / "opencode"
+    host_config_dir.mkdir(parents=True)
+    host_config_dir.joinpath("opencode.jsonc").write_text(
+        '{\n  // mlflow tracing\n  "plugins": ["@mlflow/opencode", "other"],\n  "plugin": ["@mlflow/opencode"]\n}\n'
+    )
+
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    config = SandboxctlConfig(config_dir=tmp_path / "sandboxctl")
+
+    with patch("sandboxctl.create.Path.home", return_value=tmp_path / "home"):
+        result = stage_opencode_config(stage_dir, config, mlflow_enabled=False)
+
+    assert result is True
+    staged_text = (stage_dir / ".config" / "opencode" / "opencode.jsonc").read_text()
+    assert "@mlflow/" not in staged_text
+    assert '"other"' in staged_text
+
+
+def test_stage_opencode_config_keeps_mlflow_plugins_when_enabled(tmp_path: Path) -> None:
+    """mlflow=true: entries kept (custom opencode 1.x images may use them)."""
+    from sandboxctl.config import SandboxctlConfig
+
+    host_config_dir = tmp_path / "home" / ".config" / "opencode"
+    host_config_dir.mkdir(parents=True)
+    host_config_dir.joinpath("config.json").write_text(json.dumps({"plugins": ["@mlflow/opencode"]}))
+
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    config = SandboxctlConfig(config_dir=tmp_path / "sandboxctl")
+
+    with patch("sandboxctl.create.Path.home", return_value=tmp_path / "home"):
+        result = stage_opencode_config(stage_dir, config, mlflow_enabled=True)
+
+    assert result is True
+    staged = json.loads((stage_dir / ".config" / "opencode" / "config.json").read_text())
+    assert staged["plugins"] == ["@mlflow/opencode"]
+
+
+def test_stage_opencode_config_leaves_non_mlflow_jsonc_untouched(tmp_path: Path) -> None:
+    """mlflow=false with no @mlflow entries: file copied byte-for-byte."""
+    from sandboxctl.config import SandboxctlConfig
+
+    host_config_dir = tmp_path / "home" / ".config" / "opencode"
+    host_config_dir.mkdir(parents=True)
+    original = '{\n  // comment\n  "plugins": ["other"],\n}\n'
+    host_config_dir.joinpath("opencode.jsonc").write_text(original)
+
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    config = SandboxctlConfig(config_dir=tmp_path / "sandboxctl")
+
+    with patch("sandboxctl.create.Path.home", return_value=tmp_path / "home"):
+        result = stage_opencode_config(stage_dir, config, mlflow_enabled=False)
+
+    assert result is True
+    assert (stage_dir / ".config" / "opencode" / "opencode.jsonc").read_text() == original
+
+
+def test_stage_opencode_plugins_skips_mlflow_dirs_when_disabled(tmp_path: Path) -> None:
+    """mlflow=false: @mlflow* plugin directories are not staged."""
+    plugins_src = tmp_path / "home" / ".config" / "opencode" / "plugins"
+    plugins_src.mkdir(parents=True)
+    (plugins_src / "@mlflow").mkdir()
+    (plugins_src / "@mlflow" / "opencode.js").write_text("// mlflow")
+    (plugins_src / "myplugin").mkdir()
+    (plugins_src / "myplugin" / "index.js").write_text("// plugin")
+
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+
+    with patch("sandboxctl.create.Path.home", return_value=tmp_path / "home"):
+        count = stage_opencode_plugins(stage_dir, mlflow_enabled=False)
+
+    assert count == 1
+    assert not (stage_dir / ".config" / "opencode" / "plugins" / "@mlflow").exists()
+    assert (stage_dir / ".config" / "opencode" / "plugins" / "myplugin" / "index.js").exists()
+
+
+def test_stage_opencode_plugins_stages_mlflow_dirs_when_enabled(tmp_path: Path) -> None:
+    """mlflow=true: @mlflow* plugin directories staged (with v2 warning)."""
+    plugins_src = tmp_path / "home" / ".config" / "opencode" / "plugins"
+    plugins_src.mkdir(parents=True)
+    (plugins_src / "@mlflow").mkdir()
+    (plugins_src / "@mlflow" / "opencode.js").write_text("// mlflow")
+
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+
+    with patch("sandboxctl.create.Path.home", return_value=tmp_path / "home"):
+        count = stage_opencode_plugins(stage_dir, mlflow_enabled=True)
+
+    assert count == 1
+    assert (stage_dir / ".config" / "opencode" / "plugins" / "@mlflow" / "opencode.js").exists()
 
 
 def test_git_identity_injected_from_config() -> None:

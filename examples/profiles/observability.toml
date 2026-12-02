@@ -15,7 +15,7 @@ github = [
     # "owner/repo-name",
 ]
 
-# Wire this sandbox to MLflow tracking (default is already true; shown for clarity).
+# Wire this sandbox to MLflow tracking (default is false; shown for clarity).
 # Configure the server itself in config.toml's [mlflow] section.
 mlflow = true
 

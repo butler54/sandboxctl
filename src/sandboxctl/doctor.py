@@ -17,7 +17,7 @@ from sandboxctl import openshell as osh
 from sandboxctl.config import SandboxctlConfig, resolved_custom_providers
 from sandboxctl.credentials import get_credential, upsert_bashrc_export
 from sandboxctl.health import diagnose
-from sandboxctl.models import SSH_DEPRECATION_MESSAGE, CredentialConfig
+from sandboxctl.models import SSH_DEPRECATION_MESSAGE, CredentialConfig, Profile
 from sandboxctl.policy import (
     CheckResult,
     FixResult,
@@ -860,6 +860,94 @@ class CustomProvidersCheck(CredentialCheck):
         return True
 
 
+class MlflowCheck(CredentialCheck):
+    """Validate the MLflow tracking server when any profile opts in (#194).
+
+    opencode-only: a profile setting ``mlflow = true`` with
+    ``agent = "pi"`` is flagged, since pi has no MLflow integration.
+    """
+
+    @property
+    def check_name(self) -> str:
+        return "MLflow tracking"
+
+    def _enabled_profiles(self, config: SandboxctlConfig) -> list[Profile]:
+        profiles: list[Profile] = []
+        for profile_name in list_profiles(config):
+            try:
+                profile = load_profile(profile_name, config)
+            except Exception:  # noqa: BLE001, S112
+                continue
+            if profile.mlflow:
+                profiles.append(profile)
+        return profiles
+
+    def check(self, config: SandboxctlConfig) -> CheckResult:
+        enabled = self._enabled_profiles(config)
+        if not enabled:
+            return CheckResult(
+                passed=True,
+                name=self.check_name,
+                details="Not enabled (no profile sets mlflow = true)",
+            )
+        pi_profiles = [p.name for p in enabled if p.agent == "pi"]
+        if pi_profiles:
+            return CheckResult(
+                passed=False,
+                name=self.check_name,
+                details=(
+                    "MLflow tracking requires opencode; profile(s) "
+                    f"{', '.join(sorted(pi_profiles))} set mlflow = true with agent = 'pi' "
+                    "(the setting is ignored for pi)"
+                ),
+                fix_hint='Remove mlflow = true from the pi profile(s) or switch them to agent = "opencode"',
+            )
+        from sandboxctl import mlflow_cmd
+
+        if config.mlflow.managed:
+            if mlflow_cmd.is_mlflow_running():
+                return CheckResult(
+                    passed=True,
+                    name=self.check_name,
+                    details="Managed MLflow tracking server is running",
+                )
+            return CheckResult(
+                passed=False,
+                name=self.check_name,
+                details="Managed MLflow tracking server is down",
+                fix_hint="Run: sandboxctl mlflow start",
+            )
+        if mlflow_cmd.check_mlflow_health(config.mlflow.tracking_uri):
+            return CheckResult(
+                passed=True,
+                name=self.check_name,
+                details=f"External MLflow server reachable at {config.mlflow.tracking_uri}",
+            )
+        return CheckResult(
+            passed=False,
+            name=self.check_name,
+            details=f"External MLflow server ({config.mlflow.tracking_uri}) is not reachable",
+            fix_hint="Start the external MLflow server or fix its [mlflow] tracking_uri",
+        )
+
+    def fix(self, sandbox_name: str, config: SandboxctlConfig) -> FixResult:
+        # The tracking server is host-side; doctor cannot inject it. The
+        # env var itself is (re)written by create/doctor's opencode config
+        # refresh path.
+        return FixResult(
+            success=False,
+            name=self.check_name,
+            details=(
+                "MLflow runs on the host — start it with `sandboxctl mlflow start` (managed) or fix the external server"
+            ),
+        )
+
+    def required_by(self, cred_config: CredentialConfig) -> bool:
+        # Not a per-profile credential: its check is profile-independent
+        # (driven by [mlflow] config), so it never gates profile readiness.
+        return False
+
+
 ALL_CHECKS: list[CredentialCheck] = [
     GitHubPATCheck(),
     GitLabPATCheck(),
@@ -869,6 +957,7 @@ ALL_CHECKS: list[CredentialCheck] = [
     CABundleCheck(),
     MCPOAuthCheck(),
     CustomProvidersCheck(),
+    MlflowCheck(),
 ]
 
 

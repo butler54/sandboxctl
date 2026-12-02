@@ -262,6 +262,9 @@ class TestWorkspaceSeam:
         assert openshell_sdk.resolve_workspace() == "default"
         assert openshell_sdk.DEFAULT_WORKSPACE == "default"
 
+    def test_workspace_scoped_alias_uses_seam(self) -> None:
+        assert openshell_sdk.workspace_scoped_alias("box") == "openshell-box.default"
+
     def test_seam_is_the_only_workspace_reference(self) -> None:
         """No module outside openshell_sdk resolves or passes a gateway workspace.
 

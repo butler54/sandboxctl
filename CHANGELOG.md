@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v2.6.5 (2026-12-02)
+
+### Bug Fixes
+
+- **ssh**: Match managed aliases exactly and support Host= syntax
+  ([`c92592a`](https://github.com/butler54/sandboxctl/commit/c92592a79be20099fe11f355b57a45ffa2c0d465))
+
+### Documentation
+
+- **examples**: Fix observability profile to load under the current schema
+  ([`a2004c5`](https://github.com/butler54/sandboxctl/commit/a2004c59ec739c50db842ec248006efa5c7e4eac))
+
+
 ## v2.6.4 (2026-12-02)
 
 ### Bug Fixes

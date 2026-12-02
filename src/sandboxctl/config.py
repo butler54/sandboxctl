@@ -161,6 +161,51 @@ class CustomProviderConfig(_SubConfig):
     builtin_override: bool = False
 
 
+def normalized_openai_account_alias(account: str) -> tuple[str, str]:
+    """Return the provider id and env-var suffix an OpenAI account name produces.
+
+    Account names are not used verbatim: the generated provider id lowercases
+    the name and replaces every non-``[a-z0-9-]`` character with ``-``, while
+    the injected credential suffix uppercases it and replaces every
+    non-``[A-Z0-9]`` character with ``_``. Distinct names can therefore
+    collapse onto the same provider/env, so callers must compare the
+    normalized values, not the raw strings.
+    """
+    provider_id = re.sub(r"[^a-z0-9-]", "-", f"openai-{account.lower()}")
+    env_suffix = re.sub(r"[^A-Z0-9]", "_", account.upper())
+    return provider_id, env_suffix
+
+
+def validate_openai_account_aliases(accounts: list[str]) -> None:
+    """Reject OpenAI account names that normalize to the same alias.
+
+    ``work-us`` and ``work_us`` are different raw names but generate the same
+    ``openai-work-us`` provider block and ``OPENAI_API_KEY_WORK_US`` variable.
+    Generating both would make the second account silently overwrite the
+    first. Validation happens before any provisioning or secret injection.
+    """
+    by_provider: dict[str, str] = {}
+    by_env: dict[str, str] = {}
+    for account in accounts:
+        provider_id, env_suffix = normalized_openai_account_alias(account)
+        provider_owner = by_provider.get(provider_id)
+        if provider_owner is not None:
+            raise ValueError(
+                f"opencode.openai_accounts entries {provider_owner!r} and {account!r} normalize to "
+                f"the same provider id {provider_id!r}; account names must remain distinct after "
+                "lowercasing and replacing non-alphanumeric characters with '-'"
+            )
+        env_owner = by_env.get(env_suffix)
+        if env_owner is not None:
+            raise ValueError(
+                f"opencode.openai_accounts entries {env_owner!r} and {account!r} normalize to the "
+                f"same credential variable OPENAI_API_KEY_{env_suffix}; account names must remain "
+                "distinct after uppercasing and replacing non-alphanumeric characters with '_'"
+            )
+        by_provider[provider_id] = account
+        by_env[env_suffix] = account
+
+
 class OpencodeConfig(_SubConfig):
     # Named OpenAI accounts. Each name maps to a host keychain entry
     # "sandboxctl-openai-<name>"; the key is injected into the sandbox as
@@ -189,6 +234,7 @@ class OpencodeConfig(_SubConfig):
         invalid_accounts = [account for account in accounts if not account_pattern.fullmatch(account)]
         if invalid_accounts:
             raise ValueError(f"Invalid OpenAI account name(s): {', '.join(invalid_accounts)}")
+        validate_openai_account_aliases(accounts)
 
         unknown_accounts = sorted(set(self.openai_models) - set(accounts))
         if unknown_accounts:

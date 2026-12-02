@@ -23,7 +23,12 @@ import yaml
 
 from sandboxctl import associations, mlflow_cmd
 from sandboxctl import openshell as osh
-from sandboxctl.config import ResolvedCustomProvider, SandboxctlConfig, resolved_custom_providers
+from sandboxctl.config import (
+    ResolvedCustomProvider,
+    SandboxctlConfig,
+    resolved_custom_providers,
+    validate_openai_account_aliases,
+)
 from sandboxctl.credentials import get_credential, upsert_bashrc_export
 from sandboxctl.models import (
     SSH_DEPRECATION_MESSAGE,
@@ -3184,6 +3189,10 @@ def _refresh_opencode_configuration(
     credential-variable ownership) cannot be preserved. The create path
     leaves it off because there is no prior live config to compare against.
     """
+    try:
+        validate_openai_account_aliases(list(config.opencode.openai_accounts))
+    except ValueError as exc:
+        raise SandboxError(f"sandbox '{name}': {exc}. No credentials or config were written.") from exc
     if check_live_transition and profile is not None:
         _assert_live_provider_env_ownership(name, config, profile, profile.agent)
         _assert_opencode_live_transition_safe(name, config, profile)
@@ -4090,20 +4099,25 @@ def _assert_opencode_live_transition_safe(
     enabled after create has no gateway attachment/egress rule even though the
     OpenCode patch declares its block, so enabling it live must not pass.
 
-    When no set was persisted (a pre-upgrade sandbox), the live runtime scope
-    is *not* creation-time evidence: an older ``doctor --fix`` may have
-    rewritten that scope without the gateway attaching anything, so it cannot
-    prove which providers exist. Never infer attachments from it. Instead
-    compare the live declared provider identities with the identities a
-    recreate would declare: any add/remove/endpoint/credential-reference
-    change requires recreation. An identical set is a same-endpoint secret
-    rotation and remains a live operation. An absent or unreadable live patch
-    is *unknown*, not a first push, and also requires recreation.
+    Declared provider blocks, the live runtime scope, and the live config are
+    *not* attachment evidence. They are mutable and a pre-upgrade ``doctor
+    --fix`` may have rewritten them without the gateway attaching anything, so
+    they cannot prove which providers the gateway actually registered.
+
+    Without a trusted record there is no baseline to compare against. Any
+    desired gateway-attached provider is therefore treated as a potential
+    addition and requires recreation. A push that publishes no
+    endpoint-bearing custom provider needs no attachment and remains safe.
     """
     desired = _planned_opencode_attachment_identity(config, profile)
+    needs_attachment = any(identity[0] is not None for identity in desired.values())
     try:
         attachments = lookup_opencode_provider_attachments(config, name)
     except ProviderAttachmentStateError as exc:
+        if not needs_attachment:
+            # Nothing endpoint-bearing would be published, so no gateway
+            # attachment (and no provider identity change) is at stake.
+            return
         msg = (
             f"sandbox '{name}': the OpenCode provider attachment state is unknown ({exc}). "
             "The gateway's attached providers cannot be verified, so a live re-push could "
@@ -4116,41 +4130,19 @@ def _assert_opencode_live_transition_safe(
         _assert_opencode_provider_transition_safe(name, attachments, desired)
         return
 
-    # No persisted creation-time attachment set (legacy sandbox). The live
-    # provider scope is mutable evidence, not an attachment record, so ignore
-    # it. Compare the live declared identities with the declared identities
-    # the next push would publish; only an unchanged identity set is safe.
-    declared = _planned_opencode_provider_identity(config, profile)
-    live_status, live_identity, _live_scope = _read_opencode_provider_identity(name)
-    if live_status != "ok":
-        if not declared:
-            # Nothing endpoint-bearing would be published, so there is no
-            # attachment transition to prove.
-            return
-        reason = "absent (no OPENCODE_CONFIG_CONTENT)" if live_status == "absent" else f"unreadable ({live_status})"
-        msg = (
-            f"sandbox '{name}': the OpenCode provider attachment state is unknown and the "
-            f"live provider identity is {reason}. The gateway's attached providers and egress "
-            "rules cannot be verified, so a live re-push could report success while the new "
-            "provider has no attachment. No config was written. Recreate the sandbox, then "
-            "re-run."
-        )
-        raise SandboxError(msg)
+    if not needs_attachment:
+        # Nothing endpoint-bearing would be published, so there is no gateway
+        # attachment transition to prove.
+        return
 
-    # Provider blocks generated for OpenAI accounts authenticate with plain
-    # sandbox environment variables, not a gateway attachment; exclude them so
-    # they are not read as custom-provider attachments. Everything else in the
-    # live patch is a possible custom provider, including one that has since
-    # been removed from config (a removal is still a provider change).
-    non_attachment_ids: set[str] = set()
-    for index, account in enumerate(getattr(config.opencode, "openai_accounts", []) or []):
-        non_attachment_ids.update(_openai_account_provider_ids(account, index))
-    live_declared = {
-        provider_id: identity
-        for provider_id, identity in live_identity.items()
-        if provider_id not in non_attachment_ids
-    }
-    _assert_opencode_provider_transition_safe(name, live_declared, declared)
+    msg = (
+        f"sandbox '{name}': no trusted creation-time OpenCode provider attachment record "
+        "exists, so the gateway's attached providers cannot be verified. Declared provider "
+        "blocks and the live provider scope are not attachment evidence: a live re-push could "
+        "enable a provider that has no gateway attachment or egress rule. No config was "
+        "written. Recreate the sandbox, then re-run."
+    )
+    raise SandboxError(msg)
 
 
 def _live_provider_env_owners(
@@ -4928,6 +4920,15 @@ def create_sandbox(
     # otherwise let create provision a sandbox it can never associate, leaving
     # a partially created, unassociated sandbox behind.
     associations.load(config)
+
+    # OpenAI account names are normalized into provider ids and credential
+    # variable names. Distinct names (``work-us``/``work_us``) can collapse
+    # onto the same alias and silently overwrite each other, so reject that
+    # before any provider registration or secret injection.
+    try:
+        validate_openai_account_aliases(list(config.opencode.openai_accounts))
+    except ValueError as exc:
+        raise SandboxError(f"sandbox '{name}': {exc}. No credentials or config were written.") from exc
 
     # Likewise fail before provisioning when a legacy unmarked SSH block makes
     # the alias ambiguous: the post-create SSH update would raise only after

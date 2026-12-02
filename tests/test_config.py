@@ -134,6 +134,24 @@ def test_opencode_rejects_invalid_model_list() -> None:
         OpencodeConfig(openai_accounts=["work"], openai_models={"work": ["gpt-6/luna"]})
 
 
+def test_opencode_rejects_normalized_account_alias_collisions() -> None:
+    """Distinct raw names that normalize to one provider/env would overwrite."""
+    from sandboxctl.config import OpencodeConfig
+
+    with pytest.raises(ValueError, match="same provider id"):
+        OpencodeConfig(openai_accounts=["work-us", "work_us"])
+
+    with pytest.raises(ValueError, match="same provider id"):
+        OpencodeConfig(openai_accounts=["work.us", "work-us"])
+
+
+def test_opencode_allows_distinct_normalized_account_aliases() -> None:
+    from sandboxctl.config import OpencodeConfig
+
+    cfg = OpencodeConfig(openai_accounts=["work-us", "home_us"])
+    assert cfg.openai_accounts == ["work-us", "home_us"]
+
+
 def test_extra_fields_ignored(tmp_path: Path) -> None:
     """Unknown TOML fields don't cause errors."""
     config_file = tmp_path / "config.toml"

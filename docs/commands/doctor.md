@@ -125,18 +125,17 @@ record. A provider add/remove, endpoint change, or credential-reference change
 on a running sandbox is refused before publishing — including a provider that
 was disabled at create: its block may already be declared in the live
 `OPENCODE_CONFIG_CONTENT`, but there is no gateway attachment or egress rule
-behind it. For a sandbox with no recorded attachment set (created before this
-record existed), the live provider *scope* is not creation-time evidence: an
-older `doctor --fix` may have rewritten it without the gateway attaching
-anything. Doctor never infers attachments from that scope. Instead it compares
-the live declared provider identities with the identities a recreate would
-declare; an add, removal, endpoint change, or credential-reference change
-requires recreation, while an identical set (same-endpoint key rotation)
-remains a live operation. An absent or unreadable live config is **unknown**,
-not a first push, and also requires recreation. Before injecting any provider
-key, doctor also compares the live provider mapping: reusing a variable that a
-different live provider/endpoint owns is refused, because a later config-push
-failure could otherwise hand the new key to the old endpoint.
+behind it. The record is versioned. Only a current-version record written at
+create, with identities verified against the providers the gateway actually
+registered, is trusted. A missing, older-schema, or damaged record is
+**unknown**. Declared provider blocks, the live provider scope, and the live
+config are mutable and are never accepted as attachment evidence. For an
+unknown state, any re-push that would declare a gateway-attached custom
+provider requires recreation, and a push that declares no custom providers has
+no attachment transition to prove. Before injecting any provider key, doctor
+also compares the live provider mapping: reusing a variable that a different
+live provider/endpoint owns is refused, because a later config-push failure
+could otherwise hand the new key to the old endpoint.
 
 The profile's `[opencode.config]` fragment is deep-merged after the generated
 provider blocks, so doctor validates the managed identity before injecting a

@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import logging
+import os
 import re
 import subprocess
 import tempfile
@@ -1741,6 +1742,56 @@ class TestProfileReadinessPi:
         readiness = check_profile_readiness(_pi_readiness_config(tmp_path))
 
         assert readiness["dev"] == ["pi-settings"]
+
+    def test_unreadable_optional_file_flagged_like_create(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A permission-denied advisor.json fails readiness, not just create."""
+        home = _fake_pi_home(tmp_path, _PI_VALID_MODELS_JSON)
+        advisor = home / ".pi" / "agent" / "advisor.json"
+        advisor.write_text("{}")
+        real_access = os.access
+
+        def fake_access(path: object, mode: int) -> bool:
+            if Path(path) == advisor:
+                return False
+            return real_access(path, mode)  # type: ignore[arg-type]
+
+        monkeypatch.setattr("sandboxctl.create.os.access", fake_access)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(tmp_path, "dev", 'agent = "pi"\n\n[sandbox]\n')
+
+        readiness = check_profile_readiness(_pi_readiness_config(tmp_path))
+
+        assert readiness["dev"] == ["pi-settings"]
+
+    def test_builtin_env_collision_flagged(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Doctor reports the same built-in key collision create rejects."""
+        acme = CustomProviderConfig(
+            base_url="https://acme.example/v1",
+            api_key_env="OPENAI_API_KEY",
+        )
+        models = json.dumps(
+            {
+                "providers": {
+                    "acme": {
+                        "baseUrl": "https://acme.example/v1",
+                        "api": "openai-completions",
+                        "apiKey": "${OPENAI_API_KEY}",
+                        "models": [{"id": "turbo", "name": "Turbo"}],
+                    }
+                }
+            }
+        )
+        home = _fake_pi_home(tmp_path, models)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(tmp_path, "dev", 'agent = "pi"\n\n[sandbox]\n')
+
+        readiness = check_profile_readiness(_pi_readiness_config(tmp_path, {"acme": acme}))
+
+        assert readiness["dev"] == ["pi-builtin-acme"]
 
     def test_endpoint_mismatch_flagged_per_provider(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         acme = CustomProviderConfig(base_url="https://acme.example/v1", api_key_env="ACME_KEY")

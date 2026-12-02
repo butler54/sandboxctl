@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.2 (2026-12-02)
+
+### Bug Fixes
+
+- **pi**: Block managed-env collisions and complete schema/identity validation
+  ([`0f1b6f0`](https://github.com/butler54/sandboxctl/commit/0f1b6f010ebc8df4891be689ace60842040e31d6))
+
+
 ## v2.8.1 (2026-12-02)
 
 ### Bug Fixes

@@ -19,13 +19,19 @@ from sandboxctl.config import (
     resolved_custom_providers,
 )
 from sandboxctl.create import (
+    _planned_opencode_attachment_identity,
+    _provider_plan_identity,
+    composed_provider_rules_from_plans,
     create_sandbox,
     pi_versioned_api_key_env,
+    plan_providers,
     post_launch_setup,
+    provider_gateway_name,
     setup_providers,
 )
 from sandboxctl.doctor import CustomProvidersCheck
 from sandboxctl.models import OpencodeProfileConfig, Profile
+from sandboxctl.openshell import _PROVIDER_IDENTITY_LABEL, ProviderIdentity, SandboxError
 from sandboxctl.provider_profiles import custom_provider_profile
 
 
@@ -331,6 +337,7 @@ class TestSetupProviders:
 
         with (
             patch("sandboxctl.create.get_credential", side_effect=credential_for),
+            patch("sandboxctl.create.osh.verify_provider_reuse", return_value=False),
             patch("sandboxctl.create.osh.provider_profile_import", side_effect=fake_import),
             patch("sandboxctl.create.osh.provider_create", side_effect=fake_create) as mock_create,
         ):
@@ -375,6 +382,7 @@ network_policies:
 
         with (
             patch("sandboxctl.create.get_credential", side_effect=credential_for),
+            patch("sandboxctl.create.osh.verify_provider_reuse", return_value=False),
             patch("sandboxctl.create.osh.provider_profile_import"),
             patch("sandboxctl.create.osh.provider_create"),
         ):
@@ -412,6 +420,7 @@ network_policies:
 
         with (
             patch("sandboxctl.create.get_credential", side_effect=credential_for) as mock_get,
+            patch("sandboxctl.create.osh.verify_provider_reuse", return_value=False),
             patch("sandboxctl.create.osh.provider_profile_import") as mock_import,
             patch("sandboxctl.create.osh.provider_create") as mock_create,
         ):
@@ -432,20 +441,140 @@ network_policies:
         profile = Profile(name="pi", agent="pi")
         resolved = resolved_custom_providers(config.opencode)["my-llm"]
         expected = pi_versioned_api_key_env(resolved.api_key_env, resolved.base_url, resolved.id)
+        expected_name = provider_gateway_name(resolved, "pi", expected)
+        assert expected_name != "my-llm"
 
         def credential_for(service: str, account: str) -> str | None:
             return "sk-custom" if service == "sandboxctl-my-llm-api-key" else None
 
         with (
             patch("sandboxctl.create.get_credential", side_effect=credential_for),
+            patch("sandboxctl.create.osh.verify_provider_reuse", return_value=False),
             patch("sandboxctl.create.osh.provider_profile_import"),
             patch("sandboxctl.create.osh.provider_create") as mock_create,
         ):
             setup_providers(config, profile=profile)
 
-        mock_create.assert_any_call("my-llm", "my-llm", f"{expected}=sk-custom", gateway=None, identity=ANY)
+        mock_create.assert_any_call(expected_name, "my-llm", f"{expected}=sk-custom", gateway=None, identity=ANY)
         profile_yaml = yaml.safe_load((tmp_path / "providers" / "my-llm.yaml").read_text())
         assert profile_yaml["credentials"][0]["env_vars"] == [expected]
+
+    def test_pi_and_opencode_same_endpoint_use_distinct_gateway_providers(self, tmp_path: Path) -> None:
+        """Both agents may target one endpoint without sharing a provider identity.
+
+        pi's credential reference is endpoint-versioned while OpenCode's is the
+        configured name; a shared gateway provider name would make the second
+        agent fail identity verification (or attach the wrong credential).
+        """
+        config = _config_with_custom_providers(tmp_path)
+        opencode_profile = Profile(name="oc", agent="opencode")
+        pi_profile = Profile(name="pi", agent="pi")
+        opencode_plan = next(p for p in plan_providers(config, profile=opencode_profile) if p.create_type == "my-llm")
+        pi_plan = next(p for p in plan_providers(config, profile=pi_profile) if p.create_type == "my-llm")
+
+        assert opencode_plan.name == "my-llm"
+        assert pi_plan.name != opencode_plan.name
+        assert pi_plan.create_type == opencode_plan.create_type == "my-llm"
+        opencode_identity = _provider_plan_identity(opencode_plan)
+        pi_identity = _provider_plan_identity(pi_plan)
+        assert opencode_identity is not None and pi_identity is not None
+        assert opencode_identity.endpoints == pi_identity.endpoints
+        assert opencode_identity.credential_keys != pi_identity.credential_keys
+        assert opencode_identity.digest() != pi_identity.digest()
+
+        rules = composed_provider_rules_from_plans([opencode_plan, pi_plan])
+        assert set(rules) == {f"_provider_{opencode_plan.name}", f"_provider_{pi_plan.name}"}
+        assert all(endpoints == {("host.example.com", 443)} for endpoints in rules.values())
+        assert _planned_opencode_attachment_identity(config, opencode_profile) == {
+            "my-llm": ("https://host.example.com/api/v1", "MY_LLM_API_KEY")
+        }
+
+        # Stateful fake gateway: reuse verification sees both distinct entries
+        # and each create records the identity it was given.
+        entries: list[dict] = []
+
+        def fake_list(_gateway: str | None = None) -> list[dict]:
+            return [dict(entry) for entry in entries]
+
+        def fake_create(
+            name: str,
+            profile_type: str,
+            credential: str = "",
+            *,
+            identity: ProviderIdentity | None = None,
+            **_kwargs: object,
+        ) -> None:
+            if identity is None:
+                raise AssertionError("custom providers must pass an identity")
+            for entry in entries:
+                if entry["name"] == name:
+                    from sandboxctl.openshell import _assert_provider_identity
+
+                    _assert_provider_identity(name, entry, identity)
+                    return
+            entries.append(
+                {
+                    "name": name,
+                    "type": profile_type,
+                    "credential_keys": [credential.split("=", 1)[0]],
+                    "config_keys": [],
+                    "labels": {_PROVIDER_IDENTITY_LABEL: identity.digest()},
+                }
+            )
+
+        def credential_for(service: str, account: str) -> str | None:
+            return "sk-custom" if service == "sandboxctl-my-llm-api-key" else None
+
+        with (
+            patch("sandboxctl.create.get_credential", side_effect=credential_for),
+            patch("sandboxctl.openshell._provider_list_entries", side_effect=fake_list),
+            patch("sandboxctl.create.osh.provider_profile_import"),
+            patch("sandboxctl.create.osh.provider_create", side_effect=fake_create),
+        ):
+            assert setup_providers(config, profile=opencode_profile) == ["my-llm"]
+            assert setup_providers(config, profile=pi_profile) == [pi_plan.name]
+
+        assert {entry["name"] for entry in entries} == {"my-llm", pi_plan.name}
+        assert {tuple(entry["credential_keys"]) for entry in entries} == {
+            ("MY_LLM_API_KEY",),
+            (pi_identity.credential_keys[0],),
+        }
+
+    def test_rejected_endpoint_change_has_no_profile_side_effects(self, tmp_path: Path) -> None:
+        """A pinned provider mismatch fails before the global profile is written/imported."""
+        config = _config_with_custom_providers(tmp_path)
+        profile = Profile(name="test", agent="opencode")
+        plans = plan_providers(config, profile=profile)
+        custom_plans = [plan for plan in plans if plan.create_type == "my-llm"]
+        assert len(custom_plans) == 1 and custom_plans[0].name == "my-llm"
+
+        old_identity = ProviderIdentity(
+            provider_type="my-llm",
+            credential_keys=("MY_LLM_API_KEY",),
+            endpoints=(("old.example.com", "443", "", "rest"),),
+        )
+        existing = [
+            {
+                "name": "my-llm",
+                "type": "my-llm",
+                "credential_keys": ["MY_LLM_API_KEY"],
+                "config_keys": [],
+                "labels": {_PROVIDER_IDENTITY_LABEL: old_identity.digest()},
+            }
+        ]
+
+        with (
+            patch("sandboxctl.create.get_credential", return_value="sk-custom"),
+            patch("sandboxctl.openshell._provider_list_entries", return_value=existing),
+            patch("sandboxctl.create.osh.provider_profile_import") as mock_import,
+            patch("sandboxctl.create.osh.provider_create") as mock_create,
+            pytest.raises(SandboxError, match="identity differs"),
+        ):
+            setup_providers(config, profile=profile, plans=plans)
+
+        mock_import.assert_not_called()
+        mock_create.assert_not_called()
+        assert not (tmp_path / "providers" / "my-llm.yaml").exists()
 
     def test_enabled_provider_without_credential_still_fails_closed(self, tmp_path: Path) -> None:
         """#205 remains: an in-scope provider with no key aborts before create."""
@@ -487,6 +616,7 @@ network_policies:
             patch("sandboxctl.create.stage_opencode_commands", return_value=0),
             patch("sandboxctl.create.resolve_build_context", return_value=(tmp_path, None)),
             patch("sandboxctl.create.get_credential", side_effect=credential_for),
+            patch("sandboxctl.create.osh.verify_provider_reuse", return_value=False),
             patch("sandboxctl.create.osh.provider_profile_import"),
             patch("sandboxctl.create.osh.provider_create"),
             patch("sandboxctl.create.osh.ssh_alias_ambiguity", return_value=None),
@@ -877,6 +1007,7 @@ class TestSetupCmdProviders:
 
         with (
             patch("sandboxctl.setup_cmd.settings_set"),
+            patch("sandboxctl.setup_cmd.verify_provider_reuse", return_value=False),
             patch("sandboxctl.setup_cmd.provider_profile_import", side_effect=fake_import),
             patch("sandboxctl.setup_cmd.provider_delete") as mock_delete,
             patch("sandboxctl.setup_cmd.provider_create", side_effect=fake_create) as mock_create,

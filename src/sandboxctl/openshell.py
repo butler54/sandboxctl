@@ -604,6 +604,53 @@ def provider_identity_from_profile(
     )
 
 
+def adc_credential_keys(profile: str | None) -> tuple[str, ...]:
+    """Credential reference(s) an ADC provider will register on the gateway.
+
+    ``--from-gcloud-adc`` has no credential argument, so the key is derived
+    from the provider profile's oauth2-refresh credential (the credential with
+    the three ADC material keys). Both ``setup`` and ``create`` must use this
+    helper: deriving the key differently made a provider created by setup
+    unverifiable at create time (the request looked like a credential change).
+
+    Returns an empty tuple when the profile cannot prove the credential, so
+    callers fail closed instead of trusting a guessed key.
+    """
+    if not profile:
+        return ()
+    try:
+        data = yaml.safe_load(profile)
+    except yaml.YAMLError:
+        return ()
+    credentials = data.get("credentials") if isinstance(data, dict) else None
+    if not isinstance(credentials, list):
+        return ()
+    required_material = {"client_id", "client_secret", "refresh_token"}
+    for credential in credentials:
+        if not isinstance(credential, dict):
+            continue
+        refresh = credential.get("refresh")
+        if not isinstance(refresh, dict) or refresh.get("strategy") != "oauth2_refresh_token":
+            continue
+        material = refresh.get("material")
+        names = (
+            {entry.get("name") for entry in material if isinstance(entry, dict) and isinstance(entry.get("name"), str)}
+            if isinstance(material, list)
+            else set()
+        )
+        if not required_material <= names:
+            continue
+        env_vars = credential.get("env_vars")
+        if isinstance(env_vars, list) and env_vars and isinstance(env_vars[0], str):
+            return (env_vars[0],)
+    return ()
+
+
+def provider_identity_from_adc_profile(provider_type: str, profile: str | None) -> ProviderIdentity:
+    """Identity for a provider created from gcloud ADC with ``profile``."""
+    return provider_identity_from_profile(provider_type, adc_credential_keys(profile), profile)
+
+
 def _provider_identity_from_arguments(provider_type: str, credential: str) -> ProviderIdentity:
     """Best-effort identity for direct callers that did not pass one.
 
@@ -708,6 +755,66 @@ def _assert_provider_identity(name: str, existing: dict, expected: ProviderIdent
         raise _provider_reuse_failure(name, "; ".join(problems))
 
 
+def verify_provider_reuse(
+    name: str,
+    identity: ProviderIdentity | None,
+    *,
+    gateway: str | None = None,
+) -> bool:
+    """Verify a pinned provider matches ``identity`` before shared state changes.
+
+    Returns ``False`` when no provider exists, ``True`` when an existing
+    provider's type, credential/config references, endpoints, and identity
+    label all match. Raises :class:`SandboxError` when a provider exists but
+    cannot be verified. Callers must run this before writing or importing the
+    provider profile: a rejected endpoint change must leave the running
+    sandbox's profile untouched.
+    """
+    if identity is None:
+        return False
+    try:
+        existing = _lookup_existing_provider(name, gateway)
+    except SandboxError as exc:
+        raise _provider_reuse_failure(name, f"the existing provider could not be inspected ({exc})") from exc
+    if existing is None:
+        return False
+    _assert_provider_identity(name, existing, identity)
+    return True
+
+
+def provider_update_credential(
+    name: str,
+    credential: str,
+    *,
+    gateway: str | None = None,
+) -> None:
+    """Replace a pinned provider's credential with the current secret value.
+
+    A pinned provider cannot be deleted/recreated, so a same-reference
+    credential rotation would otherwise keep the old (possibly revoked) token
+    attached. Updating in place is the only safe way to apply the rotated
+    value. Failure is fatal: the caller must not create a sandbox that would
+    receive the stale credential.
+    """
+    result = _run(
+        ["openshell", "provider", "update", name, "--credential", credential],
+        check=False,
+        capture=True,
+        env=_cli_env(gateway),
+    )
+    if result.returncode == 0:
+        return
+    details = (result.stderr or result.stdout).strip()
+    message = f"provider '{name}' credential could not be updated after rotation; refusing to reuse the old credential"
+    if details:
+        message = f"{message}: {details}"
+    message = (
+        f"{message}. Remove the sandbox pinning this provider, delete and recreate the provider "
+        f"with 'openshell provider delete {name}', then retry."
+    )
+    raise SandboxError(message)
+
+
 def provider_create(
     name: str,
     provider_type: str,
@@ -740,6 +847,12 @@ def provider_create(
             if existing is None:
                 raise _provider_reuse_failure(name, "the gateway did not return the existing provider")
             _assert_provider_identity(name, existing, expected)
+            # The identity only records references, never secret values. A
+            # same-reference rotation would otherwise silently stay pinned to
+            # the revoked value. Push the current value while the same
+            # reference is still valid; never reuse an unverified credential.
+            if credential and not from_gcloud_adc:
+                provider_update_credential(name, credential, gateway=gateway)
             return
         details = combined.strip()
         message = f"provider create failed for '{name}'"

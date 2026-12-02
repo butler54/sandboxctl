@@ -15,9 +15,11 @@ from sandboxctl.openshell import (
     gateway_status,
     provider_create,
     provider_delete,
+    provider_identity_from_adc_profile,
     provider_identity_from_profile,
     provider_profile_import,
     settings_set,
+    verify_provider_reuse,
 )
 from sandboxctl.profile import list_profiles, load_profile
 from sandboxctl.provider_profiles import GITHUB_PROFILE, GOOGLE_VERTEX_AI_PROFILE, custom_provider_profile
@@ -314,26 +316,28 @@ def _setup_providers(config: SandboxctlConfig, github_token: str | None) -> None
     typer.echo("  providers_v2_enabled: true")
 
     if config.providers.vertex_project_id:
-        yaml_path = _write_vertex_provider_yaml(config.config_dir)
-        provider_profile_import(yaml_path, "google-vertex-ai")
         # "google-vertex-ai" is the real provider profile id — "vertex-claude" (the provider
         # *name*) is not a valid --type and made this call fail silently every time. Project
         # ID is exported directly into each sandbox's .bashrc (see create.py post_launch_setup)
         # rather than smuggled in here as a provider credential.
-        vertex_identity = provider_identity_from_profile(
-            "google-vertex-ai",
-            ("GOOGLE_VERTEX_AI_SERVICE_ACCOUNT_TOKEN",),
-            GOOGLE_VERTEX_AI_PROFILE,
-        )
+        # Use the same ADC credential derivation as create: the registered
+        # reference is the profile's gcloud_adc_token variable
+        # (GOOGLE_VERTEX_AI_TOKEN), not the service-account token key. A
+        # pinned provider created here must be verifiable by create.
+        vertex_identity = provider_identity_from_adc_profile("google-vertex-ai", GOOGLE_VERTEX_AI_PROFILE)
+        verify_provider_reuse("vertex-claude", vertex_identity)
+        yaml_path = _write_vertex_provider_yaml(config.config_dir)
+        provider_profile_import(yaml_path, "google-vertex-ai")
         provider_create("vertex-claude", "google-vertex-ai", from_gcloud_adc=True, identity=vertex_identity)
         typer.echo(f"  vertex-claude: configured (project: {config.providers.vertex_project_id})")
         typer.echo("  google-vertex-ai: provider profile installed")
 
     if github_token:
+        github_identity = provider_identity_from_profile("github", ("GITHUB_TOKEN",), GITHUB_PROFILE)
+        verify_provider_reuse("github", github_identity)
         yaml_path = _write_github_provider_yaml(config.config_dir)
         provider_profile_import(yaml_path, "github")
         provider_delete("github")
-        github_identity = provider_identity_from_profile("github", ("GITHUB_TOKEN",), GITHUB_PROFILE)
         provider_create("github", "github", f"GITHUB_TOKEN={github_token}", identity=github_identity)
         typer.echo("  github: configured")
 
@@ -350,10 +354,11 @@ def _setup_providers(config: SandboxctlConfig, github_token: str | None) -> None
             content = custom_provider_profile(
                 provider_id, provider.display_name, provider.base_url, provider.api_key_env
             )
+            custom_identity = provider_identity_from_profile(provider_id, (provider.api_key_env,), content)
+            verify_provider_reuse(provider_id, custom_identity)
             yaml_path = _write_custom_provider_yaml(config.config_dir, provider_id, content)
             provider_profile_import(yaml_path, provider_id)
             provider_delete(provider_id)
-            custom_identity = provider_identity_from_profile(provider_id, (provider.api_key_env,), content)
             provider_create(
                 provider_id,
                 provider_id,

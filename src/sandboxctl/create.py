@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+import zlib
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
@@ -529,6 +530,28 @@ def _provider_api_key_env(provider: ResolvedCustomProvider, agent: str | None) -
     if agent == "pi":
         return pi_versioned_api_key_env(provider.api_key_env, provider.base_url, provider.id)
     return provider.api_key_env
+
+
+def provider_gateway_name(provider: ResolvedCustomProvider, agent: str | None, env_var: str) -> str:
+    """Gateway provider name for a custom provider under ``agent``.
+
+    pi's credential reference is endpoint- and provider-versioned, while
+    OpenCode uses the configured ``api_key_env`` verbatim. Both agents may
+    target the same endpoint, but a gateway provider is keyed by name and its
+    credential *references* are part of that identity: reusing one name for two
+    different references forces the second sandbox to either fail verification
+    or attach the wrong credential. Keep the configured provider id for the
+    canonical reference (OpenCode and the provider profile id) and derive a
+    stable, agent-scoped name when a different reference is requested.
+    """
+    if env_var == provider.api_key_env:
+        return provider.id
+    agent_token = re.sub(r"[^a-z0-9]+", "-", (agent or "agent").lower()).strip("-") or "agent"
+    # A non-cryptographic checksum is enough to keep names short and stable.
+    # The credential reference is not secret material, but the gateway name is
+    # derived from it so two references can never share a provider object.
+    digest = f"{zlib.crc32(f'{agent}\0{provider.id}\0{env_var}'.encode()):08x}"
+    return f"{provider.id}-{agent_token}-{digest}"
 
 
 def _validate_repo_ref(value: str) -> str:
@@ -2847,41 +2870,15 @@ def _plan_credential(service: object, account: str) -> str | None:
 def _provider_plan_credential_keys(plan: ProviderPlan) -> tuple[str, ...]:
     """Credential reference(s) a plan registers on the gateway.
 
-    Explicit credentials are named by ``env_assignment``. ``--from-gcloud-adc``
-    has no credential argument, so derive the key OpenShell will use from the
-    profile's ADC credential (the oauth2-refresh credential with the three ADC
-    material keys). Never assume a key we cannot verify.
+    Explicit credentials are named by ``env_assignment``. ADC providers derive
+    their key from the profile through the same helper ``setup`` uses, so a
+    pinned provider created by either path stays verifiable.
     """
     if plan.env_assignment:
         return (plan.env_assignment,)
     if not plan.from_gcloud_adc or not plan.rendered:
         return ()
-    try:
-        profile = yaml.safe_load(plan.rendered)
-    except yaml.YAMLError:
-        return ()
-    credentials = profile.get("credentials") if isinstance(profile, dict) else None
-    if not isinstance(credentials, list):
-        return ()
-    required_material = {"client_id", "client_secret", "refresh_token"}
-    for credential in credentials:
-        if not isinstance(credential, dict):
-            continue
-        refresh = credential.get("refresh")
-        if not isinstance(refresh, dict) or refresh.get("strategy") != "oauth2_refresh_token":
-            continue
-        material = refresh.get("material")
-        names = (
-            {entry.get("name") for entry in material if isinstance(entry, dict) and isinstance(entry.get("name"), str)}
-            if isinstance(material, list)
-            else set()
-        )
-        if not required_material <= names:
-            continue
-        env_vars = credential.get("env_vars")
-        if isinstance(env_vars, list) and env_vars and isinstance(env_vars[0], str):
-            return (env_vars[0],)
-    return ()
+    return osh.adc_credential_keys(plan.rendered)
 
 
 def _provider_plan_identity(plan: ProviderPlan) -> osh.ProviderIdentity | None:
@@ -3042,6 +3039,7 @@ def plan_providers(
         # gateway provider profile and the created provider must agree with
         # the generated models.json reference or pi cannot authenticate.
         env_var = _provider_api_key_env(provider, agent)
+        gateway_name = provider_gateway_name(provider, agent, env_var)
         yaml_path, rendered = _render_provider_yaml(
             config.config_dir,
             provider_id,
@@ -3050,7 +3048,7 @@ def plan_providers(
         )
         plans.append(
             ProviderPlan(
-                name=provider_id,
+                name=gateway_name,
                 create_type=provider_id,
                 profile_id=provider_id,
                 yaml_path=yaml_path,
@@ -3094,6 +3092,21 @@ def setup_providers(
             typer.echo(plan.skip_message)
             continue
         identity = _provider_plan_identity(plan)
+        # Resolve the credential before any shared state changes. A missing
+        # key must not leave a rewritten/imported global provider profile.
+        credential: str | None = None
+        if plan.credential_service is not None:
+            credential = get_credential(plan.credential_service, plan.credential_account or "")
+            if not credential:
+                if plan.credential_required:
+                    raise RuntimeError(_missing_credential_message(plan.name, plan.credential_service))
+                typer.echo(f"  {plan.name}: no keychain entry, skipped")
+                continue
+        # A pinned provider is reused only when its recorded identity matches
+        # the request. Verify before enabling settings, writing the profile, or
+        # importing/updating it: a rejected endpoint change must leave the
+        # running sandbox's gateway profile exactly as it was.
+        osh.verify_provider_reuse(plan.name, identity, gateway=gateway)
         if plan.enable_providers_v2:
             # OpenShell 0.1 requires the managed profile to exist before a
             # provider can be created from it.
@@ -3104,12 +3117,6 @@ def setup_providers(
         if plan.from_gcloud_adc:
             osh.provider_create(plan.name, plan.create_type, from_gcloud_adc=True, gateway=gateway, identity=identity)
         elif plan.credential_service is not None:
-            credential = get_credential(plan.credential_service, plan.credential_account or "")
-            if not credential:
-                if plan.credential_required:
-                    raise RuntimeError(_missing_credential_message(plan.name, plan.credential_service))
-                typer.echo(f"  {plan.name}: no keychain entry, skipped")
-                continue
             osh.provider_create(
                 plan.name,
                 plan.create_type,

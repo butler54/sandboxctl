@@ -12,12 +12,17 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 
-from sandboxctl.config import CustomProviderConfig, OpencodeConfig, SandboxctlConfig, load_config
+from sandboxctl.config import (
+    CustomProviderConfig,
+    OpencodeConfig,
+    SandboxctlConfig,
+    load_config,
+    resolved_custom_providers,
+)
 from sandboxctl.create import (
     _PI_ABSENT_SENTINEL,
-    PiEnmaasApiKeyError,
-    PiEnmaasProviderError,
     PiModelsJsonError,
+    PiProviderError,
     post_launch_setup,
     push_pi_configuration,
     stage_pi_config,
@@ -58,11 +63,33 @@ ENMAAS_MODELS_JSON = json.dumps(
     }
 )
 
+# A second, non-enmaas custom provider: pi must work with any enabled
+# custom provider, not just enmaas.
+ACME = CustomProviderConfig(
+    base_url="https://acme.example/v1",
+    display_name="Acme Gateway",
+    models=["acme/turbo"],
+    api_key_env="ACME_KEY",
+    keychain_service="sandboxctl-acme-key",
+)
 
-def _pi_config(tmp_path: Path) -> SandboxctlConfig:
+ACME_MODELS_JSON = json.dumps(
+    {
+        "providers": {
+            "acme": {
+                "baseUrl": "https://acme.example/v1",
+                "api": "openai-completions",
+                "apiKey": "${ACME_KEY}",
+            }
+        }
+    }
+)
+
+
+def _pi_config(tmp_path: Path, providers: dict | None = None) -> SandboxctlConfig:
     return SandboxctlConfig(
         config_dir=tmp_path,
-        opencode=OpencodeConfig(custom_providers={"enmaas": ENMAAS}),
+        opencode=OpencodeConfig(custom_providers=providers if providers is not None else {"enmaas": ENMAAS}),
     )
 
 
@@ -256,7 +283,7 @@ class TestStagePiConfig:
         home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "enmaas"})
         stage_dir = tmp_path / "stage"
         stage_dir.mkdir()
-        profile = Profile(name="pi", opencode=OpencodeProfileConfig(enabled_providers=["openai"]))
+        profile = Profile(name="pi", opencode=OpencodeProfileConfig(enabled_providers=["enmaas", "openai"]))
 
         with (
             patch("sandboxctl.create.Path.home", return_value=home),
@@ -481,9 +508,51 @@ class TestStagePiConfig:
 
         with (
             patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="enmaas"),
+            pytest.raises(ValueError, match="at least one enabled custom provider"),
         ):
             stage_pi_config(stage_dir, config)
+
+    def test_non_enmaas_provider_stages(self, tmp_path: Path) -> None:
+        """pi works with any enabled custom provider, not just enmaas."""
+        home = _write_pi_host(tmp_path, models=ACME_MODELS_JSON, settings={"defaultProvider": "acme"})
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with patch("sandboxctl.create.Path.home", return_value=home):
+            staged = stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": ACME}))
+
+        dest = stage_dir / ".pi" / "agent"
+        assert staged == 4
+        assert (dest / "models.json").read_text() == ACME_MODELS_JSON
+        assert json.loads((dest / "settings.json").read_text()) == {"defaultProvider": "acme"}
+
+    def test_minimal_settings_follow_non_enmaas_provider(self, tmp_path: Path) -> None:
+        """No host settings.json → the minimal fallback targets the non-enmaas
+        provider (defaultProvider/enabledModels qualifiers follow it)."""
+        home = _write_pi_host(tmp_path, models=ACME_MODELS_JSON, settings=None)
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with patch("sandboxctl.create.Path.home", return_value=home):
+            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": ACME}))
+
+        settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
+        assert settings["defaultProvider"] == "acme"
+        assert all(model.startswith("acme/") for model in settings["enabledModels"])
+
+    def test_all_custom_providers_disabled_fails_loud(self, tmp_path: Path) -> None:
+        """A profile disabling the only custom provider leaves pi with no
+        provider — create must fail loud, not stage dead config."""
+        home = _write_pi_host(tmp_path)
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+        profile = Profile(name="pi", opencode=OpencodeProfileConfig(disabled_providers=["enmaas"]))
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            pytest.raises(ValueError, match="at least one enabled custom provider"),
+        ):
+            stage_pi_config(stage_dir, _pi_config(tmp_path), profile)
 
     def test_does_not_stage_extensions_or_npm(self, tmp_path: Path) -> None:
         home = _write_pi_host(tmp_path)
@@ -715,6 +784,70 @@ class TestStagePiConfigModelsValidation:
 
         assert staged == 4
         assert json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text()) == {"defaultProvider": "enmaas"}
+
+    def test_enabled_provider_missing_but_another_valid_warns(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An enabled provider absent from models.json only warns while
+        another enabled provider is present+valid — staging proceeds."""
+        home = _write_pi_host(tmp_path, models=ENMAAS_MODELS_JSON, settings={"defaultProvider": "enmaas"})
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+        config = _pi_config(tmp_path, {"acme": ACME, "enmaas": ENMAAS})
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            caplog.at_level(logging.WARNING, logger="sandboxctl.create"),
+        ):
+            staged = stage_pi_config(stage_dir, config)
+
+        assert staged == 4
+        assert "no providers.acme entry" in caplog.text
+
+    def test_non_enmaas_api_key_mismatch_fails_loud(self, tmp_path: Path) -> None:
+        """The apiKey env reference is validated per enabled provider: a
+        mismatch on the only enabled provider fails, naming the provider's
+        env var and never echoing the literal value."""
+        models = json.dumps({"providers": {"acme": {"baseUrl": "https://acme.example/v1", "apiKey": "sk-CANARY-456"}}})
+        home = _write_pi_host(tmp_path, models=models)
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            pytest.raises(ValueError) as excinfo,
+        ):
+            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": ACME}))
+        message = str(excinfo.value)
+        assert "providers.acme.apiKey must be exactly '${ACME_KEY}'" in message
+        assert "sk-CANARY-456" not in message
+
+    def test_one_provider_mismatch_but_another_valid_warns(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A mismatched enabled provider only warns while another enabled
+        provider is valid — the mismatch never leaks into the log."""
+        models = json.dumps(
+            {
+                "providers": {
+                    "enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_KEY}"},
+                    "acme": {"baseUrl": "https://acme.example/v1", "apiKey": "${ACME_WRONG_VAR}"},
+                }
+            }
+        )
+        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "enmaas"})
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+        config = _pi_config(tmp_path, {"acme": ACME, "enmaas": ENMAAS})
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            caplog.at_level(logging.WARNING, logger="sandboxctl.create"),
+        ):
+            staged = stage_pi_config(stage_dir, config)
+
+        assert staged == 4
+        assert "providers.acme.apiKey is not the expected env-var reference" in caplog.text
 
     def test_settings_default_provider_not_in_models_fails_loud(self, tmp_path: Path) -> None:
         models = json.dumps(
@@ -972,14 +1105,14 @@ class TestPushPiConfiguration:
             "/sandbox/.pi/agent/settings.json",
         }
 
-    def test_missing_enmaas_provider_fails_loud(self, tmp_path: Path) -> None:
+    def test_missing_enabled_provider_fails_loud(self, tmp_path: Path) -> None:
         home = _write_pi_host(tmp_path)
         config = SandboxctlConfig(config_dir=tmp_path)
 
         with (
             patch("sandboxctl.create.Path.home", return_value=home),
             patch("sandboxctl.openshell.sandbox_exec_pipe"),
-            pytest.raises(ValueError, match="enmaas"),
+            pytest.raises(ValueError, match="at least one enabled custom provider"),
         ):
             push_pi_configuration("mybox", config)
 
@@ -1752,38 +1885,60 @@ class TestCliPiOnly:
 class TestValidatePiModelsJson:
     """The shared models.json validator used by staging and doctor (#247)."""
 
-    def test_valid_returns_parsed_models(self, tmp_path: Path) -> None:
+    @staticmethod
+    def _providers(providers: dict) -> dict:
+        return resolved_custom_providers(OpencodeConfig(custom_providers=providers))
+
+    def test_valid_returns_parsed_models_and_valid_ids(self, tmp_path: Path) -> None:
         models_src = tmp_path / "models.json"
         models_src.write_text(ENMAAS_MODELS_JSON)
 
-        data = validate_pi_models_json(models_src, "ENMAAS_KEY")
+        data, valid = validate_pi_models_json(models_src, self._providers({"enmaas": ENMAAS}))
 
         assert data["providers"]["enmaas"]["apiKey"] == "${ENMAAS_KEY}"
+        assert valid == ["enmaas"]
+
+    def test_valid_non_enmaas_provider(self, tmp_path: Path) -> None:
+        models_src = tmp_path / "models.json"
+        models_src.write_text(ACME_MODELS_JSON)
+
+        data, valid = validate_pi_models_json(models_src, self._providers({"acme": ACME}))
+
+        assert valid == ["acme"]
+        assert data["providers"]["acme"]["apiKey"] == "${ACME_KEY}"
 
     def test_missing_file_raises_filenotfound(self, tmp_path: Path) -> None:
         with pytest.raises(FileNotFoundError, match="models.json"):
-            validate_pi_models_json(tmp_path / "models.json", "ENMAAS_KEY")
+            validate_pi_models_json(tmp_path / "models.json", self._providers({"enmaas": ENMAAS}))
 
     def test_errors_are_value_errors_with_readiness_markers(self, tmp_path: Path) -> None:
         """Each failure class is a ValueError (staging's historical contract)
-        carrying the marker doctor reports."""
+        carrying the marker(s) doctor reports — per provider."""
         cases = [
-            ("{not json", PiModelsJsonError, "pi-models-json"),
-            ("[]", PiModelsJsonError, "pi-models-json"),
-            ('{"providers": {}}', PiEnmaasProviderError, "pi-enmaas-provider"),
+            ("{not json", PiModelsJsonError, ["pi-models-json"]),
+            ("[]", PiModelsJsonError, ["pi-models-json"]),
+            ('{"providers": {}}', PiProviderError, ["pi-provider-acme", "pi-provider-enmaas"]),
             (
                 json.dumps({"providers": {"enmaas": {"apiKey": "sk-CANARY-123"}}}),
-                PiEnmaasApiKeyError,
-                "pi-enmaas-apikey",
+                PiProviderError,
+                ["pi-provider-acme", "pi-apikey-enmaas"],
+            ),
+            (
+                json.dumps({"providers": {"openai": {"apiKey": "${OPENAI_KEY}"}}}),
+                PiProviderError,
+                ["pi-provider-acme", "pi-provider-enmaas"],
             ),
         ]
-        for content, exc_type, marker in cases:
+        for content, exc_type, markers in cases:
             models_src = tmp_path / "models.json"
             models_src.write_text(content)
             with pytest.raises(ValueError) as excinfo:
-                validate_pi_models_json(models_src, "ENMAAS_KEY")
+                validate_pi_models_json(models_src, self._providers({"acme": ACME, "enmaas": ENMAAS}))
             assert isinstance(excinfo.value, exc_type)
-            assert exc_type.readiness_marker == marker
+            if isinstance(excinfo.value, PiProviderError):
+                assert excinfo.value.markers == markers
+            else:
+                assert excinfo.value.readiness_marker == markers[0]
             # The literal key value must never reach the error message.
             assert "sk-CANARY-123" not in str(excinfo.value)
             models_src.unlink()

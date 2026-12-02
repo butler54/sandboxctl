@@ -32,7 +32,8 @@ A profile has four sections: `[sandbox]`, `[workspace]`, `[repos]`, and `[ssh]`
 # Sandbox profile: my-project
 # Usage: sandboxctl create --profile my-project
 
-# Coding agent: "opencode" (default) or "pi" (EnMaaS-only)
+# Coding agent: "opencode" (default) or "pi" (needs an enabled
+# custom provider; EnMaaS is the typical one)
 # agent = "opencode"
 
 [sandbox]
@@ -281,11 +282,16 @@ Select the coding agent configured at create time and launched by
 agent = "pi"
 ```
 
-pi sandboxes are **EnMaaS-only**: creation fails loudly unless the `enmaas`
-custom provider is configured in `config.toml`, and the host `models.json`'s
-`providers.enmaas.apiKey` must read exactly `${ENMAAS_KEY}` (or
-`${ENMAAS_API_KEY}` when `api_key_env` is unset) so pi consumes the same
-credential injection as opencode. Providers other than `enmaas` in that file
+pi sandboxes work with any **enabled custom provider** — EnMaaS is the
+default example, not a requirement. Creation fails loudly unless at least
+one custom provider is enabled for the profile (per
+`enabled_providers`/`disabled_providers`), and the host `models.json`'s
+`providers.<id>.apiKey` must read exactly the provider's env-var reference —
+`${ENMAAS_KEY}` for the `enmaas` provider (or `${ENMAAS_API_KEY}` when
+`api_key_env` is unset) — so pi consumes the same credential injection as
+opencode. Enabled providers that are missing from that file, or declare a
+mismatched `apiKey`, only warn while at least one enabled provider is valid.
+Providers other than the enabled ones in that file
 are staged verbatim; any of them declaring a literal (`${VAR}`-free) `apiKey`
 triggers a non-fatal warning naming the provider, since the value would be
 copied into the sandbox. `sandboxctl create` stages the host's

@@ -1372,28 +1372,28 @@ def check_host_credentials(config: SandboxctlConfig) -> list[CheckResult]:
     return results
 
 
-def _pi_readiness_markers(config: SandboxctlConfig) -> list[str]:
+def _pi_readiness_markers(config: SandboxctlConfig, profile: Profile | None) -> list[str]:
     """Pi host-config readiness markers for a profile with agent = "pi".
 
     Mirrors stage_pi_config's validation through the shared helper
     (sandboxctl.create.validate_pi_models_json) so `doctor` flags a pi
     profile whose host configuration would make create fail loudly at
-    staging. Returns marker names only — an apiKey value (e.g. a literal
-    pasted key instead of the expected ``${ENMAAS_KEY}`` reference) is
-    never read or echoed here; the helper reports the failure class, not
-    the value.
+    staging. Checks the profile's effective enabled custom providers (any
+    one of them present and valid in models.json is enough). Returns marker
+    names only — an apiKey value (e.g. a literal pasted key instead of the
+    expected ``${ENMAAS_KEY}`` reference) is never read or echoed here; the
+    helper reports the failure class, not the value.
     """
-    from sandboxctl.create import validate_pi_models_json
+    from sandboxctl.create import _pi_enabled_custom_providers, validate_pi_models_json
 
-    custom_providers = resolved_custom_providers(config.opencode)
-    enmaas = custom_providers.get("enmaas")
-    if enmaas is None:
-        # stage_pi_config fails before even reading models.json without
-        # the enmaas custom provider (pi sandboxes are EnMaaS-only).
-        return ["pi-enmaas-provider"]
+    custom_providers = _pi_enabled_custom_providers(config, profile)
+    if not custom_providers:
+        # stage_pi_config fails before even reading models.json without at
+        # least one enabled custom provider.
+        return ["pi-provider"]
     models_src = Path.home() / ".pi" / "agent" / "models.json"
     try:
-        validate_pi_models_json(models_src, enmaas.api_key_env)
+        validate_pi_models_json(models_src, custom_providers)
     except FileNotFoundError:
         return ["pi-models-json"]
     except OSError:
@@ -1401,6 +1401,9 @@ def _pi_readiness_markers(config: SandboxctlConfig) -> list[str]:
         # cannot be staged.
         return ["pi-models-json"]
     except ValueError as exc:
+        markers = getattr(exc, "markers", None)
+        if markers:
+            return list(markers)
         return [getattr(exc, "readiness_marker", "pi-models-json")]
     return []
 
@@ -1409,8 +1412,9 @@ def check_profile_readiness(config: SandboxctlConfig) -> dict[str, list[str]]:
     """Check which credentials each profile requires and flag missing ones.
 
     Profiles with ``agent = "pi"`` are additionally probed for the host pi
-    configuration they need at create time (models.json + the enmaas
-    ``${<api_key_env>}`` reference); see ``_pi_readiness_markers``. A pi
+    configuration they need at create time (models.json + at least one
+    enabled custom provider's ``${<api_key_env>}`` reference); see
+    ``_pi_readiness_markers``. A pi
     profile setting ``[opencode.config]`` (ignored by pi) logs a warning
     but does not fail readiness.
 
@@ -1452,7 +1456,7 @@ def check_profile_readiness(config: SandboxctlConfig) -> dict[str, list[str]]:
                     missing.append(chk.check_name)
         if profile.agent == "pi":
             try:
-                missing.extend(_pi_readiness_markers(config))
+                missing.extend(_pi_readiness_markers(config, profile))
             except Exception as exc:  # noqa: BLE001 — never abort all profiles
                 logger.warning("profile %r pi readiness check failed: %s", profile_name, exc)
                 missing.append("pi config (check error)")

@@ -72,7 +72,8 @@ _SKELETON = """\
 # Usage: sandboxctl create --profile {name}
 
 # Coding agent launched by `sandboxctl open`: "opencode" (default) or "pi"
-# (EnMaaS-only; see docs/configuration/profiles.md).
+# (needs an enabled custom provider; EnMaaS is the typical one — see
+# docs/configuration/profiles.md).
 # agent = "opencode"
 
 [sandbox]

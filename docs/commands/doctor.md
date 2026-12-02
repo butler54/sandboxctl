@@ -36,13 +36,16 @@ passes silently.
 
 For profiles with `agent = "pi"`, the profile readiness section also validates
 the host pi configuration that `create` needs at staging time: a readable,
-valid-JSON `~/.pi/agent/models.json` declaring a `providers.enmaas` entry
-whose `apiKey` is exactly the expected env-var reference (e.g.
-`${ENMAAS_KEY}`). A missing/broken file, a missing enmaas provider, or a
-literal (non env-var) apiKey is reported with a `pi-*` marker instead of
-failing later during `sandboxctl create`. `doctor` also logs a warning for a
-pi profile that sets `[opencode.config]` — pi reads its own staged
-`~/.pi/agent` configuration, so that fragment is silently ignored.
+valid-JSON `~/.pi/agent/models.json` declaring, for at least one *enabled*
+custom provider, a `providers.<id>` entry whose `apiKey` is exactly the
+expected env-var reference (e.g. `${ENMAAS_KEY}`). Any enabled provider
+missing from the file — or carrying a mismatched `apiKey` — is a warning as
+long as another enabled provider is valid. A missing/broken file, no enabled
+custom provider at all, or no valid provider entry is reported with a
+`pi-*` marker instead of failing later during `sandboxctl create`. `doctor`
+also logs a warning for a pi profile that sets `[opencode.config]` — pi
+reads its own staged `~/.pi/agent` configuration, so that fragment is
+silently ignored.
 
 Config refresh is profile-association-aware: the profile is resolved exactly
 like `open` does (association store first, sandbox-name-as-profile second).

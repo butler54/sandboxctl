@@ -1548,11 +1548,13 @@ _PI_VALID_MODELS_JSON = json.dumps(
 )
 
 
-def _pi_readiness_config(tmp_path: Path) -> SandboxctlConfig:
-    """Config whose resolved enmaas custom provider expects ${ENMAAS_KEY}."""
+def _pi_readiness_config(tmp_path: Path, providers: dict | None = None) -> SandboxctlConfig:
+    """Config whose resolved custom providers expect their ${<env>} refs."""
     return SandboxctlConfig(
         config_dir=tmp_path,
-        opencode=OpencodeConfig(custom_providers={"enmaas": _PI_ENMAAS_PROVIDER}),
+        opencode=OpencodeConfig(
+            custom_providers=providers if providers is not None else {"enmaas": _PI_ENMAAS_PROVIDER}
+        ),
     )
 
 
@@ -1606,7 +1608,7 @@ class TestProfileReadinessPi:
 
         readiness = check_profile_readiness(_pi_readiness_config(tmp_path))
 
-        assert readiness["dev"] == ["pi-enmaas-apikey"]
+        assert readiness["dev"] == ["pi-apikey-enmaas"]
         # The literal value (a sentinel for a real pasted key) must never
         # reach the readiness output.
         assert "sk-CANARY-123" not in str(readiness)
@@ -1621,7 +1623,7 @@ class TestProfileReadinessPi:
 
         readiness = check_profile_readiness(_pi_readiness_config(tmp_path))
 
-        assert readiness["dev"] == ["pi-enmaas-provider"]
+        assert readiness["dev"] == ["pi-provider-enmaas"]
 
     def test_missing_enmaas_custom_provider_flagged(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         home = _fake_pi_home(tmp_path, _PI_VALID_MODELS_JSON)
@@ -1632,7 +1634,78 @@ class TestProfileReadinessPi:
 
         readiness = check_profile_readiness(config)
 
-        assert readiness["dev"] == ["pi-enmaas-provider"]
+        assert readiness["dev"] == ["pi-provider"]
+
+    def test_non_enmaas_provider_ready(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Doctor readiness follows any enabled custom provider, not just enmaas."""
+        acme = CustomProviderConfig(
+            base_url="https://acme.example/v1",
+            api_key_env="ACME_KEY",
+        )
+        models = json.dumps({"providers": {"acme": {"baseUrl": "https://acme.example/v1", "apiKey": "${ACME_KEY}"}}})
+        home = _fake_pi_home(tmp_path, models)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(tmp_path, "dev", 'agent = "pi"\n\n[sandbox]\n')
+
+        readiness = check_profile_readiness(_pi_readiness_config(tmp_path, {"acme": acme}))
+
+        assert readiness["dev"] == []
+
+    def test_non_enmaas_provider_mismatch_flagged_per_provider(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        acme = CustomProviderConfig(
+            base_url="https://acme.example/v1",
+            api_key_env="ACME_KEY",
+        )
+        models = json.dumps({"providers": {"acme": {"baseUrl": "https://acme.example/v1", "apiKey": "sk-CANARY-789"}}})
+        home = _fake_pi_home(tmp_path, models)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(tmp_path, "dev", 'agent = "pi"\n\n[sandbox]\n')
+
+        readiness = check_profile_readiness(_pi_readiness_config(tmp_path, {"acme": acme}))
+
+        assert readiness["dev"] == ["pi-apikey-acme"]
+        assert "sk-CANARY-789" not in str(readiness)
+
+    def test_one_provider_missing_but_another_valid_stays_ready(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """With two enabled providers and only one present+valid in
+        models.json, readiness passes — the missing one is a warning."""
+        acme = CustomProviderConfig(
+            base_url="https://acme.example/v1",
+            api_key_env="ACME_KEY",
+        )
+        home = _fake_pi_home(tmp_path, _PI_VALID_MODELS_JSON)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(tmp_path, "dev", 'agent = "pi"\n\n[sandbox]\n')
+
+        with caplog.at_level(logging.WARNING, logger="sandboxctl.create"):
+            config = _pi_readiness_config(tmp_path, {"acme": acme, "enmaas": _PI_ENMAAS_PROVIDER})
+            readiness = check_profile_readiness(config)
+
+        assert readiness["dev"] == []
+        assert any("no providers.acme entry" in record.message for record in caplog.records)
+
+    def test_all_custom_providers_disabled_flagged(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A profile disabling the only custom provider leaves pi with no
+        provider — readiness reports the generic pi-provider marker."""
+        home = _fake_pi_home(tmp_path, _PI_VALID_MODELS_JSON)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(
+            tmp_path,
+            "dev",
+            'agent = "pi"\n\n[sandbox]\n\n[opencode]\ndisabled_providers = ["enmaas"]\n',
+        )
+
+        readiness = check_profile_readiness(_pi_readiness_config(tmp_path))
+
+        assert readiness["dev"] == ["pi-provider"]
 
     def test_invalid_models_json_flagged(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         home = _fake_pi_home(tmp_path, "{not json")

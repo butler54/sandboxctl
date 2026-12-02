@@ -20,7 +20,7 @@ import yaml
 
 from sandboxctl import associations, mlflow_cmd
 from sandboxctl import openshell as osh
-from sandboxctl.config import SandboxctlConfig, resolved_custom_providers
+from sandboxctl.config import ResolvedCustomProvider, SandboxctlConfig, resolved_custom_providers
 from sandboxctl.credentials import get_credential, upsert_bashrc_export
 from sandboxctl.models import (
     SSH_DEPRECATION_MESSAGE,
@@ -64,9 +64,9 @@ _OPENAI_CURATED_MODELS = (
 _PI_SETTINGS_IMAGE_OWNED_KEYS = ("packages", "lastChangelogVersion", "extensionChangelogVersions")
 
 # Default EnMaaS model ids for the minimal pi settings fallback (#247) —
-# used only when the staged models.json's enmaas provider declares no
+# used only when the staged models.json's fallback provider declares no
 # models list. Curated fallback only: the EnMaaS catalog (queried at
-# create time, see _pi_enmaas_model_ids) is the source of truth — refresh
+# create time, see _pi_provider_model_ids) is the source of truth — refresh
 # this list when the catalog's default set changes.
 _PI_DEFAULT_MODELS = (
     "rits/zai-org/glm-5-3",
@@ -461,15 +461,15 @@ def stage_opencode_commands(stage_dir: Path) -> int:
     return count
 
 
-def _pi_enmaas_model_ids(models_data: object) -> list[str]:
-    """Model ids declared by the enmaas provider in a parsed models.json.
+def _pi_provider_model_ids(models_data: object, provider_id: str) -> list[str]:
+    """Model ids declared by a provider in a parsed models.json.
 
     pi's models.json declares each provider's models as either plain id
     strings or objects with an ``id`` key; both forms are collected so the
     minimal-settings fallback can mirror what pi will actually read.
     """
     providers = models_data.get("providers") if isinstance(models_data, dict) else None
-    entry = providers.get("enmaas") if isinstance(providers, dict) else None
+    entry = providers.get(provider_id) if isinstance(providers, dict) else None
     models = entry.get("models") if isinstance(entry, dict) else None
     if not isinstance(models, list):
         return []
@@ -482,26 +482,26 @@ def _pi_enmaas_model_ids(models_data: object) -> list[str]:
     return ids
 
 
-def _pi_minimal_settings(models_data: object) -> dict:
+def _pi_minimal_settings(models_data: object, provider_id: str) -> dict:
     """Minimal pi settings staged when the host has no ~/.pi/agent/settings.json.
 
-    Model selection only — the sandbox image owns package installation, and
-    pi sandboxes are EnMaaS-only by design (#247). defaultModel/enabledModels
-    follow the enmaas provider's models list in the staged models.json (what
-    pi actually reads) when it declares one, falling back to the curated
-    free-tier defaults. ``enabledModels`` entries carry the ``enmaas/``
-    provider qualifier (pi expects qualified ids there, matching a real
-    host settings.json), while ``defaultModel`` stays unqualified — pi reads
-    it against the default provider. ``extensions`` disables pi's builtin
-    MCP client — the sandbox image ships pi-mcp-adapter, which reads the
-    standard /sandbox/.mcp.json written by post-launch setup instead.
+    Model selection only — the sandbox image owns package installation.
+    defaultModel/enabledModels follow the ``provider_id`` provider's models
+    list in the staged models.json (what pi actually reads) when it declares
+    one, falling back to the curated free-tier defaults. ``enabledModels``
+    entries carry the ``<provider_id>/`` provider qualifier (pi expects
+    qualified ids there, matching a real host settings.json), while
+    ``defaultModel`` stays unqualified — pi reads it against the default
+    provider. ``extensions`` disables pi's builtin MCP client — the sandbox
+    image ships pi-mcp-adapter, which reads the standard /sandbox/.mcp.json
+    written by post-launch setup instead.
     """
-    enabled = _pi_enmaas_model_ids(models_data) or list(_PI_DEFAULT_MODELS)
+    enabled = _pi_provider_model_ids(models_data, provider_id) or list(_PI_DEFAULT_MODELS)
     default = "rits/zai-org/glm-5-3" if "rits/zai-org/glm-5-3" in enabled else enabled[0]
     return {
-        "defaultProvider": "enmaas",
+        "defaultProvider": provider_id,
         "defaultModel": default,
-        "enabledModels": [f"enmaas/{model_id}" for model_id in enabled],
+        "enabledModels": [f"{provider_id}/{model_id}" for model_id in enabled],
         "extensions": ["-builtin:mcp"],
     }
 
@@ -539,14 +539,16 @@ def _has_literal_api_key(entry: object) -> bool:
 def _warn_pi_literal_api_keys(
     providers: dict,
     models_src: Path,
+    exclude: set[str] | None = None,
 ) -> None:
-    """Warn (non-fatally) about literal apiKey values in non-enmaas providers.
+    """Warn (non-fatally) about literal apiKey values in pi providers.
 
     Staging copies the host models.json verbatim, so any provider declaring a
     literal apiKey (not an env-var reference such as ``${ENMAAS_KEY}``) carries
-    that secret into the sandbox. The enmaas entry is validated separately and
-    must already be an env reference. This is the user's own host file, so a
-    literal is reported, never staged as an error: the sandbox still starts,
+    that secret into the sandbox. Providers in ``exclude`` were already
+    validated as env-var references by ``validate_pi_models_json``. This is
+    the user's own host file, so a literal is reported, never staged as an
+    error: the sandbox still starts,
     and the user is told which provider to fix.
 
     The message deliberately names only the provider id and the host file:
@@ -556,11 +558,7 @@ def _warn_pi_literal_api_keys(
     # Collect ids from the mapping's keys and reduce each entry to a boolean:
     # the warning below never consumes a value read out of the dict that holds
     # the apiKey.
-    literal_providers = [
-        provider_id
-        for provider_id in providers
-        if provider_id != "enmaas" and _has_literal_api_key(providers[provider_id])
-    ]
+    literal_providers = _literal_pi_provider_ids(providers, exclude)
     for provider_id in literal_providers:
         logger.warning(
             "pi models.json provider %r declares a literal apiKey; it will be "
@@ -582,40 +580,48 @@ class PiModelsJsonError(ValueError):
     readiness_marker = "pi-models-json"
 
 
-class PiEnmaasProviderError(ValueError):
-    """models.json lacks a usable providers.enmaas entry.
+class PiProviderError(ValueError):
+    """models.json has no present-and-valid entry for any enabled provider.
 
-    Carries the doctor readiness marker ``pi-enmaas-provider``.
+    Carries the doctor readiness marker ``pi-provider`` plus per-provider
+    markers in ``markers`` (``pi-provider-<id>`` for a missing entry,
+    ``pi-apikey-<id>`` for an apiKey mismatch), so doctor readiness can
+    report the failure class per provider without string-matching messages.
     """
 
-    readiness_marker = "pi-enmaas-provider"
+    readiness_marker = "pi-provider"
+
+    def __init__(self, message: str, markers: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.markers = markers if markers else [self.readiness_marker]
 
 
-class PiEnmaasApiKeyError(ValueError):
-    """providers.enmaas.apiKey is not the expected env-var reference.
-
-    Carries the doctor readiness marker ``pi-enmaas-apikey``.
-    """
-
-    readiness_marker = "pi-enmaas-apikey"
-
-
-def validate_pi_models_json(models_src: Path, enmaas_env: str) -> dict:
+def validate_pi_models_json(
+    models_src: Path,
+    providers: dict[str, ResolvedCustomProvider],
+) -> tuple[dict, list[str]]:
     """Parse and validate the host pi models.json (#247).
 
     Shared by ``stage_pi_config`` (the staging path, which lets the
     exceptions propagate so create fails loud) and doctor's profile
     readiness probe (which maps each failure to a marker via the exception
-    subclasses' ``readiness_marker``) — one validation, no drift between
-    the two callers.
+    subclasses' ``readiness_marker``/``markers``) — one validation, no drift
+    between the two callers.
 
-    Requires ``models_src`` to exist, be valid JSON, be a JSON object, and
-    declare a ``providers.enmaas`` entry whose ``apiKey`` is exactly
-    ``${<enmaas_env>}``. Returns the parsed models dict. Raises
-    FileNotFoundError (missing file), PiModelsJsonError (bad JSON / not an
-    object), PiEnmaasProviderError (no providers.enmaas), or
-    PiEnmaasApiKeyError (wrong apiKey). The apiKey value is never echoed:
-    the mismatch may be a real pasted key.
+    Requires ``models_src`` to exist, be valid JSON, and be a JSON object.
+    Then checks every enabled custom provider in ``providers`` (see
+    ``_pi_enabled_custom_providers``) against the file's ``providers.<id>``
+    entries: a provider passes when it is present with an ``apiKey`` of
+    exactly ``${<api_key_env>}``. Fails (``PiProviderError``) only when NONE
+    of the enabled providers is present and valid — pi needs at least one
+    provider it can authenticate with. Enabled providers that are missing
+    from models.json or declare a mismatched apiKey only warn (non-fatal)
+    while another enabled provider is valid.
+
+    Returns ``(models_data, valid_provider_ids)``. Raises FileNotFoundError
+    (missing file), PiModelsJsonError (bad JSON / not an object), or
+    PiProviderError (no usable enabled provider). The apiKey value is never
+    echoed: a mismatch may be a real pasted key.
     """
     if not models_src.exists():
         msg = (
@@ -631,32 +637,88 @@ def validate_pi_models_json(models_src: Path, enmaas_env: str) -> dict:
     if not isinstance(models_data, dict):
         msg = f"Host pi models.json must be a JSON object: {models_src}"
         raise PiModelsJsonError(msg)
-    providers = models_data.get("providers")
-    enmaas_entry = providers.get("enmaas") if isinstance(providers, dict) else None
-    if not isinstance(enmaas_entry, dict):
-        msg = f"Host pi models.json has no providers.enmaas entry: {models_src} — pi sandboxes are EnMaaS-only (#247)"
-        raise PiEnmaasProviderError(msg)
-    expected_api_key = f"${{{enmaas_env}}}"
-    if enmaas_entry.get("apiKey") != expected_api_key:
-        # Never interpolate the configured value here: the mismatch may be
-        # a real pasted key, and echoing it would leak the secret to the
+    entries = models_data.get("providers")
+    entries = entries if isinstance(entries, dict) else {}
+    missing: list[str] = []
+    mismatched: list[str] = []
+    valid: list[str] = []
+    for provider_id, provider in providers.items():
+        entry = entries.get(provider_id)
+        if not isinstance(entry, dict):
+            missing.append(provider_id)
+        elif entry.get("apiKey") != f"${{{provider.api_key_env}}}":
+            mismatched.append(provider_id)
+        else:
+            valid.append(provider_id)
+    if not valid:
+        # Never interpolate a configured apiKey value here: a mismatch may
+        # be a real pasted key, and echoing it would leak the secret to the
         # terminal and CI logs.
+        details = [
+            *(f"providers.{provider_id}: no entry in models.json" for provider_id in sorted(missing)),
+            *(
+                f"providers.{provider_id}.apiKey must be exactly "
+                f"'${{{providers[provider_id].api_key_env}}}' so pi consumes the "
+                f"injected {providers[provider_id].api_key_env} credential, but it "
+                "is not the expected env-var reference"
+                for provider_id in sorted(mismatched)
+            ),
+        ]
+        enabled = ", ".join(sorted(providers)) or "none"
         msg = (
-            "Host pi models.json providers.enmaas.apiKey must be exactly "
-            f"'{expected_api_key}' so pi consumes the injected {enmaas_env} "
-            f"credential, but it is not the expected env-var reference "
-            f"({expected_api_key}): {models_src}"
+            f"Host pi models.json has no usable entry for any enabled custom "
+            f"provider (enabled: {enabled}): {models_src} — " + "; ".join(details)
         )
-        raise PiEnmaasApiKeyError(msg)
-    return models_data
+        raise PiProviderError(
+            msg,
+            [f"pi-provider-{p}" for p in sorted(missing)] + [f"pi-apikey-{p}" for p in sorted(mismatched)],
+        )
+    # At least one enabled provider is present and valid: the remaining
+    # enabled providers are a warning, not a failure (pi can run on the
+    # valid one).
+    for provider_id in missing:
+        logger.warning(
+            "pi models.json has no providers.%s entry; the enabled provider is not staged for pi (%s)",
+            provider_id,
+            models_src,
+        )
+    for provider_id in mismatched:
+        logger.warning(
+            "pi models.json providers.%s.apiKey is not the expected env-var "
+            "reference; pi will not authenticate against it (%s)",
+            provider_id,
+            models_src,
+        )
+    return models_data, valid
 
 
-def _literal_pi_provider_ids(providers: dict) -> list[str]:
-    """Provider ids (other than the required enmaas entry) with a literal apiKey."""
+def _pi_enabled_custom_providers(
+    config: SandboxctlConfig,
+    profile: Profile | None,
+) -> dict[str, ResolvedCustomProvider]:
+    """Custom providers effectively enabled for a pi sandbox.
+
+    pi consumes a custom provider's injected credential, so the provider set
+    it validates against is the profile's effective enabled custom-provider
+    set — the same ``enabled_providers``/``disabled_providers`` scoping the
+    credential injection uses (#240). Any enabled custom provider qualifies
+    (EnMaaS is the typical one, not a requirement).
+    """
+    allowlist, disabled = _provider_credential_scope(config, profile)
+    return {
+        provider_id: provider
+        for provider_id, provider in resolved_custom_providers(config.opencode).items()
+        if _in_scope({provider_id}, allowlist, disabled)
+    }
+
+
+def _literal_pi_provider_ids(providers: dict, exclude: set[str] | None = None) -> list[str]:
+    """Provider ids (not already validated as env refs) with a literal apiKey."""
+    excluded = exclude or set()
     return [
         provider_id
         for provider_id in providers
-        if provider_id != "enmaas" and _has_literal_api_key(providers[provider_id])
+        if provider_id not in excluded and _has_literal_api_key(providers[provider_id])
     ]
 
 
@@ -697,11 +759,7 @@ def _sanitize_pi_models_scope(
         return False
 
     allowlist, disabled = _provider_credential_scope(config, profile)
-    dropped = [
-        provider_id
-        for provider_id in providers
-        if provider_id != "enmaas" and not _in_scope({provider_id}, allowlist, disabled)
-    ]
+    dropped = [provider_id for provider_id in providers if not _in_scope({provider_id}, allowlist, disabled)]
     for provider_id in dropped:
         providers.pop(provider_id, None)
     if dropped:
@@ -717,39 +775,41 @@ def stage_pi_config(stage_dir: Path, config: SandboxctlConfig, profile: Profile 
 
     Copies ~/.pi/agent/{models.json,settings.json,advisor.json,APPEND_SYSTEM.md}
     into /sandbox/.pi/agent/. models.json is required — pi cannot reach any
-    model without it — and validated: it must be a JSON object with a
-    providers.enmaas entry whose apiKey is exactly ``${<api_key_env>}`` for
-    the configured enmaas custom provider (ENMAAS_KEY when api_key_env is
-    set, ENMAAS_API_KEY by default), and any defaultProvider named by the
-    staged settings.json must exist among its providers. advisor.json /
+    model without it — and validated against the profile's effective
+    enabled custom providers: at least one of them must be present in the
+    file's ``providers`` with an ``apiKey`` of exactly ``${<api_key_env>}``
+    (see ``_pi_enabled_custom_providers``), and any defaultProvider named by
+    the staged settings.json must exist among its providers. advisor.json /
     APPEND_SYSTEM.md are optional (skipped silently when absent).
 
     settings.json is copied with the image-owned keys (packages, changelog
     bookkeeping) stripped — the image's own declarations live in
     /sandbox/.pi/agent/image-settings.json and are merged back after every
     staging push (see _merge_pi_image_settings); when the host has none, a
-    minimal EnMaaS-only one is written. The pi binary, its npm packages, and
-    the extensions/ tree are owned by the sandbox image and are never staged.
+    minimal one for the first usable provider is written. The pi binary,
+    its npm packages, and the extensions/ tree are owned by the sandbox
+    image and are never staged.
 
-    Pi is EnMaaS-only: its models.json consumes the ENMAAS_KEY env var injected
-    by the shared custom-provider machinery, so a host without the enmaas
-    custom provider fails loud instead of staging config that can never
-    authenticate. Other providers in the file are copied as-is when they are
-    inside the resolved profile credential scope (see
+    Pi works with any enabled custom provider (EnMaaS is the typical one,
+    not a requirement): its models.json consumes the provider's api_key_env
+    injected by the shared custom-provider machinery, so a host with no
+    enabled custom provider fails loud instead of staging config that can
+    never authenticate. Other providers in the file are copied as-is when
+    they are inside the resolved profile credential scope (see
     ``_sanitize_pi_models_scope``); a literal (non ``${VAR}``) apiKey still
     warns because that secret lands in the sandbox. With no resolved profile,
     literal provider keys are refused outright. Returns the number of staged
     files.
     """
-    custom_providers = resolved_custom_providers(config.opencode)
-    if "enmaas" not in custom_providers:
+    custom_providers = _pi_enabled_custom_providers(config, profile)
+    if not custom_providers:
         msg = (
-            "agent = 'pi' requires the 'enmaas' custom provider "
-            "([opencode.custom_providers.enmaas] in config.toml) — pi sandboxes "
-            "are EnMaaS-only (#247)"
+            "agent = 'pi' requires at least one enabled custom provider "
+            "([opencode.custom_providers.<id>] in config.toml, not excluded by "
+            "enabled_providers/disabled_providers) — pi consumes the provider's "
+            "injected credential (EnMaaS is the typical one)"
         )
         raise ValueError(msg)
-    enmaas_env = custom_providers["enmaas"].api_key_env
 
     pi_src = Path.home() / ".pi" / "agent"
     dest = stage_dir / ".pi" / "agent"
@@ -757,10 +817,10 @@ def stage_pi_config(stage_dir: Path, config: SandboxctlConfig, profile: Profile 
 
     models_src = pi_src / "models.json"
     _reject_pi_symlink(models_src)
-    models_data = validate_pi_models_json(models_src, enmaas_env)
+    models_data, valid_provider_ids = validate_pi_models_json(models_src, custom_providers)
     providers = models_data["providers"]
     sanitized = _sanitize_pi_models_scope(models_data, config, profile, models_src)
-    _warn_pi_literal_api_keys(providers, models_src)
+    _warn_pi_literal_api_keys(providers, models_src, exclude=set(valid_provider_ids))
     dest.mkdir(parents=True, exist_ok=True)
     if sanitized:
         (dest / "models.json").write_text(json.dumps(models_data, indent=2) + "\n")
@@ -782,7 +842,8 @@ def stage_pi_config(stage_dir: Path, config: SandboxctlConfig, profile: Profile 
         for key in _PI_SETTINGS_IMAGE_OWNED_KEYS:
             settings.pop(key, None)
     else:
-        settings = _pi_minimal_settings(models_data)
+        fallback_provider = valid_provider_ids[0] if valid_provider_ids else next(iter(custom_providers))
+        settings = _pi_minimal_settings(models_data, fallback_provider)
     default_provider = settings.get("defaultProvider")
     if isinstance(default_provider, str) and default_provider and default_provider not in providers:
         declared = ", ".join(sorted(providers)) or "none"

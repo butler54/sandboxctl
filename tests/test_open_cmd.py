@@ -8,6 +8,7 @@ import socket
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -29,7 +30,7 @@ from sandboxctl.open_cmd import (
     missing_sandbox_guidance,
     open_sandbox,
 )
-from sandboxctl.openshell import ExecOutcome, SshAliasAmbiguityError
+from sandboxctl.openshell import ExecOutcome, SshAliasAmbiguityError, ssh_alias_ambiguity
 
 # Assembled at runtime so secret scanners do not flag a literal test credential.
 _TEST_SERVER_PASSWORD = "unit-" + "test-" + "only"
@@ -195,19 +196,116 @@ class TestOpenCodeMode:
         assert "--remote" in args
 
     def test_vscode_no_workspace(self) -> None:
+        """No workspace file: use the validated alias directly, not OpenShell's editor path."""
         report = MagicMock(healthy=True)
         config = MagicMock()
 
         with (
             patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox.default"),
             patch("sandboxctl.open_cmd.find_vscode_bin", return_value="/usr/bin/code"),
             patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", return_value="no"),
             patch("sandboxctl.profile.load_profile", side_effect=FileNotFoundError),
             patch("sandboxctl.open_cmd.osh.sandbox_connect") as mock_connect,
+            patch("sandboxctl.open_cmd.subprocess.run") as mock_run,
         ):
             open_sandbox("mybox", config, mode="code")
 
-        mock_connect.assert_called_once_with("mybox", editor="vscode")
+        mock_connect.assert_not_called()
+        launch_args = mock_run.call_args[0][0]
+        assert launch_args == [
+            "/usr/bin/code",
+            "--remote",
+            "ssh-remote+openshell-mybox.default",
+            "/sandbox",
+        ]
+
+
+class TestVSCodeNoWorkspaceSshOwnership:
+    """No-workspace VS Code launch must not leave an unmarked managed SSH block."""
+
+    def test_launch_uses_validated_alias_and_preserves_managed_marker(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        marked_block = (
+            "Host openshell-mybox.default\n  # sandboxctl-managed-sandbox: mybox\n  HostName 127.0.0.1\n  Port 2222\n"
+        )
+        config_path.write_text(marked_block)
+        report = MagicMock(healthy=True, details=[], recovery_action="none", ssh_alias_ambiguity=None)
+        config = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.osh.ensure_ssh_keepalive"),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox.default"),
+            patch("sandboxctl.open_cmd.find_vscode_bin", return_value="/usr/bin/code"),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", return_value="no"),
+            patch("sandboxctl.profile.load_profile", side_effect=FileNotFoundError),
+            patch("sandboxctl.open_cmd.osh.sandbox_connect") as mock_connect,
+            patch("sandboxctl.open_cmd.subprocess.run") as mock_run,
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+        ):
+            open_sandbox("mybox", config, mode="code")
+
+        # The OpenShell editor path (which rewrites ssh_config unmarked) is skipped.
+        mock_connect.assert_not_called()
+        assert mock_run.call_args[0][0][2] == "ssh-remote+openshell-mybox.default"
+
+        # Ownership is intact and a subsequent open still resolves the alias.
+        assert config_path.read_text() == marked_block
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            assert ssh_alias_ambiguity("mybox") is None
+        assert "ambiguous" not in capsys.readouterr().out
+
+    def test_mismatched_unrelated_replacement_not_restamped_and_guides(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """An unmarked block mixing another Host must not be silently claimed."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        replaced = "Host openshell-mybox.default unrelated\n  HostName 10.0.0.9\n  Port 9999\n"
+        config_path.write_text(replaced)
+
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            reason = ssh_alias_ambiguity("mybox")
+        assert reason is not None
+        assert "ambiguous" in reason
+        # Detection is read-only; the block is not re-stamped or rewritten.
+        assert config_path.read_text() == replaced
+        assert "sandboxctl-managed-sandbox" not in config_path.read_text()
+
+        report = MagicMock(healthy=True, details=[], recovery_action="none", ssh_alias_ambiguity=None)
+        config = MagicMock()
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.osh.ensure_ssh_keepalive"),
+            patch(
+                "sandboxctl.open_cmd.resolve_ssh_host",
+                side_effect=SshAliasAmbiguityError("mybox", reason),
+            ),
+            patch("sandboxctl.open_cmd.find_vscode_bin", return_value="/usr/bin/code"),
+            patch("sandboxctl.open_cmd.osh.sandbox_connect") as mock_connect,
+            patch("sandboxctl.open_cmd.subprocess.run") as mock_run,
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            pytest.raises(typer.Exit),
+        ):
+            open_sandbox("mybox", config, mode="code")
+
+        mock_connect.assert_not_called()
+        mock_run.assert_not_called()
+        assert config_path.read_text() == replaced
+        out = capsys.readouterr().out
+        assert "ambiguous" in out
+        assert "sandboxctl-managed-sandbox" in out
+        assert "explicit SSH alias of your own" in out
 
 
 class TestClaudeContinueHardening:
@@ -1922,10 +2020,12 @@ class TestAmbiguousSshAlias:
             patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", return_value="no"),
             patch("sandboxctl.profile.load_profile", side_effect=FileNotFoundError),
             patch("sandboxctl.open_cmd.osh.sandbox_connect") as mock_connect,
+            patch("sandboxctl.open_cmd.subprocess.run") as mock_run,
         ):
             open_sandbox("mybox", config, mode="code")
 
-        mock_connect.assert_called_once_with("mybox", editor="vscode")
+        mock_connect.assert_not_called()
+        assert "ssh-remote+openshell-mybox.default" in mock_run.call_args[0][0]
         assert "ambiguous" not in capsys.readouterr().out
 
 

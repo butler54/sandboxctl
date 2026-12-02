@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.14 (2026-12-02)
+
+### Bug Fixes
+
+- **opencode**: Require recreation for unproven removals and reject id collisions
+  ([`e93ff20`](https://github.com/butler54/sandboxctl/commit/e93ff20760c4f744dd401477095c2b5d2409cefc))
+
+
 ## v2.8.13 (2026-12-02)
 
 ### Bug Fixes

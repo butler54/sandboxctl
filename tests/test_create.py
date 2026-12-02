@@ -2166,11 +2166,13 @@ class TestCreateSandbox:
             patch("sandboxctl.create.post_launch_setup"),
             patch("sandboxctl.create.clone_repos", return_value=[]),
             patch("sandboxctl.create.generate_workspace"),
-            patch("sandboxctl.create.record_policy_association"),
+            patch("sandboxctl.create.record_policy_association") as mock_record,
         ):
             name = create_sandbox(profile, config, open_editor=False)
 
         assert name == "test"
+        # The immutable agent identity is captured with the association.
+        assert mock_record.call_args.args[3] == "opencode"
         # Reachability verified before provisioning (R-4, FR-008)
         mock_gw_status.assert_called_once_with("k8s-prod")
         # Every provisioning call targets the gateway
@@ -2755,7 +2757,7 @@ class TestAssociationPreflight:
         mock_delete.assert_not_called()
         sandboxes = json.loads(store.read_text())["sandboxes"]
         assert sandboxes["existing"] == {"profile": "dev"}
-        assert sandboxes["test"] == {"profile": "test"}
+        assert sandboxes["test"] == {"profile": "test", "agent": "opencode"}
 
 
 def test_create_injects_mlflow_uri() -> None:

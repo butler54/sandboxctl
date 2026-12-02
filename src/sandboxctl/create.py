@@ -30,7 +30,13 @@ from sandboxctl.models import (
     Profile,
 )
 from sandboxctl.openshell import SandboxError
-from sandboxctl.pi_catalog import PI_1_7_0_OPENAI_MODEL_IDS, PI_VERSION
+from sandboxctl.pi_catalog import (
+    PI_VERSION,
+    normalize_pi_version,
+    openai_catalog_version_for_version,
+    openai_model_catalog_for_version,
+    supported_pi_versions,
+)
 from sandboxctl.policy import (
     find_provider_overlap,
     prepare_policy_for_apply,
@@ -132,8 +138,10 @@ _PI_COMPAT_ENUM_KEYS: dict[str, frozenset[str]] = {
     "sessionAffinityFormat": frozenset({"openai", "openai-nosession", "openrouter"}),
     "promptCacheKeyMode": frozenset({"auto", "enabled", "disabled"}),
     "imageInput": frozenset({"assets", "images", "state-image-urls"}),
+    # The schema constrains this to the single convention pi implements; an
+    # arbitrary string would be staged and ignored (or rejected) at runtime.
+    "cacheControlFormat": frozenset({"anthropic"}),
 }
-_PI_COMPAT_STRING_KEYS = frozenset({"cacheControlFormat"})
 _PI_COMPAT_NUMBER_KEYS = frozenset({"vllmPriority"})
 _PI_COMPAT_ARRAY_KEYS = frozenset({"allowedFallbackModels"})
 _PI_COMPAT_OBJECT_KEYS = frozenset({"chatTemplateKwargs", "chatTemplateArgs"})
@@ -158,7 +166,10 @@ def _pi_chat_template_value_is_valid(value: object) -> bool:
         return False
     # A pi-controlled variable object requires a known $var; optional
     # omitWhenOff is boolean. Extra properties are allowed by the schema.
-    if value.get("$var") not in _PI_THINKING_VARIABLES:
+    # Type-check before the membership test: a list/dict is unhashable and
+    # would raise TypeError instead of being filtered as invalid host data.
+    variable = value.get("$var")
+    if not isinstance(variable, str) or variable not in _PI_THINKING_VARIABLES:
         return False
     return "omitWhenOff" not in value or isinstance(value["omitWhenOff"], bool)
 
@@ -260,8 +271,6 @@ def _pi_compat_value_is_valid(key: str, value: object) -> bool:
         return isinstance(value, bool)
     if key in _PI_COMPAT_ENUM_KEYS:
         return isinstance(value, str) and value in _PI_COMPAT_ENUM_KEYS[key]
-    if key in _PI_COMPAT_STRING_KEYS:
-        return isinstance(value, str)
     if key in _PI_COMPAT_NUMBER_KEYS:
         return isinstance(value, int | float) and not isinstance(value, bool)
     if key == "allowedFallbackModels":
@@ -362,6 +371,12 @@ _SANDBOXCTL_MANAGED_ENV_VARS = frozenset(
         "GITHUB_TOKEN",
         "GH_TOKEN",
         "GITLAB_TOKEN",
+        # Legacy direct-Anthropic provider credential injected by
+        # setup_providers/post_launch_setup when no Vertex project is set. A
+        # custom provider must not silently take ownership of it; a provider
+        # that IS pi's built-in anthropic provider is handled as an intentional
+        # override by _validate_provider_env_collisions.
+        "ANTHROPIC_API_KEY",
         # Vertex/Claude environment injected by post_launch_setup.
         "CLAUDE_CODE_USE_VERTEX",
         "CLOUD_ML_REGION",
@@ -380,6 +395,9 @@ _SANDBOXCTL_MANAGED_ENV_VARS = frozenset(
         "PI_TELEMETRY",
         "OPENCODE_PERMISSION",
         "OPENCODE_CONFIG_CONTENT",
+        # Optional basic-auth password staged by `open`; a provider key must
+        # not overwrite it (or be overwritten by it).
+        "OPENCODE_SERVER_PASSWORD",
         "GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND",
         "GIT_SSL_CAINFO",
         "SSL_CERT_FILE",
@@ -843,16 +861,17 @@ class PiStagingPlan:
     optional_files: tuple[Path, ...] = ()
 
 
-def _pi_enabled_custom_providers(
+def _effective_custom_providers(
     config: SandboxctlConfig,
     profile: Profile | None,
 ) -> dict[str, ResolvedCustomProvider]:
-    """Custom providers effectively enabled for a pi sandbox.
+    """Custom providers whose credentials this profile actually injects.
 
-    pi consumes a custom provider's injected credential, so the provider set
-    it generates is the profile's effective enabled custom-provider set — the
-    same ``enabled_providers``/``disabled_providers`` scoping the credential
-    injection uses (#240).
+    Credential injection is scoped by ``enabled_providers``/
+    ``disabled_providers`` (#240). Collision checks and pi generation must use
+    the same set: an out-of-scope provider is never injected into this
+    sandbox, so a same-named env var used by a provider isolated in a
+    different profile is not a collision here.
     """
     allowlist, disabled = _provider_credential_scope(config, profile)
     return {
@@ -860,6 +879,14 @@ def _pi_enabled_custom_providers(
         for provider_id, provider in resolved_custom_providers(config.opencode).items()
         if _in_scope({provider_id}, allowlist, disabled)
     }
+
+
+def _pi_enabled_custom_providers(
+    config: SandboxctlConfig,
+    profile: Profile | None,
+) -> dict[str, ResolvedCustomProvider]:
+    """Custom providers effectively enabled for a pi sandbox."""
+    return _effective_custom_providers(config, profile)
 
 
 def _pi_builtin_env_owners(variable: str) -> set[str]:
@@ -878,18 +905,30 @@ def _managed_env_owners(
     accounts own their ``OPENAI_API_KEY[_<NAME>]`` aliases, and every custom
     provider owns its ``api_key_env``. A provider whose variable has any owner
     other than itself would overwrite (or be overwritten by) that owner.
+
+    Account-alias owners use a distinct ``account:`` namespace so an account
+    alias can never be mistaken for a custom provider with the same id (for
+    example the first account's generated ``openai`` alias vs. a custom
+    provider literally named ``openai``). Without that separation the two
+    owners collapsed into one set entry and a custom provider could silently
+    reuse ``OPENAI_API_KEY_<ACCOUNT>``.
     """
     owners: dict[str, set[str]] = {variable: {"sandboxctl"} for variable in _SANDBOXCTL_MANAGED_ENV_VARS}
 
     accounts = [account for account in getattr(config.opencode, "openai_accounts", []) if isinstance(account, str)]
     for index, account in enumerate(accounts):
-        account_owner = "openai" if index == 0 else re.sub(r"[^a-z0-9-]", "-", f"openai-{account.lower()}")
+        alias_id = _account_alias_provider_id(account, index)
         for variable in _pi_account_env_names(account, first=index == 0):
-            owners.setdefault(variable, set()).add(f"provider:{account_owner}")
+            owners.setdefault(variable, set()).add(f"account:{alias_id}")
 
     for provider_id, provider in providers.items():
         owners.setdefault(provider.api_key_env, set()).add(f"provider:{provider_id}")
     return owners
+
+
+def _account_alias_provider_id(account: str, index: int) -> str:
+    """Generated provider id for an OpenAI account alias (first = ``openai``)."""
+    return "openai" if index == 0 else re.sub(r"[^a-z0-9-]", "-", f"openai-{account.lower()}")
 
 
 def _managed_credential_env_names(
@@ -922,12 +961,31 @@ def _validate_provider_env_collisions(
         provider_owners = sorted(
             owner.removeprefix("provider:") for owner in other_owners if owner.startswith("provider:")
         )
-        markers = [f"pi-env-{pid}" for pid in [provider_id, *provider_owners]]
-        if provider_owners:
+        account_owners = sorted(
+            owner.removeprefix("account:") for owner in other_owners if owner.startswith("account:")
+        )
+        if not provider_owners and not account_owners:
+            # A provider id that is itself the built-in pi provider for this
+            # variable is an intentional override (e.g. an `anthropic`
+            # gateway). It would still overwrite the legacy sandboxctl-injected
+            # key, which is exactly what an explicit provider override asks for.
+            builtin_owners = _pi_builtin_env_owners(variable)
+            if builtin_owners == {provider_id}:
+                continue
+        markers = [f"pi-env-{pid}" for pid in [provider_id, *provider_owners, *account_owners]]
+        if provider_owners and not account_owners:
             ids = ", ".join(sorted({provider_id, *provider_owners}))
             msg = (
                 f"provider credential isolation: env var {variable} would be owned by multiple "
                 f"providers ({ids}); give each enabled provider a unique api_key_env"
+            )
+        elif account_owners:
+            aliases = ", ".join(account_owners)
+            msg = (
+                f"provider credential isolation: env var {variable} would be owned by multiple "
+                f"owners (OpenAI account alias(es): {aliases}; custom provider: {provider_id}); "
+                "an account alias variable is reserved for its generated OpenAI provider — give "
+                "the custom provider a dedicated api_key_env"
             )
         else:
             msg = (
@@ -1423,24 +1481,120 @@ def _pi_openai_model_ids(config: SandboxctlConfig, account: str) -> list[str]:
     return []
 
 
-def _pi_validate_openai_model_ids(account: str, model_ids: list[str]) -> None:
-    """Fail closed when a configured OpenAI model is absent from pi's catalog.
+def _pi_validate_openai_model_ids(
+    account: str,
+    model_ids: list[str],
+    pi_version: str | None = None,
+) -> None:
+    """Validate OpenAI model ids against the catalog for the sandbox's pi.
 
     pi resolves a built-in provider's models from its own bundled catalog; an
     unknown ``openai/<model>`` default makes pi fall back to a different
-    model/provider. sandboxctl pins pi 1.7.0, so reject the resolution miss
-    explicitly instead of staging an unusable default.
+    model/provider. When the sandbox pi release has a vendored catalog, reject
+    the resolution miss explicitly. A release absent from the vendored
+    catalogs validates shape only and warns: rejecting against 1.7.0 would be
+    a false negative for a custom image running a newer pi.
     """
-    unknown = sorted({model for model in model_ids if model not in PI_1_7_0_OPENAI_MODEL_IDS})
+    invalid = sorted({model for model in model_ids if not isinstance(model, str) or not model.strip()})
+    if invalid:
+        msg = (
+            f"OpenAI account '{account}' configures an empty/invalid model id: "
+            f"{', '.join(repr(model) for model in invalid)}"
+        )
+        raise PiSettingsError(msg)
+    catalog = openai_model_catalog_for_version(pi_version)
+    if catalog is None:
+        logger.warning(
+            "pi version %s has no vendored OpenAI model catalog (supported: %s); "
+            "validating OpenAI account %r model list shape only",
+            repr(pi_version) if pi_version else "unknown",
+            ", ".join(supported_pi_versions()),
+            account,
+        )
+        return
+    unknown = sorted({model for model in model_ids if model not in catalog})
     if not unknown:
         return
+    catalog_version = openai_catalog_version_for_version(pi_version) or PI_VERSION
+    if pi_version and normalize_pi_version(pi_version) != catalog_version:
+        catalog_text = f"vendored pi {catalog_version} OpenAI catalog (used for pi {pi_version})"
+    else:
+        catalog_text = f"pinned pi {catalog_version} OpenAI catalog"
     msg = (
-        f"OpenAI account '{account}' configures model(s) not in the pinned pi {PI_VERSION} "
-        f"OpenAI catalog: {', '.join(unknown)}. Refusing to stage a default pi cannot "
-        "resolve (pi would silently select another model/provider); pick a catalog model "
-        "or remove the scoped model list"
+        f"OpenAI account '{account}' configures model(s) not in the {catalog_text}: "
+        f"{', '.join(unknown)}. Refusing to stage a default pi cannot "
+        "resolve (pi would silently select another model/provider); pick a catalog model, "
+        "remove the scoped model list, or update the vendored catalog for this pi release"
     )
     raise PiSettingsError(msg)
+
+
+def _pi_effective_pi_version(profile: Profile | None, pi_version: str | None) -> str | None:
+    """Pi version used to select a vendored catalog during host-side staging.
+
+    An explicit caller value (for example ``pi --version`` from a running
+    sandbox) always wins. Otherwise the documented pinned image is validated
+    against the pinned catalog; a custom image/containerfile may ship any pi
+    release, so its version is unknown before launch and validation is shape
+    only until ``post_launch_setup`` detects the real version.
+    """
+    if pi_version is not None:
+        return pi_version
+    if profile is not None and (profile.sandbox.image or profile.sandbox.containerfile != "Containerfile"):
+        return None
+    return PI_VERSION
+
+
+_PI_VERSION_OUTPUT_RE = re.compile(r"\bv?(\d+\.\d+(?:\.\d+)?)\b")
+
+
+def _detect_pi_version(sandbox_name: str) -> str | None:
+    """Best-effort ``pi --version`` read from a running sandbox.
+
+    Detection is advisory: an unreachable/old sandbox returns None and callers
+    validate model shape only. It must never turn an exec failure into an
+    invalid-config error (or vice versa).
+    """
+    try:
+        output = osh.sandbox_exec_pipe(sandbox_name, "pi --version 2>/dev/null || true")
+    except Exception as exc:  # noqa: BLE001 — detection is advisory
+        logger.warning("could not detect the sandbox pi version: %s", exc)
+        return None
+    if not isinstance(output, str):
+        return None
+    # Shell/MOTD noise may precede the version line; the last version token is
+    # pi's own output.
+    matches = _PI_VERSION_OUTPUT_RE.findall(output)
+    return matches[-1] if matches else None
+
+
+def _validate_pi_version_for_sandbox(name: str, config: SandboxctlConfig, profile: Profile) -> str | None:
+    """Validate staged config against the pi release the sandbox actually runs.
+
+    Host-side staging can only assume the documented pinned release for the
+    default image. Once the sandbox is running, a custom image's real release
+    is detected and the plan re-validated against the matching catalog. An
+    undetectable release is shape-only with a loud warning, never a rejection
+    against the wrong catalog.
+    """
+    detected = _detect_pi_version(name)
+    if detected is None:
+        logger.warning("could not determine the sandbox pi version; validating model shape only")
+        typer.echo(
+            "  WARNING: could not determine the sandbox pi version; OpenAI model ids were validated for shape only"
+        )
+        return None
+    prelaunch = _pi_effective_pi_version(profile, None)
+    if detected == prelaunch:
+        return detected
+    try:
+        _plan_pi_staging(Path.home() / ".pi" / "agent", config, profile, pi_version=detected)
+    except Exception as exc:  # noqa: BLE001 — surfaced as a create failure
+        raise SandboxError(
+            f"pi configuration is invalid for sandbox pi {detected}: {exc}. "
+            "The sandbox was created but its pi config was not applied."
+        ) from exc
+    return detected
 
 
 def _pi_custom_default_provider(
@@ -1468,6 +1622,7 @@ def _pi_generate_settings(
     model_ids: dict[str, list[str]],
     openai_account: str | None,
     config: SandboxctlConfig,
+    pi_version: str | None = None,
 ) -> dict:
     """Generate pi settings.json for the generated provider set.
 
@@ -1495,7 +1650,14 @@ def _pi_generate_settings(
                 "pi settings.json defaultProvider %r is not an enabled provider; using a generated in-scope provider",
                 host_provider,
             )
-        chosen = "enmaas" if "enmaas" in enabled else sorted(enabled)[0]
+        # An OpenAI account can be the only enabled provider; prefer it over
+        # an empty custom-provider set (sorted() would raise IndexError).
+        if "enmaas" in enabled:
+            chosen = "enmaas"
+        elif enabled:
+            chosen = sorted(enabled)[0]
+        else:
+            chosen = "openai"
 
     if chosen == "openai" and openai_account is not None:
         openai_ids = _pi_openai_model_ids(config, openai_account)
@@ -1506,17 +1668,17 @@ def _pi_generate_settings(
                     f"~/.pi/agent/settings.json or [opencode.openai_models].{openai_account} in config.toml"
                 )
                 raise PiSettingsError(msg)
-            # No scoped list: validate the host default against pi's pinned
-            # catalog and keep it. If it is unavailable, fail loudly instead
-            # of letting pi resolve another provider at runtime.
-            _pi_validate_openai_model_ids(openai_account, [host_model])
+            # No scoped list: validate the host default against the catalog
+            # for this pi release and keep it. If it is unavailable, fail
+            # loudly instead of letting pi resolve another provider at runtime.
+            _pi_validate_openai_model_ids(openai_account, [host_model], pi_version)
             settings["defaultProvider"] = "openai"
             settings["defaultModel"] = host_model
             settings["enabledModels"] = [f"openai/{host_model}"]
             return settings
-        _pi_validate_openai_model_ids(openai_account, openai_ids)
+        _pi_validate_openai_model_ids(openai_account, openai_ids, pi_version)
         selected = host_model if isinstance(host_model, str) and host_model in openai_ids else openai_ids[0]
-        if selected != host_model:
+        if host_model is not None and selected != host_model:
             logger.warning(
                 "pi settings.json defaultModel %r is not in the scoped openai model list; using %r",
                 host_model,
@@ -1562,6 +1724,7 @@ def _plan_pi_staging(
     pi_src: Path,
     config: SandboxctlConfig,
     profile: Profile | None,
+    pi_version: str | None = None,
 ) -> PiStagingPlan:
     """Plan the exact pi models/settings staged by ``create`` (no writes).
 
@@ -1570,20 +1733,25 @@ def _plan_pi_staging(
     custom providers (plus a scoped built-in OpenAI alias), their configured
     endpoints verbatim, and their configured or host-declared models. Host
     models.json is metadata input only; host providers are never copied.
+
+    ``pi_version`` selects the vendored OpenAI catalog. ``None`` means "derive
+    from the profile" (pinned default image), so an explicit unknown version
+    must be passed as an empty string.
     """
     enabled = _pi_enabled_custom_providers(config, profile)
-    if not enabled:
+    openai_account = _pi_openai_account(config, profile, enabled)
+    if not enabled and openai_account is None:
         msg = (
             "agent = 'pi' requires at least one enabled custom provider "
             "([opencode.custom_providers.<id>] in config.toml, not excluded by "
-            "enabled_providers/disabled_providers) — pi consumes the provider's "
-            "injected credential (EnMaaS is the typical one)"
+            "enabled_providers/disabled_providers) or an in-scope OpenAI account "
+            "([opencode].openai_accounts) — pi consumes the provider's injected "
+            "credential (EnMaaS is the typical custom provider)"
         )
         raise PiProviderError(msg, ["pi-provider"])
 
     _pi_validate_credential_isolation(config, profile, enabled)
     host_models = _pi_read_host_models(pi_src)
-    openai_account = _pi_openai_account(config, profile, enabled)
     models, model_ids = _pi_generate_models(enabled, host_models, openai_account)
     _pi_validate_generated_models(models, enabled, openai_account)
 
@@ -1595,11 +1763,24 @@ def _plan_pi_staging(
             optional_files.append(optional_path)
 
     host_settings = _load_pi_settings(pi_src / "settings.json")
-    settings = _pi_generate_settings(host_settings, enabled, model_ids, openai_account, config)
+    effective_version = _pi_effective_pi_version(profile, pi_version)
+    settings = _pi_generate_settings(
+        host_settings,
+        enabled,
+        model_ids,
+        openai_account,
+        config,
+        effective_version,
+    )
     return PiStagingPlan(models=models, settings=settings, optional_files=tuple(optional_files))
 
 
-def stage_pi_config(stage_dir: Path, config: SandboxctlConfig, profile: Profile | None = None) -> int:
+def stage_pi_config(
+    stage_dir: Path,
+    config: SandboxctlConfig,
+    profile: Profile | None = None,
+    pi_version: str | None = None,
+) -> int:
     """Generate the pi agent config staged into the sandbox (#247).
 
     Writes /sandbox/.pi/agent/models.json and settings.json from the
@@ -1617,7 +1798,7 @@ def stage_pi_config(stage_dir: Path, config: SandboxctlConfig, profile: Profile 
     staged files.
     """
     pi_src = Path.home() / ".pi" / "agent"
-    plan = _plan_pi_staging(pi_src, config, profile)
+    plan = _plan_pi_staging(pi_src, config, profile, pi_version)
     dest = stage_dir / ".pi" / "agent"
     dest.mkdir(parents=True, exist_ok=True)
 
@@ -2968,7 +3149,12 @@ def _merge_pi_image_settings(name: str) -> None:
         raise SandboxError(msg)
 
 
-def push_pi_configuration(name: str, config: SandboxctlConfig, profile: Profile | None = None) -> None:
+def push_pi_configuration(
+    name: str,
+    config: SandboxctlConfig,
+    profile: Profile | None = None,
+    pi_version: str | None = None,
+) -> None:
     """Re-push staged pi config into a running sandbox (doctor --fix, #247).
 
     Mirrors the opencode OPENCODE_CONFIG_CONTENT re-push: re-runs the host →
@@ -2987,7 +3173,7 @@ def push_pi_configuration(name: str, config: SandboxctlConfig, profile: Profile 
     with tempfile.TemporaryDirectory() as stage_root:
         stage_dir = Path(stage_root) / "sandbox"
         stage_dir.mkdir()
-        stage_pi_config(stage_dir, config, profile)
+        stage_pi_config(stage_dir, config, profile, pi_version)
         osh.sandbox_exec_pipe(name, "mkdir -p /sandbox/.pi/agent")
         staged_dir = stage_dir / ".pi" / "agent"
         for item in sorted(staged_dir.iterdir()):
@@ -3090,6 +3276,10 @@ def post_launch_setup(
     # settings.json. Claude Code staging above stays unconditional for both
     # agents.
     if profile.agent == "pi":
+        # Detect the image's actual pi release and re-validate before any
+        # credential is injected: a custom image may ship a pi version whose
+        # OpenAI catalog differs from the pinned default.
+        _validate_pi_version_for_sandbox(name, config, profile)
         _inject_custom_provider_secrets(name, config, profile)
         _inject_pi_openai_account_secrets(name, config, profile)
         _export_pi_offline(name)
@@ -3480,7 +3670,9 @@ def create_sandbox(
     # key: setup_providers and post_launch_setup would overwrite each other
     # and send the wrong secret to the provider endpoint. Enforce for every
     # agent, not just pi, before provider registration mutates shared state.
-    _validate_provider_env_collisions(config, resolved_custom_providers(config.opencode))
+    # Only this profile's effective providers are injected into this sandbox,
+    # so a provider isolated in another profile is not a collision here.
+    _validate_provider_env_collisions(config, _effective_custom_providers(config, profile))
 
     if profile.agent == "pi":
         # pi's generated models.json can include a scoped built-in openai
@@ -3626,7 +3818,7 @@ def create_sandbox(
     # Never report success without it: clean up the just-created sandbox, or
     # name it and the recovery command when cleanup is not possible.
     try:
-        record_policy_association(config, name, profile.name)
+        record_policy_association(config, name, profile.name, profile.agent)
     except Exception as exc:  # noqa: BLE001 — associate or clean up
         recovery = _association_failure_recovery(
             name,

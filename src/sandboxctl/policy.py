@@ -429,19 +429,31 @@ class PolicyDriftState:
 # ---------------------------------------------------------------------------
 
 
-def record_policy_association(config: SandboxctlConfig, sandbox_name: str, profile_name: str) -> None:
-    """Persist which profile a sandbox was created from.
+def record_policy_association(
+    config: SandboxctlConfig,
+    sandbox_name: str,
+    profile_name: str,
+    agent: str | None = None,
+) -> None:
+    """Persist which profile and coding agent a sandbox was created from.
 
     The association store is shared with gateway routing (005), so writing the
     profile must preserve the existing gateway field rather than replacing the
     whole entry. A damaged store raises
     :class:`~sandboxctl.associations.AssociationStoreError` and is left intact.
+
+    ``agent`` is the immutable agent identity captured at creation/repair.
+    Doctor uses it instead of re-deriving identity from the (mutable) profile:
+    editing a profile from opencode to pi must not make doctor mutate an
+    existing sandbox as if it had always been pi.
     """
     sandboxes = associations.load(config)
     entry = sandboxes.get(sandbox_name)
     if not isinstance(entry, dict):
         entry = {}
     entry["profile"] = profile_name
+    if agent is not None:
+        entry["agent"] = agent
     sandboxes[sandbox_name] = entry
     associations.store(config, sandboxes)
 
@@ -459,20 +471,41 @@ def lookup_policy_association(config: SandboxctlConfig, sandbox_name: str) -> st
     return profile if isinstance(profile, str) and profile else None
 
 
+def lookup_policy_agent(config: SandboxctlConfig, sandbox_name: str) -> str | None:
+    """Return the agent identity recorded for a sandbox, or None.
+
+    A missing ``agent`` field means a pre-identity association (legacy
+    sandbox); callers fall back to the profile's agent for those. An
+    unreadable/corrupt store raises like :func:`lookup_policy_association`.
+    """
+    entry = associations.load(config).get(sandbox_name)
+    if not isinstance(entry, dict):
+        return None
+    agent = entry.get("agent")
+    return agent if isinstance(agent, str) and agent else None
+
+
 def remove_policy_association(config: SandboxctlConfig, sandbox_name: str) -> None:
-    """Drop a sandbox's profile association, preserving gateway routing.
+    """Drop a sandbox's profile/agent association, preserving gateway routing.
 
     A damaged store raises rather than being overwritten.
     """
     sandboxes = associations.load(config)
     entry = sandboxes.get(sandbox_name)
-    if isinstance(entry, dict) and "profile" in entry:
-        del entry["profile"]
-        if entry:
-            sandboxes[sandbox_name] = entry
-        else:
-            del sandboxes[sandbox_name]
-        associations.store(config, sandboxes)
+    if not isinstance(entry, dict):
+        return
+    changed = False
+    for field in ("profile", "agent"):
+        if field in entry:
+            del entry[field]
+            changed = True
+    if not changed:
+        return
+    if entry:
+        sandboxes[sandbox_name] = entry
+    else:
+        del sandboxes[sandbox_name]
+    associations.store(config, sandboxes)
 
 
 def resolve_policy_profile(sandbox_name: str, config: SandboxctlConfig) -> str | None:

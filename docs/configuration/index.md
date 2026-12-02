@@ -258,6 +258,14 @@ selected provider is never silently skipped. Run `sandboxctl setup` (which
 registers any providers whose credentials exist) and `sandboxctl doctor`
 reports missing entries under *Custom providers*.
 
+**Credential scoping (#240).** When the sandbox's profile (or the host
+`[opencode]` section) sets a non-empty `enabled_providers` allowlist, only the
+enabled providers' API keys are injected — out-of-scope keys are never read
+from the credential store, and `doctor` does not demand or fix them. With an
+empty allowlist every configured credential is injected (backward compatible).
+`disabled_providers` wins over the allowlist. See
+[Credentials](credentials.md#opencode-providers-and-models).
+
 ## Config Commands
 
 | Command | Description |

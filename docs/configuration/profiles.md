@@ -188,6 +188,15 @@ disabled_providers = ["github-copilot"]
 `enabled_providers` and `disabled_providers` follow the same precedence rule.
 An empty list inherits the corresponding host list.
 
+A non-empty `enabled_providers` also scopes **credential injection** (#240):
+the sandbox only receives API keys (custom-provider `api_key_env` vars and the
+enabled OpenAI accounts' `OPENAI_API_KEY_<NAME>` keys) for providers its
+allowlist enables; `disabled_providers` wins over the allowlist. When the
+effective allowlist is empty, all configured credentials are injected — the
+backward-compatible behavior. See
+[Credentials](credentials.md#opencode-providers-and-models) for details, and
+prefer an explicit allowlist for least privilege.
+
 > **Migration note (#203 item 3):** the per-profile `model`, `build_model`,
 > and `plan_model` overrides were removed — the staged host OpenCode config is
 > the single source for provider models (#231). To set a model per profile,

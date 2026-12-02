@@ -1218,7 +1218,7 @@ class TestPostLaunchSetup:
     def test_openai_keys_injected_from_keychain(self, tmp_path: Path) -> None:
         """Named OpenAI accounts are injected as OPENAI_API_KEY_<NAME>; first sets OPENAI_API_KEY (#129)."""
         config = self._make_config(tmp_path)
-        config.opencode = MagicMock(openai_accounts=["work", "personal"])
+        config.opencode = MagicMock(openai_accounts=["work", "personal"], enabled_providers=[], disabled_providers=[])
         profile = Profile(name="test", mlflow=False)
 
         def fake_get_credential(service: str, account: str) -> str | None:

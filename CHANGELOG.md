@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.6.13 (2026-12-02)
+
+### Bug Fixes
+
+- **mcp**: Merge effective configs and harden url/log handling
+  ([`5034f1c`](https://github.com/butler54/sandboxctl/commit/5034f1c2b6b643389d6f1e3879b6bfa9b98c69f0))
+
+
 ## v2.6.12 (2026-12-02)
 
 ### Bug Fixes

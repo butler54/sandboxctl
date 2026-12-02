@@ -2,6 +2,17 @@
 
 <!-- version list -->
 
+## v2.6.4 (2026-12-02)
+
+### Bug Fixes
+
+- **create**: Harden jsonc rewrite, model precedence, and mlflow staging
+  ([`a06d53a`](https://github.com/butler54/sandboxctl/commit/a06d53a8f241803b213000fb618049c84e237023))
+
+- **mcp**: Harden oauth url handling, redaction, gateway routing, and status detection
+  ([`ec76f49`](https://github.com/butler54/sandboxctl/commit/ec76f496e643dfb2980376808f0a7e57edd5c13a))
+
+
 ## v2.6.3 (2026-12-02)
 
 ### Bug Fixes

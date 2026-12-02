@@ -824,10 +824,16 @@ def _plan_managed_ssh_update(
     """
     bare_alias = f"openshell-{name}"
     managed: list[_SshConfigBlock] = []
+    # Scan every block before deciding. A generic refusal (an unrelated
+    # pattern mixed into a block) must never hide a later ambiguity: callers
+    # treat ambiguity as fatal, but a refusal only warns and leaves the file
+    # untouched, after which open/health would still probe the ambiguous alias.
+    ambiguity: str | None = None
+    refusal: str | None = None
     for block in _parse_ssh_config_blocks(lines):
         if block.patterns is None:
             if block.unparsable and _mentions_managed_alias(lines[block.start], managed_aliases):
-                return _SshConfigUpdatePlan(ambiguity=f"unparsable Host line for sandbox '{name}'")
+                ambiguity = ambiguity or f"unparsable Host line for sandbox '{name}'"
             continue
         owner = _block_owner(lines, block)
         matched = [pattern for pattern in block.patterns if pattern in managed_aliases]
@@ -835,11 +841,9 @@ def _plan_managed_ssh_update(
             # Explicitly owned by a different sandbox: never touch it. If it
             # claims one of this sandbox's aliases, the request is ambiguous.
             if matched:
-                return _SshConfigUpdatePlan(
-                    ambiguity=(
-                        f"Host block for sandbox '{name}' uses alias(es) already owned by "
-                        f"sandbox '{owner}' ({', '.join(matched)})"
-                    )
+                ambiguity = ambiguity or (
+                    f"Host block for sandbox '{name}' uses alias(es) already owned by "
+                    f"sandbox '{owner}' ({', '.join(matched)})"
                 )
             continue
         if owner is not None:
@@ -847,11 +851,10 @@ def _plan_managed_ssh_update(
             # Still refuse to clobber unrelated patterns.
             unrelated = [pattern for pattern in block.patterns if not _is_sandbox_alias(pattern, name)]
             if unrelated:
-                return _SshConfigUpdatePlan(
-                    refusal=(
-                        f"Host block for sandbox '{name}' also contains unrelated patterns ({', '.join(unrelated)})"
-                    )
+                refusal = refusal or (
+                    f"Host block for sandbox '{name}' also contains unrelated patterns ({', '.join(unrelated)})"
                 )
+                continue
             managed.append(block)
             continue
         if not matched:
@@ -862,39 +865,51 @@ def _plan_managed_ssh_update(
         # ownership is required before a dotted alias can be replaced.
         ambiguous = [pattern for pattern in matched if pattern != bare_alias or _alias_is_dotted(pattern)]
         if ambiguous:
-            return _SshConfigUpdatePlan(
-                ambiguity=(
-                    f"alias(es) {', '.join(ambiguous)} for sandbox '{name}' are ambiguous "
-                    "(a dotted alias may be another sandbox's workspace-scoped alias); "
-                    "add the sandboxctl ownership marker to claim it"
-                )
+            ambiguity = ambiguity or (
+                f"alias(es) {', '.join(ambiguous)} for sandbox '{name}' are ambiguous "
+                "(a dotted alias may be another sandbox's workspace-scoped alias); "
+                "add the sandboxctl ownership marker to claim it"
             )
+            continue
         unrelated = [pattern for pattern in block.patterns if pattern not in managed_aliases]
         if unrelated:
-            return _SshConfigUpdatePlan(
-                refusal=(f"Host block for sandbox '{name}' also contains unrelated patterns ({', '.join(unrelated)})")
+            refusal = refusal or (
+                f"Host block for sandbox '{name}' also contains unrelated patterns ({', '.join(unrelated)})"
             )
+            continue
         managed.append(block)
 
     if len(managed) > 1:
-        return _SshConfigUpdatePlan(ambiguity=f"multiple managed Host blocks found for sandbox '{name}'")
+        ambiguity = ambiguity or f"multiple managed Host blocks found for sandbox '{name}'"
+    if ambiguity is not None:
+        return _SshConfigUpdatePlan(ambiguity=ambiguity)
+    if refusal is not None:
+        return _SshConfigUpdatePlan(refusal=refusal)
     return _SshConfigUpdatePlan(managed=tuple(managed))
 
 
-def _update_plan_for_config(lines: list[str], name: str) -> _SshConfigUpdatePlan:
-    """Classify the config using only aliases that actually appear in it.
+def _candidate_aliases(name: str) -> frozenset[str]:
+    """The aliases OpenShell may actually use for sandbox ``name``.
 
-    This is the read-only detection path (no gateway snippet is fetched), so
-    every existing alias shaped for ``name`` is considered. It deliberately
-    over-includes dotted aliases: an unmarked ``openshell-foo.<anything>``
-    cannot be proven to belong to ``foo``, so it must be treated as ambiguous.
+    Only two aliases are candidates: the bare ``openshell-<name>`` and the
+    workspace-scoped ``openshell-<name>.<workspace>`` derived from the single
+    workspace seam. Any other dotted name (``openshell-foo.bar.default`` for
+    sandbox ``foo``) belongs to a different sandbox and must not make ``foo``
+    look ambiguous, even though it shares the ``openshell-foo.`` prefix.
     """
-    bare_alias = f"openshell-{name}"
-    managed_aliases = {bare_alias}
-    for block in _parse_ssh_config_blocks(lines):
-        if block.patterns:
-            managed_aliases.update(pattern for pattern in block.patterns if _is_sandbox_alias(pattern, name))
-    return _plan_managed_ssh_update(lines, name, frozenset(managed_aliases))
+    from sandboxctl import openshell_sdk
+
+    return frozenset({f"openshell-{name}", openshell_sdk.workspace_scoped_alias(name)})
+
+
+def _update_plan_for_config(lines: list[str], name: str) -> _SshConfigUpdatePlan:
+    """Classify the config using only this sandbox's actual candidate aliases.
+
+    This is the read-only detection path (no gateway snippet is fetched).
+    Dotted aliases beyond ``openshell-<name>.<workspace>`` are other sandboxes'
+    names, not this sandbox's, so they are ignored here.
+    """
+    return _plan_managed_ssh_update(lines, name, _candidate_aliases(name))
 
 
 def ssh_alias_ambiguity(name: str) -> str | None:

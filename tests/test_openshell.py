@@ -728,6 +728,61 @@ class TestUpdateLocalSshConfig:
 
         assert config_path.read_text() == original
 
+    def test_later_ambiguous_block_beats_earlier_generic_refusal(self, tmp_path: Path) -> None:
+        """A generic refusal must not hide a later ambiguous managed alias.
+
+        The mixed block alone would only warn, but the later unmarked dotted
+        block makes ``openshell-test.default`` ambiguous (it could belong to
+        sandbox ``test.default``). Ambiguity is fatal, so it wins regardless of
+        block order.
+        """
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        original = (
+            "Host openshell-test otherhost\n  HostName 127.0.0.1\n\nHost openshell-test.default\n  HostName 10.0.0.9\n"
+        )
+        config_path.write_text(original)
+
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-test openshell-test.default\n  HostName 127.0.0.2\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            pytest.raises(SshAliasAmbiguityError, match="ambiguous"),
+        ):
+            update_local_ssh_config("test")
+
+        assert config_path.read_text() == original
+
+    def test_separately_owned_nested_alias_does_not_block_update(self, tmp_path: Path) -> None:
+        """``openshell-test.other.default`` is not an alias ``test`` ever uses."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        sibling = (
+            "Host openshell-test.other.default\n"
+            "  # sandboxctl-managed-sandbox: test.other\n"
+            "  HostName 10.0.0.9\n"
+            "  Port 9999\n"
+        )
+        config_path.write_text(sibling)
+
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-test\n  HostName 127.0.0.1\n  Port 1111\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+        ):
+            update_local_ssh_config("test")
+
+        content = config_path.read_text()
+        assert sibling in content
+        assert "Host openshell-test\n" in content
+        assert "Port 1111" in content
+
     def test_unrelated_gateway_snippet_warns_and_leaves_file_untouched(self, tmp_path: Path) -> None:
         config_dir = tmp_path / ".config" / "openshell"
         config_dir.mkdir(parents=True)
@@ -791,6 +846,48 @@ class TestSshAliasAmbiguityDetection:
         self._write_config(
             tmp_path,
             "Host openshell-test.default\n  # sandboxctl-managed-sandbox: test.default\n  HostName 10.0.0.9\n",
+        )
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            reason = ssh_alias_ambiguity("test")
+
+        assert reason is not None
+        assert "already owned by sandbox 'test.default'" in reason
+
+    def test_generic_refusal_does_not_hide_later_ambiguity(self, tmp_path: Path) -> None:
+        """An earlier mixed block must not mask an ambiguous alias after it."""
+        original = (
+            "Host openshell-test otherhost\n  HostName 127.0.0.1\n\nHost openshell-test.default\n  HostName 10.0.0.9\n"
+        )
+        config_path = self._write_config(tmp_path, original)
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            reason = ssh_alias_ambiguity("test")
+
+        assert reason is not None
+        assert "ambiguous" in reason
+        assert config_path.read_text() == original
+
+    def test_separately_owned_nested_alias_is_not_ambiguous(self, tmp_path: Path) -> None:
+        """``openshell-test.other.default`` belongs to ``test.other``, not ``test``."""
+        original = (
+            "Host openshell-test.other.default\n  # sandboxctl-managed-sandbox: test.other\n  HostName 10.0.0.9\n"
+        )
+        config_path = self._write_config(tmp_path, original)
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            assert ssh_alias_ambiguity("test") is None
+
+        assert config_path.read_text() == original
+
+    def test_actual_candidate_still_blocks_beside_nested_alias(self, tmp_path: Path) -> None:
+        """A real candidate owned by ``test.default`` remains ambiguous."""
+        self._write_config(
+            tmp_path,
+            "Host openshell-test.other.default\n"
+            "  # sandboxctl-managed-sandbox: test.other\n"
+            "  HostName 10.0.0.1\n"
+            "\n"
+            "Host openshell-test.default\n"
+            "  # sandboxctl-managed-sandbox: test.default\n"
+            "  HostName 10.0.0.9\n",
         )
         with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
             reason = ssh_alias_ambiguity("test")

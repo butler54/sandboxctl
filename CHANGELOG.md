@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.7.3 (2026-12-02)
+
+### Bug Fixes
+
+- **pi**: Harden credential isolation, endpoints, models, and readiness
+  ([`ccc3090`](https://github.com/butler54/sandboxctl/commit/ccc3090ced7cc32a1601d9285d93751d5a74e7f4))
+
+
 ## v2.7.2 (2026-12-02)
 
 ### Bug Fixes

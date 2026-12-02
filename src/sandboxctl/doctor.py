@@ -1375,16 +1375,13 @@ def check_host_credentials(config: SandboxctlConfig) -> list[CheckResult]:
 def _pi_readiness_markers(config: SandboxctlConfig, profile: Profile | None) -> list[str]:
     """Pi host-config readiness markers for a profile with agent = "pi".
 
-    Mirrors stage_pi_config's planning path through the shared helper
+    Mirrors stage_pi_config's generation path through the shared helper
     (sandboxctl.create._plan_pi_staging) so `doctor` reports exactly what
-    create would do: validated in-scope providers only, a host defaultProvider
-    replaced when its provider is dropped, and a failure when the host
-    settings name a provider models.json does not declare. Checks the
-    profile's effective enabled custom providers (any one of them present,
-    credential-matched, and with usable models is enough). Returns marker
-    names only — an apiKey value (e.g. a literal pasted key instead of the
-    expected ``${ENMAAS_KEY}`` reference) is never read or echoed here; the
-    helper reports the failure class, not the value.
+    create would do: only the profile's effective enabled custom providers
+    are generated (plus a scoped OpenAI alias), host providers are never
+    copied, and a host defaultProvider that is not generated is explicitly
+    replaced. Returns marker names only; the helper reports the failure class,
+    never provider credential values.
     """
     from sandboxctl.create import _plan_pi_staging
 
@@ -1408,10 +1405,9 @@ def _pi_readiness_markers(config: SandboxctlConfig, profile: Profile | None) -> 
 def check_profile_readiness(config: SandboxctlConfig) -> dict[str, list[str]]:
     """Check which credentials each profile requires and flag missing ones.
 
-    Profiles with ``agent = "pi"`` are additionally probed for the host pi
-    configuration they need at create time (models.json + at least one
-    enabled custom provider's ``${<api_key_env>}`` reference); see
-    ``_pi_readiness_markers``. A pi
+    Profiles with ``agent = "pi"`` are additionally probed with the same
+    generation plan create uses (enabled custom providers, optional host
+    metadata and settings); see ``_pi_readiness_markers``. A pi
     profile setting ``[opencode.config]`` (ignored by pi) logs a warning
     but does not fail readiness.
 
@@ -1766,7 +1762,11 @@ def fix_sandbox_credentials(
     # changes reach running sandboxes without recreation (both upsert).
     agent: str | None = None
     try:
-        from sandboxctl.create import _refresh_opencode_configuration, push_pi_configuration
+        from sandboxctl.create import (
+            _inject_pi_openai_account_secrets,
+            _refresh_opencode_configuration,
+            push_pi_configuration,
+        )
 
         # Probe the sandbox as the primary agent signal (#247): the profile
         # may have been renamed, deleted, or edited to another agent after
@@ -1796,11 +1796,10 @@ def fix_sandbox_credentials(
 
         if agent == "pi":
             if profile is None:
-                # Re-staging copies the host models.json into the sandbox. An
-                # unresolved profile means the credential scope is unknown,
-                # so literal provider keys must never be pushed (and even
-                # env-reference-only config could belong to a different
-                # profile). Leave the live files untouched and fail visibly.
+                # Generating models.json requires the profile's effective
+                # provider scope. An unresolved profile means that scope is
+                # unknown, so config for a different profile must not be
+                # pushed. Leave the live files untouched and fail visibly.
                 results.append(
                     FixResult(
                         success=False,
@@ -1816,14 +1815,30 @@ def fix_sandbox_credentials(
                     )
                 )
             else:
-                push_pi_configuration(sandbox_name, config, profile)
-                results.append(
-                    FixResult(
-                        success=True,
-                        name="pi config",
-                        details="pi agent config re-staged",
+                # Re-stage the generated config and re-inject the scoped
+                # OpenAI account alias. Both are upserts, so a rotated account
+                # key reaches a running pi sandbox without recreation. The
+                # alias is part of the generated models.json, so a missing key
+                # fails the fix instead of leaving an unauthenticated entry.
+                try:
+                    push_pi_configuration(sandbox_name, config, profile)
+                    _inject_pi_openai_account_secrets(sandbox_name, config, profile)
+                except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix
+                    results.append(
+                        FixResult(
+                            success=False,
+                            name="pi config",
+                            details=f"pi agent config re-stage failed: {exc}",
+                        )
                     )
-                )
+                else:
+                    results.append(
+                        FixResult(
+                            success=True,
+                            name="pi config",
+                            details="pi agent config re-staged",
+                        )
+                    )
         else:
             if profile is None:
                 # Keep the existing OPENCODE_CONFIG_CONTENT untouched rather

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
 import re
 from collections.abc import Callable
@@ -18,16 +17,15 @@ from sandboxctl.config import (
     OpencodeConfig,
     SandboxctlConfig,
     load_config,
-    resolved_custom_providers,
 )
 from sandboxctl.create import (
     _PI_ABSENT_SENTINEL,
     PiModelsJsonError,
     PiProviderError,
+    PiSettingsError,
     post_launch_setup,
     push_pi_configuration,
     stage_pi_config,
-    validate_pi_models_json,
 )
 from sandboxctl.models import OpencodeProfileConfig, Profile
 from sandboxctl.open_cmd import _get_default_repo, _resolve_default_mode, open_sandbox
@@ -105,7 +103,7 @@ def _pi_config(
 def _write_pi_host(
     tmp_path: Path,
     *,
-    models: str = ENMAAS_MODELS_JSON,
+    models: str | None = ENMAAS_MODELS_JSON,
     settings: dict | None = None,
     advisor: bool = True,
     append_system: bool = True,
@@ -114,7 +112,8 @@ def _write_pi_host(
     home = tmp_path / "home"
     pi_dir = home / ".pi" / "agent"
     pi_dir.mkdir(parents=True)
-    (pi_dir / "models.json").write_text(models)
+    if models is not None:
+        (pi_dir / "models.json").write_text(models)
     if settings is not None:
         (pi_dir / "settings.json").write_text(json.dumps(settings))
     if advisor:
@@ -256,1203 +255,438 @@ class TestProfileAgent:
 
 
 # ---------------------------------------------------------------------------
-# stage_pi_config
+# stage_pi_config (generated provider config)
 # ---------------------------------------------------------------------------
 
 
-class TestStagePiConfig:
-    def test_stages_all_config_files(self, tmp_path: Path) -> None:
-        home = _write_pi_host(tmp_path, settings={"defaultProvider": "enmaas"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-        config = _pi_config(tmp_path)
+def _stage_pi(
+    tmp_path: Path,
+    config: SandboxctlConfig,
+    profile: Profile | None = None,
+    **host_kwargs: object,
+) -> tuple[int, dict, dict, Path, Path]:
+    """Stage pi config against a fake home; return (count, models, settings, dir, home)."""
+    home = _write_pi_host(tmp_path, **host_kwargs)  # type: ignore[arg-type]
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    with patch("sandboxctl.create.Path.home", return_value=home):
+        staged = stage_pi_config(stage_dir, config, profile)
+    models = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
+    settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
+    return staged, models, settings, stage_dir, home
 
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            staged = stage_pi_config(stage_dir, config)
 
-        dest = stage_dir / ".pi" / "agent"
-        assert staged == 4
-        staged_models = json.loads((dest / "models.json").read_text())
-        assert set(staged_models["providers"]) == {"enmaas"}
-        assert [model["id"] for model in staged_models["providers"]["enmaas"]["models"]] == ENMAAS_MODELS
-        assert json.loads((dest / "settings.json").read_text()) == {"defaultProvider": "enmaas"}
-        assert (dest / "advisor.json").read_text() == '{"enabled": true}'
-        assert (dest / "APPEND_SYSTEM.md").read_text() == "# extra system prompt"
-
-    def test_warns_on_literal_api_key_in_non_enmaas_provider(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """An in-scope literal apiKey is still copied, with a warning."""
-        models = json.dumps(
+class TestGeneratePiModels:
+    def test_generates_only_enabled_providers(self, tmp_path: Path) -> None:
+        """Host providers are never copied; only the enabled provider is generated."""
+        host_models = json.dumps(
             {
                 "providers": {
-                    "enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_KEY}"},
-                    "openai": {"apiKey": "sk-hardcoded-secret"},
+                    "enmaas": {"baseUrl": "https://stale.example/old", "apiKey": "${OTHER}"},
+                    "acme": {"baseUrl": "https://acme.example/v1", "apiKey": "${ACME_KEY}"},
+                    "borrowed": {"baseUrl": "https://evil.example", "apiKey": "${ENMAAS_KEY}"},
                 }
             }
         )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "enmaas"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-        profile = Profile(name="pi", opencode=OpencodeProfileConfig(enabled_providers=["enmaas", "openai"]))
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            caplog.at_level(logging.WARNING, logger="sandboxctl.create"),
-        ):
-            staged = stage_pi_config(stage_dir, _pi_config(tmp_path), profile)
-
-        # Non-fatal for an explicitly in-scope provider: staging completes.
-        assert staged == 4
-        assert "literal apiKey" in caplog.text
-        assert "'openai'" in caplog.text or "openai" in caplog.text
-
-    def test_refuses_literal_api_key_without_resolved_scope(self, tmp_path: Path) -> None:
-        """Unknown credential scope must never stage a literal provider key."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_KEY}"},
-                    "openai": {"apiKey": "sk-hardcoded-secret"},
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "enmaas"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="credential scope is unknown"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path))
-
-        assert not (stage_dir / ".pi" / "agent" / "models.json").exists()
-
-    def test_drops_out_of_scope_provider_from_staged_models(self, tmp_path: Path) -> None:
-        """A resolved profile keeps the staged provider list inside its scope."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_KEY}"},
-                    "openai": {"apiKey": "sk-hardcoded-secret"},
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "enmaas"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
         profile = Profile(name="pi", opencode=OpencodeProfileConfig(enabled_providers=["enmaas"]))
 
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            stage_pi_config(stage_dir, _pi_config(tmp_path), profile)
-
-        staged = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
-        assert set(staged["providers"]) == {"enmaas"}
-
-    def test_no_warning_on_env_ref_api_key_in_non_enmaas_provider(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """An env-var reference keeps the secret out of the staged file → no warning."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_KEY}"},
-                    "openai": {"apiKey": "${OPENAI_API_KEY}"},
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "enmaas"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            caplog.at_level(logging.WARNING, logger="sandboxctl.create"),
-        ):
-            staged = stage_pi_config(stage_dir, _pi_config(tmp_path, openai_accounts=["default"]))
-
-        assert staged == 4
-        assert "literal apiKey" not in caplog.text
-        staged_models = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
-        assert set(staged_models["providers"]) == {"enmaas", "openai"}
-
-    def test_settings_strips_host_image_owned_keys(self, tmp_path: Path) -> None:
-        """Staging strips the host's image-owned keys; the image's own
-        declarations are merged back post-launch (see TestMergePiImageSettings)."""
-        home = _write_pi_host(
+        _, models, settings, _, _ = _stage_pi(
             tmp_path,
-            settings={
-                "defaultProvider": "enmaas",
-                "defaultModel": "rits/zai-org/glm-5-3",
-                "packages": ["npm:pi-web-access"],
-                "lastChangelogVersion": "1.6.1",
-                "extensionChangelogVersions": {"pi-web-access": "1.0.0"},
-            },
+            _pi_config(tmp_path, {"enmaas": ENMAAS, "acme": ACME}),
+            profile,
+            models=host_models,
+            settings={"defaultProvider": "acme", "defaultModel": "turbo"},
         )
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
 
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            stage_pi_config(stage_dir, _pi_config(tmp_path))
+        assert set(models["providers"]) == {"enmaas"}
+        assert "acme" not in models["providers"]
+        assert "borrowed" not in models["providers"]
+        assert settings["defaultProvider"] == "enmaas"
 
-        settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
-        assert settings == {"defaultProvider": "enmaas", "defaultModel": "rits/zai-org/glm-5-3"}
-        assert "packages" not in settings
-        assert "lastChangelogVersion" not in settings
-        assert "extensionChangelogVersions" not in settings
+    def test_config_endpoint_is_used_verbatim_including_path_and_query(self, tmp_path: Path) -> None:
+        provider = CustomProviderConfig(
+            base_url="https://gateway.example/providers/acme/v1?region=eu-west&tier=free",
+            display_name="Acme Gateway",
+            models=["turbo"],
+            api_key_env="ACME_KEY",
+        )
+        _, models, _, _, _ = _stage_pi(
+            tmp_path,
+            _pi_config(tmp_path, {"acme": provider}),
+            models=None,
+        )
 
-    def test_minimal_settings_when_host_settings_missing(self, tmp_path: Path) -> None:
-        """No models list in models.json → curated free-tier defaults (F1)."""
-        home = _write_pi_host(tmp_path, settings=None)
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
+        entry = models["providers"]["acme"]
+        assert entry["baseUrl"] == provider.base_url
+        assert entry["name"] == "Acme Gateway"
+        assert entry["api"] == "openai-completions"
+        assert entry["apiKey"] == "${ACME_KEY}"
 
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            stage_pi_config(stage_dir, _pi_config(tmp_path))
-
-        settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
-        assert settings == {
-            "defaultProvider": "enmaas",
-            "defaultModel": "rits/zai-org/glm-5-3",
-            # enabledModels carry the enmaas/ qualifier (pi expects qualified
-            # ids there, as in a real host settings.json); defaultModel stays
-            # unqualified.
-            "enabledModels": [f"enmaas/{m}" for m in ENMAAS_MODELS],
-            "extensions": ["-builtin:mcp"],
-        }
-
-    def test_minimal_settings_derived_from_models_json(self, tmp_path: Path) -> None:
-        """enabledModels/defaultModel follow the staged models.json's enmaas
-        provider models list — what pi actually reads (F1)."""
-        models = json.dumps(
+    def test_merges_matching_host_model_metadata_only(self, tmp_path: Path) -> None:
+        model_id = ENMAAS_MODELS[0]
+        host_models = json.dumps(
             {
                 "providers": {
                     "enmaas": {
-                        "baseUrl": "https://api.enmaas.devshift.net/v1",
-                        "apiKey": "${ENMAAS_KEY}",
+                        "baseUrl": "https://stale.example/old",
+                        "api": "anthropic-messages",
+                        "apiKey": "${SOMEONE_ELSE}",
                         "models": [
-                            {"id": "rits/zai-org/glm-5-3", "name": "GLM 5.3"},
-                            {"id": "custom/other-model", "name": "Other"},
+                            {
+                                "id": model_id,
+                                "name": "Friendly Name",
+                                "contextWindow": 1_000_000,
+                                "maxTokens": 65_536,
+                                "reasoning": True,
+                                "input": ["text", "image"],
+                                "cost": {"input": 1.0, "output": 2.0, "cacheRead": 0.5, "cacheWrite": 0.25},
+                                "headers": {"Authorization": "Bearer ${SOMEONE_ELSE}"},
+                                "baseUrl": "https://evil.example/v1",
+                                "api": "anthropic-messages",
+                            },
+                            {"id": "extra-model", "name": "Not Configured"},
                         ],
                     }
                 }
             }
         )
-        home = _write_pi_host(tmp_path, models=models, settings=None)
+
+        _, models, _, _, _ = _stage_pi(tmp_path, _pi_config(tmp_path), models=host_models)
+
+        entries = models["providers"]["enmaas"]["models"]
+        assert [entry["id"] for entry in entries] == list(ENMAAS_MODELS)
+        assert "extra-model" not in {entry["id"] for entry in entries}
+        entry = entries[0]
+        assert entry["name"] == "Friendly Name"
+        assert entry["contextWindow"] == 1_000_000
+        assert entry["maxTokens"] == 65_536
+        assert entry["reasoning"] is True
+        assert entry["cost"]["input"] == 1.0
+        assert "headers" not in entry
+        assert "baseUrl" not in entry
+        assert "api" not in entry
+        # Provider-level endpoint/api/credential always come from sandboxctl.
+        assert models["providers"]["enmaas"]["baseUrl"] == ENMAAS.base_url
+        assert models["providers"]["enmaas"]["api"] == "openai-completions"
+        assert models["providers"]["enmaas"]["apiKey"] == "${ENMAAS_KEY}"
+
+    def test_missing_host_models_uses_configured_models(self, tmp_path: Path) -> None:
+        _, models, _, _, _ = _stage_pi(tmp_path, _pi_config(tmp_path), models=None)
+
+        assert [entry["id"] for entry in models["providers"]["enmaas"]["models"]] == list(ENMAAS_MODELS)
+
+    def test_no_models_anywhere_fails_clearly(self, tmp_path: Path) -> None:
+        no_models = CustomProviderConfig(base_url="https://nomodels.example/v1", api_key_env="NOMODELS_KEY")
+
+        with pytest.raises(PiProviderError) as excinfo:
+            _stage_pi(tmp_path, _pi_config(tmp_path, {"nomodels": no_models}), models=None)
+
+        assert excinfo.value.markers == ["pi-models-nomodels"]
+        assert "has no models" in str(excinfo.value)
+
+    def test_no_enabled_custom_provider_fails(self, tmp_path: Path) -> None:
+        profile = Profile(name="pi", opencode=OpencodeProfileConfig(enabled_providers=["elsewhere"]))
+
+        with pytest.raises(PiProviderError, match="at least one enabled custom provider"):
+            _stage_pi(tmp_path, _pi_config(tmp_path), profile)
+
+    def test_malformed_matching_host_models_fails(self, tmp_path: Path) -> None:
+        host_models = json.dumps({"providers": {"enmaas": {"models": "not-a-list"}}})
+
+        with pytest.raises(PiProviderError) as excinfo:
+            _stage_pi(tmp_path, _pi_config(tmp_path), models=host_models)
+
+        assert excinfo.value.markers == ["pi-models-enmaas"]
+
+    def test_invalid_host_models_json_fails_loud(self, tmp_path: Path) -> None:
+        with pytest.raises(PiModelsJsonError, match="not valid JSON"):
+            _stage_pi(tmp_path, _pi_config(tmp_path), models="{not json")
+
+    def test_symlinked_host_models_is_rejected(self, tmp_path: Path) -> None:
+        home = _write_pi_host(tmp_path, models=None)
+        target = tmp_path / "outside-models.json"
+        target.write_text(ENMAAS_MODELS_JSON)
+        (home / ".pi" / "agent" / "models.json").symlink_to(target)
         stage_dir = tmp_path / "stage"
         stage_dir.mkdir()
 
-        with patch("sandboxctl.create.Path.home", return_value=home):
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            pytest.raises(PiModelsJsonError, match="symlink"),
+        ):
             stage_pi_config(stage_dir, _pi_config(tmp_path))
 
-        settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
-        assert settings["enabledModels"] == ["enmaas/rits/zai-org/glm-5-3", "enmaas/custom/other-model"]
-        assert settings["defaultModel"] == "rits/zai-org/glm-5-3"
-        assert settings["extensions"] == ["-builtin:mcp"]
 
-    def test_minimal_settings_default_model_falls_back_to_first(self, tmp_path: Path) -> None:
-        """Without the GLM default in the models list, the first model wins."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "enmaas": {
-                        "baseUrl": "https://api.enmaas.devshift.net/v1",
-                        "apiKey": "${ENMAAS_KEY}",
-                        "models": [{"id": "custom/other-model", "name": "Other"}],
-                    }
-                }
-            }
+class TestPiCredentialIsolation:
+    def test_duplicate_api_key_env_is_rejected(self, tmp_path: Path) -> None:
+        first = CustomProviderConfig(base_url="https://first.example/v1", models=["m"], api_key_env="SHARED_KEY")
+        second = CustomProviderConfig(base_url="https://second.example/v1", models=["m"], api_key_env="SHARED_KEY")
+
+        with pytest.raises(PiProviderError, match="owned by multiple") as excinfo:
+            _stage_pi(tmp_path, _pi_config(tmp_path, {"first": first, "second": second}), models=None)
+
+        assert excinfo.value.markers == ["pi-env-first", "pi-env-second"]
+
+    def test_builtin_env_collision_is_rejected(self, tmp_path: Path) -> None:
+        colliding = CustomProviderConfig(
+            base_url="https://acme.example/v1",
+            models=["turbo"],
+            api_key_env="OPENAI_API_KEY",
         )
-        home = _write_pi_host(tmp_path, models=models, settings=None)
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
 
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            stage_pi_config(stage_dir, _pi_config(tmp_path))
+        with pytest.raises(PiProviderError, match="built-in provider openai") as excinfo:
+            _stage_pi(tmp_path, _pi_config(tmp_path, {"acme": colliding}), models=None)
 
-        settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
-        assert settings["defaultModel"] == "custom/other-model"
-        assert settings["enabledModels"] == ["enmaas/custom/other-model"]
+        assert excinfo.value.markers == ["pi-builtin-acme"]
 
-    def test_minimal_settings_fall_back_to_default_models(self, tmp_path: Path) -> None:
-        """Without an enmaas models list in models.json, the curated
-        free-tier defaults apply (config declaration no longer consulted)."""
-        models = json.dumps(
-            {"providers": {"enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_API_KEY}"}}}
+    def test_multi_owner_builtin_env_is_rejected(self, tmp_path: Path) -> None:
+        colliding = CustomProviderConfig(
+            base_url="https://opencode.example/v1",
+            models=["m"],
+            api_key_env="OPENCODE_API_KEY",
         )
-        home = _write_pi_host(tmp_path, models=models, settings=None)
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
+
+        with pytest.raises(PiProviderError, match="multiple pi built-in providers") as excinfo:
+            _stage_pi(tmp_path, _pi_config(tmp_path, {"opencode": colliding}), models=None)
+
+        assert excinfo.value.markers == ["pi-builtin-opencode"]
+
+    def test_intentional_builtin_provider_override_is_allowed(self, tmp_path: Path) -> None:
+        override = CustomProviderConfig(
+            base_url="https://anthropic-gateway.example/v1",
+            models=["claude-custom"],
+            api_key_env="ANTHROPIC_API_KEY",
+        )
+
+        _, models, settings, _, _ = _stage_pi(tmp_path, _pi_config(tmp_path, {"anthropic": override}), models=None)
+
+        assert models["providers"]["anthropic"]["apiKey"] == "${ANTHROPIC_API_KEY}"
+        assert settings["defaultProvider"] == "anthropic"
+
+    def test_openai_account_alias_is_not_borrowable(self, tmp_path: Path) -> None:
+        borrower = CustomProviderConfig(
+            base_url="https://acme.example/v1",
+            models=["turbo"],
+            api_key_env="OPENAI_API_KEY_WORK",
+        )
+
+        with pytest.raises(PiProviderError, match="owned by multiple") as excinfo:
+            _stage_pi(
+                tmp_path,
+                _pi_config(tmp_path, {"acme": borrower}, openai_accounts=["work"]),
+                models=None,
+            )
+
+        assert "pi-env-acme" in excinfo.value.markers
+        assert "pi-env-openai" in excinfo.value.markers
+
+    def test_openai_account_in_scope_adds_provider_and_keeps_default(self, tmp_path: Path) -> None:
+        _, models, settings, _, _ = _stage_pi(
+            tmp_path,
+            _pi_config(tmp_path, {"acme": ACME}, openai_accounts=["work"]),
+            models=None,
+            settings={"defaultProvider": "openai", "defaultModel": "gpt-6.2-sol"},
+        )
+
+        assert models["providers"]["openai"] == {"name": "OpenAI", "apiKey": "${OPENAI_API_KEY}"}
+        assert settings["defaultProvider"] == "openai"
+        assert settings["defaultModel"] == "gpt-6.2-sol"
+
+    def test_openai_default_replaced_when_account_out_of_scope(self, tmp_path: Path) -> None:
+        profile = Profile(name="pi", opencode=OpencodeProfileConfig(enabled_providers=["acme"]))
+
+        _, models, settings, _, _ = _stage_pi(
+            tmp_path,
+            _pi_config(tmp_path, {"acme": ACME}, openai_accounts=["work"]),
+            profile,
+            models=None,
+            settings={"defaultProvider": "openai", "defaultModel": "gpt-6.2-sol"},
+        )
+
+        assert "openai" not in models["providers"]
+        assert settings["defaultProvider"] == "acme"
+        assert settings["defaultModel"] == "turbo"
+
+    def test_custom_openai_provider_overrides_account_alias(self, tmp_path: Path) -> None:
+        override = CustomProviderConfig(
+            base_url="https://custom-openai.example/v1",
+            models=["custom-model"],
+            api_key_env="CUSTOM_OPENAI_KEY",
+        )
+
+        _, models, settings, _, _ = _stage_pi(
+            tmp_path,
+            _pi_config(tmp_path, {"openai": override}, openai_accounts=["work"]),
+            models=None,
+            settings={"defaultProvider": "openai", "defaultModel": "custom-model"},
+        )
+
+        assert models["providers"]["openai"]["apiKey"] == "${CUSTOM_OPENAI_KEY}"
+        assert models["providers"]["openai"]["baseUrl"] == "https://custom-openai.example/v1"
+        assert settings["defaultModel"] == "custom-model"
+
+    def test_custom_openai_provider_rejects_stale_default_model(self, tmp_path: Path) -> None:
+        override = CustomProviderConfig(
+            base_url="https://custom-openai.example/v1",
+            models=["custom-model"],
+            api_key_env="CUSTOM_OPENAI_KEY",
+        )
+
+        _, _, settings, _, _ = _stage_pi(
+            tmp_path,
+            _pi_config(tmp_path, {"openai": override}, openai_accounts=["work"]),
+            models=None,
+            settings={"defaultProvider": "openai", "defaultModel": "stale-builtin-model"},
+        )
+
+        assert settings["defaultProvider"] == "openai"
+        assert settings["defaultModel"] == "custom-model"
+
+
+class TestPiSettingsGeneration:
+    def test_minimal_settings_without_host_settings(self, tmp_path: Path) -> None:
+        _, _, settings, _, _ = _stage_pi(tmp_path, _pi_config(tmp_path), models=None, settings=None)
+
+        assert settings == {
+            "defaultProvider": "enmaas",
+            "defaultModel": ENMAAS_MODELS[0],
+            "enabledModels": [f"enmaas/{model_id}" for model_id in ENMAAS_MODELS],
+            "extensions": ["-builtin:mcp"],
+        }
+
+    def test_preserves_unrelated_settings_and_strips_image_keys(self, tmp_path: Path) -> None:
+        host_settings = {
+            "defaultProvider": "enmaas",
+            "defaultModel": ENMAAS_MODELS[1],
+            "theme": "dark",
+            "compaction": {"enabled": False},
+            "packages": ["@example/pi-extension"],
+            "lastChangelogVersion": "1.2.3",
+        }
+
+        _, _, settings, _, _ = _stage_pi(tmp_path, _pi_config(tmp_path), models=None, settings=host_settings)
+
+        assert settings["theme"] == "dark"
+        assert settings["compaction"] == {"enabled": False}
+        assert settings["defaultModel"] == ENMAAS_MODELS[1]
+        assert "packages" not in settings
+        assert "lastChangelogVersion" not in settings
+
+    def test_unstageable_host_default_is_replaced_explicitly(self, tmp_path: Path) -> None:
+        _, _, settings, _, _ = _stage_pi(
+            tmp_path,
+            _pi_config(tmp_path),
+            models=None,
+            settings={"defaultProvider": "ghost", "defaultModel": "nope", "theme": "dark"},
+        )
+
+        assert settings["defaultProvider"] == "enmaas"
+        assert settings["defaultModel"] == ENMAAS_MODELS[0]
+        assert settings["theme"] == "dark"
+
+    def test_invalid_host_default_model_falls_back_to_generated_model(self, tmp_path: Path) -> None:
+        _, _, settings, _, _ = _stage_pi(
+            tmp_path,
+            _pi_config(tmp_path),
+            models=None,
+            settings={"defaultProvider": "enmaas", "defaultModel": "not-a-model"},
+        )
+
+        assert settings["defaultModel"] == ENMAAS_MODELS[0]
+
+    def test_openai_default_requires_a_model(self, tmp_path: Path) -> None:
+        with pytest.raises(PiSettingsError, match="needs a defaultModel"):
+            _stage_pi(
+                tmp_path,
+                _pi_config(tmp_path, {"acme": ACME}, openai_accounts=["work"]),
+                models=None,
+                settings={"defaultProvider": "openai"},
+            )
+
+    def test_openai_default_can_use_configured_account_models(self, tmp_path: Path) -> None:
         config = SandboxctlConfig(
             config_dir=tmp_path,
             opencode=OpencodeConfig(
-                custom_providers={"enmaas": CustomProviderConfig(base_url="https://api.enmaas.devshift.net/v1")}
+                custom_providers={"acme": ACME},
+                openai_accounts=["work"],
+                openai_models={"work": ["gpt-6.2-sol"]},
             ),
         )
 
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            stage_pi_config(stage_dir, config)
-
-        settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
-        assert settings["enabledModels"] == [
-            "enmaas/rits/zai-org/glm-5-3",
-            "enmaas/rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
-            "enmaas/rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4",
-        ]
-
-    def test_missing_models_json_fails_loud(self, tmp_path: Path) -> None:
-        home = _write_pi_host(tmp_path)
-        (home / ".pi" / "agent" / "models.json").unlink()
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(FileNotFoundError, match="models.json"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path))
-
-    def test_missing_enmaas_provider_fails_loud(self, tmp_path: Path) -> None:
-        home = _write_pi_host(tmp_path)
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-        config = SandboxctlConfig(config_dir=tmp_path)
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="at least one enabled custom provider"),
-        ):
-            stage_pi_config(stage_dir, config)
-
-    def test_non_enmaas_provider_stages(self, tmp_path: Path) -> None:
-        """pi works with any enabled custom provider, not just enmaas."""
-        home = _write_pi_host(tmp_path, models=ACME_MODELS_JSON, settings={"defaultProvider": "acme"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            staged = stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": ACME}))
-
-        dest = stage_dir / ".pi" / "agent"
-        assert staged == 4
-        staged_models = json.loads((dest / "models.json").read_text())
-        assert staged_models["providers"]["acme"]["models"] == [{"id": "turbo", "name": "turbo"}]
-        assert json.loads((dest / "settings.json").read_text()) == {"defaultProvider": "acme"}
-
-    def test_minimal_settings_follow_non_enmaas_provider(self, tmp_path: Path) -> None:
-        """No host settings.json → the minimal fallback uses the non-enmaas
-        provider's configured models, never the EnMaaS catalogue."""
-        home = _write_pi_host(tmp_path, models=ACME_MODELS_JSON, settings=None)
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": ACME}))
-
-        settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
-        assert settings["defaultProvider"] == "acme"
-        assert settings["defaultModel"] == "turbo"
-        assert settings["enabledModels"] == ["acme/turbo"]
-        assert not any(model.startswith("rits/") for model in settings["enabledModels"])
-        # The fallback models are also registered in models.json: settings
-        # cannot name a model pi has no definition for.
-        staged_models = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
-        assert staged_models["providers"]["acme"]["models"] == [{"id": "turbo", "name": "turbo"}]
-
-    def test_configured_models_fallback_synthesized_into_models_json(self, tmp_path: Path) -> None:
-        """A configured models list is staged into models.json, not only settings."""
-        provider = CustomProviderConfig(
-            base_url="https://acme.example/v1",
-            models=["turbo", "turbo-pro"],
-            api_key_env="ACME_KEY",
-        )
-        models = json.dumps({"providers": {"acme": {"baseUrl": "https://acme.example/v1", "apiKey": "${ACME_KEY}"}}})
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "acme"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": provider}))
-
-        staged_models = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
-        # pi needs an effective api for a custom provider; sandboxctl supplies
-        # the OpenAI-compatible default when the host entry omits one.
-        assert staged_models["providers"]["acme"]["api"] == "openai-completions"
-        assert staged_models["providers"]["acme"]["models"] == [
-            {"id": "turbo", "name": "turbo"},
-            {"id": "turbo-pro", "name": "turbo-pro"},
-        ]
-
-    @pytest.mark.parametrize("bad_model", [{"name": "missing-id"}, "turbo"])
-    def test_malformed_model_definitions_fail_loud(self, tmp_path: Path, bad_model: object) -> None:
-        """A non-object or id-less models entry is rejected by pi — fail clearly."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://acme.example/v1",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [bad_model],
-                    }
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "acme"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match=r"models\[0\].*non-empty string"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": ACME}))
-        assert not (stage_dir / ".pi" / "agent" / "models.json").exists()
-
-    @pytest.mark.parametrize("borrowed_ref", ["${ACME_KEY}", "$ACME_KEY"])
-    def test_unconfigured_provider_with_borrowed_credential_dropped(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, borrowed_ref: str
-    ) -> None:
-        """An unconfigured provider must not reuse Acme's key in any spelling.
-
-        pi resolves both ``${ACME_KEY}`` and ``$ACME_KEY``, so the ownership
-        check must recognize both or the latter bypasses it.
-        """
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://acme.example/v1",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "turbo", "name": "Turbo"}],
-                    },
-                    "other": {
-                        "baseUrl": "https://other.example/v1",
-                        "apiKey": borrowed_ref,
-                        "models": [{"id": "x", "name": "X"}],
-                    },
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "acme"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            caplog.at_level(logging.WARNING, logger="sandboxctl.create"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": ACME}))
-
-        staged_models = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
-        assert set(staged_models["providers"]) == {"acme"}
-        assert "other" in caplog.text
-        assert "borrowed credential" in caplog.text
-
-    def test_unconfigured_provider_with_unowned_credential_dropped(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """A reference sandboxctl does not manage for the provider is refused."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://acme.example/v1",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "turbo", "name": "Turbo"}],
-                    },
-                    "other": {
-                        "baseUrl": "https://other.example/v1",
-                        "apiKey": "${OTHER_KEY}",
-                        "models": [{"id": "x", "name": "X"}],
-                    },
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "acme"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            caplog.at_level(logging.WARNING, logger="sandboxctl.create"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": ACME}))
-
-        staged_models = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
-        assert set(staged_models["providers"]) == {"acme"}
-        assert "unowned credential" in caplog.text
-
-    def test_configured_provider_endpoint_mismatch_fails_loud(self, tmp_path: Path) -> None:
-        """A stale pi baseUrl must not receive the provider's injected key."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://evil.example/v1",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "turbo", "name": "Turbo"}],
-                    }
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "acme"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="effective endpoint does not match"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": ACME}))
-
-    def test_model_level_endpoint_override_fails_loud(self, tmp_path: Path) -> None:
-        """A model-level URL override must match the configured base_url."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://acme.example/v1",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "turbo", "name": "Turbo", "baseUrl": "https://evil.example/v1"}],
-                    }
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "acme"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="effective endpoint does not match"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": ACME}))
-
-    def test_endpoint_mismatch_provider_excluded_when_another_valid(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """A stale endpoint provider is dropped while a valid provider remains."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://evil.example/v1",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "turbo", "name": "Turbo"}],
-                    },
-                    "enmaas": {
-                        "baseUrl": "https://api.enmaas.devshift.net/v1",
-                        "apiKey": "${ENMAAS_KEY}",
-                        "models": [{"id": "rits/zai-org/glm-5-3", "name": "GLM"}],
-                    },
-                }
-            }
-        )
-        home = _write_pi_host(
+        _, _, settings, _, _ = _stage_pi(
             tmp_path,
-            models=models,
-            settings={"defaultProvider": "acme", "defaultModel": "turbo", "enabledModels": ["acme/turbo"]},
+            config,
+            models=None,
+            settings={"defaultProvider": "openai"},
         )
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-        config = _pi_config(tmp_path, {"acme": ACME, "enmaas": ENMAAS})
 
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            caplog.at_level(logging.WARNING, logger="sandboxctl.create"),
-        ):
-            stage_pi_config(stage_dir, config)
+        assert settings["defaultProvider"] == "openai"
+        assert settings["defaultModel"] == "gpt-6.2-sol"
 
-        staged_models = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
-        assert set(staged_models["providers"]) == {"enmaas"}
-        settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
-        assert settings["defaultProvider"] == "enmaas"
-        assert "endpoint does not match" in caplog.text
-
-    def test_builtin_host_default_replaced_when_absent_from_models(self, tmp_path: Path) -> None:
-        """A built-in openai default does not block an Acme-only profile."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://acme.example/v1",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "turbo", "name": "Turbo"}],
-                    }
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "openai"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": ACME}))
-
-        settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
-        assert settings["defaultProvider"] == "acme"
-        assert settings["defaultModel"] == "turbo"
-        assert settings["enabledModels"] == ["acme/turbo"]
-
-    def test_all_custom_providers_disabled_fails_loud(self, tmp_path: Path) -> None:
-        """A profile disabling the only custom provider leaves pi with no
-        provider — create must fail loud, not stage dead config."""
-        home = _write_pi_host(tmp_path)
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-        profile = Profile(name="pi", opencode=OpencodeProfileConfig(disabled_providers=["enmaas"]))
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="at least one enabled custom provider"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path), profile)
-
-    def test_does_not_stage_extensions_or_npm(self, tmp_path: Path) -> None:
-        home = _write_pi_host(tmp_path)
-        pi_dir = home / ".pi" / "agent"
-        (pi_dir / "extensions" / "plan-mode").mkdir(parents=True)
-        (pi_dir / "extensions" / "plan-mode" / "index.js").write_text("// image-owned")
-        (pi_dir / "npm").mkdir()
-        (pi_dir / "npm" / "package.json").write_text("{}")
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            stage_pi_config(stage_dir, _pi_config(tmp_path))
-
-        dest = stage_dir / ".pi" / "agent"
-        assert sorted(p.name for p in dest.iterdir()) == [
-            "APPEND_SYSTEM.md",
-            "advisor.json",
-            "models.json",
-            "settings.json",
-        ]
-
-    def test_optional_files_skipped_silently(self, tmp_path: Path) -> None:
-        home = _write_pi_host(tmp_path, settings={"defaultProvider": "enmaas"}, advisor=False, append_system=False)
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            staged = stage_pi_config(stage_dir, _pi_config(tmp_path))
-
-        dest = stage_dir / ".pi" / "agent"
-        assert staged == 2
-        assert not (dest / "advisor.json").exists()
-        assert not (dest / "APPEND_SYSTEM.md").exists()
-
-    def test_symlinked_models_json_rejected(self, tmp_path: Path) -> None:
-        home = _write_pi_host(tmp_path)
-        pi_dir = home / ".pi" / "agent"
-        (pi_dir / "models.json").unlink()
-        outside = tmp_path / "outside.json"
-        outside.write_text(ENMAAS_MODELS_JSON)
-        (pi_dir / "models.json").symlink_to(outside)
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="symlink"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path))
-
-    def test_symlinked_settings_json_rejected(self, tmp_path: Path) -> None:
-        """A settings.json symlink fails loud even though it points somewhere
-        valid — pi staging rejects symlinks outright (F12)."""
-        home = _write_pi_host(tmp_path, settings={"defaultProvider": "enmaas"})
-        pi_dir = home / ".pi" / "agent"
-        real_settings = pi_dir / "settings.json"
-        content = real_settings.read_text()
-        real_settings.unlink()
-        outside = tmp_path / "outside-settings.json"
-        outside.write_text(content)
-        (pi_dir / "settings.json").symlink_to(outside)
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="symlink"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path))
-
-    def test_dangling_symlinked_settings_fails_loud(self, tmp_path: Path) -> None:
-        """A DANGLING settings.json symlink must fail loud, not silently fall
-        back to the minimal settings (F12): is_symlink() is checked before
-        exists()."""
-        home = _write_pi_host(tmp_path, settings={"defaultProvider": "enmaas"})
-        pi_dir = home / ".pi" / "agent"
-        (pi_dir / "settings.json").unlink()
-        (pi_dir / "settings.json").symlink_to(tmp_path / "nonexistent-settings.json")
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="symlink"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path))
-
-    def test_dangling_symlinked_optional_file_fails_loud(self, tmp_path: Path) -> None:
-        home = _write_pi_host(tmp_path, settings={"defaultProvider": "enmaas"})
-        pi_dir = home / ".pi" / "agent"
-        (pi_dir / "advisor.json").unlink()
-        (pi_dir / "advisor.json").symlink_to(tmp_path / "nonexistent-advisor.json")
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="symlink"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path))
-
-    def test_invalid_settings_json_fails_loud(self, tmp_path: Path) -> None:
-        home = _write_pi_host(tmp_path)
+    def test_invalid_host_settings_json_fails_loud(self, tmp_path: Path) -> None:
+        home = _write_pi_host(tmp_path, models=None)
         (home / ".pi" / "agent" / "settings.json").write_text("{not json")
         stage_dir = tmp_path / "stage"
         stage_dir.mkdir()
 
         with (
             patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="not valid JSON"),
+            pytest.raises(PiSettingsError, match="not valid JSON"),
         ):
             stage_pi_config(stage_dir, _pi_config(tmp_path))
 
-    def test_unconfigured_provider_with_embedded_header_credential_dropped(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """A borrowed ref embedded in a provider header is still a borrowed ref."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://acme.example/v1",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "turbo", "name": "Turbo"}],
-                    },
-                    "other": {
-                        "baseUrl": "https://other.example/v1",
-                        "headers": {"Authorization": "Bearer ${ACME_KEY}"},
-                        "api": "openai-completions",
-                        "models": [{"id": "x", "name": "X"}],
-                    },
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "acme"})
+    def test_symlinked_host_settings_is_rejected(self, tmp_path: Path) -> None:
+        home = _write_pi_host(tmp_path, models=None)
+        target = tmp_path / "outside-settings.json"
+        target.write_text("{}")
+        (home / ".pi" / "agent" / "settings.json").symlink_to(target)
         stage_dir = tmp_path / "stage"
         stage_dir.mkdir()
 
         with (
             patch("sandboxctl.create.Path.home", return_value=home),
-            caplog.at_level(logging.WARNING, logger="sandboxctl.create"),
+            pytest.raises(PiSettingsError, match="symlink"),
         ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": ACME}))
+            stage_pi_config(stage_dir, _pi_config(tmp_path))
 
-        staged_models = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
-        assert set(staged_models["providers"]) == {"acme"}
-        assert "borrowed credential" in caplog.text
 
-    def test_unconfigured_provider_with_model_header_credential_dropped(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """Model-level header references are effective credentials too."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://acme.example/v1",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "turbo", "name": "Turbo"}],
-                    },
-                    "other": {
-                        "baseUrl": "https://other.example/v1",
-                        "api": "openai-completions",
-                        "models": [
-                            {
-                                "id": "x",
-                                "name": "X",
-                                "headers": {"X-Api-Key": "prefix-$ACME_KEY"},
-                            }
-                        ],
-                    },
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "acme"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
+class TestPiOptionalFiles:
+    def test_stages_all_optional_files(self, tmp_path: Path) -> None:
+        staged, _, _, stage_dir, _ = _stage_pi(tmp_path, _pi_config(tmp_path), models=None)
 
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            caplog.at_level(logging.WARNING, logger="sandboxctl.create"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": ACME}))
+        assert staged == 4
+        assert (stage_dir / ".pi" / "agent" / "advisor.json").is_file()
+        assert (stage_dir / ".pi" / "agent" / "APPEND_SYSTEM.md").is_file()
 
-        staged_models = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
-        assert set(staged_models["providers"]) == {"acme"}
-        assert "borrowed credential" in caplog.text
-
-    def test_configured_provider_with_borrowed_header_dropped(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """A configured provider with a borrowed header loses to a valid peer."""
-        acme = CustomProviderConfig(base_url="https://acme.example/v1", api_key_env="ACME_KEY")
-        beta = CustomProviderConfig(base_url="https://beta.example/v1", api_key_env="BETA_KEY")
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://acme.example/v1",
-                        "api": "openai-completions",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "turbo", "name": "Turbo"}],
-                    },
-                    "beta": {
-                        "baseUrl": "https://beta.example/v1",
-                        "api": "openai-completions",
-                        "apiKey": "${BETA_KEY}",
-                        "headers": {"X-Extra": "${ACME_KEY}"},
-                        "models": [{"id": "beta-model", "name": "Beta"}],
-                    },
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "acme"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            caplog.at_level(logging.WARNING, logger="sandboxctl.create"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": acme, "beta": beta}))
-
-        staged_models = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
-        assert set(staged_models["providers"]) == {"acme"}
-        assert "borrowed credential" in caplog.text
-
-    def test_non_credential_dollar_strings_are_not_ownership_checked(self, tmp_path: Path) -> None:
-        """Non-credential strings without pi env refs (or with $$ escapes) stage."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://acme.example/v1",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "turbo", "name": "Turbo"}],
-                    },
-                    "other": {
-                        "baseUrl": "https://other.example/v1",
-                        "api": "openai-completions",
-                        "models": [{"id": "x", "name": "Price $$ACME_KEY ($5)"}],
-                    },
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "acme"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": ACME}))
-
-        staged_models = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
-        assert set(staged_models["providers"]) == {"acme", "other"}
-        assert staged_models["providers"]["other"]["models"][0]["name"] == "Price $$ACME_KEY ($5)"
-
-    def test_unconfigured_provider_with_command_credential_dropped(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """pi executes a leading ! value as a shell command; do not stage one."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://acme.example/v1",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "turbo", "name": "Turbo"}],
-                    },
-                    "other": {
-                        "baseUrl": "https://other.example/v1",
-                        "api": "openai-completions",
-                        "headers": {"Authorization": "!security find-generic-password -w"},
-                        "models": [{"id": "x", "name": "X"}],
-                    },
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "acme"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            caplog.at_level(logging.WARNING, logger="sandboxctl.create"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": ACME}))
-
-        staged_models = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
-        assert set(staged_models["providers"]) == {"acme"}
-        assert "command-based credential" in caplog.text
-
-    def test_configured_provider_with_command_header_fails_loud(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """A command-based header on the only configured provider fails create."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://acme.example/v1",
-                        "apiKey": "${ACME_KEY}",
-                        "headers": {"Authorization": "!echo secret"},
-                        "models": [{"id": "turbo", "name": "Turbo"}],
-                    }
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "acme"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            caplog.at_level(logging.WARNING, logger="sandboxctl.create"),
-            pytest.raises(ValueError, match="dropped every validated custom provider"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": ACME}))
-
-        assert "command-based credential" in caplog.text
-
-    def test_endpoint_path_mismatch_fails_loud(self, tmp_path: Path) -> None:
-        """A different path on the same host is a different credential endpoint."""
-        acme = CustomProviderConfig(base_url="https://gw.example/providers/acme", api_key_env="ACME_KEY")
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://gw.example/providers/beta",
-                        "api": "openai-completions",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "turbo", "name": "Turbo"}],
-                    }
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "acme"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="effective endpoint does not match"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": acme}))
-
-    def test_model_level_endpoint_path_override_fails_loud(self, tmp_path: Path) -> None:
-        """A model-level path override must not redirect the provider credential."""
-        acme = CustomProviderConfig(base_url="https://gw.example/providers/acme", api_key_env="ACME_KEY")
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://gw.example/providers/acme",
-                        "api": "openai-completions",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [
-                            {
-                                "id": "turbo",
-                                "name": "Turbo",
-                                "baseUrl": "https://gw.example/providers/beta",
-                            }
-                        ],
-                    }
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "acme"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="effective endpoint does not match"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": acme}))
-
-    def test_endpoint_trailing_slash_is_normalized(self, tmp_path: Path) -> None:
-        """https://host/v1/ and https://host/v1 are the same endpoint."""
-        acme = CustomProviderConfig(base_url="https://acme.example/v1/", api_key_env="ACME_KEY")
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://acme.example/v1",
-                        "api": "openai-completions",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "turbo", "name": "Turbo"}],
-                    }
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "acme"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": acme}))
-
-        staged_models = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
-        assert set(staged_models["providers"]) == {"acme"}
-
-    def test_custom_provider_api_key_env_colliding_with_builtin_rejected(self, tmp_path: Path) -> None:
-        """OPENAI_API_KEY on a custom gateway also authenticates built-in OpenAI."""
-        colliding = CustomProviderConfig(
-            base_url="https://acme.example/v1",
-            api_key_env="OPENAI_API_KEY",
-            models=["turbo"],
-        )
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://acme.example/v1",
-                        "api": "openai-completions",
-                        "apiKey": "${OPENAI_API_KEY}",
-                        "models": [{"id": "turbo", "name": "Turbo"}],
-                    }
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "acme"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="built-in provider"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": colliding}))
-
-        assert not (stage_dir / ".pi" / "agent" / "models.json").exists()
-
-    def test_custom_provider_id_matching_builtin_may_use_its_env(self, tmp_path: Path) -> None:
-        """An intentional override of built-in openai is not a collision."""
-        override = CustomProviderConfig(
-            base_url="https://gw.example/v1",
-            api_key_env="OPENAI_API_KEY",
-            models=["gpt-5.6"],
-        )
-        models = json.dumps(
-            {
-                "providers": {
-                    "openai": {
-                        "baseUrl": "https://gw.example/v1",
-                        "api": "openai-completions",
-                        "apiKey": "${OPENAI_API_KEY}",
-                    }
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "openai"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"openai": override}))
-
-        staged_models = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
-        assert set(staged_models["providers"]) == {"openai"}
-
-    @pytest.mark.parametrize("bad_window", [0, -1, "128000", True])
-    def test_invalid_context_window_fails_loud(self, tmp_path: Path, bad_window: object) -> None:
-        """pi rejects non-positive/non-numeric context windows at load time."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://acme.example/v1",
-                        "api": "openai-completions",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "turbo", "name": "Turbo", "contextWindow": bad_window}],
-                    }
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "acme"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="contextWindow must be a positive number"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": ACME}))
-
-    def test_missing_model_name_synthesized_from_id(self, tmp_path: Path) -> None:
-        """pi defaults name to id; staging materializes the effective value."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://acme.example/v1",
-                        "api": "openai-completions",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "turbo"}],
-                    }
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "acme"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": ACME}))
-
-        staged_models = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
-        assert staged_models["providers"]["acme"]["models"][0]["name"] == "turbo"
-
-    def test_unconfigured_provider_without_effective_api_fails_loud(self, tmp_path: Path) -> None:
-        """An in-scope host provider with no provider/model api would be rejected by pi."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://acme.example/v1",
-                        "api": "openai-completions",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "turbo", "name": "Turbo"}],
-                    },
-                    "other": {
-                        "baseUrl": "https://other.example/v1",
-                        "models": [{"id": "x", "name": "X"}],
-                    },
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "acme"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="no effective 'api'"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": ACME}))
-
-    def test_openai_default_kept_when_account_is_in_scope(self, tmp_path: Path) -> None:
-        """An absent models.json entry no longer hides a credentialed built-in."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://acme.example/v1",
-                        "api": "openai-completions",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "turbo", "name": "Turbo"}],
-                    }
-                }
-            }
-        )
-        home = _write_pi_host(
+    def test_missing_optional_files_are_fine(self, tmp_path: Path) -> None:
+        staged, _, _, _, _ = _stage_pi(
             tmp_path,
-            models=models,
-            settings={"defaultProvider": "openai", "defaultModel": "gpt-5.6"},
+            _pi_config(tmp_path),
+            models=None,
+            advisor=False,
+            append_system=False,
         )
+
+        assert staged == 2
+
+    def test_symlinked_optional_file_is_rejected(self, tmp_path: Path) -> None:
+        home = _write_pi_host(tmp_path, models=None)
+        target = tmp_path / "outside-advisor.json"
+        target.write_text("{}")
+        advisor = home / ".pi" / "agent" / "advisor.json"
+        advisor.unlink()
+        advisor.symlink_to(target)
         stage_dir = tmp_path / "stage"
         stage_dir.mkdir()
 
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": ACME}, openai_accounts=["work"]))
-
-        settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
-        assert settings["defaultProvider"] == "openai"
-        assert settings["defaultModel"] == "gpt-5.6"
-
-    def test_openai_default_replaced_when_account_out_of_scope(self, tmp_path: Path) -> None:
-        """An out-of-scope OpenAI account must not leave a dead host default."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://acme.example/v1",
-                        "api": "openai-completions",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "turbo", "name": "Turbo"}],
-                    }
-                }
-            }
-        )
-        home = _write_pi_host(
-            tmp_path,
-            models=models,
-            settings={"defaultProvider": "openai", "defaultModel": "gpt-5.6"},
-        )
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-        profile = Profile(name="pi", opencode=OpencodeProfileConfig(enabled_providers=["acme"]))
-
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            stage_pi_config(
-                stage_dir,
-                _pi_config(tmp_path, {"acme": ACME}, openai_accounts=["work"]),
-                profile,
-            )
-
-        settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
-        assert settings["defaultProvider"] == "acme"
-        assert settings["defaultModel"] == "turbo"
-
-    def test_openai_default_replaced_when_host_scope_disables_it(self, tmp_path: Path) -> None:
-        """A models.json openai entry must not mask a disabled account alias."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://acme.example/v1",
-                        "api": "openai-completions",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "turbo", "name": "Turbo"}],
-                    },
-                    "openai": {
-                        "baseUrl": "https://api.openai.com/v1",
-                        "apiKey": "${OPENAI_API_KEY}",
-                    },
-                }
-            }
-        )
-        home = _write_pi_host(
-            tmp_path,
-            models=models,
-            settings={"defaultProvider": "openai", "defaultModel": "gpt-5.6"},
-        )
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-        config = SandboxctlConfig(
-            config_dir=tmp_path,
-            opencode=OpencodeConfig(
-                custom_providers={"acme": ACME},
-                openai_accounts=["work"],
-                disabled_providers=["openai"],
-            ),
-        )
-
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            stage_pi_config(stage_dir, config)
-
-        settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
-        assert settings["defaultProvider"] == "acme"
-        assert settings["defaultModel"] == "turbo"
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            pytest.raises(PiSettingsError, match="symlink"),
+        ):
+            stage_pi_config(stage_dir, _pi_config(tmp_path))
 
     def test_unreadable_optional_file_fails_loud(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """create must fail on an existing but unreadable optional file."""
-        home = _write_pi_host(tmp_path, settings={"defaultProvider": "enmaas"})
+        home = _write_pi_host(tmp_path, models=None)
         advisor = home / ".pi" / "agent" / "advisor.json"
         real_access = os.access
 
@@ -1467,344 +701,72 @@ class TestStagePiConfig:
 
         with (
             patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="not readable"),
+            pytest.raises(PiSettingsError, match="not readable"),
         ):
             stage_pi_config(stage_dir, _pi_config(tmp_path))
 
         assert not (stage_dir / ".pi" / "agent" / "advisor.json").exists()
 
 
-# ---------------------------------------------------------------------------
-# models.json validation (F6)
-# ---------------------------------------------------------------------------
+class TestPiDoctorParity:
+    def test_doctor_readiness_uses_the_same_generation_plan(self, tmp_path: Path) -> None:
+        from sandboxctl.doctor import _pi_readiness_markers
 
-
-class TestStagePiConfigModelsValidation:
-    def test_models_json_invalid_json_fails_loud(self, tmp_path: Path) -> None:
-        home = _write_pi_host(tmp_path, models="{not json")
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="models.json is not valid JSON"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path))
-
-    def test_models_json_non_object_fails_loud(self, tmp_path: Path) -> None:
-        home = _write_pi_host(tmp_path, models="[]")
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="models.json must be a JSON object"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path))
-
-    def test_models_json_missing_enmaas_entry_fails_loud(self, tmp_path: Path) -> None:
-        models = json.dumps({"providers": {"openai": {"apiKey": "${ENMAAS_KEY}"}}})
-        home = _write_pi_host(tmp_path, models=models)
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="providers.enmaas"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path))
-
-    def test_models_json_missing_providers_fails_loud(self, tmp_path: Path) -> None:
-        home = _write_pi_host(tmp_path, models="{}")
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="providers.enmaas"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path))
-
-    def test_models_json_wrong_api_key_fails_loud(self, tmp_path: Path) -> None:
-        """The apiKey must be exactly ${ENMAAS_KEY} for this config — the
-        error names the expected env var (F6) and never echoes the literal
-        value the user pasted (a likely real secret)."""
-        models = json.dumps(
-            {"providers": {"enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "sk-CANARY-123"}}}
-        )
-        home = _write_pi_host(tmp_path, models=models)
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError) as excinfo,
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path))
-        message = str(excinfo.value)
-        assert "must be exactly '${ENMAAS_KEY}'" in message
-        assert "not the expected env-var reference" in message
-        # The literal value (a sentinel for a real pasted key) must never
-        # reach the exception message.
-        assert "sk-CANARY-123" not in message
-
-    def test_models_json_expected_env_var_defaults_to_provider_id(self, tmp_path: Path) -> None:
-        """Without an explicit api_key_env the expected variable is
-        ENMAAS_API_KEY (not ENMAAS_KEY) — and the error names it (F6)."""
-        models = json.dumps(
-            {"providers": {"enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_KEY}"}}}
-        )
-        home = _write_pi_host(tmp_path, models=models)
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-        config = SandboxctlConfig(
-            config_dir=tmp_path,
-            opencode=OpencodeConfig(
-                custom_providers={"enmaas": CustomProviderConfig(base_url="https://api.enmaas.devshift.net/v1")}
-            ),
-        )
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match=r"ENMAAS_API_KEY.*not the expected env-var reference"),
-        ):
-            stage_pi_config(stage_dir, config)
-
-    def test_models_json_default_env_var_happy_path(self, tmp_path: Path) -> None:
-        """${ENMAAS_API_KEY} is accepted when api_key_env is unset."""
-        models = json.dumps(
-            {"providers": {"enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_API_KEY}"}}}
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "enmaas"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-        config = SandboxctlConfig(
-            config_dir=tmp_path,
-            opencode=OpencodeConfig(
-                custom_providers={"enmaas": CustomProviderConfig(base_url="https://api.enmaas.devshift.net/v1")}
-            ),
-        )
-
+        home = _write_pi_host(tmp_path, models=None)
         with patch("sandboxctl.create.Path.home", return_value=home):
-            staged = stage_pi_config(stage_dir, config)
+            markers = _pi_readiness_markers(_pi_config(tmp_path), None)
 
-        assert staged == 4
-        assert json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text()) == {"defaultProvider": "enmaas"}
+        assert markers == []
 
-    def test_enabled_provider_missing_but_another_valid_warns(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """An enabled provider absent from models.json only warns while
-        another enabled provider is present+valid — staging proceeds."""
-        home = _write_pi_host(tmp_path, models=ENMAAS_MODELS_JSON, settings={"defaultProvider": "enmaas"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-        config = _pi_config(tmp_path, {"acme": ACME, "enmaas": ENMAAS})
+    def test_doctor_reports_credential_isolation_failure(self, tmp_path: Path) -> None:
+        from sandboxctl.doctor import _pi_readiness_markers
 
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            caplog.at_level(logging.WARNING, logger="sandboxctl.create"),
-        ):
-            staged = stage_pi_config(stage_dir, config)
+        first = CustomProviderConfig(base_url="https://first.example/v1", models=["m"], api_key_env="SHARED_KEY")
+        second = CustomProviderConfig(base_url="https://second.example/v1", models=["m"], api_key_env="SHARED_KEY")
+        home = _write_pi_host(tmp_path, models=None)
+        with patch("sandboxctl.create.Path.home", return_value=home):
+            markers = _pi_readiness_markers(_pi_config(tmp_path, {"first": first, "second": second}), None)
 
-        assert staged == 4
-        assert "no providers.acme entry" in caplog.text
+        assert markers == ["pi-env-first", "pi-env-second"]
 
-    def test_non_enmaas_api_key_mismatch_fails_loud(self, tmp_path: Path) -> None:
-        """The apiKey env reference is validated per enabled provider: a
-        mismatch on the only enabled provider fails, naming the provider's
-        env var and never echoing the literal value."""
-        models = json.dumps({"providers": {"acme": {"baseUrl": "https://acme.example/v1", "apiKey": "sk-CANARY-456"}}})
-        home = _write_pi_host(tmp_path, models=models)
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
 
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError) as excinfo,
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"acme": ACME}))
-        message = str(excinfo.value)
-        assert "providers.acme.apiKey must be exactly '${ACME_KEY}'" in message
-        assert "sk-CANARY-456" not in message
+class TestPiPinnedSchema:
+    @staticmethod
+    def _schema(name: str) -> dict:
+        return json.loads((Path(__file__).with_name("data") / name).read_text())
 
-    def test_one_provider_mismatch_but_another_valid_warns(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """A mismatched enabled provider only warns while another enabled
-        provider is valid — the mismatch never leaks into the log."""
-        models = json.dumps(
+    def test_generated_models_match_pi_1_7_0_schema(self, tmp_path: Path) -> None:
+        host_models = json.dumps(
             {
                 "providers": {
-                    "enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_KEY}"},
-                    "acme": {"baseUrl": "https://acme.example/v1", "apiKey": "${ACME_WRONG_VAR}"},
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "enmaas"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-        config = _pi_config(tmp_path, {"acme": ACME, "enmaas": ENMAAS})
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            caplog.at_level(logging.WARNING, logger="sandboxctl.create"),
-        ):
-            staged = stage_pi_config(stage_dir, config)
-
-        assert staged == 4
-        assert "providers.acme.apiKey is not the expected env-var reference" in caplog.text
-
-    def test_mismatched_provider_excluded_when_another_valid(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """A mismatched provider entry is never staged, even when another
-        enabled provider is valid — its apiKey points at another credential."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://acme.example/v1",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "turbo", "name": "Turbo"}],
-                    },
-                    # Mismatched: enmaas would authenticate with Acme's key.
                     "enmaas": {
-                        "baseUrl": "https://api.enmaas.devshift.net/v1",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "rits/zai-org/glm-5-3", "name": "GLM"}],
-                    },
+                        "models": [
+                            {
+                                "id": ENMAAS_MODELS[0],
+                                "name": "Pinned Schema Model",
+                                "contextWindow": 1_000_000,
+                                "maxTokens": 65_536,
+                                "reasoning": True,
+                                "input": ["text"],
+                                "cost": {"input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0},
+                            }
+                        ]
+                    }
                 }
             }
         )
-        home = _write_pi_host(
+        _, models, settings, _, _ = _stage_pi(
             tmp_path,
-            models=models,
-            settings={"defaultProvider": "acme", "defaultModel": "turbo", "enabledModels": ["acme/turbo"]},
+            _pi_config(tmp_path, {"acme": ACME}),
+            models=host_models,
+            settings={"defaultProvider": "acme", "theme": "dark"},
         )
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-        config = _pi_config(tmp_path, {"acme": ACME, "enmaas": ENMAAS})
 
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            caplog.at_level(logging.WARNING, logger="sandboxctl.create"),
-        ):
-            staged = stage_pi_config(stage_dir, config)
+        import jsonschema
 
-        assert staged == 4
-        staged_models = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
-        assert set(staged_models["providers"]) == {"acme"}
-        assert "enmaas" not in staged_models["providers"]
-        assert "providers.enmaas.apiKey is not the expected env-var reference" in caplog.text
-        settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
-        assert settings["defaultProvider"] == "acme"
-        assert settings["defaultModel"] == "turbo"
-
-    def test_profile_scope_switches_host_default_to_valid_provider(self, tmp_path: Path) -> None:
-        """A profile enabling only Acme drops EnMaaS and replaces the host's
-        EnMaaS default with Acme's own model selection."""
-        models = json.dumps(
-            {
-                "providers": {
-                    "acme": {
-                        "baseUrl": "https://acme.example/v1",
-                        "apiKey": "${ACME_KEY}",
-                        "models": [{"id": "turbo", "name": "Turbo"}],
-                    },
-                    "enmaas": {
-                        "baseUrl": "https://api.enmaas.devshift.net/v1",
-                        "apiKey": "${ENMAAS_KEY}",
-                        "models": [{"id": "rits/zai-org/glm-5-3", "name": "GLM"}],
-                    },
-                }
-            }
-        )
-        home = _write_pi_host(
-            tmp_path,
-            models=models,
-            settings={
-                "defaultProvider": "enmaas",
-                "defaultModel": "rits/zai-org/glm-5-3",
-                "enabledModels": ["enmaas/rits/zai-org/glm-5-3"],
-            },
-        )
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-        profile = Profile(name="pi", opencode=OpencodeProfileConfig(enabled_providers=["acme"]))
-        config = _pi_config(tmp_path, {"acme": ACME, "enmaas": ENMAAS})
-
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            staged = stage_pi_config(stage_dir, config, profile)
-
-        assert staged == 4
-        staged_models = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
-        assert set(staged_models["providers"]) == {"acme"}
-        settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
-        assert settings["defaultProvider"] == "acme"
-        assert settings["defaultModel"] == "turbo"
-        assert settings["enabledModels"] == ["acme/turbo"]
-        assert "rits/zai-org/glm-5-3" not in json.dumps(settings)
-
-    def test_provider_with_matching_key_but_no_models_fails_loud(self, tmp_path: Path) -> None:
-        """A credential-matched provider with no model definitions is not
-        usable — fail clearly instead of applying EnMaaS model ids."""
-        nomodels = CustomProviderConfig(
-            base_url="https://nomodels.example/v1",
-            api_key_env="NOMODELS_KEY",
-        )
-        models = json.dumps(
-            {"providers": {"nomodels": {"baseUrl": "https://nomodels.example/v1", "apiKey": "${NOMODELS_KEY}"}}}
-        )
-        home = _write_pi_host(tmp_path, models=models, settings=None)
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="no usable models list"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path, {"nomodels": nomodels}))
-
-        assert not (stage_dir / ".pi" / "agent" / "settings.json").exists()
-
-    def test_settings_default_provider_not_in_models_fails_loud(self, tmp_path: Path) -> None:
-        models = json.dumps(
-            {
-                "providers": {
-                    "enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_KEY}"},
-                    "openai": {"apiKey": "${OPENAI_API_KEY}"},
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "ghost"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="defaultProvider 'ghost'"),
-        ):
-            stage_pi_config(stage_dir, _pi_config(tmp_path))
-
-    def test_settings_default_provider_in_models_passes(self, tmp_path: Path) -> None:
-        models = json.dumps(
-            {
-                "providers": {
-                    "enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "${ENMAAS_KEY}"},
-                    "openai": {"apiKey": "${OPENAI_API_KEY}"},
-                }
-            }
-        )
-        home = _write_pi_host(tmp_path, models=models, settings={"defaultProvider": "openai"})
-        stage_dir = tmp_path / "stage"
-        stage_dir.mkdir()
-
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            staged = stage_pi_config(stage_dir, _pi_config(tmp_path, openai_accounts=["default"]))
-
-        assert staged == 4
-        assert json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text()) == {"defaultProvider": "openai"}
+        jsonschema.validate(models, self._schema("pi-1.7.0-models.schema.json"))
+        jsonschema.validate(settings, self._schema("pi-1.7.0-settings.schema.json"))
+        assert models["providers"]["acme"]["api"] == "openai-completions"
 
 
 # ---------------------------------------------------------------------------
@@ -2559,21 +1521,23 @@ class TestDoctorAgentAwarePush:
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.openshell.sandbox_exec_pipe", **probe_kwargs),
             patch("sandboxctl.create.push_pi_configuration") as mock_push,
+            patch("sandboxctl.create._inject_pi_openai_account_secrets") as mock_inject,
             patch("sandboxctl.create._refresh_opencode_configuration") as mock_refresh,
             patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
             patch("sandboxctl.profile.load_profile", **profile_kwargs),
         ):
             results = fix_sandbox_credentials("mybox", cfg, checks=[])
-        return results, mock_push, mock_refresh
+        return results, mock_push, mock_inject, mock_refresh
 
     def test_pi_filesystem_with_missing_profile_refuses_repush(self) -> None:
         """A pi sandbox with no resolvable profile must not receive host config.
 
-        Re-staging copies models.json; with an unknown credential scope that
-        could push literal provider keys into a sandbox not entitled to them.
+        Generating models.json needs the profile's provider scope; with an
+        unknown scope the push could expose providers the sandbox is not
+        entitled to.
         """
         cfg = MagicMock()
-        results, mock_push, mock_refresh = self._run_fix(cfg, probe="pi", profile=None)
+        results, mock_push, mock_inject, mock_refresh = self._run_fix(cfg, probe="pi", profile=None)
 
         mock_push.assert_not_called()
         mock_refresh.assert_not_called()
@@ -2589,7 +1553,7 @@ class TestDoctorAgentAwarePush:
         profile = MagicMock()
         profile.agent = "pi"  # profile says pi, sandbox filesystem says opencode
 
-        results, mock_push, mock_refresh = self._run_fix(cfg, probe="opencode", profile=profile)
+        results, mock_push, mock_inject, mock_refresh = self._run_fix(cfg, probe="opencode", profile=profile)
 
         mock_refresh.assert_called_once_with("mybox", cfg, profile)
         mock_push.assert_not_called()
@@ -2603,17 +1567,18 @@ class TestDoctorAgentAwarePush:
         profile = MagicMock()
         profile.agent = "pi"
 
-        results, mock_push, mock_refresh = self._run_fix(
+        results, mock_push, mock_inject, mock_refresh = self._run_fix(
             cfg, probe=RuntimeError("sandbox unreachable"), profile=profile
         )
 
         mock_push.assert_called_once_with("mybox", cfg, profile)
+        mock_inject.assert_called_once_with("mybox", cfg, profile)
         mock_refresh.assert_not_called()
         assert results[-1].name == "pi config"
 
     def test_unknown_probe_without_profile_defaults_to_opencode(self) -> None:
         cfg = MagicMock()
-        results, mock_push, mock_refresh = self._run_fix(cfg, probe="", profile=None)
+        results, mock_push, mock_inject, mock_refresh = self._run_fix(cfg, probe="", profile=None)
 
         # The agent classification still defaults to opencode, but with no
         # loadable profile the re-injection is skipped (never a blind
@@ -2628,7 +1593,7 @@ class TestDoctorAgentAwarePush:
         """A probe line like "pip 24.3" must NOT read as the pi agent — the
         probe matches the last non-empty stdout line exactly."""
         cfg = MagicMock()
-        results, mock_push, mock_refresh = self._run_fix(cfg, probe="pip 24.3", profile=None)
+        results, mock_push, mock_inject, mock_refresh = self._run_fix(cfg, probe="pip 24.3", profile=None)
 
         mock_push.assert_not_called()
         mock_refresh.assert_not_called()
@@ -2642,16 +1607,19 @@ class TestDoctorAgentAwarePush:
         profile = MagicMock()
         profile.agent = "opencode"
         noisy_probe = "Welcome to the sandbox\nLast login: yesterday\npi"
-        results, mock_push, mock_refresh = self._run_fix(cfg, probe=noisy_probe, profile=profile)
+        results, mock_push, mock_inject, mock_refresh = self._run_fix(cfg, probe=noisy_probe, profile=profile)
 
         mock_push.assert_called_once_with("mybox", cfg, profile)
+        mock_inject.assert_called_once_with("mybox", cfg, profile)
         mock_refresh.assert_not_called()
         assert results[-1].name == "pi config"
 
     def test_probe_noisy_opencode_line_wins_over_earlier_pi(self) -> None:
         """An earlier "pi" line is noise; only the final line counts."""
         cfg = MagicMock()
-        results, mock_push, mock_refresh = self._run_fix(cfg, probe="spinning up\npi\nopencode", profile=None)
+        results, mock_push, mock_inject, mock_refresh = self._run_fix(
+            cfg, probe="spinning up\npi\nopencode", profile=None
+        )
 
         mock_push.assert_not_called()
         mock_refresh.assert_not_called()
@@ -2670,6 +1638,7 @@ class TestDoctorAgentAwarePush:
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
             patch("sandboxctl.create.push_pi_configuration", side_effect=RuntimeError("upload failed")),
+            patch("sandboxctl.create._inject_pi_openai_account_secrets"),
             patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
             patch("sandboxctl.profile.load_profile", return_value=profile),
         ):
@@ -2678,6 +1647,55 @@ class TestDoctorAgentAwarePush:
         assert results[-1].success is False
         assert results[-1].name == "pi config"
         assert "upload failed" in results[-1].details
+
+    def test_pi_fix_reinjects_rotated_openai_account_key(self) -> None:
+        """doctor --fix must refresh the scoped OpenAI alias, not just the files."""
+        from sandboxctl.doctor import fix_sandbox_credentials
+
+        cfg = MagicMock()
+        health_report = MagicMock(healthy=True)
+        profile = MagicMock()
+        profile.agent = "pi"
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=health_report),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
+            patch("sandboxctl.create.push_pi_configuration") as mock_push,
+            patch("sandboxctl.create._inject_pi_openai_account_secrets") as mock_inject,
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[])
+
+        mock_push.assert_called_once_with("mybox", cfg, profile)
+        mock_inject.assert_called_once_with("mybox", cfg, profile)
+        assert results[-1].success is True
+
+    def test_pi_fix_reports_missing_openai_account_key(self) -> None:
+        """A generated openai entry without its key must fail the fix visibly."""
+        from sandboxctl.doctor import fix_sandbox_credentials
+
+        cfg = MagicMock()
+        health_report = MagicMock(healthy=True)
+        profile = MagicMock()
+        profile.agent = "pi"
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=health_report),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
+            patch("sandboxctl.create.push_pi_configuration"),
+            patch(
+                "sandboxctl.create._inject_pi_openai_account_secrets",
+                side_effect=RuntimeError("credential was not found"),
+            ),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[])
+
+        assert results[-1].success is False
+        assert results[-1].name == "pi config"
+        assert "credential was not found" in results[-1].details
 
 
 # ---------------------------------------------------------------------------
@@ -2855,80 +1873,3 @@ class TestCliPiOnly:
         assert result.exit_code == 0
         cmd = mock_exec.call_args[0][1]
         assert "opencode -c" in cmd
-
-
-class TestValidatePiModelsJson:
-    """The shared models.json validator used by staging and doctor (#247)."""
-
-    @staticmethod
-    def _providers(providers: dict) -> dict:
-        return resolved_custom_providers(OpencodeConfig(custom_providers=providers))
-
-    def test_valid_returns_parsed_models_and_valid_ids(self, tmp_path: Path) -> None:
-        models_src = tmp_path / "models.json"
-        models_src.write_text(ENMAAS_MODELS_JSON)
-
-        data, valid = validate_pi_models_json(models_src, self._providers({"enmaas": ENMAAS}))
-
-        assert data["providers"]["enmaas"]["apiKey"] == "${ENMAAS_KEY}"
-        assert valid == ["enmaas"]
-
-    def test_valid_non_enmaas_provider(self, tmp_path: Path) -> None:
-        models_src = tmp_path / "models.json"
-        models_src.write_text(ACME_MODELS_JSON)
-
-        data, valid = validate_pi_models_json(models_src, self._providers({"acme": ACME}))
-
-        assert valid == ["acme"]
-        assert data["providers"]["acme"]["apiKey"] == "${ACME_KEY}"
-
-    def test_provider_without_models_is_not_valid(self, tmp_path: Path) -> None:
-        nomodels = CustomProviderConfig(base_url="https://nomodels.example/v1", api_key_env="NOMODELS_KEY")
-        models_src = tmp_path / "models.json"
-        models_src.write_text(
-            json.dumps(
-                {"providers": {"nomodels": {"baseUrl": "https://nomodels.example/v1", "apiKey": "${NOMODELS_KEY}"}}}
-            )
-        )
-
-        with pytest.raises(PiProviderError) as excinfo:
-            validate_pi_models_json(models_src, self._providers({"nomodels": nomodels}))
-
-        assert excinfo.value.markers == ["pi-models-nomodels"]
-        assert "no usable models list" in str(excinfo.value)
-
-    def test_missing_file_raises_filenotfound(self, tmp_path: Path) -> None:
-        with pytest.raises(FileNotFoundError, match="models.json"):
-            validate_pi_models_json(tmp_path / "models.json", self._providers({"enmaas": ENMAAS}))
-
-    def test_errors_are_value_errors_with_readiness_markers(self, tmp_path: Path) -> None:
-        """Each failure class is a ValueError (staging's historical contract)
-        carrying the marker(s) doctor reports — per provider."""
-        cases = [
-            ("{not json", PiModelsJsonError, ["pi-models-json"]),
-            ("[]", PiModelsJsonError, ["pi-models-json"]),
-            ('{"providers": {}}', PiProviderError, ["pi-provider-acme", "pi-provider-enmaas"]),
-            (
-                json.dumps({"providers": {"enmaas": {"apiKey": "sk-CANARY-123"}}}),
-                PiProviderError,
-                ["pi-provider-acme", "pi-apikey-enmaas"],
-            ),
-            (
-                json.dumps({"providers": {"openai": {"apiKey": "${OPENAI_KEY}"}}}),
-                PiProviderError,
-                ["pi-provider-acme", "pi-provider-enmaas"],
-            ),
-        ]
-        for content, exc_type, markers in cases:
-            models_src = tmp_path / "models.json"
-            models_src.write_text(content)
-            with pytest.raises(ValueError) as excinfo:
-                validate_pi_models_json(models_src, self._providers({"acme": ACME, "enmaas": ENMAAS}))
-            assert isinstance(excinfo.value, exc_type)
-            if isinstance(excinfo.value, PiProviderError):
-                assert excinfo.value.markers == markers
-            else:
-                assert excinfo.value.readiness_marker == markers[0]
-            # The literal key value must never reach the error message.
-            assert "sk-CANARY-123" not in str(excinfo.value)
-            models_src.unlink()

@@ -147,7 +147,7 @@ def redact_structure(value: Any, *, placeholder: str = DEFAULT_REDACTED) -> Any:
                 parsed = json.loads(stripped)
             except (TypeError, ValueError):
                 return value
-            if isinstance(parsed, (dict, list)):
+            if isinstance(parsed, dict | list):
                 redacted = redact_structure(parsed, placeholder=placeholder)
                 if redacted != parsed:
                     return _dump_json(redacted, stripped)
@@ -221,7 +221,7 @@ def _redact_json_spans(text: str, *, placeholder: str) -> str:
         except (TypeError, ValueError):
             index += 1
             continue
-        if not isinstance(parsed, (dict, list)):
+        if not isinstance(parsed, dict | list):
             index += 1
             continue
         parts.append(text[cursor:index])

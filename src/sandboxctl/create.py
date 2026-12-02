@@ -18,7 +18,7 @@ from pathlib import Path
 import typer
 import yaml
 
-from sandboxctl import mlflow_cmd
+from sandboxctl import associations, mlflow_cmd
 from sandboxctl import openshell as osh
 from sandboxctl.config import SandboxctlConfig, resolved_custom_providers
 from sandboxctl.credentials import get_credential, upsert_bashrc_export
@@ -2490,6 +2490,47 @@ def generate_workspace(
     typer.echo(f"  Workspace: {len(repo_names)} folders")
 
 
+def _association_failure_recovery(
+    name: str,
+    config: SandboxctlConfig,
+    *,
+    profile_name: str,
+    gateway: str | None,
+) -> str:
+    """Recover from a post-create association write failure.
+
+    The sandbox was created by this call, so deleting it is safe and
+    idempotent. If deletion also fails, return an actionable message that
+    identifies the orphaned sandbox and how to associate it rather than
+    leaving the user with a silent, unassociated sandbox.
+    """
+    try:
+        osh.sandbox_delete(name, gateway=gateway)
+        # Deletion is asynchronous on some backends, and the CLI delete path
+        # exits 0 even when the gateway rejects the request. Wait until the
+        # name is gone before claiming the sandbox was cleaned up.
+        osh.sandbox_wait_deleted(name, gateway=gateway)
+    except Exception as exc:  # noqa: BLE001 — report, never mask the write error
+        return (
+            f"automatic cleanup failed ({exc}); sandbox '{name}' still exists. "
+            "Repair the association store, then associate it with "
+            f"'sandboxctl policy sync {name} --profile {profile_name}', "
+            f"or delete and re-create it with 'sandboxctl create --profile {profile_name} --name {name}'"
+        )
+    # Best-effort removal of a gateway association written before the failure.
+    try:
+        from sandboxctl.gateways import remove_gateway_association
+
+        remove_gateway_association(config, name)
+    except Exception:  # noqa: BLE001, S110 — stale entry cleanup is best-effort
+        pass
+    return (
+        f"sandbox '{name}' was deleted to avoid leaving it unassociated; "
+        f"re-create it with 'sandboxctl create --profile {profile_name} --name {name}' "
+        "after repairing the association store"
+    )
+
+
 def create_sandbox(
     profile: Profile,
     config: SandboxctlConfig,
@@ -2498,6 +2539,11 @@ def create_sandbox(
     open_editor: bool = True,
 ) -> str:
     name = sandbox_name or profile.name
+
+    # Fail closed before any provisioning: a damaged association store would
+    # otherwise let create provision a sandbox it can never associate, leaving
+    # a partially created, unassociated sandbox behind.
+    associations.load(config)
 
     # Validate the effective provider scope before any provisioning side
     # effects (#240): a profile whose allowlist is disjoint from the host's
@@ -2614,7 +2660,18 @@ def create_sandbox(
         # subsequent setup operations (exec/upload/policy) route to it —
         # including the facade's automatic association resolution (R-2/R-4).
         if profile.gateway:
-            gateways.record_gateway_association(config, name, profile.gateway)
+            try:
+                gateways.record_gateway_association(config, name, profile.gateway)
+            except Exception as exc:  # noqa: BLE001 — associate or clean up
+                recovery = _association_failure_recovery(
+                    name,
+                    config,
+                    profile_name=profile.name,
+                    gateway=gateway_name,
+                )
+                raise SandboxError(
+                    f"could not record the gateway association for sandbox '{name}': {exc}; {recovery}"
+                ) from exc
 
         if policy_path.exists():
             osh.policy_set(name, policy_path, gateway=gateway_name)
@@ -2624,10 +2681,18 @@ def create_sandbox(
 
     # Record the sandbox → profile association so drift checks, `open`, and
     # `policy sync` can resolve the profile even for custom --name sandboxes.
+    # Never report success without it: clean up the just-created sandbox, or
+    # name it and the recovery command when cleanup is not possible.
     try:
         record_policy_association(config, name, profile.name)
-    except Exception:  # noqa: BLE001
-        typer.echo("  Policy association: not recorded (non-fatal)")
+    except Exception as exc:  # noqa: BLE001 — associate or clean up
+        recovery = _association_failure_recovery(
+            name,
+            config,
+            profile_name=profile.name,
+            gateway=gateway_name,
+        )
+        raise SandboxError(f"could not record the profile association for sandbox '{name}': {exc}; {recovery}") from exc
 
     osh.update_local_ssh_config(name, gateway=gateway_name)
     typer.echo("  SSH config: updated")

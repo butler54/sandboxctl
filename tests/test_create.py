@@ -6,13 +6,15 @@ import base64
 import json
 import re
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
 
+from sandboxctl.associations import AssociationStoreError
 from sandboxctl.config import CustomProviderConfig, GatewayEntry
 from sandboxctl.create import (
     ProviderPlan,
@@ -2324,6 +2326,169 @@ class TestCreateSandbox:
             create_sandbox(profile, config, ephemeral=True, open_editor=False)
 
         assert mock_create.call_args[1]["no_keep"] is True
+
+
+class TestAssociationPreflight:
+    """R4: validate the association store before provisioning, and never
+    report a successful create for a sandbox that could not be associated."""
+
+    def _config(self, tmp_path: Path) -> MagicMock:
+        return MagicMock(
+            default_model="m",
+            default_theme="d",
+            ssh_key=MagicMock(exists=MagicMock(return_value=False)),
+            vertex_project_id="",
+            vertex_region="global",
+            profiles_dir=tmp_path / "profiles",
+            config_dir=tmp_path,
+        )
+
+    @contextmanager
+    def _patched_create(
+        self, tmp_path: Path, *, delete_side_effect: Exception | None = None
+    ) -> Iterator[tuple[MagicMock, MagicMock, MagicMock, MagicMock]]:
+        """Patch provisioning/launch dependencies and expose the key mocks."""
+        with ExitStack() as stack:
+            for target, value in (
+                ("sandboxctl.create.stage_skills", 0),
+                ("sandboxctl.create.stage_agents", 0),
+                ("sandboxctl.create.stage_claude_settings", None),
+                ("sandboxctl.create.stage_claude_state", None),
+                ("sandboxctl.create.stage_opencode_config", False),
+                ("sandboxctl.create.stage_opencode_plugins", 0),
+                ("sandboxctl.create.stage_opencode_agents", 0),
+                ("sandboxctl.create.stage_opencode_commands", 0),
+                ("sandboxctl.create.stage_credentials", []),
+                ("sandboxctl.create.plan_providers", []),
+                ("sandboxctl.create.setup_providers", []),
+                ("sandboxctl.create.clone_repos", []),
+                ("sandboxctl.create.generate_workspace", None),
+            ):
+                stack.enter_context(patch(target, return_value=value))
+            stack.enter_context(patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"))
+            stack.enter_context(patch("sandboxctl.create.resolve_build_context", return_value=(tmp_path, None)))
+            stack.enter_context(
+                patch("sandboxctl.create.prepare_policy_for_apply", return_value=tmp_path / "policy.yaml")
+            )
+            stack.enter_context(patch("sandboxctl.create.osh.policy_set"))
+            mock_create = stack.enter_context(patch("sandboxctl.create.osh.sandbox_create"))
+            mock_delete = stack.enter_context(
+                patch("sandboxctl.create.osh.sandbox_delete", side_effect=delete_side_effect)
+            )
+            stack.enter_context(patch("sandboxctl.create.osh.sandbox_wait_deleted"))
+            mock_ssh = stack.enter_context(patch("sandboxctl.create.osh.update_local_ssh_config"))
+            mock_post = stack.enter_context(patch("sandboxctl.create.post_launch_setup"))
+            yield mock_create, mock_delete, mock_ssh, mock_post
+
+    def test_corrupt_store_fails_before_provider_setup_and_create(self, tmp_path: Path) -> None:
+        config = self._config(tmp_path)
+        # A profile gateway proves preflight runs before gateway resolution too.
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"), gateway="missing")
+        config.gateways = {}
+        store = tmp_path / "sandboxes.json"
+        store.write_text("not json {")
+        before = store.read_bytes()
+
+        with (
+            patch("sandboxctl.create.plan_providers") as mock_plan,
+            patch("sandboxctl.create.setup_providers") as mock_providers,
+            patch("sandboxctl.create.osh.gateway_status") as mock_gateway,
+            patch("sandboxctl.create.osh.sandbox_create") as mock_create,
+            pytest.raises(AssociationStoreError, match="not valid JSON"),
+        ):
+            create_sandbox(profile, config, open_editor=False)
+
+        mock_plan.assert_not_called()
+        mock_providers.assert_not_called()
+        mock_gateway.assert_not_called()
+        mock_create.assert_not_called()
+        assert store.read_bytes() == before
+
+    def test_association_write_failure_cleans_up_created_sandbox(self, tmp_path: Path) -> None:
+        config = self._config(tmp_path)
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))
+
+        with (
+            self._patched_create(tmp_path) as (mock_create, mock_delete, mock_ssh, mock_post),
+            patch(
+                "sandboxctl.create.record_policy_association",
+                side_effect=AssociationStoreError("store became unwritable"),
+            ),
+            pytest.raises(SandboxError, match="could not record the profile association") as excinfo,
+        ):
+            create_sandbox(profile, config, open_editor=False)
+
+        mock_create.assert_called_once()
+        mock_delete.assert_called_once_with("test", gateway=None)
+        message = str(excinfo.value)
+        assert "sandbox 'test'" in message
+        assert "was deleted" in message
+        assert "sandboxctl create --profile test --name test" in message
+        # No post-create setup runs after the association failure.
+        mock_ssh.assert_not_called()
+        mock_post.assert_not_called()
+
+    def test_gateway_association_write_failure_cleans_up_created_sandbox(self, tmp_path: Path) -> None:
+        config = self._config(tmp_path)
+        config.gateways = {"k8s-prod": GatewayEntry()}
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"), gateway="k8s-prod")
+
+        with (
+            self._patched_create(tmp_path) as (mock_create, mock_delete, mock_ssh, mock_post),
+            patch("sandboxctl.create.osh.gateway_status"),
+            patch(
+                "sandboxctl.gateways.record_gateway_association",
+                side_effect=AssociationStoreError("store became unwritable"),
+            ),
+            pytest.raises(SandboxError, match="could not record the gateway association") as excinfo,
+        ):
+            create_sandbox(profile, config, open_editor=False)
+
+        mock_create.assert_called_once()
+        mock_delete.assert_called_once_with("test", gateway="k8s-prod")
+        message = str(excinfo.value)
+        assert "sandbox 'test'" in message
+        assert "was deleted" in message
+        mock_ssh.assert_not_called()
+        mock_post.assert_not_called()
+
+    def test_association_write_failure_reports_recovery_when_cleanup_fails(self, tmp_path: Path) -> None:
+        config = self._config(tmp_path)
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))
+
+        with (
+            self._patched_create(
+                tmp_path,
+                delete_side_effect=SandboxError("delete failed"),
+            ) as (_mock_create, mock_delete, _mock_ssh, _mock_post),
+            patch(
+                "sandboxctl.create.record_policy_association",
+                side_effect=AssociationStoreError("store became unwritable"),
+            ),
+            pytest.raises(SandboxError, match="could not record the profile association") as excinfo,
+        ):
+            create_sandbox(profile, config, open_editor=False)
+
+        mock_delete.assert_called_once_with("test", gateway=None)
+        message = str(excinfo.value)
+        assert "sandbox 'test' still exists" in message
+        assert "automatic cleanup failed" in message
+        assert "sandboxctl policy sync test --profile test" in message
+
+    def test_valid_store_preserves_existing_associations(self, tmp_path: Path) -> None:
+        config = self._config(tmp_path)
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))
+        store = tmp_path / "sandboxes.json"
+        store.write_text(json.dumps({"sandboxes": {"existing": {"profile": "dev"}}}))
+
+        with self._patched_create(tmp_path) as (_mock_create, mock_delete, _mock_ssh, _mock_post):
+            name = create_sandbox(profile, config, open_editor=False)
+
+        assert name == "test"
+        mock_delete.assert_not_called()
+        sandboxes = json.loads(store.read_text())["sandboxes"]
+        assert sandboxes["existing"] == {"profile": "dev"}
+        assert sandboxes["test"] == {"profile": "test"}
 
 
 def test_create_injects_mlflow_uri() -> None:

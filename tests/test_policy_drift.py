@@ -121,7 +121,7 @@ def test_fix_policy_drift_renders_openshell_binary_objects(tmp_path: Path) -> No
     def capture_policy(_name: str, path: Path) -> None:
         captured["content"] = path.read_text()
 
-    def get_base(_name: str) -> str:
+    def get_base(_name: str, *, gateway: str | None = None) -> str:
         # After policy_set captures the rendered YAML, the verification read
         # observes the sandbox running exactly that policy.
         if "content" in captured:

@@ -599,6 +599,27 @@ def custom_provider_gateway_names(
     }
 
 
+def in_scope_custom_provider_gateway_names(
+    config: SandboxctlConfig,
+    profile: Profile | None,
+) -> dict[str, str]:
+    """Map only the custom providers in this profile's active plan.
+
+    Reserved-name validation must follow the providers that will actually be
+    imported and registered. An out-of-scope provider is never planned, so it
+    cannot overwrite a built-in profile; validating it would let a pi-only
+    provider (whose agent-scoped name is safe) block unrelated OpenCode
+    profiles and setup.
+    """
+    allowlist, disabled = _provider_credential_scope(config, profile)
+    agent = profile.agent if profile is not None else None
+    return {
+        provider_id: provider_gateway_name(provider, agent, _provider_api_key_env(provider, agent))
+        for provider_id, provider in resolved_custom_providers(config.opencode).items()
+        if _in_scope({provider_id}, allowlist, disabled)
+    }
+
+
 def _validate_repo_ref(value: str) -> str:
     """Validate a server or repo reference for safe shell interpolation."""
     if not _REPO_RE.match(value):
@@ -3058,10 +3079,11 @@ def plan_providers(
     create leaves the global provider profiles untouched.
     """
     plans: list[ProviderPlan] = []
-    # Validate every configured custom provider's *generated* gateway name,
-    # including providers disabled for this profile: a profile switch could
-    # bring one into scope later, and a reserved id is invalid in any plan.
-    custom_gateway_names = custom_provider_gateway_names(config, profile)
+    # Validate only the custom providers in this profile's active plan.
+    # Out-of-scope providers are not imported or registered, so they cannot
+    # replace a built-in profile; a pi-only provider's namespaced id must not
+    # block unrelated OpenCode profiles.
+    custom_gateway_names = in_scope_custom_provider_gateway_names(config, profile)
     account_user = os.environ.get("USER", "sandboxctl")
     github_service = config.keychain_github
 
@@ -3193,8 +3215,10 @@ def setup_providers(
         plans = plan_providers(config, policy_path, profile=profile)
     else:
         # A caller-supplied plan must satisfy the same reserved/unique-name
-        # rules before the first profile import or provider create.
-        _validate_provider_plan_names(plans, custom_provider_gateway_names(config, profile))
+        # rules before the first profile import or provider create. Validate
+        # the same in-scope set the plan was built from: skipped providers do
+        # not mutate shared profiles.
+        _validate_provider_plan_names(plans, in_scope_custom_provider_gateway_names(config, profile))
 
     providers: list[str] = []
     for plan in plans:

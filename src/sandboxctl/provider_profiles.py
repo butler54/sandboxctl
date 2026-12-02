@@ -86,13 +86,13 @@ def kebab_provider_id(provider_id: str) -> str:
     return bounded_provider_id(normalized, suffix=f"-{digest}")
 
 
-#: Gateway provider names and provider-profile ids owned by sandboxctl's
-#: built-in integrations. A custom provider must never plan a gateway name in
-#: this set: its profile import and provider create would rewrite the built-in
-#: endpoint/credential (or fail identity verification when a pinned built-in
-#: provider is reused). ``vertex-claude`` is a provider *name* created from the
-#: ``google-vertex-ai`` profile, and ``anthropic-direct`` is the upstream
-#: Anthropic provider registered when no Vertex project is configured.
+#: Gateway provider names owned by sandboxctl's built-in integrations. A
+#: custom provider must never register one of these names: its provider create
+#: would replace the built-in endpoint/credential (or fail identity
+#: verification when a pinned built-in provider is reused). ``vertex-claude``
+#: is a provider *name* created from the ``google-vertex-ai`` profile, and
+#: ``anthropic-direct`` is the upstream Anthropic provider registered when no
+#: Vertex project is configured.
 RESERVED_GATEWAY_PROVIDER_NAMES = frozenset(
     {
         "github",  # GITHUB_PROFILE id and built-in provider name
@@ -102,36 +102,71 @@ RESERVED_GATEWAY_PROVIDER_NAMES = frozenset(
     }
 )
 
+#: Provider *profile ids/types* whose definitions are built in. Custom
+#: providers share one global providers directory, so importing a profile
+#: with one of these ids replaces the definition (endpoints and credential
+#: schema) for every provider of that type — including the built-in
+#: ``anthropic-direct`` provider, which is created with the upstream
+#: ``anthropic`` profile type. ``github`` and ``google-vertex-ai`` are the
+#: sandboxctl-managed profile ids; keep this set in sync with every
+#: ``create_type`` used by a built-in provider plan.
+RESERVED_PROVIDER_PROFILE_IDS = frozenset(
+    {
+        "github",  # GITHUB_PROFILE id and create_type
+        "google-vertex-ai",  # GOOGLE_VERTEX_AI_PROFILE id and create_type
+        "anthropic",  # upstream profile type used by anthropic-direct
+    }
+)
+
+#: Every built-in provider identity a custom provider must not generate.
+RESERVED_PROVIDER_IDS = RESERVED_GATEWAY_PROVIDER_NAMES | RESERVED_PROVIDER_PROFILE_IDS
+
+
+def reserved_provider_name_collisions(custom_gateway_names: dict[str, str]) -> list[tuple[str, str]]:
+    """Return configured ids whose generated name shadows a built-in identity.
+
+    ``custom_gateway_names`` maps each configured provider id to the gateway
+    provider/profile id provisioning would create for it. A canonical id is
+    identical for all three identities, so checking the generated name also
+    protects the built-in profile id/type it would import.
+    """
+    return [
+        (provider_id, gateway_name)
+        for provider_id, gateway_name in sorted(custom_gateway_names.items())
+        if gateway_name in RESERVED_PROVIDER_IDS
+    ]
+
 
 def validate_reserved_provider_names(
     custom_gateway_names: dict[str, str],
     *,
     context: str = "custom provider",
 ) -> None:
-    """Reject custom providers that shadow a built-in gateway provider name.
+    """Reject custom providers that shadow a built-in gateway provider.
 
-    ``custom_gateway_names`` maps each configured provider id to the gateway
-    provider/profile id provisioning would create for it. Agent-scoped names
-    (pi's versioned ids) are distinct from the built-ins and therefore allowed;
-    a canonical OpenCode id that equals a built-in name is not.
+    Agent-scoped names (pi's versioned ids) are distinct from the built-ins
+    and therefore allowed; a canonical OpenCode id that equals a built-in
+    provider name, profile id, or profile type is not.
 
-    Validation happens while building the provider plan and before setup's
-    first gateway mutation, so a rejected configuration writes no provider
-    profile and imports nothing.
+    Callers must pass only providers that are in the active plan. An
+    out-of-scope provider is never imported or registered, so it cannot
+    overwrite a built-in profile; rejecting it would make one agent's
+    otherwise-safe namespaced provider block unrelated profiles.
+
+    Validation happens while building the provider plan and before the first
+    gateway mutation, so a rejected configuration writes no provider profile
+    and imports nothing.
     """
-    collisions = [
-        (provider_id, gateway_name)
-        for provider_id, gateway_name in sorted(custom_gateway_names.items())
-        if gateway_name in RESERVED_GATEWAY_PROVIDER_NAMES
-    ]
+    collisions = reserved_provider_name_collisions(custom_gateway_names)
     if not collisions:
         return
     details = ", ".join(f"{provider_id!r} -> {gateway_name!r}" for provider_id, gateway_name in collisions)
-    reserved = ", ".join(sorted(RESERVED_GATEWAY_PROVIDER_NAMES))
+    reserved = ", ".join(sorted(RESERVED_PROVIDER_IDS))
     raise ValueError(
         f"{context}: custom provider id(s) {details} collide with reserved built-in gateway "
-        f"provider name(s) ({reserved}). Rename the custom provider so it generates a distinct "
-        "gateway id; reserved names belong to sandboxctl's managed GitHub/Vertex/Anthropic providers"
+        f"provider name(s) or profile id(s)/type(s) ({reserved}). Rename the custom provider so "
+        "it generates a distinct gateway id; reserved identities belong to sandboxctl's managed "
+        "GitHub/Vertex/Anthropic providers"
     )
 
 

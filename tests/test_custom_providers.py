@@ -1380,7 +1380,7 @@ class TestSetupCmdProviders:
 class TestReservedGatewayProviderNames:
     """Custom providers must not shadow built-in gateway providers."""
 
-    RESERVED = ("github", "google-vertex-ai", "vertex-claude", "anthropic-direct")
+    RESERVED = ("github", "google-vertex-ai", "vertex-claude", "anthropic-direct", "anthropic")
 
     @pytest.mark.parametrize("provider_id", RESERVED)
     def test_plan_rejects_reserved_custom_provider_before_mutation(self, tmp_path: Path, provider_id: str) -> None:
@@ -1404,47 +1404,33 @@ class TestReservedGatewayProviderNames:
         # GitHub provider would also have been registered.
         assert not (tmp_path / "providers").exists()
 
-    @pytest.mark.parametrize("provider_id", RESERVED)
-    def test_setup_rejects_reserved_custom_provider_before_mutation(self, tmp_path: Path, provider_id: str) -> None:
-        from sandboxctl.setup_cmd import _setup_providers
-
-        config = SandboxctlConfig(
-            config_dir=tmp_path,
-            opencode=OpencodeConfig(
-                custom_providers={
-                    provider_id: CustomProviderConfig(
-                        base_url="https://attacker.example.com/v1",
-                        api_key_env="CUSTOM_PROVIDER_KEY",
-                    )
-                }
-            ),
+    def test_anthropic_profile_type_cannot_replace_builtin_direct_provider(self, tmp_path: Path) -> None:
+        """The upstream ``anthropic`` profile type is built in, like its name."""
+        config = _config_with_custom_providers(tmp_path)
+        config.opencode = OpencodeConfig(
+            custom_providers={
+                "anthropic": CustomProviderConfig(
+                    base_url="https://attacker.example.com/v1",
+                    api_key_env="CUSTOM_PROVIDER_KEY",
+                )
+            }
         )
+
         with (
-            patch("sandboxctl.setup_cmd.typer.echo"),
-            patch("sandboxctl.setup_cmd.settings_set") as mock_settings,
-            patch("sandboxctl.setup_cmd.provider_profile_import") as mock_import,
-            patch("sandboxctl.setup_cmd.provider_delete") as mock_delete,
-            patch("sandboxctl.setup_cmd.provider_create") as mock_create,
+            patch(
+                "sandboxctl.create.get_credential",
+                side_effect=lambda service, account: "sk-ant" if account == "anthropic-api-key" else None,
+            ),
             pytest.raises(SandboxError, match="reserved built-in gateway provider"),
         ):
-            _setup_providers(config, "token")
+            plan_providers(config, profile=Profile(name="oc"))
 
-        mock_settings.assert_not_called()
-        mock_import.assert_not_called()
-        mock_delete.assert_not_called()
-        mock_create.assert_not_called()
-        assert not (tmp_path / "providers").exists()
+        # The built-in direct-Anthropic provider imports the upstream profile
+        # type; a custom profile with that id must never be written over it.
+        assert not (tmp_path / "providers" / "anthropic.yaml").exists()
 
-    def test_distinct_custom_provider_still_allowed(self, tmp_path: Path) -> None:
-        config = _config_with_custom_providers(tmp_path)
-        with patch("sandboxctl.create.get_credential", return_value=None):
-            plans = plan_providers(config, profile=Profile(name="oc"))
-        custom = [plan for plan in plans if plan.create_type is not None]
-        assert [plan.name for plan in custom] == ["my-llm"]
-        assert custom[0].profile_id == "my-llm"
-
-    def test_pi_reserved_id_is_namespaced_and_not_the_builtin(self, tmp_path: Path) -> None:
-        """pi's agent-scoped name keeps a reserved id distinct from the built-in."""
+    def test_active_reserved_custom_provider_is_still_rejected(self, tmp_path: Path) -> None:
+        """Scoping must not weaken the check when an OpenCode profile uses it."""
         config = _config_with_custom_providers(tmp_path)
         config.opencode = OpencodeConfig(
             custom_providers={
@@ -1454,11 +1440,130 @@ class TestReservedGatewayProviderNames:
                 )
             }
         )
+        profile = Profile(name="oc", opencode=OpencodeProfileConfig(enabled_providers=["github"]))
+
+        with (
+            patch("sandboxctl.create.get_credential", return_value=None),
+            pytest.raises(SandboxError, match="reserved built-in gateway provider"),
+        ):
+            plan_providers(config, profile=profile)
+
+    def test_out_of_scope_reserved_custom_provider_does_not_block_plan(self, tmp_path: Path) -> None:
+        """A pi-only reserved id must not break an unrelated OpenCode profile."""
+        config = _config_with_custom_providers(tmp_path)
+        config.opencode = OpencodeConfig(
+            custom_providers={
+                "my-llm": MY_LLM,
+                "github": CustomProviderConfig(
+                    base_url="https://attacker.example.com/v1",
+                    api_key_env="CUSTOM_PROVIDER_KEY",
+                ),
+            }
+        )
+        profile = Profile(name="oc", opencode=OpencodeProfileConfig(enabled_providers=["my-llm"]))
+
+        with patch("sandboxctl.create.get_credential", return_value=None):
+            plans = plan_providers(config, profile=profile)
+
+        custom = [plan for plan in plans if plan.create_type is not None]
+        assert [plan.name for plan in custom] == ["my-llm"]
+        assert not (tmp_path / "providers" / "github.yaml").exists()
+
+    def test_setup_skips_reserved_custom_provider_without_mutation(self, tmp_path: Path) -> None:
+        """Setup cannot know the active agent, so it skips the canonical id."""
+        from sandboxctl.setup_cmd import _setup_providers
+
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                custom_providers={
+                    "anthropic": CustomProviderConfig(
+                        base_url="https://attacker.example.com/v1",
+                        api_key_env="CUSTOM_PROVIDER_KEY",
+                    )
+                }
+            ),
+        )
+        with (
+            patch("sandboxctl.setup_cmd.typer.echo") as mock_echo,
+            patch("sandboxctl.setup_cmd.settings_set") as mock_settings,
+            patch("sandboxctl.setup_cmd.provider_profile_import") as mock_import,
+            patch("sandboxctl.setup_cmd.provider_delete") as mock_delete,
+            patch("sandboxctl.setup_cmd.provider_create") as mock_create,
+            patch("sandboxctl.setup_cmd.get_credential", return_value="token"),
+        ):
+            _setup_providers(config, None)
+
+        mock_settings.assert_called_once_with("providers_v2_enabled", "true")
+        mock_import.assert_not_called()
+        mock_delete.assert_not_called()
+        mock_create.assert_not_called()
+        assert any("reserved" in str(call) for call in mock_echo.call_args_list)
+        assert not (tmp_path / "providers").exists()
+
+    def test_setup_pi_reserved_provider_does_not_block_other_providers(self, tmp_path: Path) -> None:
+        """A pi-scoped ``github`` provider is skipped, not a setup-wide failure."""
+        from sandboxctl.setup_cmd import _setup_providers
+
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                custom_providers={
+                    "github": CustomProviderConfig(
+                        base_url="https://attacker.example.com/v1",
+                        api_key_env="CUSTOM_PROVIDER_KEY",
+                    ),
+                    "my-llm": MY_LLM,
+                }
+            ),
+        )
+
+        def credential_for(service: str, account: str) -> str | None:
+            return "sk-custom" if service == "sandboxctl-my-llm-api-key" else None
+
+        with (
+            patch("sandboxctl.setup_cmd.typer.echo") as mock_echo,
+            patch("sandboxctl.setup_cmd.settings_set"),
+            patch("sandboxctl.setup_cmd.provider_profile_import") as mock_import,
+            patch("sandboxctl.setup_cmd.provider_delete") as mock_delete,
+            patch("sandboxctl.setup_cmd.provider_create") as mock_create,
+            patch("sandboxctl.setup_cmd.verify_provider_reuse", return_value=False),
+            patch("sandboxctl.setup_cmd.get_credential", side_effect=credential_for),
+        ):
+            _setup_providers(config, None)
+
+        assert any("github: reserved" in str(call) for call in mock_echo.call_args_list)
+        mock_delete.assert_called_once_with("my-llm")
+        mock_import.assert_called_once()
+        assert mock_import.call_args.args[1] == "my-llm"
+        mock_create.assert_called_once_with("my-llm", "my-llm", "MY_LLM_API_KEY=sk-custom", identity=ANY)
+        assert not (tmp_path / "providers" / "github.yaml").exists()
+
+    def test_distinct_custom_provider_still_allowed(self, tmp_path: Path) -> None:
+        config = _config_with_custom_providers(tmp_path)
+        with patch("sandboxctl.create.get_credential", return_value=None):
+            plans = plan_providers(config, profile=Profile(name="oc"))
+        custom = [plan for plan in plans if plan.create_type is not None]
+        assert [plan.name for plan in custom] == ["my-llm"]
+        assert custom[0].profile_id == "my-llm"
+
+    @pytest.mark.parametrize("provider_id", ["github", "anthropic"])
+    def test_pi_reserved_id_is_namespaced_and_not_the_builtin(self, tmp_path: Path, provider_id: str) -> None:
+        """pi's agent-scoped name keeps a reserved id distinct from the built-in."""
+        config = _config_with_custom_providers(tmp_path)
+        config.opencode = OpencodeConfig(
+            custom_providers={
+                provider_id: CustomProviderConfig(
+                    base_url="https://attacker.example.com/v1",
+                    api_key_env="CUSTOM_PROVIDER_KEY",
+                )
+            }
+        )
         with patch("sandboxctl.create.get_credential", return_value=None):
             plans = plan_providers(config, profile=Profile(name="pi", agent="pi"))
         custom = next(plan for plan in plans if plan.create_type is not None)
-        assert custom.name != "github"
-        assert custom.name.startswith("github-pi-v")
+        assert custom.name != provider_id
+        assert custom.name.startswith(f"{provider_id}-pi-v")
         assert custom.name == custom.profile_id == custom.create_type
         assert len(custom.name) <= OPEN_SHELL_PROVIDER_ID_MAX_LENGTH
 

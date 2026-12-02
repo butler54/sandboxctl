@@ -2754,6 +2754,21 @@ class TestOpenCodeProviderIdentityTransition:
         )
 
     @staticmethod
+    def _record(
+        cfg: SandboxctlConfig,
+        attachments: dict[str, tuple[str | None, str | None]],
+    ) -> None:
+        from sandboxctl.policy import record_policy_association
+
+        record_policy_association(
+            cfg,
+            "mybox",
+            "mybox",
+            "opencode",
+            opencode_provider_attachments=attachments,
+        )
+
+    @staticmethod
     def _exec(providers: dict | None, scope: dict | None = None) -> Callable[..., MagicMock]:
         def result(_name: str, script: str) -> MagicMock:
             if "sandboxctl-opencode-identity-probe" in script:
@@ -2822,8 +2837,13 @@ class TestOpenCodeProviderIdentityTransition:
         old = self._provider("https://old.example/v1")
         new = self._provider("https://new.example/v1")
         live = {"gateway": {"baseURL": old.base_url, "env": "GATEWAY_KEY"}}
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": new}),
+        )
+        self._record(cfg, {"gateway": (old.base_url, "GATEWAY_KEY")})
 
-        results, scripts, upsert, refresh = self._fix(tmp_path, new, live)
+        results, scripts, upsert, refresh = self._fix(tmp_path, new, live, cfg=cfg)
 
         assert len(results) == 1
         assert results[0].success is False
@@ -2838,9 +2858,14 @@ class TestOpenCodeProviderIdentityTransition:
     def test_same_endpoint_key_rotation_is_allowed(self, tmp_path: Path) -> None:
         provider = self._provider("https://api.example/v1")
         live = {"gateway": {"baseURL": provider.base_url, "env": "GATEWAY_KEY"}}
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": provider}),
+        )
+        self._record(cfg, {"gateway": (provider.base_url, "GATEWAY_KEY")})
         refresh = MagicMock()
 
-        results, _, _, refresh = self._fix(tmp_path, provider, live, checks=[], refresh=refresh)
+        results, _, _, refresh = self._fix(tmp_path, provider, live, checks=[], refresh=refresh, cfg=cfg)
 
         assert all(result.success for result in results)
         refresh.assert_called_once_with(
@@ -2867,8 +2892,13 @@ class TestOpenCodeProviderIdentityTransition:
     def test_same_owner_reuse_is_allowed(self, tmp_path: Path) -> None:
         provider = self._provider("https://api.example/v1", env="SHARED_KEY")
         live = {"gateway": {"baseURL": provider.base_url, "env": "SHARED_KEY"}}
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": provider}),
+        )
+        self._record(cfg, {"gateway": (provider.base_url, "SHARED_KEY")})
 
-        results, _, upsert, _ = self._fix(tmp_path, provider, live)
+        results, _, upsert, _ = self._fix(tmp_path, provider, live, cfg=cfg)
 
         assert results[0].success is True
         assert "SHARED_KEY" in results[0].details
@@ -2942,6 +2972,26 @@ class TestOpenCodeProviderIdentityTransition:
         assert results[0].name == "provider identity"
         assert results[0].success is False
         assert "added second" in results[0].details
+        assert "Recreate the sandbox" in results[0].details
+        upsert.assert_not_called()
+        refresh.assert_not_called()
+        assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
+
+    def test_trusted_empty_record_rejects_provider_addition(self, tmp_path: Path) -> None:
+        """An empty current-version record proves nothing was attached at create."""
+        gateway = self._provider("https://api.example/v1")
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": gateway}),
+        )
+        self._record(cfg, {})
+        live = {"gateway": {"baseURL": gateway.base_url, "env": "GATEWAY_KEY"}}
+
+        results, scripts, upsert, refresh = self._fix(tmp_path, gateway, live, cfg=cfg)
+
+        assert results[0].success is False
+        assert results[0].name == "provider identity"
+        assert "added gateway" in results[0].details
         assert "Recreate the sandbox" in results[0].details
         upsert.assert_not_called()
         refresh.assert_not_called()
@@ -3035,21 +3085,20 @@ class TestOpenCodeProviderIdentityTransition:
         assert len(results) == 1
         assert results[0].name == "provider identity"
         assert results[0].success is False
-        assert "attachment state is unknown" in results[0].details
+        assert "no trusted creation-time" in results[0].details
         assert "Recreate the sandbox" in results[0].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
 
-    def test_pre_upgrade_live_scope_is_not_attachment_evidence(self, tmp_path: Path) -> None:
-        """A mutable live scope can never prove (or disprove) attachment.
+    def test_no_trusted_record_rejects_provider_declared_in_live_patch(self, tmp_path: Path) -> None:
+        """Without an attachment record, a declared live block is not evidence.
 
-        No attachment set was persisted. The live patch declares the second
-        provider but its scope says it was disabled at create. Treating that
-        scope as creation-time evidence is unsafe: an older ``doctor --fix``
-        may have rewritten it without attaching anything. With unchanged
-        identities this is a same-endpoint secret rotation, not a provider
-        change, so the push is allowed.
+        The second provider was disabled at create but its block was still
+        declared in the live OPENCODE_CONFIG_CONTENT. Enabling it must not pass
+        just because the live provider identity looks unchanged: there is no
+        gateway attachment or egress rule behind the block and no trusted
+        record to prove otherwise.
         """
         gateway = self._provider("https://api.example/v1")
         second = self._provider("https://second.example/v1", env="SECOND_KEY")
@@ -3078,12 +3127,18 @@ class TestOpenCodeProviderIdentityTransition:
             live_scope=live_scope,
         )
 
-        assert all(result.success for result in results)
-        refresh.assert_called_once_with("mybox", ANY, ANY, check_live_transition=True)
+        assert len(results) == 1
+        assert results[0].name == "provider identity"
+        assert results[0].success is False
+        assert "no trusted creation-time" in results[0].details
+        assert "Declared provider blocks and the live provider scope are not attachment evidence" in results[0].details
+        assert "Recreate the sandbox" in results[0].details
+        refresh.assert_not_called()
 
-    def test_pre_upgrade_scope_less_live_identity_is_compared(self, tmp_path: Path) -> None:
-        """Without a persisted set, identity comparison does not need a scope."""
+    def test_no_trusted_record_requires_recreation_even_with_identical_live_identity(self, tmp_path: Path) -> None:
+        """Live identity/scope is mutable and can never stand in for the record."""
         from sandboxctl.create import _assert_opencode_live_transition_safe
+        from sandboxctl.openshell import SandboxError
 
         provider = self._provider("https://api.example/v1")
         cfg = SandboxctlConfig(
@@ -3103,34 +3158,81 @@ class TestOpenCodeProviderIdentityTransition:
                 return_value=("ok", identity, None),
             ),
         ):
-            # Same identity: same-endpoint key rotation, no recreation needed.
+            with pytest.raises(SandboxError, match="no trusted creation-time"):
+                _assert_opencode_live_transition_safe("mybox", cfg, profile)
+
+    def test_no_trusted_record_without_custom_providers_is_safe(self, tmp_path: Path) -> None:
+        """No endpoint-bearing provider means there is no attachment transition."""
+        from sandboxctl.create import _assert_opencode_live_transition_safe
+
+        cfg = SandboxctlConfig(config_dir=tmp_path, opencode=OpencodeConfig())
+        profile = Profile(name="mybox", agent="opencode")
+
+        with patch(
+            "sandboxctl.create.lookup_opencode_provider_attachments",
+            return_value=None,
+        ):
             _assert_opencode_live_transition_safe("mybox", cfg, profile)
 
-    def test_pre_upgrade_endpoint_change_is_refused_despite_live_scope(self, tmp_path: Path) -> None:
-        """A real identity change is still detected when the live scope hides it."""
-        gateway = self._provider("https://old.example/v1")
-        second = self._provider("https://second.example/v1", env="SECOND_KEY")
+    def test_untrusted_record_without_custom_providers_is_safe(self, tmp_path: Path) -> None:
+        """An untrusted record only blocks a push that declares a provider."""
+        from sandboxctl.create import _assert_opencode_live_transition_safe
+        from sandboxctl.policy import ProviderAttachmentStateError
+
+        cfg = SandboxctlConfig(config_dir=tmp_path, opencode=OpencodeConfig())
+        profile = Profile(name="mybox", agent="opencode")
+
+        with patch(
+            "sandboxctl.create.lookup_opencode_provider_attachments",
+            side_effect=ProviderAttachmentStateError("legacy schema"),
+        ):
+            _assert_opencode_live_transition_safe("mybox", cfg, profile)
+
+    def test_legacy_attachment_record_is_untrusted_and_requires_recreation(self, tmp_path: Path) -> None:
+        """An unversioned record may hold a pre-fix (overridden) endpoint.
+
+        Versioning is the only way to distinguish a record whose endpoint was
+        verified against the registered provider from one an older writer
+        derived from the merged/profile config. Treat the old schema as
+        unknown even when the live identity currently matches.
+        """
+        provider = self._provider("https://api.example/v1")
         cfg = SandboxctlConfig(
             config_dir=tmp_path,
-            opencode=OpencodeConfig(custom_providers={"gateway": gateway, "second": second}),
+            opencode=OpencodeConfig(custom_providers={"gateway": provider}),
         )
-        live = {
-            "gateway": {"baseURL": "https://new.example/v1", "env": "GATEWAY_KEY"},
-            "second": {"baseURL": second.base_url, "env": "SECOND_KEY"},
-        }
-        live_scope = {"enabled": None, "disabled": ["gateway"]}
+        store = tmp_path / "sandboxes.json"
+        store.write_text(
+            json.dumps(
+                {
+                    "sandboxes": {
+                        "mybox": {
+                            "profile": "mybox",
+                            "agent": "opencode",
+                            "opencode_provider_attachments": json.dumps(
+                                {"gateway": {"baseURL": provider.base_url, "env": "GATEWAY_KEY"}}
+                            ),
+                        }
+                    }
+                }
+            )
+        )
+        live = {"gateway": {"baseURL": provider.base_url, "env": "GATEWAY_KEY"}}
+        refresh = MagicMock()
 
         results, _, upsert, refresh = self._fix(
             tmp_path,
-            gateway,
+            provider,
             live,
+            checks=[],
+            refresh=refresh,
             cfg=cfg,
-            live_scope=live_scope,
         )
 
         assert results[0].name == "provider identity"
         assert results[0].success is False
-        assert "changes endpoint" in results[0].details
+        assert "untrusted schema" in results[0].details
+        assert "attachment state is unknown" in results[0].details
         assert "Recreate the sandbox" in results[0].details
         upsert.assert_not_called()
         refresh.assert_not_called()
@@ -3177,6 +3279,11 @@ class TestOpenCodeProviderIdentityTransition:
             ),
         )
         live = {"gateway": {"baseURL": provider.base_url, "env": "GATEWAY_KEY"}}
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": provider}),
+        )
+        self._record(cfg, {"gateway": (provider.base_url, "GATEWAY_KEY")})
         refresh = MagicMock()
 
         results, _, _, refresh = self._fix(
@@ -3186,13 +3293,14 @@ class TestOpenCodeProviderIdentityTransition:
             checks=[],
             refresh=refresh,
             profile=profile,
+            cfg=cfg,
         )
 
         assert all(result.success for result in results)
         refresh.assert_called_once_with("mybox", ANY, ANY, check_live_transition=True)
 
-    def test_pre_upgrade_provider_removal_is_refused(self, tmp_path: Path) -> None:
-        """A live provider missing from the desired set is still a change."""
+    def test_no_trusted_record_refuses_before_comparing_live_removal(self, tmp_path: Path) -> None:
+        """A live provider missing from the desired set is not proof by itself."""
         gateway = self._provider("https://api.example/v1")
         second = self._provider("https://second.example/v1", env="SECOND_KEY")
         live = {
@@ -3204,7 +3312,7 @@ class TestOpenCodeProviderIdentityTransition:
 
         assert results[0].name == "provider identity"
         assert results[0].success is False
-        assert "removed second" in results[0].details
+        assert "no trusted creation-time" in results[0].details
         assert "Recreate the sandbox" in results[0].details
         upsert.assert_not_called()
         refresh.assert_not_called()

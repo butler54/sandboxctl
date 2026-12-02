@@ -107,6 +107,48 @@ class TestAssociationStore:
         with pytest.raises(ProviderAttachmentStateError, match="not valid JSON"):
             lookup_opencode_provider_attachments(config, "box")
 
+    def test_unversioned_provider_attachments_are_untrusted(self, tmp_path: Path) -> None:
+        """Older writers could record a profile-overridden endpoint."""
+        config = _config_with_policy(tmp_path)
+        legacy = json.dumps({"gateway": {"baseURL": "https://api.example/v1", "env": "GATEWAY_KEY"}})
+        store = tmp_path / "sandboxes.json"
+        store.write_text(
+            json.dumps({"sandboxes": {"box": {"profile": "dev", "opencode_provider_attachments": legacy}}})
+        )
+
+        with pytest.raises(ProviderAttachmentStateError, match="untrusted schema"):
+            lookup_opencode_provider_attachments(config, "box")
+
+    def test_unknown_attachment_schema_version_is_untrusted(self, tmp_path: Path) -> None:
+        config = _config_with_policy(tmp_path)
+        future = json.dumps({"version": 99, "providers": {}})
+        store = tmp_path / "sandboxes.json"
+        store.write_text(
+            json.dumps({"sandboxes": {"box": {"profile": "dev", "opencode_provider_attachments": future}}})
+        )
+
+        with pytest.raises(ProviderAttachmentStateError, match="untrusted schema"):
+            lookup_opencode_provider_attachments(config, "box")
+
+    def test_versioned_record_without_provider_map_is_untrusted(self, tmp_path: Path) -> None:
+        config = _config_with_policy(tmp_path)
+        store = tmp_path / "sandboxes.json"
+        store.write_text(
+            json.dumps(
+                {
+                    "sandboxes": {
+                        "box": {
+                            "profile": "dev",
+                            "opencode_provider_attachments": json.dumps({"version": 2}),
+                        }
+                    }
+                }
+            )
+        )
+
+        with pytest.raises(ProviderAttachmentStateError, match="provider map"):
+            lookup_opencode_provider_attachments(config, "box")
+
     def test_missing_file_reads_empty(self, tmp_path: Path) -> None:
         config = _config_with_policy(tmp_path)
         assert lookup_policy_association(config, "box") is None

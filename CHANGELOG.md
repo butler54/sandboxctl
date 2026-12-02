@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.6.17 (2026-12-02)
+
+### Bug Fixes
+
+- **ssh**: Block use of ambiguous managed aliases
+  ([`465e930`](https://github.com/butler54/sandboxctl/commit/465e9300535f2923fc54889ad093d5bcb9e95317))
+
+
 ## v2.6.16 (2026-12-02)
 
 ### Bug Fixes

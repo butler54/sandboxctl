@@ -1068,6 +1068,124 @@ ALL_CHECKS: list[CredentialCheck] = [
 
 
 # ---------------------------------------------------------------------------
+# Remote MCP auth status (#239/#242 lifecycle)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class RemoteMcpStatus:
+    """Outcome of the remote-MCP auth check for one sandbox.
+
+    The check is advisory: ``not_connected`` servers are surfaced with the
+    exact ``sandboxctl mcp-auth`` remediation, but the doctor run never
+    fails because of them (auth needs an interactive browser handshake).
+    ``error`` is set only when the sandbox could not be probed at all.
+    """
+
+    declared: list[str] = field(default_factory=list)
+    not_connected: list[str] = field(default_factory=list)
+    error: str | None = None
+
+
+def remote_mcp_servers_from_fragment(fragment: dict | None) -> list[str]:
+    """Names of remote MCP servers declared in an ``[opencode.config]`` fragment.
+
+    Handles the flat V1 ``mcp`` shape (``mcp.<server> = {type = "remote",
+    ...}``) defensively: a missing/non-dict ``mcp`` section, non-dict
+    entries, or entries without ``type = "remote"`` (e.g. local/stdio
+    servers) are ignored rather than raising.
+    """
+    if not isinstance(fragment, dict):
+        return []
+    mcp = fragment.get("mcp")
+    if not isinstance(mcp, dict):
+        return []
+    servers: list[str] = []
+    for name, spec in mcp.items():
+        if isinstance(spec, dict) and spec.get("type") == "remote":
+            servers.append(str(name))
+    return servers
+
+
+# Prints one remote MCP server name per line (parsed from the sandbox's
+# live OPENCODE_CONFIG_CONTENT); prints nothing when the config is absent
+# or unparseable.
+_REMOTE_MCP_PROBE_SCRIPT = (
+    "source /sandbox/.bashrc 2>/dev/null\n"
+    "python3 - <<'PYEOF'\n"
+    "import json, os\n"
+    "raw = os.environ.get('OPENCODE_CONFIG_CONTENT', '')\n"
+    "try:\n"
+    "    config = json.loads(raw) if raw.strip() else {}\n"
+    "except Exception:\n"
+    "    raise SystemExit(0)\n"
+    "mcp = config.get('mcp') or {}\n"
+    "if isinstance(mcp, dict):\n"
+    "    for name, spec in mcp.items():\n"
+    "        if isinstance(spec, dict) and spec.get('type') == 'remote':\n"
+    "            print(name)\n"
+    "PYEOF\n"
+)
+
+
+def _declared_from_profile(sandbox_name: str, config: SandboxctlConfig) -> list[str]:
+    """Remote MCP servers declared by the sandbox's associated profile, if any."""
+    try:
+        from sandboxctl.policy import resolve_policy_profile
+
+        profile_name = resolve_policy_profile(sandbox_name, config)
+        if profile_name is None:
+            return []
+        profile = load_profile(profile_name, config)
+    except Exception:  # noqa: BLE001 — no profile / load failure reads as none
+        return []
+    return remote_mcp_servers_from_fragment(profile.opencode.config)
+
+
+def _declared_in_sandbox(sandbox_name: str) -> list[str]:
+    """Remote MCP servers declared in the sandbox's live OPENCODE_CONFIG_CONTENT."""
+    try:
+        outcome = osh.sandbox_exec_pipe_result(sandbox_name, _REMOTE_MCP_PROBE_SCRIPT)
+    except Exception:  # noqa: BLE001 — unreachable sandbox / missing CLI reads as none
+        return []
+    if outcome.exit_code != 0:
+        return []
+    return [line.strip() for line in outcome.stdout.splitlines() if line.strip()]
+
+
+def check_remote_mcp_auth(sandbox_name: str, config: SandboxctlConfig) -> RemoteMcpStatus:
+    """Compare declared remote MCP servers with their live connection status.
+
+    Declared servers come from both the associated profile's
+    ``[opencode.config]`` fragment and the sandbox's live
+    ``OPENCODE_CONFIG_CONTENT`` (union — handles a renamed/edited profile
+    as well as a sandbox created before the fragment existed). Connection
+    status comes from ``opencode mcp list`` inside the sandbox, reusing
+    mcp-auth's parser. Never raises and never prints tokens: only server
+    names and statuses are reported.
+    """
+    status = RemoteMcpStatus()
+    declared = sorted(set(_declared_from_profile(sandbox_name, config)) | set(_declared_in_sandbox(sandbox_name)))
+    if not declared:
+        # Nothing declared → nothing to auth; the check passes (skips).
+        return status
+    status.declared = declared
+
+    list_script = "source /sandbox/.bashrc 2>/dev/null\nopencode mcp list 2>&1"
+    try:
+        outcome = osh.sandbox_exec_pipe_result(sandbox_name, list_script)
+        list_output = outcome.stdout + "\n" + outcome.stderr
+    except Exception as exc:  # noqa: BLE001 — unreachable sandbox / missing CLI
+        status.error = f"could not run 'opencode mcp list' in the sandbox: {exc}"
+        return status
+
+    from sandboxctl.mcp_auth import mcp_server_connected
+
+    status.not_connected = [server for server in declared if not mcp_server_connected(list_output, server)]
+    return status
+
+
+# ---------------------------------------------------------------------------
 # Inbound SSH (alias resolution + keepalive)
 # ---------------------------------------------------------------------------
 

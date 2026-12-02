@@ -165,6 +165,13 @@ credentials, attachment records, and profile scope. Agent-scoped (pi) provider
 names also carry a naming-scheme version so a provider pinned by an older
 sandboxctl can coexist with the current identity.
 
+OpenShell 0.1.7 limits a provider type to 64 characters. Since the same
+generated value is used as the provider name, type, profile id, and composed
+policy rule, sandboxctl bounds every one of them to that limit. When the
+readable portion is too long it is truncated and the identity-bearing digest
+suffix is kept, so distinct providers and agents still get distinct names.
+Short ids are unaffected.
+
 > **Migration note:** the `matilda = true` shorthand was removed (the service
 > is no longer free). Declare any OpenAI-compatible provider under
 > `[opencode.custom_providers.<id>]` instead.

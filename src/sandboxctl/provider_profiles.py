@@ -15,7 +15,15 @@ from sandboxctl.policy import OPENCODE_POLICY_BINARIES, PI_POLICY_BINARIES
 # part of every agent-scoped gateway name, so a pinned provider created by an
 # older naming scheme can coexist with the new one instead of being mistaken
 # for a same-name provider whose type/credentials must be replaced.
-PROVIDER_GATEWAY_ID_VERSION = 2
+#
+# v3 bounds every generated id to OpenShell's 64-character provider-type limit.
+PROVIDER_GATEWAY_ID_VERSION = 3
+
+# OpenShell 0.1.7 rejects a provider *type* longer than 64 characters. A
+# sandboxctl-managed gateway provider reuses one generated id as its name,
+# type, profile id, and composed ``_provider_<id>`` policy rule, so every one
+# of those must be bounded to this single limit.
+OPEN_SHELL_PROVIDER_ID_MAX_LENGTH = 64
 
 # Length of the collision digest appended when a configured provider id cannot
 # be used verbatim as an OpenShell id. Twelve hex digits keep accidental
@@ -29,6 +37,33 @@ _PROVIDER_ID_DIGEST_LENGTH = 12
 _PROVIDER_ID_NON_KEBAB_RE = re.compile(r"[^a-z0-9]+")
 
 
+def bounded_provider_id(provider_id: str, *, suffix: str = "") -> str:
+    """Bound a generated provider id to OpenShell's provider-type limit.
+
+    ``suffix`` is the identity-bearing tail of the generated id (an agent
+    token, naming-scheme version, and collision digest, for example). When the
+    readable prefix must shrink, the suffix is preserved intact so two
+    identities that share a long prefix still produce different names. If even
+    the suffix would not fit, a digest of the whole candidate becomes the tail.
+
+    Truncation is only applied when needed, so existing short ids keep their
+    current names.
+    """
+    candidate = f"{provider_id}{suffix}"
+    if len(candidate) <= OPEN_SHELL_PROVIDER_ID_MAX_LENGTH:
+        return candidate
+    if suffix and len(suffix) < OPEN_SHELL_PROVIDER_ID_MAX_LENGTH:
+        keep = OPEN_SHELL_PROVIDER_ID_MAX_LENGTH - len(suffix)
+        prefix = provider_id[:keep].rstrip("-") or "provider"
+        bounded = f"{prefix}{suffix}"
+        if len(bounded) <= OPEN_SHELL_PROVIDER_ID_MAX_LENGTH:
+            return bounded
+    digest = hashlib.sha256(candidate.encode("utf-8")).hexdigest()[:_PROVIDER_ID_DIGEST_LENGTH]
+    keep = OPEN_SHELL_PROVIDER_ID_MAX_LENGTH - _PROVIDER_ID_DIGEST_LENGTH - 1
+    prefix = provider_id[:keep].rstrip("-") or "provider"
+    return f"{prefix}-{digest}"
+
+
 def kebab_provider_id(provider_id: str) -> str:
     """Return an OpenShell-safe kebab-case id for a configured provider id.
 
@@ -37,14 +72,18 @@ def kebab_provider_id(provider_id: str) -> str:
     ``my.llm``) gets a digest of its exact spelling. That keeps the rewrite
     collision-safe: ``my_llm`` and ``my-llm`` normalize to different gateway
     ids, and two different ids can never collapse onto the same generated id.
+
+    The result is always bounded to OpenShell's 64-character provider-type
+    limit. Rewritten ids keep their exact-spelling digest as the suffix; a
+    canonical id that is itself too long gets a digest of its full spelling.
     """
     normalized = _PROVIDER_ID_NON_KEBAB_RE.sub("-", provider_id.lower()).strip("-")
     if not normalized:
         normalized = "provider"
     if normalized == provider_id:
-        return provider_id
+        return bounded_provider_id(provider_id)
     digest = hashlib.sha256(provider_id.encode("utf-8")).hexdigest()[:_PROVIDER_ID_DIGEST_LENGTH]
-    return f"{normalized}-{digest}"
+    return bounded_provider_id(normalized, suffix=f"-{digest}")
 
 
 # OpenShell 0.1 no longer ships the Vertex profile with the local gateway. Keep

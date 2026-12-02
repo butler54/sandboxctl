@@ -2841,6 +2841,57 @@ def _plan_credential(service: object, account: str) -> str | None:
     return get_credential(service, account)
 
 
+def _provider_plan_credential_keys(plan: ProviderPlan) -> tuple[str, ...]:
+    """Credential reference(s) a plan registers on the gateway.
+
+    Explicit credentials are named by ``env_assignment``. ``--from-gcloud-adc``
+    has no credential argument, so derive the key OpenShell will use from the
+    profile's ADC credential (the oauth2-refresh credential with the three ADC
+    material keys). Never assume a key we cannot verify.
+    """
+    if plan.env_assignment:
+        return (plan.env_assignment,)
+    if not plan.from_gcloud_adc or not plan.rendered:
+        return ()
+    try:
+        profile = yaml.safe_load(plan.rendered)
+    except yaml.YAMLError:
+        return ()
+    credentials = profile.get("credentials") if isinstance(profile, dict) else None
+    if not isinstance(credentials, list):
+        return ()
+    required_material = {"client_id", "client_secret", "refresh_token"}
+    for credential in credentials:
+        if not isinstance(credential, dict):
+            continue
+        refresh = credential.get("refresh")
+        if not isinstance(refresh, dict) or refresh.get("strategy") != "oauth2_refresh_token":
+            continue
+        material = refresh.get("material")
+        names = (
+            {entry.get("name") for entry in material if isinstance(entry, dict) and isinstance(entry.get("name"), str)}
+            if isinstance(material, list)
+            else set()
+        )
+        if not required_material <= names:
+            continue
+        env_vars = credential.get("env_vars")
+        if isinstance(env_vars, list) and env_vars and isinstance(env_vars[0], str):
+            return (env_vars[0],)
+    return ()
+
+
+def _provider_plan_identity(plan: ProviderPlan) -> osh.ProviderIdentity | None:
+    """Identity a provider registration will have on the gateway (no secrets)."""
+    if plan.create_type is None:
+        return None
+    return osh.provider_identity_from_profile(
+        plan.create_type,
+        _provider_plan_credential_keys(plan),
+        plan.rendered,
+    )
+
+
 def _profile_endpoint_identities(profile: object) -> set[tuple[str, int | str]]:
     """Return the endpoint identities of a provider profile mapping."""
     endpoints = profile.get("endpoints", []) if isinstance(profile, dict) else []
@@ -3039,6 +3090,7 @@ def setup_providers(
         if plan.skip_message:
             typer.echo(plan.skip_message)
             continue
+        identity = _provider_plan_identity(plan)
         if plan.enable_providers_v2:
             # OpenShell 0.1 requires the managed profile to exist before a
             # provider can be created from it.
@@ -3047,7 +3099,7 @@ def setup_providers(
             _write_provider_yaml(plan.yaml_path, plan.rendered)
             osh.provider_profile_import(plan.yaml_path, plan.profile_id, gateway=gateway)
         if plan.from_gcloud_adc:
-            osh.provider_create(plan.name, plan.create_type, from_gcloud_adc=True, gateway=gateway)
+            osh.provider_create(plan.name, plan.create_type, from_gcloud_adc=True, gateway=gateway, identity=identity)
         elif plan.credential_service is not None:
             credential = get_credential(plan.credential_service, plan.credential_account or "")
             if not credential:
@@ -3055,9 +3107,15 @@ def setup_providers(
                     raise RuntimeError(_missing_credential_message(plan.name, plan.credential_service))
                 typer.echo(f"  {plan.name}: no keychain entry, skipped")
                 continue
-            osh.provider_create(plan.name, plan.create_type, f"{plan.env_assignment}={credential}", gateway=gateway)
+            osh.provider_create(
+                plan.name,
+                plan.create_type,
+                f"{plan.env_assignment}={credential}",
+                gateway=gateway,
+                identity=identity,
+            )
         else:
-            osh.provider_create(plan.name, plan.create_type, gateway=gateway)
+            osh.provider_create(plan.name, plan.create_type, gateway=gateway, identity=identity)
         providers.append(plan.name)
     return providers
 

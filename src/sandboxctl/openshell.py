@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import shlex
 import subprocess
 import time
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
+
+import yaml
 
 
 class SandboxError(Exception):
@@ -520,6 +524,190 @@ def provider_list(gateway: str | None = None) -> str:
     return result.stdout
 
 
+# Gateway providers are reused when a running sandbox pins them (delete is a
+# no-op and create reports "already exists"). Reuse is only safe when the
+# existing provider object is the one this request asked for: the same
+# provider type, credential references, config keys, and endpoints. The
+# label records a digest of that non-secret identity at creation time; a
+# provider without the label predates the check and is therefore *unknown*
+# and must fail closed. Never trust the requested identity just because the
+# gateway refused to create a duplicate.
+_PROVIDER_IDENTITY_LABEL = "sandboxctl-provider-identity"
+_PROVIDER_IDENTITY_DIGEST_LENGTH = 32
+
+
+@dataclass(frozen=True)
+class ProviderIdentity:
+    """Non-secret identity of a gateway provider registration.
+
+    ``endpoints`` are ``(host, port, path, protocol)`` tuples from the
+    provider profile; ports are normalized to strings so the digest is stable
+    across YAML scalar types. Credential *values* are never part of the
+    identity (and are never read back from the gateway); only the credential
+    reference/key names are.
+    """
+
+    provider_type: str
+    credential_keys: tuple[str, ...] = ()
+    config_keys: tuple[str, ...] = ()
+    endpoints: tuple[tuple[str, str, str, str], ...] = ()
+
+    def digest(self) -> str:
+        payload = {
+            "provider_type": self.provider_type,
+            "credential_keys": sorted(set(self.credential_keys)),
+            "config_keys": sorted(set(self.config_keys)),
+            "endpoints": sorted(
+                {(str(host), str(port), str(path), str(protocol)) for host, port, path, protocol in self.endpoints}
+            ),
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:_PROVIDER_IDENTITY_DIGEST_LENGTH]
+
+
+def provider_identity_from_profile(
+    provider_type: str,
+    credential_keys: Iterable[str],
+    profile: str | None,
+) -> ProviderIdentity:
+    """Build the identity a provider registration will have on the gateway.
+
+    The profile is the rendered provider profile that will be imported before
+    the provider is created. Parsing failures produce an empty endpoint set;
+    callers must treat that as unverifiable rather than silently matching a
+    different endpoint.
+    """
+    endpoints: tuple[tuple[str, str, str, str], ...] = ()
+    if profile:
+        try:
+            data = yaml.safe_load(profile)
+        except yaml.YAMLError:
+            data = None
+        if isinstance(data, dict):
+            raw_endpoints = data.get("endpoints")
+            if isinstance(raw_endpoints, list):
+                parsed: set[tuple[str, str, str, str]] = set()
+                for endpoint in raw_endpoints:
+                    if not isinstance(endpoint, dict):
+                        continue
+                    host, port = endpoint.get("host"), endpoint.get("port")
+                    if not isinstance(host, str) or not (isinstance(port, int) or (isinstance(port, str) and port)):
+                        continue
+                    path = endpoint.get("path") if isinstance(endpoint.get("path"), str) else ""
+                    protocol = endpoint.get("protocol") if isinstance(endpoint.get("protocol"), str) else ""
+                    parsed.add((host, str(port), path, protocol))
+                endpoints = tuple(sorted(parsed))
+    return ProviderIdentity(
+        provider_type=provider_type,
+        credential_keys=tuple(sorted(set(credential_keys))),
+        endpoints=endpoints,
+    )
+
+
+def _provider_identity_from_arguments(provider_type: str, credential: str) -> ProviderIdentity:
+    """Best-effort identity for direct callers that did not pass one.
+
+    Only the credential reference is available from the create argument. ADC
+    providers have no credential argument, so callers creating one must pass
+    an explicit identity or reuse will fail closed.
+    """
+    credential_keys: tuple[str, ...] = ()
+    if credential:
+        key = credential.split("=", 1)[0].strip()
+        if key:
+            credential_keys = (key,)
+    return ProviderIdentity(provider_type=provider_type, credential_keys=credential_keys)
+
+
+def _string_list(value: object) -> list[str] | None:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        return None
+    return value
+
+
+def _provider_list_entries(gateway: str | None) -> list[dict]:
+    """Read the gateway's providers as structured JSON (keys only, no values)."""
+    entries: list[dict] = []
+    page_token = ""
+    for _ in range(100):
+        cmd = ["openshell", "provider", "list", "--output", "json", "--page-size", "100"]
+        if page_token:
+            cmd += ["--page-token", page_token]
+        result = _run(cmd, check=False, capture=True, env=_cli_env(gateway))
+        if result.returncode != 0:
+            details = (result.stderr or result.stdout).strip()
+            message = "provider list failed while verifying an existing provider"
+            if details:
+                message = f"{message}: {details}"
+            raise SandboxError(message)
+        try:
+            payload = json.loads(result.stdout)
+        except (TypeError, ValueError) as exc:
+            raise SandboxError("provider list returned invalid JSON while verifying an existing provider") from exc
+        providers = payload.get("providers") if isinstance(payload, dict) else None
+        if not isinstance(providers, list):
+            raise SandboxError("provider list returned an unexpected payload while verifying an existing provider")
+        entries.extend(item for item in providers if isinstance(item, dict))
+        next_token = payload.get("next_page_token") if isinstance(payload, dict) else None
+        if not isinstance(next_token, str) or not next_token:
+            return entries
+        page_token = next_token
+    raise SandboxError("provider list pagination did not terminate while verifying an existing provider")
+
+
+def _lookup_existing_provider(name: str, gateway: str | None) -> dict | None:
+    matches = [entry for entry in _provider_list_entries(gateway) if entry.get("name") == name]
+    if len(matches) > 1:
+        raise SandboxError(f"multiple gateway providers are named '{name}'")
+    return matches[0] if matches else None
+
+
+def _provider_reuse_failure(name: str, reason: str) -> SandboxError:
+    return SandboxError(
+        f"gateway provider '{name}' already exists but sandboxctl could not verify that it "
+        f"matches this request: {reason}. Refusing to reuse it because a running sandbox may "
+        "be pinning an old endpoint or credential, which would then be attached to the new "
+        "sandbox. The requested provider identity was not recorded as trusted. Remove the "
+        f"sandbox using this provider, delete it with 'openshell provider delete {name}' (and "
+        "recreate that sandbox), then retry."
+    )
+
+
+def _assert_provider_identity(name: str, existing: dict, expected: ProviderIdentity) -> None:
+    problems: list[str] = []
+
+    existing_type = existing.get("type")
+    if existing_type != expected.provider_type:
+        problems.append(f"provider type is {existing_type!r}, requested {expected.provider_type!r}")
+
+    existing_credentials = _string_list(existing.get("credential_keys"))
+    if existing_credentials is None:
+        problems.append("credential references are unavailable")
+    elif frozenset(existing_credentials) != frozenset(expected.credential_keys):
+        problems.append(
+            f"credential references {sorted(set(existing_credentials))} do not match requested "
+            f"{sorted(set(expected.credential_keys))}"
+        )
+
+    existing_config = _string_list(existing.get("config_keys", []))
+    if existing_config is None:
+        problems.append("config keys are unavailable")
+    elif frozenset(existing_config) != frozenset(expected.config_keys):
+        problems.append(
+            f"config keys {sorted(set(existing_config))} do not match requested {sorted(set(expected.config_keys))}"
+        )
+
+    labels = existing.get("labels")
+    recorded = labels.get(_PROVIDER_IDENTITY_LABEL) if isinstance(labels, dict) else None
+    if not isinstance(recorded, str) or not recorded:
+        problems.append("no sandboxctl identity label is attached to the provider")
+    elif recorded != expected.digest():
+        problems.append("the attached endpoint/credential identity differs from the request")
+
+    if problems:
+        raise _provider_reuse_failure(name, "; ".join(problems))
+
+
 def provider_create(
     name: str,
     provider_type: str,
@@ -527,22 +715,31 @@ def provider_create(
     *,
     from_gcloud_adc: bool = False,
     gateway: str | None = None,
+    identity: ProviderIdentity | None = None,
 ) -> None:
     env = _cli_env(gateway)
+    expected = identity or _provider_identity_from_arguments(provider_type, credential)
     # Delete first so stale credentials are never inherited (upsert semantics).
     # No-op when the provider does not exist (check=False).
     _run(["openshell", "provider", "delete", name], check=False, capture=True, env=env)
     cmd = ["openshell", "provider", "create", "--name", name, "--type", provider_type]
     cmd += ["--from-gcloud-adc"] if from_gcloud_adc else ["--credential", credential]
-    # Capture output so we can suppress the benign "already exists" case (#121):
-    # the preceding delete can no-op when the provider is still attached to a running
-    # sandbox, leaving the create to report an already-exists error. That's harmless —
-    # the existing provider is reused — so it should not surface as a raw error. Any
-    # other failure is surfaced to the user.
+    # Record the request's non-secret identity on the provider. If a running
+    # sandbox pins the old provider, the create reports "already exists"; that
+    # is only a benign reuse when the existing object carries the same label
+    # and the same type/credential/config fields. Otherwise fail closed.
+    cmd += ["--label", f"{_PROVIDER_IDENTITY_LABEL}={expected.digest()}"]
     result = _run(cmd, check=False, capture=True, env=env)
     if result.returncode != 0:
         combined = f"{result.stdout}\n{result.stderr}"
         if "already exists" in combined:
+            try:
+                existing = _lookup_existing_provider(name, gateway)
+            except SandboxError as exc:
+                raise _provider_reuse_failure(name, f"the existing provider could not be inspected ({exc})") from exc
+            if existing is None:
+                raise _provider_reuse_failure(name, "the gateway did not return the existing provider")
+            _assert_provider_identity(name, existing, expected)
             return
         details = combined.strip()
         message = f"provider create failed for '{name}'"

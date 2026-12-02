@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from sandboxctl.openshell import (
+    _PROVIDER_IDENTITY_LABEL,
+    ProviderIdentity,
     SandboxError,
     SshAliasAmbiguityError,
     ensure_ssh_keepalive,
     gateway_status,
     provider_create,
+    provider_identity_from_profile,
     provider_profile_import,
     sandbox_create,
     sandbox_delete,
@@ -26,6 +30,7 @@ from sandboxctl.openshell import (
     ssh_alias_ambiguity,
     update_local_ssh_config,
 )
+from sandboxctl.provider_profiles import GOOGLE_VERTEX_AI_PROFILE
 
 pytestmark = pytest.mark.integration
 
@@ -958,6 +963,7 @@ class TestProviderCreate:
             assert "github" in cmd
             assert "--type" in cmd
             assert "--credential" in cmd
+            assert "--label" in cmd
 
     def test_deletes_before_create(self) -> None:
         """provider_create deletes first so stale credentials are never inherited (#92)."""
@@ -985,18 +991,142 @@ class TestProviderCreate:
             assert "--type" in create_cmd
             assert "google-vertex-ai" in create_cmd
 
-    def test_already_exists_is_suppressed(self, capsys: pytest.CaptureFixture[str]) -> None:
-        """A benign 'already exists' create failure is not surfaced as an error (#121)."""
-        with patch("sandboxctl.openshell._run") as mock_run:
-            mock_run.return_value = MagicMock(
-                returncode=1,
-                stdout="",
-                stderr="message: provider already exists",
-            )
-            provider_create("vertex-claude", "google-vertex-ai", from_gcloud_adc=True)
+    def test_already_exists_with_verified_identity_is_reused(self) -> None:
+        """A pinned provider is reused only when its recorded identity matches (#121)."""
+        identity = provider_identity_from_profile(
+            "google-vertex-ai",
+            ("GOOGLE_VERTEX_AI_SERVICE_ACCOUNT_TOKEN",),
+            GOOGLE_VERTEX_AI_PROFILE,
+        )
+        responses = [
+            MagicMock(returncode=0, stdout="", stderr=""),
+            MagicMock(returncode=1, stdout="", stderr="message: provider already exists"),
+            MagicMock(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "providers": [
+                            {
+                                "name": "vertex-claude",
+                                "type": "google-vertex-ai",
+                                "credential_keys": ["GOOGLE_VERTEX_AI_SERVICE_ACCOUNT_TOKEN"],
+                                "config_keys": [],
+                                "labels": {_PROVIDER_IDENTITY_LABEL: identity.digest()},
+                            }
+                        ],
+                        "next_page_token": "",
+                    }
+                ),
+                stderr="",
+            ),
+        ]
+        with patch("sandboxctl.openshell._run", side_effect=responses):
+            provider_create("vertex-claude", "google-vertex-ai", from_gcloud_adc=True, identity=identity)
 
-        out = capsys.readouterr().out
-        assert "already exists" not in out
+    def test_already_exists_with_unverifiable_identity_fails_closed(self) -> None:
+        """Provider list failure means the attached identity is unknown: never reuse."""
+        responses = [
+            MagicMock(returncode=0, stdout="", stderr=""),
+            MagicMock(returncode=1, stdout="", stderr="message: provider already exists"),
+            MagicMock(returncode=1, stdout="", stderr="list unavailable"),
+        ]
+        with patch("sandboxctl.openshell._run", side_effect=responses):
+            with pytest.raises(SandboxError, match="could not verify"):
+                provider_create("vertex-claude", "google-vertex-ai", "CRED=value")
+
+    def test_already_exists_without_identity_label_fails_closed(self) -> None:
+        """An existing provider predating the identity label is unverified."""
+        responses = [
+            MagicMock(returncode=0, stdout="", stderr=""),
+            MagicMock(returncode=1, stdout="", stderr="message: provider already exists"),
+            MagicMock(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "providers": [
+                            {
+                                "name": "vertex-claude",
+                                "type": "google-vertex-ai",
+                                "credential_keys": ["CRED"],
+                                "config_keys": [],
+                            }
+                        ],
+                        "next_page_token": "",
+                    }
+                ),
+                stderr="",
+            ),
+        ]
+        with patch("sandboxctl.openshell._run", side_effect=responses):
+            with pytest.raises(SandboxError, match="no sandboxctl identity label"):
+                provider_create("vertex-claude", "google-vertex-ai", "CRED=value")
+
+    def test_already_exists_with_mismatched_credential_fails_closed(self) -> None:
+        """A changed credential reference must not silently reuse the old provider."""
+        identity = ProviderIdentity(provider_type="vertex-claude", credential_keys=("NEW_CRED",))
+        responses = [
+            MagicMock(returncode=0, stdout="", stderr=""),
+            MagicMock(returncode=1, stdout="", stderr="message: provider already exists"),
+            MagicMock(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "providers": [
+                            {
+                                "name": "vertex-claude",
+                                "type": "vertex-claude",
+                                "credential_keys": ["OLD_CRED"],
+                                "config_keys": [],
+                                "labels": {_PROVIDER_IDENTITY_LABEL: identity.digest()},
+                            }
+                        ],
+                        "next_page_token": "",
+                    }
+                ),
+                stderr="",
+            ),
+        ]
+        with patch("sandboxctl.openshell._run", side_effect=responses):
+            with pytest.raises(SandboxError, match="credential references"):
+                provider_create("vertex-claude", "vertex-claude", "NEW_CRED=value", identity=identity)
+
+    def test_already_exists_with_mismatched_endpoint_fails_closed(self) -> None:
+        """A changed endpoint identity (digest) must not be reused."""
+        requested = ProviderIdentity(
+            provider_type="my-llm",
+            credential_keys=("MY_LLM_API_KEY",),
+            endpoints=(("new.example.com", "443", "", "rest"),),
+        )
+        old = ProviderIdentity(
+            provider_type="my-llm",
+            credential_keys=("MY_LLM_API_KEY",),
+            endpoints=(("old.example.com", "443", "", "rest"),),
+        )
+        responses = [
+            MagicMock(returncode=0, stdout="", stderr=""),
+            MagicMock(returncode=1, stdout="", stderr="message: provider already exists"),
+            MagicMock(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "providers": [
+                            {
+                                "name": "my-llm",
+                                "type": "my-llm",
+                                "credential_keys": ["MY_LLM_API_KEY"],
+                                "config_keys": [],
+                                "labels": {_PROVIDER_IDENTITY_LABEL: old.digest()},
+                            }
+                        ],
+                        "next_page_token": "",
+                    }
+                ),
+                stderr="",
+            ),
+        ]
+        with patch("sandboxctl.openshell._run", side_effect=responses):
+            with pytest.raises(SandboxError, match="identity differs"):
+                provider_create("my-llm", "my-llm", "MY_LLM_API_KEY=value", identity=requested)
 
     def test_unexpected_error_raises(self) -> None:
         """A non-benign provider create failure stops sandbox setup."""

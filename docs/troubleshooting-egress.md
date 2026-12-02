@@ -73,6 +73,13 @@ sandboxctl setup          # re-assert provider profile + registration
 sandboxctl doctor <sandbox> --fix   # re-inject env vars and sync policy drift
 ```
 
+A gateway provider can be pinned by a running sandbox, so its delete is a
+no-op and the next registration reports `already exists`. sandboxctl only
+reuses that provider when its recorded type, credential references, config,
+and endpoint identity match the request. An unlabelled or mismatched provider
+is treated as unknown and create fails closed with removal/recreation guidance
+instead of attaching a stale endpoint or credential to a new sandbox.
+
 ## The legacy repair script
 
 For profiles still carrying legacy OpenCode paths, dry-run the migration

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tomllib
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 from typer.testing import CliRunner
@@ -378,4 +378,4 @@ class TestSetupProviders:
         profile_path = mock_import.call_args[0][0]
         assert mock_import.call_args[0][1] == "github"
         assert "id: github" in profile_path.read_text()
-        mock_create.assert_called_once_with("github", "github", "GITHUB_TOKEN=token")
+        mock_create.assert_called_once_with("github", "github", "GITHUB_TOKEN=token", identity=ANY)

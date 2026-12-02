@@ -2240,6 +2240,48 @@ class TestCreateSandbox:
         mock_create.assert_not_called()
         mock_gateway.assert_not_called()
 
+    def test_missing_pi_openai_credential_fails_before_provisioning(self, tmp_path: Path) -> None:
+        """A scoped OpenAI account key is required before any pi provisioning."""
+        from sandboxctl.config import OpencodeConfig
+
+        profile = Profile(
+            name="test",
+            sandbox=SandboxConfig(image="img:v1"),
+            agent="pi",
+        )
+        config = MagicMock(
+            default_model="m",
+            default_theme="d",
+            ssh_key=MagicMock(exists=MagicMock(return_value=False)),
+            vertex_project_id="",
+            profiles_dir=tmp_path / "profiles",
+            config_dir=tmp_path,
+        )
+        config.opencode = OpencodeConfig(
+            custom_providers={
+                "acme": CustomProviderConfig(
+                    base_url="https://acme.example/v1",
+                    models=["turbo"],
+                    api_key_env="ACME_KEY",
+                )
+            },
+            openai_accounts=["work"],
+        )
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.create.get_credential", return_value=None),
+            patch("sandboxctl.create.setup_providers") as mock_providers,
+            patch("sandboxctl.create.osh.sandbox_create") as mock_create,
+            patch("sandboxctl.create.osh.gateway_status") as mock_gateway,
+            pytest.raises(ValueError, match="sandboxctl-openai-work"),
+        ):
+            create_sandbox(profile, config, open_editor=False)
+
+        mock_providers.assert_not_called()
+        mock_create.assert_not_called()
+        mock_gateway.assert_not_called()
+
     def test_happy_path(self, tmp_path: Path) -> None:
         profile = Profile(name="test", sandbox=SandboxConfig(image="ghcr.io/org/img:v1"))
         policy_dir = tmp_path / "profiles" / "test"

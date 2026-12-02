@@ -1383,11 +1383,14 @@ def _pi_readiness_markers(config: SandboxctlConfig, profile: Profile | None) -> 
     replaced. Returns marker names only; the helper reports the failure class,
     never provider credential values.
     """
-    from sandboxctl.create import _plan_pi_staging
+    from sandboxctl.create import _plan_pi_staging, _require_pi_openai_account_credential
 
     pi_src = Path.home() / ".pi" / "agent"
     try:
         _plan_pi_staging(pi_src, config, profile)
+        # Readiness must not report ready when create's pre-provisioning
+        # check would fail on the scoped OpenAI account credential.
+        _require_pi_openai_account_credential(config, profile)
     except FileNotFoundError:
         return ["pi-models-json"]
     except OSError:
@@ -1697,6 +1700,71 @@ def fix_sandbox_credentials(
             profile_error,
         )
 
+    try:
+        from sandboxctl.create import (
+            _inject_pi_openai_account_secrets,
+            _plan_pi_staging,
+            _refresh_opencode_configuration,
+            _require_pi_openai_account_credential,
+            push_pi_configuration,
+        )
+    except Exception as exc:  # noqa: BLE001 — import failure must not mutate credentials
+        return [
+            FixResult(
+                success=False,
+                name="agent config",
+                details=f"agent config validation unavailable: {exc}",
+            )
+        ]
+
+    # Probe the sandbox as the primary agent signal (#247): the profile may
+    # have been renamed, deleted, or edited to another agent after creation,
+    # while the sandbox filesystem still holds the staged agent config.
+    # /sandbox/.pi/agent/models.json exists ⇒ pi. The probe is matched on the
+    # LAST non-empty stdout line exactly — a substring match would misread
+    # "pip", MOTD noise, or any other output containing "pi" as the pi agent.
+    # An inconclusive probe (exec failure, unexpected output) falls back to
+    # the profile's agent — opencode when there is no profile either. Nothing
+    # new is persisted; the probe runs on every fix.
+    agent: str | None = None
+    try:
+        probe = osh.sandbox_exec_pipe(
+            sandbox_name,
+            "test -f /sandbox/.pi/agent/models.json && echo pi || echo opencode",
+        )
+    except Exception:  # noqa: BLE001 — exec failure reads as "unknown"
+        probe = ""
+    probe_lines = [line.strip() for line in probe.splitlines() if line.strip()]
+    probe_result = probe_lines[-1] if probe_lines else ""
+    if probe_result == "pi":
+        agent = "pi"
+    elif probe_result == "opencode":
+        agent = "opencode"
+    if agent is None:
+        agent = profile.agent if profile is not None else "opencode"
+
+    # Validate the complete pi staging plan (credential isolation, provider
+    # set, models, defaults, and the scoped OpenAI account key) BEFORE any
+    # credential check mutates the sandbox. Two providers sharing an
+    # api_key_env used to overwrite each other here, then the later staging
+    # push failed — leaving the wrong key exported. An invalid plan must never
+    # change a credential.
+    if agent == "pi" and profile is not None:
+        try:
+            _plan_pi_staging(Path.home() / ".pi" / "agent", config, profile)
+            _require_pi_openai_account_credential(config, profile)
+        except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix
+            return [
+                FixResult(
+                    success=False,
+                    name="pi config",
+                    details=(
+                        f"pi agent config plan is invalid: {exc}. "
+                        "No credentials were changed; fix the pi/provider config and retry."
+                    ),
+                )
+            ]
+
     results: list[FixResult] = []
     for chk in target_checks:
         # A provider-scoped fix with no resolved profile would read the scope
@@ -1760,40 +1828,7 @@ def fix_sandbox_credentials(
     # config files for pi sandboxes. Credential fixes above refresh secrets;
     # this refreshes the config itself so model-list additions and provider
     # changes reach running sandboxes without recreation (both upsert).
-    agent: str | None = None
     try:
-        from sandboxctl.create import (
-            _inject_pi_openai_account_secrets,
-            _refresh_opencode_configuration,
-            push_pi_configuration,
-        )
-
-        # Probe the sandbox as the primary agent signal (#247): the profile
-        # may have been renamed, deleted, or edited to another agent after
-        # creation, while the sandbox filesystem still holds the staged agent
-        # config. /sandbox/.pi/agent/models.json exists ⇒ pi. The probe is
-        # matched on the LAST non-empty stdout line exactly — a substring
-        # match would misread "pip", MOTD noise, or any other output
-        # containing "pi" as the pi agent. An inconclusive probe (exec
-        # failure, unexpected output) falls back to the profile's agent —
-        # opencode when there is no profile either. Nothing new is
-        # persisted; the probe runs on every fix.
-        try:
-            probe = osh.sandbox_exec_pipe(
-                sandbox_name,
-                "test -f /sandbox/.pi/agent/models.json && echo pi || echo opencode",
-            )
-        except Exception:  # noqa: BLE001 — exec failure reads as "unknown"
-            probe = ""
-        probe_lines = [line.strip() for line in probe.splitlines() if line.strip()]
-        probe_result = probe_lines[-1] if probe_lines else ""
-        if probe_result == "pi":
-            agent = "pi"
-        elif probe_result == "opencode":
-            agent = "opencode"
-        if agent is None:
-            agent = profile.agent if profile is not None else "opencode"
-
         if agent == "pi":
             if profile is None:
                 # Generating models.json requires the profile's effective

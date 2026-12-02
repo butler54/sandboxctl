@@ -30,7 +30,7 @@ from sandboxctl.create import (
 from sandboxctl.models import OpencodeProfileConfig, Profile
 from sandboxctl.open_cmd import _get_default_repo, _resolve_default_mode, open_sandbox
 from sandboxctl.openshell import ExecOutcome, SandboxError
-from sandboxctl.policy import record_policy_association, render_policy
+from sandboxctl.policy import FixResult, record_policy_association, render_policy
 from sandboxctl.profile import load_profile
 from sandboxctl.provider_profiles import custom_provider_profile
 
@@ -481,9 +481,17 @@ class TestPiCredentialIsolation:
         assert "pi-env-openai" in excinfo.value.markers
 
     def test_openai_account_in_scope_adds_provider_and_keeps_default(self, tmp_path: Path) -> None:
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                custom_providers={"acme": ACME},
+                openai_accounts=["work"],
+                openai_models={"work": ["gpt-6.2-sol", "gpt-6.2-terra"]},
+            ),
+        )
         _, models, settings, _, _ = _stage_pi(
             tmp_path,
-            _pi_config(tmp_path, {"acme": ACME}, openai_accounts=["work"]),
+            config,
             models=None,
             settings={"defaultProvider": "openai", "defaultModel": "gpt-6.2-sol"},
         )
@@ -491,6 +499,41 @@ class TestPiCredentialIsolation:
         assert models["providers"]["openai"] == {"name": "OpenAI", "apiKey": "${OPENAI_API_KEY}"}
         assert settings["defaultProvider"] == "openai"
         assert settings["defaultModel"] == "gpt-6.2-sol"
+        assert settings["enabledModels"] == ["openai/gpt-6.2-sol", "openai/gpt-6.2-terra"]
+
+    def test_openai_default_without_scoped_models_falls_back_to_generated_provider(self, tmp_path: Path) -> None:
+        """An unvalidated OpenAI default must never be left for pi to resolve."""
+        _, models, settings, _, _ = _stage_pi(
+            tmp_path,
+            _pi_config(tmp_path, {"acme": ACME}, openai_accounts=["work"]),
+            models=None,
+            settings={"defaultProvider": "openai", "defaultModel": "gpt-6.2-sol"},
+        )
+
+        assert "openai" in models["providers"]
+        assert settings["defaultProvider"] == "acme"
+        assert settings["defaultModel"] == "turbo"
+        assert settings["enabledModels"] == ["acme/turbo"]
+
+    def test_openai_default_model_outside_scoped_list_uses_scoped_model(self, tmp_path: Path) -> None:
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                custom_providers={"acme": ACME},
+                openai_accounts=["work"],
+                openai_models={"work": ["gpt-6.2-sol"]},
+            ),
+        )
+        _, _, settings, _, _ = _stage_pi(
+            tmp_path,
+            config,
+            models=None,
+            settings={"defaultProvider": "openai", "defaultModel": "not-in-scope"},
+        )
+
+        assert settings["defaultProvider"] == "openai"
+        assert settings["defaultModel"] == "gpt-6.2-sol"
+        assert settings["enabledModels"] == ["openai/gpt-6.2-sol"]
 
     def test_openai_default_replaced_when_account_out_of_scope(self, tmp_path: Path) -> None:
         profile = Profile(name="pi", opencode=OpencodeProfileConfig(enabled_providers=["acme"]))
@@ -767,6 +810,129 @@ class TestPiPinnedSchema:
         jsonschema.validate(models, self._schema("pi-1.7.0-models.schema.json"))
         jsonschema.validate(settings, self._schema("pi-1.7.0-settings.schema.json"))
         assert models["providers"]["acme"]["api"] == "openai-completions"
+
+    def test_compat_settings_and_cost_tiers_are_preserved_and_schema_valid(self, tmp_path: Path) -> None:
+        model_id = ENMAAS_MODELS[0]
+        tiers = [
+            {
+                "inputTokensAbove": 128_000,
+                "input": 2.0,
+                "output": 4.0,
+                "cacheRead": 0.5,
+                "cacheWrite": 0.25,
+            }
+        ]
+        host_models = json.dumps(
+            {
+                "providers": {
+                    "enmaas": {
+                        "compat": {
+                            "maxTokensField": "max_completion_tokens",
+                            "supportsStore": "not-a-bool",
+                            "unknownProviderKey": True,
+                        },
+                        "models": [
+                            {
+                                "id": model_id,
+                                "name": "Compat Model",
+                                "compat": {
+                                    "thinkingFormat": "deepseek",
+                                    "supportsReasoningEffort": True,
+                                    "unsafeCompatKey": "dropped",
+                                },
+                                "cost": {
+                                    "input": 1.0,
+                                    "output": 2.0,
+                                    "cacheRead": 0.5,
+                                    "cacheWrite": 0.25,
+                                    "imageOutput": 3.0,
+                                    "tiers": tiers,
+                                },
+                            }
+                        ],
+                    }
+                }
+            }
+        )
+
+        _, models, settings, _, _ = _stage_pi(
+            tmp_path,
+            _pi_config(tmp_path, {"enmaas": ENMAAS}),
+            models=host_models,
+            settings={"defaultProvider": "enmaas", "defaultModel": model_id},
+        )
+
+        provider = models["providers"]["enmaas"]
+        assert provider["compat"] == {"maxTokensField": "max_completion_tokens"}
+        entry = provider["models"][0]
+        assert entry["compat"] == {"thinkingFormat": "deepseek", "supportsReasoningEffort": True}
+        assert entry["cost"]["imageOutput"] == 3.0
+        assert entry["cost"]["tiers"] == tiers
+
+        import jsonschema
+
+        jsonschema.validate(models, self._schema("pi-1.7.0-models.schema.json"))
+        jsonschema.validate(settings, self._schema("pi-1.7.0-settings.schema.json"))
+
+    def test_invalid_cost_tier_is_rejected(self, tmp_path: Path) -> None:
+        model_id = ENMAAS_MODELS[0]
+        host_models = json.dumps(
+            {
+                "providers": {
+                    "enmaas": {
+                        "models": [
+                            {
+                                "id": model_id,
+                                "cost": {
+                                    "input": 1.0,
+                                    "output": 2.0,
+                                    "cacheRead": 0.5,
+                                    "cacheWrite": 0.25,
+                                    "tiers": [
+                                        {
+                                            "inputTokensAbove": 128_000,
+                                            "input": 2.0,
+                                            "output": 4.0,
+                                            "cacheRead": 0.5,
+                                            # cacheWrite missing
+                                        }
+                                    ],
+                                },
+                            }
+                        ]
+                    }
+                }
+            }
+        )
+
+        with pytest.raises(PiProviderError, match="tiers\\[0\\].*cacheWrite"):
+            _stage_pi(tmp_path, _pi_config(tmp_path, {"enmaas": ENMAAS}), models=host_models)
+
+    def test_cost_tiers_must_be_a_list(self, tmp_path: Path) -> None:
+        model_id = ENMAAS_MODELS[0]
+        host_models = json.dumps(
+            {
+                "providers": {
+                    "enmaas": {
+                        "models": [
+                            {
+                                "id": model_id,
+                                "cost": {
+                                    "input": 1.0,
+                                    "output": 2.0,
+                                    "cacheRead": 0.5,
+                                    "cacheWrite": 0.25,
+                                    "tiers": {"not": "a list"},
+                                },
+                            }
+                        ]
+                    }
+                }
+            }
+        )
+
+        with pytest.raises(PiProviderError, match="tiers must be a list"):
+            _stage_pi(tmp_path, _pi_config(tmp_path, {"enmaas": ENMAAS}), models=host_models)
 
 
 # ---------------------------------------------------------------------------
@@ -1520,6 +1686,8 @@ class TestDoctorAgentAwarePush:
         with (
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.openshell.sandbox_exec_pipe", **probe_kwargs),
+            patch("sandboxctl.create._plan_pi_staging", return_value=MagicMock()),
+            patch("sandboxctl.create._require_pi_openai_account_credential"),
             patch("sandboxctl.create.push_pi_configuration") as mock_push,
             patch("sandboxctl.create._inject_pi_openai_account_secrets") as mock_inject,
             patch("sandboxctl.create._refresh_opencode_configuration") as mock_refresh,
@@ -1637,6 +1805,8 @@ class TestDoctorAgentAwarePush:
         with (
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
+            patch("sandboxctl.create._plan_pi_staging", return_value=MagicMock()),
+            patch("sandboxctl.create._require_pi_openai_account_credential"),
             patch("sandboxctl.create.push_pi_configuration", side_effect=RuntimeError("upload failed")),
             patch("sandboxctl.create._inject_pi_openai_account_secrets"),
             patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
@@ -1660,6 +1830,8 @@ class TestDoctorAgentAwarePush:
         with (
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
+            patch("sandboxctl.create._plan_pi_staging", return_value=MagicMock()),
+            patch("sandboxctl.create._require_pi_openai_account_credential"),
             patch("sandboxctl.create.push_pi_configuration") as mock_push,
             patch("sandboxctl.create._inject_pi_openai_account_secrets") as mock_inject,
             patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
@@ -1683,6 +1855,8 @@ class TestDoctorAgentAwarePush:
         with (
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
+            patch("sandboxctl.create._plan_pi_staging", return_value=MagicMock()),
+            patch("sandboxctl.create._require_pi_openai_account_credential"),
             patch("sandboxctl.create.push_pi_configuration"),
             patch(
                 "sandboxctl.create._inject_pi_openai_account_secrets",
@@ -1696,6 +1870,110 @@ class TestDoctorAgentAwarePush:
         assert results[-1].success is False
         assert results[-1].name == "pi config"
         assert "credential was not found" in results[-1].details
+
+    def test_valid_pi_plan_allows_credential_fixes(self) -> None:
+        """Pre-validation is a gate, not a replacement for normal fixes."""
+        from sandboxctl.doctor import fix_sandbox_credentials
+
+        cfg = MagicMock()
+        health_report = MagicMock(healthy=True)
+        profile = MagicMock()
+        profile.agent = "pi"
+        check = MagicMock()
+        check.check_name = "Custom providers"
+        check.requires_resolved_profile = True
+        check.fix.return_value = FixResult(success=True, name="Custom providers", details="ok")
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=health_report),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
+            patch("sandboxctl.create._plan_pi_staging", return_value=MagicMock()),
+            patch("sandboxctl.create._require_pi_openai_account_credential"),
+            patch("sandboxctl.create.push_pi_configuration"),
+            patch("sandboxctl.create._inject_pi_openai_account_secrets"),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[check])
+
+        check.fix.assert_called_once_with("mybox", cfg, profile)
+        assert results[0].success is True
+        assert results[0].name == "Custom providers"
+
+    def test_invalid_pi_plan_aborts_before_credential_mutation(self) -> None:
+        """An invalid pi plan must not let credential fixes overwrite secrets."""
+        from sandboxctl.create import PiProviderError
+        from sandboxctl.doctor import fix_sandbox_credentials
+
+        cfg = MagicMock()
+        health_report = MagicMock(healthy=True)
+        profile = MagicMock()
+        profile.agent = "pi"
+        check = MagicMock()
+        check.check_name = "Custom providers"
+        check.requires_resolved_profile = True
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=health_report),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
+            patch(
+                "sandboxctl.create._plan_pi_staging",
+                side_effect=PiProviderError(
+                    "env var SHARED_KEY would be owned by multiple providers", ["pi-env-a", "pi-env-b"]
+                ),
+            ),
+            patch("sandboxctl.create._require_pi_openai_account_credential"),
+            patch("sandboxctl.create.push_pi_configuration") as mock_push,
+            patch("sandboxctl.create._inject_pi_openai_account_secrets") as mock_inject,
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[check])
+
+        check.fix.assert_not_called()
+        mock_push.assert_not_called()
+        mock_inject.assert_not_called()
+        assert len(results) == 1
+        assert results[0].success is False
+        assert results[0].name == "pi config"
+        assert "No credentials were changed" in results[0].details
+        assert "SHARED_KEY" in results[0].details
+
+    def test_missing_pi_openai_credential_aborts_before_credential_mutation(self) -> None:
+        """A missing scoped OpenAI key is a plan failure, not a post-mutation surprise."""
+        from sandboxctl.create import PiProviderError
+        from sandboxctl.doctor import fix_sandbox_credentials
+
+        cfg = MagicMock()
+        health_report = MagicMock(healthy=True)
+        profile = MagicMock()
+        profile.agent = "pi"
+        check = MagicMock()
+        check.check_name = "Custom providers"
+        check.requires_resolved_profile = True
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=health_report),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
+            patch("sandboxctl.create._plan_pi_staging", return_value=MagicMock()),
+            patch(
+                "sandboxctl.create._require_pi_openai_account_credential",
+                side_effect=PiProviderError("OpenAI account 'work' ... credential not found", ["pi-credential-openai"]),
+            ),
+            patch("sandboxctl.create.push_pi_configuration") as mock_push,
+            patch("sandboxctl.create._inject_pi_openai_account_secrets") as mock_inject,
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[check])
+
+        check.fix.assert_not_called()
+        mock_push.assert_not_called()
+        mock_inject.assert_not_called()
+        assert results[0].success is False
+        assert results[0].name == "pi config"
+        assert "No credentials were changed" in results[0].details
+        assert "credential not found" in results[0].details
 
 
 # ---------------------------------------------------------------------------

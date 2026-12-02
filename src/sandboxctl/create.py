@@ -64,7 +64,113 @@ _PI_MODEL_METADATA_KEYS = (
     "maxTokens",
     "cost",
     "samplingParams",
+    "compat",
 )
+
+# pi 1.7.0 ProviderCompat allowlist (models.schema.json $defs/ProviderCompat).
+# Host compatibility hints are useful for gateways that need a specific
+# max-tokens field or thinking format, but the rest of a host entry is not
+# safe to copy blindly. Unknown keys and values with the wrong type are
+# dropped; the generated document is then re-validated below.
+_PI_COMPAT_BOOL_KEYS = frozenset(
+    {
+        "supportsStore",
+        "supportsDeveloperRole",
+        "supportsReasoningEffort",
+        "supportsUsageInStreaming",
+        "supportsFinishReason",
+        "requiresToolResultName",
+        "requiresAssistantAfterToolResult",
+        "requiresNonNullAssistantContent",
+        "requiresToolsWithToolHistory",
+        "requiresThinkingAsText",
+        "requiresReasoningContentOnAssistantMessages",
+        "zaiToolStream",
+        "supportsThinkingTokenBudget",
+        "supportsOpenAIGrammarTools",
+        "supportsMidConvoSystemMessages",
+        "supportsMidConvoToolAdditions",
+        "supportsStrictMode",
+        "sendSessionAffinityHeaders",
+        "supportsLongCacheRetention",
+        "supportsAdditionalTools",
+        "supportsToolSearch",
+        "supportsExplicitPromptCacheMode",
+        "supportsMidConvoEffort",
+        "supportsMaxOutputTokens",
+        "supportsEagerToolInputStreaming",
+        "supportsCacheControlOnTools",
+        "supportsTemperature",
+        "forceAdaptiveThinking",
+        "allowEmptySignature",
+        "supportsStrictTools",
+        "supportsMidConvoToolChanges",
+        "supportsMessageThreads",
+        "supportsReasoningReplay",
+        "sendImageOptInHeader",
+    }
+)
+_PI_COMPAT_ENUM_KEYS: dict[str, frozenset[str]] = {
+    "maxTokensField": frozenset({"max_completion_tokens", "max_tokens"}),
+    "thinkingFormat": frozenset(
+        {
+            "openai",
+            "openrouter",
+            "deepseek",
+            "ant-ling",
+            "together",
+            "baseten",
+            "zai",
+            "qwen",
+            "chat-template",
+            "qwen-chat-template",
+            "string-thinking",
+        }
+    ),
+    "thinkingTokenBudgetField": frozenset({"thinking_token_budget", "thinking_budget", "thinking_budget_tokens"}),
+    "sessionAffinityFormat": frozenset({"openai", "openai-nosession", "openrouter"}),
+    "promptCacheKeyMode": frozenset({"auto", "enabled", "disabled"}),
+    "imageInput": frozenset({"assets", "images", "state-image-urls"}),
+}
+_PI_COMPAT_STRING_KEYS = frozenset({"cacheControlFormat"})
+_PI_COMPAT_NUMBER_KEYS = frozenset({"vllmPriority"})
+_PI_COMPAT_ARRAY_KEYS = frozenset({"allowedFallbackModels"})
+_PI_COMPAT_OBJECT_KEYS = frozenset(
+    {"chatTemplateKwargs", "chatTemplateArgs", "openRouterRouting", "vercelGatewayRouting"}
+)
+
+
+def _pi_compat_value_is_valid(key: str, value: object) -> bool:
+    """Whether one ProviderCompat value has the type the pinned schema allows."""
+    if key in _PI_COMPAT_BOOL_KEYS:
+        return isinstance(value, bool)
+    if key in _PI_COMPAT_ENUM_KEYS:
+        return isinstance(value, str) and value in _PI_COMPAT_ENUM_KEYS[key]
+    if key in _PI_COMPAT_STRING_KEYS:
+        return isinstance(value, str)
+    if key in _PI_COMPAT_NUMBER_KEYS:
+        return isinstance(value, int | float) and not isinstance(value, bool)
+    if key in _PI_COMPAT_ARRAY_KEYS:
+        return isinstance(value, list) and all(isinstance(item, str) for item in value)
+    if key in _PI_COMPAT_OBJECT_KEYS:
+        return isinstance(value, dict)
+    return False
+
+
+def _pi_sanitize_compat(value: object) -> dict:
+    """Keep only known, correctly typed ProviderCompat entries from host data."""
+    if not isinstance(value, dict):
+        return {}
+    compat: dict = {}
+    for key, item in value.items():
+        if not isinstance(key, str):
+            continue
+        if _pi_compat_value_is_valid(key, item):
+            compat[key] = copy.deepcopy(item)
+        else:
+            logger.debug("dropping unsupported pi compat setting %r", key)
+    return compat
+
 
 # Environment variables pi's built-in providers auto-discover. A custom
 # provider that reuses one of these names would also authenticate the
@@ -627,6 +733,49 @@ def _pi_account_env_names(account: str, *, first: bool) -> set[str]:
     return variables
 
 
+def _pi_openai_account_service(account: str) -> str:
+    """Credential-store service name for a configured OpenAI account."""
+    return f"sandboxctl-openai-{account}"
+
+
+def _pi_missing_openai_credential_message(account: str) -> str:
+    """Shared fail-closed message for a missing scoped OpenAI account key."""
+    return (
+        f"OpenAI account '{account}' backs pi's built-in openai provider but its "
+        f"credential ({_pi_openai_account_service(account)}) was not found in the credential "
+        "store. Run: sandboxctl setup"
+    )
+
+
+def _pi_missing_openai_account_credential(
+    config: SandboxctlConfig,
+    profile: Profile | None,
+) -> str | None:
+    """Return the scoped account whose keychain credential is missing, if any.
+
+    Generated models.json includes a built-in ``openai`` entry whenever the
+    first OpenAI account is in scope. That entry is unauthenticated without
+    the account key, so create's preflight and doctor's readiness probe must
+    agree on the failure instead of discovering it after provisioning.
+    """
+    enabled = _pi_enabled_custom_providers(config, profile)
+    account = _pi_openai_account(config, profile, enabled)
+    if account is None:
+        return None
+    key = get_credential(_pi_openai_account_service(account), os.environ.get("USER", "sandboxctl"))
+    return None if key else account
+
+
+def _require_pi_openai_account_credential(
+    config: SandboxctlConfig,
+    profile: Profile | None,
+) -> None:
+    """Raise the shared pi readiness error when the scoped account key is absent."""
+    account = _pi_missing_openai_account_credential(config, profile)
+    if account is not None:
+        raise PiProviderError(_pi_missing_openai_credential_message(account), ["pi-credential-openai"])
+
+
 def _pi_validate_credential_isolation(
     config: SandboxctlConfig,
     profile: Profile | None,
@@ -753,6 +902,15 @@ def _pi_host_models_for_provider(host_models: dict, provider_id: str) -> dict[st
     return entries
 
 
+def _pi_host_provider_compat(host_models: dict, provider_id: str) -> dict:
+    """Validated provider-level compat hints for one enabled provider."""
+    providers = host_models.get("providers") if isinstance(host_models, dict) else None
+    entry = providers.get(provider_id) if isinstance(providers, dict) else None
+    if not isinstance(entry, dict):
+        return {}
+    return _pi_sanitize_compat(entry.get("compat"))
+
+
 def _pi_model_ids_for_provider(
     provider: ResolvedCustomProvider,
     host_entries: dict[str, dict],
@@ -791,7 +949,12 @@ def _pi_model_entry(
     if isinstance(host_model, dict):
         for key in _PI_MODEL_METADATA_KEYS:
             if key in host_model and host_model[key] is not None:
-                entry[key] = copy.deepcopy(host_model[key])
+                if key == "compat":
+                    compat = _pi_sanitize_compat(host_model[key])
+                    if compat:
+                        entry["compat"] = compat
+                else:
+                    entry[key] = copy.deepcopy(host_model[key])
     if model_id in provider.context_windows:
         entry["contextWindow"] = provider.context_windows[model_id]
     entry["id"] = model_id
@@ -817,13 +980,17 @@ def _pi_generate_models(
     for provider_id, provider in sorted(enabled.items()):
         host_entries = _pi_host_models_for_provider(host_models, provider_id)
         ids = _pi_model_ids_for_provider(provider, host_entries)
-        providers[provider_id] = {
+        provider_entry: dict = {
             "name": provider.display_name,
             "baseUrl": provider.base_url,
             "api": _PI_CUSTOM_PROVIDER_API,
             "apiKey": f"${{{provider.api_key_env}}}",
             "models": [_pi_model_entry(provider, model_id, host_entries.get(model_id)) for model_id in ids],
         }
+        provider_compat = _pi_host_provider_compat(host_models, provider_id)
+        if provider_compat:
+            provider_entry["compat"] = provider_compat
+        providers[provider_id] = provider_entry
         model_ids[provider_id] = ids
 
     if openai_account is not None:
@@ -890,6 +1057,9 @@ def _pi_validate_generated_models(
         if not isinstance(entry.get("name"), str) or not entry["name"].strip():
             msg = f"generated pi models.json providers.{provider_id}.name must be a non-empty string"
             raise PiProviderError(msg, marker)
+        provider_compat = entry.get("compat")
+        if provider_compat is not None:
+            _pi_validate_generated_compat(provider_compat, f"providers.{provider_id}.compat", marker)
         models = entry.get("models")
         if not isinstance(models, list) or not models:
             msg = f"generated pi models.json providers.{provider_id}.models must be a non-empty list"
@@ -902,6 +1072,17 @@ def _pi_validate_generated_models(
         if not isinstance(openai_entry, dict) or openai_entry.get("apiKey") != "${OPENAI_API_KEY}":
             msg = "generated pi models.json openai entry must reference ${OPENAI_API_KEY}"
             raise PiProviderError(msg, ["pi-provider-openai"])
+
+
+def _pi_validate_generated_compat(compat: object, path: str, marker: list[str]) -> None:
+    """Validate a generated ProviderCompat object against the pinned allowlist."""
+    if not isinstance(compat, dict):
+        msg = f"generated pi models.json {path} must be an object"
+        raise PiProviderError(msg, marker)
+    for key, value in compat.items():
+        if not isinstance(key, str) or not _pi_compat_value_is_valid(key, value):
+            msg = f"generated pi models.json {path}.{key} is not a valid pi 1.7.0 compat setting"
+            raise PiProviderError(msg, marker)
 
 
 def _pi_validate_generated_model(model: object, path: str, marker: list[str]) -> None:
@@ -936,20 +1117,45 @@ def _pi_validate_generated_model(model: object, path: str, marker: list[str]) ->
         raise PiProviderError(msg, marker)
     cost = model.get("cost")
     if cost is not None:
-        required = ("input", "output", "cacheRead", "cacheWrite")
-        if not isinstance(cost, dict) or any(
-            not isinstance(cost.get(key), int | float) or isinstance(cost.get(key), bool) for key in required
-        ):
-            msg = f"generated pi models.json {path}.cost must define numeric input/output/cacheRead/cacheWrite"
-            raise PiProviderError(msg, marker)
-        image_output = cost.get("imageOutput")
-        if image_output is not None and (not isinstance(image_output, int | float) or isinstance(image_output, bool)):
-            msg = f"generated pi models.json {path}.cost.imageOutput must be a number"
-            raise PiProviderError(msg, marker)
+        _pi_validate_generated_cost(cost, f"{path}.cost", marker)
     sampling_params = model.get("samplingParams")
     if sampling_params is not None and not isinstance(sampling_params, dict):
         msg = f"generated pi models.json {path}.samplingParams must be an object"
         raise PiProviderError(msg, marker)
+    compat = model.get("compat")
+    if compat is not None:
+        _pi_validate_generated_compat(compat, f"{path}.compat", marker)
+
+
+def _pi_validate_generated_cost(cost: object, path: str, marker: list[str]) -> None:
+    """Validate the complete ModelCost schema, including nested pricing tiers."""
+    required = ("input", "output", "cacheRead", "cacheWrite")
+    if not isinstance(cost, dict) or any(
+        not isinstance(cost.get(key), int | float) or isinstance(cost.get(key), bool) for key in required
+    ):
+        msg = f"generated pi models.json {path} must define numeric input/output/cacheRead/cacheWrite"
+        raise PiProviderError(msg, marker)
+    image_output = cost.get("imageOutput")
+    if image_output is not None and (not isinstance(image_output, int | float) or isinstance(image_output, bool)):
+        msg = f"generated pi models.json {path}.imageOutput must be a number"
+        raise PiProviderError(msg, marker)
+    tiers = cost.get("tiers")
+    if tiers is None:
+        return
+    if not isinstance(tiers, list):
+        msg = f"generated pi models.json {path}.tiers must be a list"
+        raise PiProviderError(msg, marker)
+    for index, tier in enumerate(tiers):
+        tier_path = f"{path}.tiers[{index}]"
+        if not isinstance(tier, dict) or any(
+            not isinstance(tier.get(key), int | float) or isinstance(tier.get(key), bool)
+            for key in ("inputTokensAbove", *required)
+        ):
+            msg = (
+                f"generated pi models.json {tier_path} must define numeric "
+                "inputTokensAbove/input/output/cacheRead/cacheWrite"
+            )
+            raise PiProviderError(msg, marker)
 
 
 def _load_pi_settings(settings_src: Path) -> dict | None:
@@ -980,25 +1186,39 @@ def _load_pi_settings(settings_src: Path) -> dict | None:
     return settings
 
 
-def _pi_openai_default_model(config: SandboxctlConfig, account: str, host_model: object) -> str:
-    """Resolve the model for a built-in openai default.
+def _pi_openai_model_ids(config: SandboxctlConfig, account: str) -> list[str]:
+    """Model ids scoped to a built-in openai default, when configured.
 
-    A host ``defaultModel`` is used when present; otherwise the account's
-    configured ``openai_models`` list supplies one. There is no silent
-    fallback to another provider: an explicit model is required.
+    ``[opencode.openai_models].<account>`` is the only model list sandboxctl
+    can validate against for pi's built-in openai provider. When it is absent
+    there is no scoped list, so an openai default cannot be validated and a
+    generated custom provider is selected instead.
     """
-    if isinstance(host_model, str) and host_model.strip():
-        return host_model
     configured = getattr(config.opencode, "openai_models", {})
     if isinstance(configured, dict):
         models = configured.get(account)
-        if isinstance(models, list) and models and isinstance(models[0], str) and models[0].strip():
-            return models[0]
-    msg = (
-        f"pi settings defaultProvider 'openai' needs a defaultModel: set defaultModel in "
-        f"~/.pi/agent/settings.json or [opencode.openai_models].{account} in config.toml"
-    )
-    raise PiSettingsError(msg)
+        if isinstance(models, list):
+            return [model for model in models if isinstance(model, str) and model.strip()]
+    return []
+
+
+def _pi_custom_default_provider(
+    settings: dict,
+    enabled: dict[str, ResolvedCustomProvider],
+    model_ids: dict[str, list[str]],
+    host_model: object,
+    *,
+    reason: str,
+) -> dict:
+    """Explicitly select a generated custom provider/model as the default."""
+    chosen = "enmaas" if "enmaas" in enabled else sorted(enabled)[0]
+    logger.warning("pi settings.json %s; using generated provider %r", reason, chosen)
+    ids = model_ids[chosen]
+    selected = host_model if isinstance(host_model, str) and host_model in ids else ids[0]
+    settings["defaultProvider"] = chosen
+    settings["defaultModel"] = selected
+    settings["enabledModels"] = [f"{chosen}/{model_id}" for model_id in ids]
+    return settings
 
 
 def _pi_generate_settings(
@@ -1037,11 +1257,35 @@ def _pi_generate_settings(
         chosen = "enmaas" if "enmaas" in enabled else sorted(enabled)[0]
 
     if chosen == "openai" and openai_account is not None:
+        openai_ids = _pi_openai_model_ids(config, openai_account)
+        if not openai_ids:
+            if not isinstance(host_model, str) or not host_model.strip():
+                msg = (
+                    f"pi settings defaultProvider 'openai' needs a defaultModel: set defaultModel in "
+                    f"~/.pi/agent/settings.json or [opencode.openai_models].{openai_account} in config.toml"
+                )
+                raise PiSettingsError(msg)
+            # No scoped openai model list means the host default cannot be
+            # validated. Never leave it in place for pi to resolve elsewhere.
+            return _pi_custom_default_provider(
+                settings,
+                enabled,
+                model_ids,
+                host_model,
+                reason="openai default has no scoped [opencode.openai_models] list to validate against",
+            )
+        selected = host_model if isinstance(host_model, str) and host_model in openai_ids else openai_ids[0]
+        if selected != host_model:
+            logger.warning(
+                "pi settings.json defaultModel %r is not in the scoped openai model list; using %r",
+                host_model,
+                selected,
+            )
         settings["defaultProvider"] = "openai"
-        settings["defaultModel"] = _pi_openai_default_model(config, openai_account, host_model)
-        # Without a validated built-in model list, ship no scoped model list;
-        # pi uses its catalog for the chosen provider.
-        settings.pop("enabledModels", None)
+        settings["defaultModel"] = selected
+        # Ship the validated account model list so pi cannot silently pick a
+        # different provider/model outside the scoped set.
+        settings["enabledModels"] = [f"openai/{model_id}" for model_id in openai_ids]
         return settings
 
     ids = model_ids[chosen]
@@ -2220,14 +2464,9 @@ def _inject_pi_openai_account_secrets(name: str, config: SandboxctlConfig, profi
     if account is None:
         return
     account_user = os.environ.get("USER", "sandboxctl")
-    key = get_credential(f"sandboxctl-openai-{account}", account_user)
+    key = get_credential(_pi_openai_account_service(account), account_user)
     if not key:
-        msg = (
-            f"OpenAI account '{account}' backs pi's built-in openai provider but its "
-            f"credential (sandboxctl-openai-{account}) was not found in the credential "
-            "store. Run: sandboxctl setup"
-        )
-        raise RuntimeError(msg)
+        raise RuntimeError(_pi_missing_openai_credential_message(account))
     _inject_env_secret(name, "OPENAI_API_KEY", key)
     typer.echo(f"  OpenAI ({account}): OPENAI_API_KEY configured for pi")
 
@@ -2994,6 +3233,13 @@ def create_sandbox(
     # cannot be honored, and must fail before provider registration or
     # sandbox creation instead of leaving a partially provisioned sandbox.
     _provider_credential_scope(config, profile)
+
+    if profile.agent == "pi":
+        # pi's generated models.json can include a scoped built-in openai
+        # entry, so its account credential is required. Check it before any
+        # provisioning: post-launch injection would otherwise strand a
+        # partially created sandbox whose pi config cannot authenticate.
+        _require_pi_openai_account_credential(config, profile)
 
     model = profile.sandbox.model or config.default_model
     typer.echo(f"{'=' * 40}")

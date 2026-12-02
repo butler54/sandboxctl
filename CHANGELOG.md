@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.5 (2026-12-02)
+
+### Bug Fixes
+
+- **pi**: Prevent credential-store precedence and unsafe provider switches
+  ([`ccbbb76`](https://github.com/butler54/sandboxctl/commit/ccbbb76f733b4e455907414aac5337a40dab57ea))
+
+
 ## v2.8.4 (2026-12-02)
 
 ### Bug Fixes

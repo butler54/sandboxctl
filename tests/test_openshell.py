@@ -17,6 +17,7 @@ from sandboxctl.openshell import (
     sandbox_delete,
     sandbox_exec,
     sandbox_exec_pipe,
+    sandbox_exec_pipe_result,
     sandbox_get,
     sandbox_list,
     sandbox_ssh_config,
@@ -98,6 +99,14 @@ class TestSandboxExecPipe:
             result = sandbox_exec_pipe("test", "echo hello")
             assert result == "result"
             assert mock_run.call_args[1]["stdin_data"] == "echo hello"
+
+    def test_pipe_result_forwards_explicit_stdin(self) -> None:
+        """Secrets can be delivered on stdin instead of inside the script."""
+        with patch("sandboxctl.openshell._run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="200", stderr="")
+            outcome = sandbox_exec_pipe_result("test", "read secret", stdin_data="hunter2\n")
+            assert outcome.stdout == "200"
+            assert mock_run.call_args[1]["stdin_data"] == "hunter2\n"
 
 
 class TestSandboxDelete:

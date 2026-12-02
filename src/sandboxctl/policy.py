@@ -5,13 +5,13 @@ from __future__ import annotations
 import dataclasses
 import fnmatch
 import json
-import os
 import subprocess
 import tempfile
 from pathlib import Path
 
 import yaml
 
+from sandboxctl import associations
 from sandboxctl import openshell as osh
 from sandboxctl.config import SandboxctlConfig
 from sandboxctl.profile import list_profiles, load_profile
@@ -429,54 +429,30 @@ class PolicyDriftState:
 # ---------------------------------------------------------------------------
 
 
-def _associations_path(config: SandboxctlConfig) -> Path:
-    return config.config_dir / "sandboxes.json"
-
-
-def _load_associations(config: SandboxctlConfig) -> dict[str, dict[str, str]]:
-    """Read the association store; a corrupt or missing file reads as empty."""
-    try:
-        data = json.loads(_associations_path(config).read_text())
-    except (OSError, ValueError, TypeError):
-        return {}
-    sandboxes = data.get("sandboxes") if isinstance(data, dict) else None
-    return sandboxes if isinstance(sandboxes, dict) else {}
-
-
-def _store_associations(config: SandboxctlConfig, sandboxes: dict[str, dict[str, str]]) -> None:
-    """Write the association store atomically via a temp file and os.replace."""
-    path = _associations_path(config)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".sandboxes-", suffix=".json")
-    try:
-        with os.fdopen(fd, "w") as handle:
-            json.dump({"sandboxes": sandboxes}, handle, indent=2)
-            handle.write("\n")
-        os.replace(tmp_name, path)
-    except BaseException:
-        Path(tmp_name).unlink(missing_ok=True)
-        raise
-
-
 def record_policy_association(config: SandboxctlConfig, sandbox_name: str, profile_name: str) -> None:
     """Persist which profile a sandbox was created from.
 
     The association store is shared with gateway routing (005), so writing the
     profile must preserve the existing gateway field rather than replacing the
-    whole entry.
+    whole entry. A damaged store raises
+    :class:`~sandboxctl.associations.AssociationStoreError` and is left intact.
     """
-    sandboxes = _load_associations(config)
+    sandboxes = associations.load(config)
     entry = sandboxes.get(sandbox_name)
     if not isinstance(entry, dict):
         entry = {}
     entry["profile"] = profile_name
     sandboxes[sandbox_name] = entry
-    _store_associations(config, sandboxes)
+    associations.store(config, sandboxes)
 
 
 def lookup_policy_association(config: SandboxctlConfig, sandbox_name: str) -> str | None:
-    """Return the profile recorded for a sandbox, or None."""
-    entry = _load_associations(config).get(sandbox_name)
+    """Return the profile recorded for a sandbox, or None.
+
+    Only a missing store means "no association"; an unreadable or corrupt
+    store raises instead of reading as empty.
+    """
+    entry = associations.load(config).get(sandbox_name)
     if not isinstance(entry, dict):
         return None
     profile = entry.get("profile")
@@ -484,8 +460,11 @@ def lookup_policy_association(config: SandboxctlConfig, sandbox_name: str) -> st
 
 
 def remove_policy_association(config: SandboxctlConfig, sandbox_name: str) -> None:
-    """Drop a sandbox's profile association, preserving gateway routing."""
-    sandboxes = _load_associations(config)
+    """Drop a sandbox's profile association, preserving gateway routing.
+
+    A damaged store raises rather than being overwritten.
+    """
+    sandboxes = associations.load(config)
     entry = sandboxes.get(sandbox_name)
     if isinstance(entry, dict) and "profile" in entry:
         del entry["profile"]
@@ -493,11 +472,16 @@ def remove_policy_association(config: SandboxctlConfig, sandbox_name: str) -> No
             sandboxes[sandbox_name] = entry
         else:
             del sandboxes[sandbox_name]
-        _store_associations(config, sandboxes)
+        associations.store(config, sandboxes)
 
 
 def resolve_policy_profile(sandbox_name: str, config: SandboxctlConfig) -> str | None:
-    """Resolve the profile a sandbox's policy is compared against."""
+    """Resolve the profile a sandbox's policy is compared against.
+
+    An unreadable association store raises (via
+    :func:`lookup_policy_association`) instead of falling through to the
+    name-as-profile convention, which could silently pick the wrong profile.
+    """
     association = lookup_policy_association(config, sandbox_name)
     if association:
         return association

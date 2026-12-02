@@ -9,6 +9,7 @@ import shlex
 import socket
 import subprocess
 import time
+import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -189,10 +190,13 @@ def _ssh_only_unreachable(report: HealthReport) -> bool:
 
     Container/gateway failures need recovery, not an SSH re-sync; only a
     running sandbox whose alias probe failed is eligible for a local
-    ``ssh_config`` refresh.
+    ``ssh_config`` refresh. A failed Starting-phase wedge recovery is never
+    SSH-only: the container and SSH may answer while the supervisor is still
+    disconnected, so an alias re-sync must not turn that into success.
     """
     return (
-        report.container_state == ContainerState.RUNNING
+        not report.wedge_recovery_failed
+        and report.container_state == ContainerState.RUNNING
         and report.compute_state == ComputeState.RUNNING
         and report.gateway_state == GatewayState.RUNNING
         and report.gateway_api_state == GatewayApiState.RUNNING
@@ -260,6 +264,11 @@ def _resolve_ssh_host_with_resync(name: str) -> str:
 # 4096 is already taken on the host.
 OPENCODE_SERVER_SANDBOX_PORT = 4096
 OPENCODE_SERVER_LOG = "/sandbox/.opencode-server.log"
+# Written by the launch script as `<launch-id> <pid>` before the launch
+# acknowledgement returns. A failed acknowledgement can therefore still find
+# (and stop) the server this launch started, without pattern-killing a
+# different, pre-existing server.
+OPENCODE_SERVER_PID_FILE = "/sandbox/.opencode-server.pid"
 
 # Backoff schedule for the readiness poll: ~30s total cap.
 _OPENCODE_SERVER_BACKOFF = (0.5, 1.0, 1.0, 2.0, 3.0, 5.0, 8.0, 10.0)
@@ -273,23 +282,42 @@ _OPENCODE_SERVER_AUTH_STATUSES = frozenset({401, 403})
 # removed by the shared, JSON-aware redactor (see sandboxctl.redaction).
 
 
-def _opencode_server_status(name: str, *, authenticated: bool = False) -> int | None:
+def _opencode_probe_script(url: str, password: str | None) -> tuple[str, str | None]:
+    """Build the ``/api/info`` probe and its stdin credential payload.
+
+    The caller's password is delivered on stdin and read into a shell variable,
+    so it never appears in the exec script, a printed command, or output. The
+    sandbox's stored ``.bashrc`` credential is deliberately not used: readiness
+    must prove that *this caller* can authenticate, not that the sandbox can
+    authenticate with a password it may have cached from an earlier launch.
+    """
+    curl = "curl -s -o /dev/null -w '%{http_code}' --max-time 5"
+    if password is None:
+        return f"{curl} {url}", None
+    script = f'IFS= read -r OPENCODE_SERVER_PASSWORD; {curl} -u "opencode:$OPENCODE_SERVER_PASSWORD" {url}'
+    return script, f"{password}\n"
+
+
+def _opencode_server_status(
+    name: str,
+    *,
+    password: str | None = None,
+    url: str | None = None,
+) -> int | None:
     """Return the HTTP status ``/api/info`` reports, or None on probe failure.
 
     Uses ``curl -w '%{http_code}'`` instead of ``curl -f`` so an HTTP error
     response (notably 401 on OpenCode 2.x) is distinguishable from a
-    connection error or timeout. When ``authenticated`` is set, the probe
-    sources the sandbox ``.bashrc`` and sends basic auth (``opencode``
-    username) from the exported ``OPENCODE_SERVER_PASSWORD`` — the secret
-    itself never appears in the exec script or in printed output.
+    connection error or timeout. When ``password`` is supplied, the probe
+    sends basic auth (``opencode`` username) using the caller's credential read
+    from stdin — the secret itself never appears in the exec script or in
+    printed output.
     """
-    source = ". /sandbox/.bashrc >/dev/null 2>&1 || true; " if authenticated else ""
-    auth = ' -u "opencode:$OPENCODE_SERVER_PASSWORD"' if authenticated else ""
-    script = (
-        f"{source}curl -s -o /dev/null -w '%{{http_code}}' --max-time 5{auth} "
-        f"http://localhost:{OPENCODE_SERVER_SANDBOX_PORT}/api/info"
+    script, stdin_data = _opencode_probe_script(
+        url or f"http://localhost:{OPENCODE_SERVER_SANDBOX_PORT}/api/info",
+        password,
     )
-    outcome = osh.sandbox_exec_pipe_result(name, script)
+    outcome = osh.sandbox_exec_pipe_result(name, script, stdin_data=stdin_data)
     if outcome.exit_code != 0:
         return None
     match = re.fullmatch(r"\s*(\d{3})\s*", outcome.stdout or "")
@@ -325,10 +353,10 @@ class _OpenCodeProbe:
 
 
 def _probe_opencode_server(name: str) -> _OpenCodeProbe:
-    """Probe ``/api/info``, authenticating when a host password is configured."""
-    authenticated = bool(os.environ.get("OPENCODE_SERVER_PASSWORD"))
-    status = _opencode_server_status(name, authenticated=authenticated)
-    return _OpenCodeProbe(status=status, authenticated=authenticated)
+    """Probe ``/api/info`` using the caller's host credential, if configured."""
+    password = os.environ.get("OPENCODE_SERVER_PASSWORD") or None
+    status = _opencode_server_status(name, password=password)
+    return _OpenCodeProbe(status=status, authenticated=password is not None)
 
 
 def _opencode_server_healthy(name: str) -> bool:
@@ -356,10 +384,14 @@ def _raise_opencode_auth_failure(name: str, probe: _OpenCodeProbe) -> None:
     """
     if probe.auth_failed:
         typer.echo(
-            f"ERROR: OpenCode server rejected authentication (HTTP {probe.status}) "
-            "using the configured OPENCODE_SERVER_PASSWORD."
+            f"ERROR: OpenCode server rejected authentication for the caller's "
+            f"OPENCODE_SERVER_PASSWORD (HTTP {probe.status})."
         )
-        typer.echo("  The running server was probably started with a different password. Restart it with:")
+        typer.echo(
+            "  The running server was probably started with a different password "
+            "(or the sandbox has a stale OPENCODE_SERVER_PASSWORD)."
+        )
+        typer.echo("  Restart it with the host credential:")
     else:
         typer.echo(f"ERROR: OpenCode server is listening (HTTP {probe.status}) but requires authentication.")
         typer.echo(
@@ -383,13 +415,24 @@ def _redact_server_log(text: str) -> str:
     return redact_text(text, placeholder="[REDACTED]") if text else text
 
 
-def _launch_opencode_server(name: str, sandbox_port: int) -> int | None:
-    """Start ``opencode serve`` in the sandbox and return its PID, if known."""
+def _launch_opencode_server(name: str, sandbox_port: int, launch_id: str) -> int | None:
+    """Start ``opencode serve`` in the sandbox and return its PID, if known.
+
+    The launch script records ``<launch-id> <pid>`` in the PID file *before*
+    the command's acknowledgement is returned. If the exec response is lost
+    after the remote launch actually ran, failure cleanup can still identify
+    (by launch id) and stop exactly the server this call started.
+    """
+    quoted_launch_id = shlex.quote(launch_id)
     out = osh.sandbox_exec_pipe(
         name,
+        f"rm -f {OPENCODE_SERVER_PID_FILE}; "
         ". /sandbox/.bashrc >/dev/null 2>&1 || true; "
         f"nohup opencode serve --port {sandbox_port} --hostname 0.0.0.0 "
-        f"> {OPENCODE_SERVER_LOG} 2>&1 & echo $!",
+        f"> {OPENCODE_SERVER_LOG} 2>&1 & "
+        f"_sandboxctl_pid=$!; "
+        f"printf '%s %s\\n' {quoted_launch_id} \"$_sandboxctl_pid\" > {OPENCODE_SERVER_PID_FILE}; "
+        'echo "$_sandboxctl_pid"',
     )
     if not isinstance(out, str):
         return None
@@ -397,13 +440,37 @@ def _launch_opencode_server(name: str, sandbox_port: int) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def _stop_opencode_server(name: str, pid: int | None, sandbox_port: int) -> None:
-    """Best-effort stop of a server this launch started (failure cleanup)."""
+def _stop_opencode_server(
+    name: str,
+    pid: int | None,
+    sandbox_port: int,
+    *,
+    launch_id: str | None = None,
+) -> None:
+    """Best-effort stop of a server this launch started (failure cleanup).
+
+    A known acknowledgement PID is killed directly. When the acknowledgement
+    failed, the PID file is consulted but its launch id must match this
+    launch: a stale file (or a launch whose remote command never ran) can
+    never kill a pre-existing server.
+    """
     if pid is not None:
-        command = f"kill {pid} 2>/dev/null || true"
+        command = f"kill {pid} 2>/dev/null || true; rm -f {OPENCODE_SERVER_PID_FILE}"
+    elif launch_id is not None:
+        quoted_launch_id = shlex.quote(launch_id)
+        command = (
+            f"if [ -r {OPENCODE_SERVER_PID_FILE} ]; then "
+            f"read -r _sandboxctl_launch _sandboxctl_pid < {OPENCODE_SERVER_PID_FILE} || true; "
+            f'if [ "$_sandboxctl_launch" = {quoted_launch_id} ] && [ -n "$_sandboxctl_pid" ]; then '
+            'kill "$_sandboxctl_pid" 2>/dev/null || true; '
+            "fi; "
+            f"rm -f {OPENCODE_SERVER_PID_FILE}; "
+            "fi"
+        )
     else:
-        # PID capture failed: fall back to a port-scoped match. The anchor
-        # keeps this cleanup shell (whose argv contains the pattern) safe.
+        # Legacy fallback: PID capture and the PID file are both unavailable.
+        # The anchor keeps this cleanup shell (whose argv contains the pattern)
+        # safe.
         command = f"pkill -f '(^|/)opencode serve --port {sandbox_port}( |$)' 2>/dev/null || true"
     try:
         osh.sandbox_exec_pipe(name, command)
@@ -495,6 +562,7 @@ def _open_opencode_server(name: str) -> None:
     sandbox_port = OPENCODE_SERVER_SANDBOX_PORT
     started_server = False
     server_pid: int | None = None
+    launch_id: str | None = None
     host_port: int | None = None
     launched_ok = False
 
@@ -517,8 +585,13 @@ def _open_opencode_server(name: str) -> None:
                 upsert_bashrc_export(name, "OPENCODE_SERVER_PASSWORD", password)
                 typer.echo("OpenCode server auth: enabled (OPENCODE_SERVER_PASSWORD staged in sandbox)")
 
-            server_pid = _launch_opencode_server(name, sandbox_port)
+            # Mark the launch as started BEFORE the exec call: the remote
+            # command may run even when its acknowledgement is lost. Cleanup
+            # then reconciles through the per-launch PID file instead of
+            # assuming nothing started.
+            launch_id = uuid.uuid4().hex
             started_server = True
+            server_pid = _launch_opencode_server(name, sandbox_port, launch_id)
             typer.echo("Waiting for OpenCode server to become ready...")
             probe = _wait_for_opencode_server(name)
             if probe.auth_required or probe.auth_failed:
@@ -553,7 +626,7 @@ def _open_opencode_server(name: str) -> None:
             # Only stop a server this launch started; an existing server is
             # left alone. Kill any tunnel this launch established.
             if started_server:
-                _stop_opencode_server(name, server_pid, sandbox_port)
+                _stop_opencode_server(name, server_pid, sandbox_port, launch_id=launch_id)
             if host_port is not None:
                 _terminate_tunnel(host_port, sandbox_port)
 
@@ -566,7 +639,6 @@ def open_sandbox(
 ) -> None:
     # VSCODE-04 Layer 2: Container-death recovery
     report = diagnose(name, auto_recover=True)
-    ssh_repaired = False
     if not report.healthy and _ssh_only_unreachable(report):
         # The alias health probe runs inside diagnose(), before the later
         # _resolve_ssh_host_with_resync() path. Repair a missing or stale
@@ -574,11 +646,12 @@ def open_sandbox(
         typer.echo(f"SSH alias for sandbox '{name}' is unreachable; re-syncing local SSH config...")
         if _resync_ssh_alias(name):
             report.ssh_reachable = True
-            ssh_repaired = True
             typer.echo("SSH alias repaired after re-sync.")
         else:
             typer.echo("SSH alias is still unreachable after re-sync.")
-    if not report.healthy and not ssh_repaired:
+    # Re-evaluate health after any resync: an SSH repair must never mask an
+    # independent failure (notably a failed Starting-phase wedge recovery).
+    if not report.healthy:
         for detail in report.details:
             typer.echo(f"  {detail}")
         # Unknown vs deleted sandbox (#236): a name that never existed is a

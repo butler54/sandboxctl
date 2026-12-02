@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.20 (2026-12-02)
+
+### Bug Fixes
+
+- **provider**: Kebab-case versioned gateway ids and ADC refresh spelling
+  ([`873a0e3`](https://github.com/butler54/sandboxctl/commit/873a0e3a0d6129d807fbdcb3ee16b69abbb13f18))
+
+
 ## v2.8.19 (2026-12-02)
 
 ### Bug Fixes

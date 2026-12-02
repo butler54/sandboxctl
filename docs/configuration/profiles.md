@@ -295,11 +295,15 @@ injected credential stays in the environment. Models come from the
 provider's configured `[opencode.custom_providers.<id>].models` list (order
 preserved). When that list is empty, matching model ids from the optional
 host `models.json` are used. Per-model metadata (`name`, `contextWindow`,
-`maxTokens`, `reasoning`, `input`, `cost`, and similar limits/compatibility
-hints) is merged only for the exact same provider **and** model id. Host
-`api`, `baseUrl`, `apiKey`, and `headers` values are never copied, so a stale
-host endpoint or borrowed credential cannot reach the sandbox. A provider
-with no models from either source fails clearly (`pi-models-<id>`).
+`maxTokens`, `reasoning`, `input`, `cost`, `samplingParams`, and `compat`) is
+merged only for the exact same provider **and** model id. Provider- and
+model-level `compat` entries are filtered to pi 1.7.0's known
+`ProviderCompat` keys with the correct types; unknown keys and wrong-typed
+values are dropped. Cost metadata is validated in full, including nested
+`cost.tiers` entries. Host `api`, `baseUrl`, `apiKey`, and `headers` values
+are never copied, so a stale host endpoint or borrowed credential cannot
+reach the sandbox. A provider with no models from either source fails
+clearly (`pi-models-<id>`).
 
 The host `~/.pi/agent/models.json` is now an **optional metadata input**.
 Missing is fine when config supplies the model list; when present it must be
@@ -328,8 +332,12 @@ preserved, and `defaultProvider`/`defaultModel` always point at a provider
 and model that were generated here. A stale host default is explicitly
 replaced with an enabled provider (EnMaaS first when available, otherwise
 the first sorted provider) and its own models; `enabledModels` is rewritten
-for that provider. When the host has no settings file, a minimal one is
-written.
+for that provider. A built-in `openai` default is kept only when
+`[opencode.openai_models].<account>` scopes a model list and the default is
+in that list; the scoped list is written to `enabledModels` so pi cannot
+silently select a different provider. Without a scoped list, the default is
+explicitly replaced with a generated custom provider. When the host has no
+settings file, a minimal one is written.
 
 `sandboxctl create` writes the generated `models.json` and `settings.json`
 plus the optional `~/.pi/agent/{advisor.json,APPEND_SYSTEM.md}` files into

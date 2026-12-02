@@ -51,13 +51,19 @@ key cannot make readiness fail; only matching per-model metadata is read.
 
 Settings are validated through the same plan: a stale host `defaultProvider`
 is replaced by a generated enabled provider, a scoped OpenAI account can keep
-a built-in `openai` default (with its model required), and symlinked or
-unreadable `settings.json`, `advisor.json`, or `APPEND_SYSTEM.md` files are
-rejected. `doctor --fix` re-stages the generated config and re-injects the
-scoped custom-provider and OpenAI account credentials, so rotated keys reach
-a running pi sandbox. `doctor` also logs a warning for a pi profile that sets
-`[opencode.config]` — pi reads its own staged `~/.pi/agent` configuration, so
-that fragment is silently ignored.
+a built-in `openai` default only when its model is in
+`[opencode.openai_models].<account>` (otherwise the default is explicitly
+replaced), and symlinked or unreadable `settings.json`, `advisor.json`, or
+`APPEND_SYSTEM.md` files are rejected. A missing scoped OpenAI account
+credential reports `pi-credential-openai`, matching create's pre-provisioning
+check. `doctor --fix` validates the complete pi plan (providers, env-var
+uniqueness, models, defaults, and the scoped account credential) before it
+mutates any credential; an invalid plan fails without changing secrets. A
+valid plan is re-staged and the scoped custom-provider and OpenAI account
+credentials are re-injected, so rotated keys reach a running pi sandbox.
+`doctor` also logs a warning for a pi profile that sets `[opencode.config]` —
+pi reads its own staged `~/.pi/agent` configuration, so that fragment is
+silently ignored.
 
 Config refresh is profile-association-aware: the profile is resolved exactly
 like `open` does (association store first, sandbox-name-as-profile second).

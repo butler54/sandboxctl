@@ -1604,6 +1604,43 @@ class TestProfileReadinessPi:
 
         assert readiness["dev"] == []
 
+    def test_missing_openai_account_key_flagged(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A generated openai entry is not ready without its scoped account key."""
+        home = _fake_pi_home(tmp_path, _PI_VALID_MODELS_JSON)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(tmp_path, "dev", 'agent = "pi"\n\n[sandbox]\n')
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                custom_providers={"enmaas": _PI_ENMAAS_PROVIDER},
+                openai_accounts=["work"],
+            ),
+        )
+
+        with patch("sandboxctl.create.get_credential", return_value=None):
+            readiness = check_profile_readiness(config)
+
+        assert readiness["dev"] == ["pi-credential-openai"]
+
+    def test_present_openai_account_key_ready(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        home = _fake_pi_home(tmp_path, _PI_VALID_MODELS_JSON)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(tmp_path, "dev", 'agent = "pi"\n\n[sandbox]\n')
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                custom_providers={"enmaas": _PI_ENMAAS_PROVIDER},
+                openai_accounts=["work"],
+            ),
+        )
+
+        with patch("sandboxctl.create.get_credential", return_value="sk-test"):
+            readiness = check_profile_readiness(config)
+
+        assert readiness["dev"] == []
+
     def test_literal_host_api_key_is_ignored_not_copied(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """A literal host key never reaches generated config or readiness output."""
         models = json.dumps(

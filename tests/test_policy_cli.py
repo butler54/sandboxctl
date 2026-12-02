@@ -350,11 +350,53 @@ class TestPolicySyncCommand:
         config = _config_with_policy(tmp_path)
         with (
             patch("sandboxctl.cli.load_config", return_value=config),
-            patch("sandboxctl.policy.osh.policy_get_base", return_value=_DRIFTED),
+            patch("sandboxctl.policy.osh.policy_get_base", return_value=_CURRENT),
         ):
-            result = runner.invoke(app, ["policy", "sync", "custom", "--profile", "dev", "--dry-run"])
+            result = runner.invoke(app, ["policy", "sync", "custom", "--profile", "dev", "--yes"])
         assert result.exit_code == 0
         assert lookup_policy_association(config, "custom") == "dev"
+
+    def test_sync_dry_run_keeps_all_associations_and_previews_both_flags(self, tmp_path: Path) -> None:
+        """R7: a dry run writes neither half; its rerun hint repeats both flags."""
+        config = _config_with_policy(tmp_path)
+        # A second profile makes the requested --profile differ from the
+        # recorded one, so any write would be visible.
+        alt = tmp_path / "profiles" / "alt"
+        alt.mkdir()
+        (tmp_path / "profiles" / "alt.toml").write_text("[sandbox]\n")
+        (alt / "policy.yaml").write_text("network_policies:\n  example: {binaries: [/usr/bin/curl]}\n")
+        config.gateways["local"] = GatewayEntry()
+        config.gateways["k8s-prod"] = GatewayEntry()
+        store = tmp_path / "sandboxes.json"
+        # Hand-written formatting: any association write would reformat it and
+        # break the byte comparison even when the values happened to match.
+        store.write_text('{\n  "sandboxes": {\n    "custom": {"profile": "dev", "gateway": "local"}\n  }\n}\n')
+        before = store.read_bytes()
+
+        with (
+            patch("sandboxctl.cli.load_config", return_value=config),
+            patch("sandboxctl.policy.osh.policy_get_base", return_value=_DRIFTED),
+        ):
+            result = runner.invoke(
+                app,
+                [
+                    "policy",
+                    "sync",
+                    "custom",
+                    "--profile",
+                    "alt",
+                    "--gateway",
+                    "k8s-prod",
+                    "--dry-run",
+                ],
+            )
+
+        assert result.exit_code == 0
+        assert "sandboxctl policy sync custom --profile alt --gateway k8s-prod" in result.output
+        assert "profile association would be recorded (alt)" in result.output
+        assert store.read_bytes() == before
+        assert lookup_policy_association(config, "custom") == "dev"
+        assert gateways.lookup_gateway_association(config, "custom") == "local"
 
     def test_sync_with_gateway_restores_both_associations(self, tmp_path: Path) -> None:
         """R5: recovery must restore the gateway half, not just the profile."""

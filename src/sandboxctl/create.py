@@ -2528,7 +2528,7 @@ def _association_failure_recovery(
             resolved_gateway_key = gateway_key_for_name(config, gateway)
         if resolved_gateway_key:
             sync_command += f" --gateway {resolved_gateway_key}"
-            restore = f"restore its profile and gateway associations with '{sync_command}'"
+            guidance = f"restore its profile and gateway associations with '{sync_command}'"
         else:
             # The sandbox was created on the CLI's active gateway, which is not
             # necessarily a configured key. Recommending `--gateway <name>`
@@ -2537,15 +2537,16 @@ def _association_failure_recovery(
             # entry restores the "no association = active gateway" default.
             active = f"the active gateway '{gateway}'" if gateway else "the CLI's active gateway"
             store = associations.path(config)
-            restore = (
-                f"restore its profile association with '{sync_command}' and reset its "
-                f"gateway association to {active} by removing any stale 'gateway' entry "
-                f"for '{name}' from {store} (or add that gateway under [gateways] and "
-                f"pass '--gateway <key>')"
+            guidance = (
+                f"remove any stale 'gateway' entry for '{name}' from {store} so it "
+                f"follows {active}, and only then restore its profile association "
+                f"with '{sync_command}'. Reset the gateway first: running "
+                f"'policy sync' while the stale entry is still present resolves "
+                f"that gateway and reloads the policy of its same-named sandbox"
             )
         return (
             f"automatic cleanup failed ({exc}); sandbox '{name}' still exists. "
-            f"Repair the association store, then {restore}, "
+            f"Repair the association store, then {guidance}, "
             f"or delete and re-create it with 'sandboxctl create --profile {profile_name} --name {name}'"
         )
     # Only touch the gateway association when this create actually wrote one.
@@ -2571,7 +2572,7 @@ def _association_failure_recovery(
     )
 
 
-def _preflight_ssh_alias(name: str, profile_name: str) -> None:
+def preflight_ssh_alias(name: str, profile_name: str, *, retry_command: str | None = None) -> None:
     """Fail before provisioning when the local SSH alias is ambiguous.
 
     ``update_local_ssh_config`` runs after the sandbox exists and raises
@@ -2584,11 +2585,12 @@ def _preflight_ssh_alias(name: str, profile_name: str) -> None:
     ambiguity = osh.ssh_alias_ambiguity(name)
     if ambiguity is None:
         return
+    retry = retry_command or f"sandboxctl create --profile {profile_name} --name {name}"
     raise SandboxError(
         f"SSH alias for sandbox '{name}' is ambiguous: {ambiguity}. "
         "Resolve the conflicting Host block in ~/.config/openshell/ssh_config "
         "(remove it, or add a '# sandboxctl-managed-sandbox: <name>' ownership marker), "
-        f"then retry 'sandboxctl create --profile {profile_name} --name {name}'."
+        f"then retry '{retry}'."
     )
 
 
@@ -2609,7 +2611,7 @@ def create_sandbox(
     # Likewise fail before provisioning when a legacy unmarked SSH block makes
     # the alias ambiguous: the post-create SSH update would raise only after
     # the sandbox exists, skipping setup and repo cloning.
-    _preflight_ssh_alias(name, profile.name)
+    preflight_ssh_alias(name, profile.name)
 
     from sandboxctl import gateways
 

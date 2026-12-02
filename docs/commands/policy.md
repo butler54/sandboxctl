@@ -45,7 +45,7 @@ sync refuses and tells you to recreate the sandbox with
 |------|-------------|---------|
 | `--profile, -p` | Profile to reconcile from. Recorded as the sandbox's association so future `open`/`sync` calls don't need the flag. | Recorded association, else the profile matching the sandbox name |
 | `--gateway` | Gateway key to record for the sandbox. Repairs the gateway half of the association pair after a failed create cleanup, so later operations route to the gateway that actually hosts it. | Recorded gateway association |
-| `--dry-run` | Show the pending network rule changes without mutating. | `False` |
+| `--dry-run` | Show the pending network rule changes without mutating. Writes no profile or gateway association. | `False` |
 | `--yes, -y` | Skip the confirmation prompt. | `False` |
 
 ## Sandbox → profile and gateway associations
@@ -68,13 +68,19 @@ sandboxctl policy sync my-sandbox --profile dev --gateway k8s-prod
 `--gateway` writes the association immediately, before drift reconciliation,
 so a sandbox on a non-active gateway is no longer left misrouted. This is also
 the manual repair path when an older create left only the profile association.
+The one exception is `--dry-run`: no association — profile or gateway — is
+written. A dry run only uses `--gateway` to query that gateway, and its
+"run without --dry-run" hint repeats both `--profile` and `--gateway` so the
+real run cannot fall back to a same-named sandbox on another gateway.
 
 When the sandbox was created on the active gateway and that gateway is not a
 configured `[gateways]` key, recovery does not invent a bogus key. It names
 the active gateway explicitly and tells you to remove any stale `gateway`
 entry for the sandbox from `sandboxes.json`; no association means "follow the
-active gateway". Add the gateway under `[gateways]` if you want to record it
-by key with `--gateway`.
+active gateway". Do that reset **before** running `policy sync`: while the
+stale entry is present, sync resolves that gateway and reloads the policy of
+its same-named sandbox. Add the gateway under `[gateways]` if you want to
+record it by key with `--gateway`.
 
 Only a missing `sandboxes.json` is treated as an empty store. If the file
 exists but cannot be read or parsed, commands fail with an actionable error

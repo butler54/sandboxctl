@@ -192,8 +192,12 @@ def policy_sync(
 
             record_gateway_association(cfg, name, gateway)
             typer.echo(f"{name}: gateway association recorded ({gateway})")
-    if profile:
+    if profile and not dry_run:
         record_policy_association(cfg, name, profile)
+    elif profile:
+        # The whole dry run must leave the association store byte-identical,
+        # not just the gateway half.
+        typer.echo(f"{name}: profile association would be recorded ({profile})")
     profile_name = profile or resolve_policy_profile(name, cfg)
     if profile_name is None:
         typer.echo(f"{name}: no associated profile. Pass --profile to reconcile.")
@@ -216,7 +220,15 @@ def policy_sync(
         summary = _network_drift_summary(name, state.rendered, query_gateway)
         if summary:
             typer.echo(f"Rules:    {summary}")
-        typer.echo(f"Run without --dry-run to apply: sandboxctl policy sync {name}")
+        # Preserve the overrides in the preview: without them the rerun would
+        # fall back to the recorded/active gateway and profile, which may point
+        # at a same-named sandbox elsewhere.
+        rerun = f"sandboxctl policy sync {name}"
+        if profile:
+            rerun += f" --profile {profile}"
+        if gateway:
+            rerun += f" --gateway {gateway}"
+        typer.echo(f"Run without --dry-run to apply: {rerun}")
         return
 
     if not yes:
@@ -754,7 +766,7 @@ def restart(
 ) -> None:
     """Delete and recreate a sandbox from its profile."""
     from sandboxctl import openshell as osh
-    from sandboxctl.create import create_sandbox
+    from sandboxctl.create import create_sandbox, preflight_ssh_alias
     from sandboxctl.profile import list_profiles, load_profile
 
     cfg = load_config()
@@ -763,6 +775,16 @@ def restart(
     except FileNotFoundError:
         typer.echo(f"Profile not found: {name}")
         typer.echo(f"Available: {', '.join(list_profiles(cfg)) or 'none'}")
+        raise typer.Exit(1) from None
+
+    # Check the legacy SSH alias before destroying anything. create_sandbox
+    # runs the same preflight, but by then it would be too late: a failed
+    # restart would have deleted the only sandbox and left no replacement.
+    try:
+        preflight_ssh_alias(name, prof.name, retry_command=f"sandboxctl restart {name}")
+    except osh.SandboxError as exc:
+        typer.echo(f"✗ {exc}")
+        typer.echo("The sandbox was not deleted; it still exists.")
         raise typer.Exit(1) from None
 
     if not yes:

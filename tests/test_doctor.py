@@ -1099,3 +1099,42 @@ class TestProfileReadinessPi:
         readiness = check_profile_readiness(_pi_readiness_config(tmp_path))
 
         assert readiness["dev"] == []
+
+
+class TestProfileReadinessSshDeprecation:
+    """#198: [ssh] profiles surface a deprecation warning without failing."""
+
+    def test_ssh_profile_warns_but_stays_ready(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        home = _fake_pi_home(tmp_path, None)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(
+            tmp_path,
+            "legacy",
+            '[sandbox]\n\n[ssh]\n"node01.example.com" = { user = "root" }\n',
+        )
+
+        with caplog.at_level(logging.WARNING, logger="sandboxctl.doctor"):
+            readiness = check_profile_readiness(SandboxctlConfig(config_dir=tmp_path))
+
+        assert readiness["legacy"] == []
+        assert any(
+            "legacy" in record.message and "[ssh]" in record.message and "deprecated" in record.message
+            for record in caplog.records
+        )
+
+    def test_profile_without_ssh_has_no_deprecation_warning(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        home = _fake_pi_home(tmp_path, None)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(tmp_path, "dev", "[sandbox]\n")
+
+        with caplog.at_level(logging.WARNING, logger="sandboxctl.doctor"):
+            readiness = check_profile_readiness(SandboxctlConfig(config_dir=tmp_path))
+
+        assert readiness["dev"] == []
+        assert not any("[ssh]" in record.message for record in caplog.records)

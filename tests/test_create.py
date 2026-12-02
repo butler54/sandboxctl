@@ -34,7 +34,7 @@ from sandboxctl.create import (
     stage_opencode_plugins,
     stage_skills,
 )
-from sandboxctl.models import Profile, SandboxConfig, WorkspaceConfig
+from sandboxctl.models import Profile, SandboxConfig, SshHostConfig, WorkspaceConfig
 from sandboxctl.openshell import SandboxError
 
 
@@ -1081,6 +1081,49 @@ class TestPostLaunchSetup:
             opencode=MagicMock(openai_accounts=[], go=False),
         )
         return config
+
+    def test_ssh_deprecated_warns_and_emits_no_config(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        """#198: [ssh] blocks warn and are ignored — no ProxyCommand writes."""
+        config = self._make_config(tmp_path)
+        profile = Profile(
+            name="test",
+            mlflow=False,
+            ssh={"node01.example.com": SshHostConfig(user="root", proxy_host="bastion.example.com")},
+        )
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.create.get_credential", return_value=None),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        captured = capsys.readouterr()
+        assert "[ssh]" in captured.err
+        assert "deprecated" in captured.err
+        assert "~/.ssh/config" in captured.err
+        # No ssh config emission whatsoever
+        scripts = [str(c) for c in mock_pipe.call_args_list]
+        assert not any("ProxyCommand" in s for s in scripts)
+        assert not any("nc -X" in s for s in scripts)
+        assert not any("/sandbox/.ssh/config" in s for s in scripts)
+
+    def test_no_ssh_deprecation_warning_without_ssh_section(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        config = self._make_config(tmp_path)
+        profile = Profile(name="test", mlflow=False)
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.create.get_credential", return_value=None),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        assert "deprecated" not in capsys.readouterr().err
 
     def test_ssh_key_chmod_failure_warns(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         """004 FR-002: a failed chmod 600 on the sandbox SSH key is surfaced."""

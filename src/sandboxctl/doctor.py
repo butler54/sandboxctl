@@ -17,7 +17,7 @@ from sandboxctl import openshell as osh
 from sandboxctl.config import SandboxctlConfig, resolved_custom_providers
 from sandboxctl.credentials import get_credential, upsert_bashrc_export
 from sandboxctl.health import diagnose
-from sandboxctl.models import CredentialConfig
+from sandboxctl.models import SSH_DEPRECATION_MESSAGE, CredentialConfig
 from sandboxctl.policy import (
     CheckResult,
     FixResult,
@@ -955,6 +955,15 @@ def check_profile_readiness(config: SandboxctlConfig) -> dict[str, list[str]]:
                     "~/.pi/agent files",
                     profile_name,
                 )
+        if profile.ssh:
+            # Non-fatal deprecation (#198): [ssh] blocks are parsed but
+            # ignored at create time. Surface the shared message so doctor
+            # output matches the create-time warning.
+            logger.warning(
+                "profile %r sets [ssh], which is deprecated and ignored — %s",
+                profile_name,
+                SSH_DEPRECATION_MESSAGE,
+            )
         readiness[profile_name] = missing
     return readiness
 

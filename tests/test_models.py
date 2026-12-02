@@ -5,7 +5,14 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from sandboxctl.models import ClaudeSettings, ClaudeState, Profile, SandboxConfig, SshHostConfig
+from sandboxctl.models import (
+    SSH_DEPRECATION_MESSAGE,
+    ClaudeSettings,
+    ClaudeState,
+    Profile,
+    SandboxConfig,
+    SshHostConfig,
+)
 
 
 def test_profile_defaults() -> None:
@@ -53,6 +60,32 @@ def test_ssh_host_config() -> None:
     ssh = SshHostConfig(user="admin", proxy_host="gateway:3128")
     assert ssh.user == "admin"
     assert ssh.proxy_host == "gateway:3128"
+
+
+def test_profile_ssh_section_still_parses() -> None:
+    """Deprecation-not-removal contract (#198): [ssh] keeps parsing.
+
+    Profiles with [ssh] blocks must load unchanged so existing profile
+    files don't break; the block is ignored at create time, not rejected
+    at parse time.
+    """
+    p = Profile(
+        name="legacy",
+        ssh={
+            "bastion.example.com": SshHostConfig(user="admin"),
+            "node01.example.com": SshHostConfig(user="root", proxy_host="bastion.example.com"),
+        },
+    )
+    assert p.ssh["node01.example.com"].user == "root"
+    assert p.ssh["node01.example.com"].proxy_host == "bastion.example.com"
+    assert p.ssh["bastion.example.com"].user == "admin"
+
+
+def test_ssh_deprecation_message_names_replacement() -> None:
+    """The shared message names the migration path and future removal."""
+    assert "deprecated" in SSH_DEPRECATION_MESSAGE
+    assert "~/.ssh/config" in SSH_DEPRECATION_MESSAGE
+    assert "policy" in SSH_DEPRECATION_MESSAGE
 
 
 class TestSandboxConfigImage:

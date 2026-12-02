@@ -19,7 +19,13 @@ from sandboxctl import mlflow_cmd
 from sandboxctl import openshell as osh
 from sandboxctl.config import SandboxctlConfig, resolved_custom_providers
 from sandboxctl.credentials import get_credential, upsert_bashrc_export
-from sandboxctl.models import ClaudePermissions, ClaudeSettings, ClaudeState, Profile
+from sandboxctl.models import (
+    SSH_DEPRECATION_MESSAGE,
+    ClaudePermissions,
+    ClaudeSettings,
+    ClaudeState,
+    Profile,
+)
 from sandboxctl.openshell import SandboxError
 from sandboxctl.policy import prepare_policy_for_apply, record_policy_association
 from sandboxctl.provider_profiles import GITHUB_PROFILE, GOOGLE_VERTEX_AI_PROFILE, custom_provider_profile
@@ -1435,22 +1441,11 @@ def post_launch_setup(
     # this unconditional call is idempotent for them.
     _register_codebase_memory_mcp(name)
 
+    # Deprecated (#198): [ssh] blocks are ignored. The ProxyCommand they
+    # generated targeted a CONNECT proxy that no longer exists on
+    # OpenShell >= 0.1.7; see SSH_DEPRECATION_MESSAGE for the migration.
     if profile.ssh:
-        typer.echo("Configuring SSH proxy hosts...")
-        ssh_lines: list[str] = []
-        for host, cfg in profile.ssh.items():
-            proxy_target = cfg.proxy_host or host
-            ssh_lines.append(f"\nHost {host}")
-            ssh_lines.append(f"  User {cfg.user}")
-            ssh_lines.append(f"  ProxyCommand nc -X connect -x 10.200.0.1:3128 {proxy_target} %p")
-            ssh_lines.append("  StrictHostKeyChecking no")
-        ssh_block = "\n".join(ssh_lines)
-        encoded_ssh = base64.b64encode(ssh_block.encode()).decode()
-        osh.sandbox_exec_pipe(
-            name,
-            f"echo {encoded_ssh} | base64 -d >> /sandbox/.ssh/config; "
-            f'echo "  SSH hosts: {len(profile.ssh)} configured"',
-        )
+        typer.echo(f"Warning: {SSH_DEPRECATION_MESSAGE}", err=True)
 
     osh.sandbox_exec_pipe(
         name,

@@ -30,6 +30,7 @@ from sandboxctl.models import (
     Profile,
 )
 from sandboxctl.openshell import SandboxError
+from sandboxctl.pi_catalog import PI_1_7_0_OPENAI_MODEL_IDS, PI_VERSION
 from sandboxctl.policy import (
     find_provider_overlap,
     prepare_policy_for_apply,
@@ -135,13 +136,126 @@ _PI_COMPAT_ENUM_KEYS: dict[str, frozenset[str]] = {
 _PI_COMPAT_STRING_KEYS = frozenset({"cacheControlFormat"})
 _PI_COMPAT_NUMBER_KEYS = frozenset({"vllmPriority"})
 _PI_COMPAT_ARRAY_KEYS = frozenset({"allowedFallbackModels"})
-_PI_COMPAT_OBJECT_KEYS = frozenset(
-    {"chatTemplateKwargs", "chatTemplateArgs", "openRouterRouting", "vercelGatewayRouting"}
-)
+_PI_COMPAT_OBJECT_KEYS = frozenset({"chatTemplateKwargs", "chatTemplateArgs"})
+
+_PI_THINKING_VARIABLES = frozenset({"thinking.enabled", "thinking.effort", "thinking.budget"})
+
+
+def _pi_is_number(value: object) -> bool:
+    """JSON Schema ``number`` (bool is an int in Python but not a number in JSON)."""
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def _pi_is_string_list(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _pi_chat_template_value_is_valid(value: object) -> bool:
+    """Validate one chatTemplateKwargs/chatTemplateArgs value from the pinned schema."""
+    if isinstance(value, str | bool) or value is None or _pi_is_number(value):
+        return True
+    if not isinstance(value, dict):
+        return False
+    # A pi-controlled variable object requires a known $var; optional
+    # omitWhenOff is boolean. Extra properties are allowed by the schema.
+    if value.get("$var") not in _PI_THINKING_VARIABLES:
+        return False
+    return "omitWhenOff" not in value or isinstance(value["omitWhenOff"], bool)
+
+
+def _pi_cost_value_is_valid(cost: object) -> bool:
+    """Validate a ModelCost value, including nested pricing tiers."""
+    required = ("input", "output", "cacheRead", "cacheWrite")
+    if not isinstance(cost, dict) or any(not _pi_is_number(cost.get(key)) for key in required):
+        return False
+    if "imageOutput" in cost and not _pi_is_number(cost["imageOutput"]):
+        return False
+    if "tiers" in cost:
+        tiers = cost["tiers"]
+        if not isinstance(tiers, list):
+            return False
+        for tier in tiers:
+            if not isinstance(tier, dict) or any(
+                not _pi_is_number(tier.get(key)) for key in ("inputTokensAbove", *required)
+            ):
+                return False
+    return True
+
+
+def _pi_percentile_map_is_valid(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    return all(key not in value or _pi_is_number(value[key]) for key in ("p50", "p75", "p90", "p99"))
+
+
+def _pi_openrouter_routing_is_valid(value: object) -> bool:
+    """Validate the nested OpenRouter routing object the pinned schema defines."""
+    if not isinstance(value, dict):
+        return False
+    for key in (
+        "allow_fallbacks",
+        "require_parameters",
+        "zdr",
+        "enforce_distillable_text",
+    ):
+        if key in value and not isinstance(value[key], bool):
+            return False
+    if "data_collection" in value and value["data_collection"] not in ("deny", "allow"):
+        return False
+    for key in ("order", "only", "ignore", "quantizations"):
+        if key in value and not _pi_is_string_list(value[key]):
+            return False
+    if "sort" in value:
+        sort = value["sort"]
+        if isinstance(sort, str):
+            pass
+        elif isinstance(sort, dict):
+            if "by" in sort and not isinstance(sort["by"], str):
+                return False
+            if "partition" in sort and sort["partition"] is not None and not isinstance(sort["partition"], str):
+                return False
+        else:
+            return False
+    if "max_price" in value:
+        max_price = value["max_price"]
+        if not isinstance(max_price, dict):
+            return False
+        for key in ("prompt", "completion", "image", "audio", "request"):
+            if key in max_price and not (isinstance(max_price[key], str) or _pi_is_number(max_price[key])):
+                return False
+    for key in ("preferred_min_throughput", "preferred_max_latency"):
+        if key not in value:
+            continue
+        setting = value[key]
+        if not (_pi_is_number(setting) or _pi_percentile_map_is_valid(setting)):
+            return False
+    return True
+
+
+def _pi_vercel_gateway_routing_is_valid(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    return all(key not in value or _pi_is_string_list(value[key]) for key in ("only", "order"))
+
+
+def _pi_allowed_fallback_models_is_valid(value: object) -> bool:
+    """Validate the bounded Anthropic fallback-model array from the pinned schema."""
+    if not isinstance(value, list) or len(value) > 3:
+        return False
+    for entry in value:
+        if not isinstance(entry, dict):
+            return False
+        provider = entry.get("provider")
+        model = entry.get("model")
+        if not isinstance(provider, str) or not provider or not isinstance(model, str) or not model:
+            return False
+        if not _pi_cost_value_is_valid(entry.get("cost")):
+            return False
+    return True
 
 
 def _pi_compat_value_is_valid(key: str, value: object) -> bool:
-    """Whether one ProviderCompat value has the type the pinned schema allows."""
+    """Whether one ProviderCompat value has the shape the pinned schema allows."""
     if key in _PI_COMPAT_BOOL_KEYS:
         return isinstance(value, bool)
     if key in _PI_COMPAT_ENUM_KEYS:
@@ -150,10 +264,18 @@ def _pi_compat_value_is_valid(key: str, value: object) -> bool:
         return isinstance(value, str)
     if key in _PI_COMPAT_NUMBER_KEYS:
         return isinstance(value, int | float) and not isinstance(value, bool)
+    if key == "allowedFallbackModels":
+        return _pi_allowed_fallback_models_is_valid(value)
     if key in _PI_COMPAT_ARRAY_KEYS:
-        return isinstance(value, list) and all(isinstance(item, str) for item in value)
+        return _pi_is_string_list(value)
     if key in _PI_COMPAT_OBJECT_KEYS:
-        return isinstance(value, dict)
+        if not isinstance(value, dict):
+            return False
+        return all(_pi_chat_template_value_is_valid(item) for item in value.values())
+    if key == "openRouterRouting":
+        return _pi_openrouter_routing_is_valid(value)
+    if key == "vercelGatewayRouting":
+        return _pi_vercel_gateway_routing_is_valid(value)
     return False
 
 
@@ -225,6 +347,47 @@ _PI_BUILTIN_PROVIDER_ENV_VARS: dict[str, tuple[str, ...]] = {
     "zai": ("ZAI_API_KEY",),
     "zai-coding-cn": ("ZAI_CODING_CN_API_KEY",),
 }
+
+# Environment variables sandboxctl itself writes into a sandbox. A custom
+# provider's ``api_key_env`` must never reuse one of these names: the provider
+# key injection would overwrite a sandboxctl-managed credential (for example
+# GITLAB_TOKEN), or a later credential refresh would overwrite the provider
+# key with an unrelated secret. Either way the coding agent sends the wrong
+# credential to the provider endpoint. Built-in pi provider variables are
+# handled separately (an intentional built-in override is still allowed), and
+# custom-provider/OpenAI-account variables are added dynamically below.
+_SANDBOXCTL_MANAGED_ENV_VARS = frozenset(
+    {
+        # Source-control tokens injected by create/doctor.
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITLAB_TOKEN",
+        # Vertex/Claude environment injected by post_launch_setup.
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLOUD_ML_REGION",
+        "ANTHROPIC_VERTEX_PROJECT_ID",
+        "GOOGLE_VERTEX_PROJECT",
+        "GOOGLE_VERTEX_LOCATION",
+        # OpenShell Vertex provider profile credential variables.
+        "GOOGLE_SERVICE_ACCOUNT_KEY",
+        "GOOGLE_VERTEX_AI_SERVICE_ACCOUNT_TOKEN",
+        "VERTEX_AI_SERVICE_ACCOUNT_TOKEN",
+        "GOOGLE_VERTEX_AI_TOKEN",
+        "VERTEX_AI_TOKEN",
+        # Other values sandboxctl exports into the sandbox shell profile.
+        "MLFLOW_TRACKING_URI",
+        "PI_OFFLINE",
+        "PI_TELEMETRY",
+        "OPENCODE_PERMISSION",
+        "OPENCODE_CONFIG_CONTENT",
+        "GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND",
+        "GIT_SSL_CAINFO",
+        "SSL_CERT_FILE",
+        "CURL_CA_BUNDLE",
+        "REQUESTS_CA_BUNDLE",
+        "GH_SSL_CAINFO",
+    }
+)
 
 # Backward-compatible model IDs used when no account-specific list is configured.
 # Newer models should be added through [opencode.openai_models] in config.toml.
@@ -704,6 +867,77 @@ def _pi_builtin_env_owners(variable: str) -> set[str]:
     return {provider_id for provider_id, variables in _PI_BUILTIN_PROVIDER_ENV_VARS.items() if variable in variables}
 
 
+def _managed_env_owners(
+    config: SandboxctlConfig,
+    providers: dict[str, ResolvedCustomProvider],
+) -> dict[str, set[str]]:
+    """Map every sandboxctl-managed env var to the owners that would write it.
+
+    Static variables sandboxctl exports (GITLAB_TOKEN, GITHUB_TOKEN, MLflow,
+    pi/opencode switches, ...) are owned by ``sandboxctl``. Configured OpenAI
+    accounts own their ``OPENAI_API_KEY[_<NAME>]`` aliases, and every custom
+    provider owns its ``api_key_env``. A provider whose variable has any owner
+    other than itself would overwrite (or be overwritten by) that owner.
+    """
+    owners: dict[str, set[str]] = {variable: {"sandboxctl"} for variable in _SANDBOXCTL_MANAGED_ENV_VARS}
+
+    accounts = [account for account in getattr(config.opencode, "openai_accounts", []) if isinstance(account, str)]
+    for index, account in enumerate(accounts):
+        account_owner = "openai" if index == 0 else re.sub(r"[^a-z0-9-]", "-", f"openai-{account.lower()}")
+        for variable in _pi_account_env_names(account, first=index == 0):
+            owners.setdefault(variable, set()).add(f"provider:{account_owner}")
+
+    for provider_id, provider in providers.items():
+        owners.setdefault(provider.api_key_env, set()).add(f"provider:{provider_id}")
+    return owners
+
+
+def _managed_credential_env_names(
+    config: SandboxctlConfig,
+    providers: dict[str, ResolvedCustomProvider] | None = None,
+) -> set[str]:
+    """All env names reserved/owned by sandboxctl for the given provider set."""
+    if providers is None:
+        providers = resolved_custom_providers(config.opencode)
+    return set(_managed_env_owners(config, providers))
+
+
+def _validate_provider_env_collisions(
+    config: SandboxctlConfig,
+    providers: dict[str, ResolvedCustomProvider],
+) -> None:
+    """Reject provider credentials aliased to sandboxctl-managed variables.
+
+    This is deliberately broader than pi: the same collision overwrites the
+    GitLab/GitHub token or a managed provider key on the opencode path too.
+    Callers run it before provider registration/injection so an invalid config
+    cannot leave a sandbox with a credential pointing at the wrong endpoint.
+    """
+    owners = _managed_env_owners(config, providers)
+    for provider_id, provider in sorted(providers.items()):
+        variable = provider.api_key_env
+        other_owners = owners.get(variable, set()) - {f"provider:{provider_id}"}
+        if not other_owners:
+            continue
+        provider_owners = sorted(
+            owner.removeprefix("provider:") for owner in other_owners if owner.startswith("provider:")
+        )
+        markers = [f"pi-env-{pid}" for pid in [provider_id, *provider_owners]]
+        if provider_owners:
+            ids = ", ".join(sorted({provider_id, *provider_owners}))
+            msg = (
+                f"provider credential isolation: env var {variable} would be owned by multiple "
+                f"providers ({ids}); give each enabled provider a unique api_key_env"
+            )
+        else:
+            msg = (
+                f"provider credential isolation: env var {variable} for provider '{provider_id}' "
+                "collides with a sandboxctl-managed credential/configuration variable; choose a "
+                "dedicated api_key_env so sandboxctl never overwrites the provider key"
+            )
+        raise PiProviderError(msg, markers)
+
+
 def _pi_openai_account(
     config: SandboxctlConfig,
     profile: Profile | None,
@@ -787,31 +1021,15 @@ def _pi_validate_credential_isolation(
     ``api_key_env`` variables (plus the scoped OpenAI alias). Isolation is
     enforced before generation:
 
+    * a provider variable may not collide with a sandboxctl-managed credential
+      or configuration variable (GITLAB_TOKEN, GITHUB_TOKEN, ...);
     * two enabled providers may not share an ``api_key_env``;
     * a variable also owned by an in-scope OpenAI account may only be used by
       that account's generated provider id;
     * a built-in pi provider variable may only be used by that built-in
       provider id, and never when several built-in providers share it.
     """
-    owners: dict[str, set[str]] = {}
-    for provider_id, provider in enabled.items():
-        owners.setdefault(provider.api_key_env, set()).add(provider_id)
-
-    accounts = [account for account in getattr(config.opencode, "openai_accounts", []) if isinstance(account, str)]
-    if accounts and "openai" not in enabled:
-        allowlist, disabled = _provider_credential_scope(config, profile)
-        if _in_scope({"openai"}, allowlist, disabled):
-            for variable in _pi_account_env_names(accounts[0], first=True):
-                owners.setdefault(variable, set()).add("openai")
-
-    for variable, provider_ids in sorted(owners.items()):
-        if len(provider_ids) > 1:
-            ids = ", ".join(sorted(provider_ids))
-            msg = (
-                f"pi credential isolation: env var {variable} would be owned by multiple "
-                f"providers ({ids}); give each enabled provider a unique api_key_env"
-            )
-            raise PiProviderError(msg, [f"pi-env-{provider_id}" for provider_id in sorted(provider_ids)])
+    _validate_provider_env_collisions(config, enabled)
 
     for provider_id, provider in sorted(enabled.items()):
         builtin_owners = _pi_builtin_env_owners(provider.api_key_env)
@@ -1135,13 +1353,16 @@ def _pi_validate_generated_cost(cost: object, path: str, marker: list[str]) -> N
     ):
         msg = f"generated pi models.json {path} must define numeric input/output/cacheRead/cacheWrite"
         raise PiProviderError(msg, marker)
-    image_output = cost.get("imageOutput")
-    if image_output is not None and (not isinstance(image_output, int | float) or isinstance(image_output, bool)):
+    if "imageOutput" in cost and (
+        not isinstance(cost["imageOutput"], int | float) or isinstance(cost["imageOutput"], bool)
+    ):
         msg = f"generated pi models.json {path}.imageOutput must be a number"
         raise PiProviderError(msg, marker)
-    tiers = cost.get("tiers")
-    if tiers is None:
+    if "tiers" not in cost:
         return
+    # An explicit null is not the same as an omitted optional property: pi's
+    # ModelCost schema requires an array when the key is present.
+    tiers = cost["tiers"]
     if not isinstance(tiers, list):
         msg = f"generated pi models.json {path}.tiers must be a list"
         raise PiProviderError(msg, marker)
@@ -1189,10 +1410,10 @@ def _load_pi_settings(settings_src: Path) -> dict | None:
 def _pi_openai_model_ids(config: SandboxctlConfig, account: str) -> list[str]:
     """Model ids scoped to a built-in openai default, when configured.
 
-    ``[opencode.openai_models].<account>`` is the only model list sandboxctl
-    can validate against for pi's built-in openai provider. When it is absent
-    there is no scoped list, so an openai default cannot be validated and a
-    generated custom provider is selected instead.
+    ``[opencode.openai_models].<account>`` is the preferred model list for
+    pi's built-in openai provider. When it is absent, the host defaultModel is
+    still validated against pi's pinned OpenAI catalog (never left for pi to
+    resolve into a different provider at runtime).
     """
     configured = getattr(config.opencode, "openai_models", {})
     if isinstance(configured, dict):
@@ -1200,6 +1421,26 @@ def _pi_openai_model_ids(config: SandboxctlConfig, account: str) -> list[str]:
         if isinstance(models, list):
             return [model for model in models if isinstance(model, str) and model.strip()]
     return []
+
+
+def _pi_validate_openai_model_ids(account: str, model_ids: list[str]) -> None:
+    """Fail closed when a configured OpenAI model is absent from pi's catalog.
+
+    pi resolves a built-in provider's models from its own bundled catalog; an
+    unknown ``openai/<model>`` default makes pi fall back to a different
+    model/provider. sandboxctl pins pi 1.7.0, so reject the resolution miss
+    explicitly instead of staging an unusable default.
+    """
+    unknown = sorted({model for model in model_ids if model not in PI_1_7_0_OPENAI_MODEL_IDS})
+    if not unknown:
+        return
+    msg = (
+        f"OpenAI account '{account}' configures model(s) not in the pinned pi {PI_VERSION} "
+        f"OpenAI catalog: {', '.join(unknown)}. Refusing to stage a default pi cannot "
+        "resolve (pi would silently select another model/provider); pick a catalog model "
+        "or remove the scoped model list"
+    )
+    raise PiSettingsError(msg)
 
 
 def _pi_custom_default_provider(
@@ -1265,15 +1506,15 @@ def _pi_generate_settings(
                     f"~/.pi/agent/settings.json or [opencode.openai_models].{openai_account} in config.toml"
                 )
                 raise PiSettingsError(msg)
-            # No scoped openai model list means the host default cannot be
-            # validated. Never leave it in place for pi to resolve elsewhere.
-            return _pi_custom_default_provider(
-                settings,
-                enabled,
-                model_ids,
-                host_model,
-                reason="openai default has no scoped [opencode.openai_models] list to validate against",
-            )
+            # No scoped list: validate the host default against pi's pinned
+            # catalog and keep it. If it is unavailable, fail loudly instead
+            # of letting pi resolve another provider at runtime.
+            _pi_validate_openai_model_ids(openai_account, [host_model])
+            settings["defaultProvider"] = "openai"
+            settings["defaultModel"] = host_model
+            settings["enabledModels"] = [f"openai/{host_model}"]
+            return settings
+        _pi_validate_openai_model_ids(openai_account, openai_ids)
         selected = host_model if isinstance(host_model, str) and host_model in openai_ids else openai_ids[0]
         if selected != host_model:
             logger.warning(
@@ -3233,6 +3474,13 @@ def create_sandbox(
     # cannot be honored, and must fail before provider registration or
     # sandbox creation instead of leaving a partially provisioned sandbox.
     _provider_credential_scope(config, profile)
+
+    # A custom provider's api_key_env must never alias a sandboxctl-managed
+    # credential (GITLAB_TOKEN, GITHUB_TOKEN, ...) or another provider/account
+    # key: setup_providers and post_launch_setup would overwrite each other
+    # and send the wrong secret to the provider endpoint. Enforce for every
+    # agent, not just pi, before provider registration mutates shared state.
+    _validate_provider_env_collisions(config, resolved_custom_providers(config.opencode))
 
     if profile.agent == "pi":
         # pi's generated models.json can include a scoped built-in openai

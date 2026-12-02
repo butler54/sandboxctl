@@ -1630,6 +1630,79 @@ def _reconcile_opencode_go_credential(
     return FixResult(success=False, name="OpenCode Go", details=removal.detail)
 
 
+def _probe_sandbox_agent(sandbox_name: str) -> str:
+    """Return ``pi``/``opencode``/``ambiguous``/``unknown`` from sandbox markers.
+
+    A missing ``models.json`` is NOT proof of OpenCode (a pi sandbox may be
+    partially staged or the file may have been removed). Therefore both the
+    pi markers (models.json/settings.json) and explicit OpenCode markers
+    (runtime/config directories or managed exports) are probed, and the last
+    non-empty stdout line is matched exactly so MOTD/``pip`` noise cannot
+    masquerade as an agent.
+    """
+    script = (
+        'pi=""; '
+        "if test -f /sandbox/.pi/agent/models.json; then pi=models; "
+        "elif test -f /sandbox/.pi/agent/settings.json; then pi=settings; fi; "
+        'oc=""; '
+        "if test -e /sandbox/.config/opencode || test -e /sandbox/.local/share/opencode; then oc=dir; "
+        "elif grep -q '^[[:space:]]*export[[:space:]]*OPENCODE_' /sandbox/.bashrc 2>/dev/null; "
+        "then oc=bashrc; fi; "
+        'if test -n "$pi" && test -n "$oc"; then echo ambiguous; '
+        'elif test -n "$pi"; then echo pi; '
+        'elif test -n "$oc"; then echo opencode; '
+        "else echo unknown; fi"
+    )
+    try:
+        probe = osh.sandbox_exec_pipe(sandbox_name, script)
+    except Exception:  # noqa: BLE001 — exec failure reads as "unknown"
+        return "unknown"
+    probe_lines = [line.strip() for line in probe.splitlines() if line.strip()]
+    result = probe_lines[-1] if probe_lines else ""
+    return result if result in {"pi", "opencode", "ambiguous"} else "unknown"
+
+
+def _resolve_sandbox_agent(profile: Profile | None, probe_result: str) -> tuple[str | None, str | None]:
+    """Resolve the persisted agent identity, failing closed on ambiguity.
+
+    The association/profile resolved by ``policy.resolve_policy_profile`` is
+    persisted identity. A pi profile therefore stays pi even when
+    ``models.json`` is missing (the probe may only have OpenCode markers or
+    nothing at all) — doctor validates/re-stages the pi plan instead of
+    silently treating the sandbox as OpenCode and overwriting credentials.
+    An OpenCode profile contradicted by explicit pi files is ambiguous: no
+    credential may be changed until the association is repaired. With no
+    resolved profile, only an explicit filesystem marker identifies the agent;
+    an inconclusive probe is ambiguous and fails closed.
+    """
+    if profile is None:
+        if probe_result in {"pi", "opencode"}:
+            return probe_result, None
+        if probe_result == "ambiguous":
+            return None, "the sandbox contains both pi and OpenCode markers"
+        return None, "no resolved profile/association and no unambiguous agent marker in the sandbox"
+    profile_agent = profile.agent
+    if profile_agent == "pi":
+        if probe_result == "ambiguous":
+            return None, "the persisted pi profile and sandbox filesystem disagree (both pi and OpenCode markers)"
+        if probe_result == "opencode":
+            logger.warning(
+                "sandbox %s has persisted pi identity but no pi marker; treating it as pi "
+                "(a missing models.json is not proof of OpenCode)",
+                profile.name if profile is not None else "<unknown>",
+            )
+        return "pi", None
+    if profile_agent == "opencode":
+        if probe_result in {"pi", "ambiguous"}:
+            return None, (f"the persisted OpenCode profile contradicts the sandbox filesystem ({probe_result} marker)")
+        return "opencode", None
+    if probe_result in {"pi", "opencode"}:
+        return probe_result, None
+    if probe_result == "ambiguous":
+        return None, "the sandbox contains both pi and OpenCode markers"
+    return None, "no resolved profile/association and no unambiguous agent marker in the sandbox"
+
+
 def fix_sandbox_credentials(
     sandbox_name: str,
     config: SandboxctlConfig,
@@ -1706,6 +1779,7 @@ def fix_sandbox_credentials(
             _plan_pi_staging,
             _refresh_opencode_configuration,
             _require_pi_openai_account_credential,
+            _validate_provider_env_collisions,
             push_pi_configuration,
         )
     except Exception as exc:  # noqa: BLE001 — import failure must not mutate credentials
@@ -1717,31 +1791,43 @@ def fix_sandbox_credentials(
             )
         ]
 
-    # Probe the sandbox as the primary agent signal (#247): the profile may
-    # have been renamed, deleted, or edited to another agent after creation,
-    # while the sandbox filesystem still holds the staged agent config.
-    # /sandbox/.pi/agent/models.json exists ⇒ pi. The probe is matched on the
-    # LAST non-empty stdout line exactly — a substring match would misread
-    # "pip", MOTD noise, or any other output containing "pi" as the pi agent.
-    # An inconclusive probe (exec failure, unexpected output) falls back to
-    # the profile's agent — opencode when there is no profile either. Nothing
-    # new is persisted; the probe runs on every fix.
-    agent: str | None = None
+    # A provider/account credential may not alias a sandboxctl-managed env var
+    # (for example GITLAB_TOKEN). This is checked for every agent before any
+    # credential fix: otherwise doctor could overwrite a provider key with the
+    # GitLab PAT even when the agent identity is OpenCode.
     try:
-        probe = osh.sandbox_exec_pipe(
-            sandbox_name,
-            "test -f /sandbox/.pi/agent/models.json && echo pi || echo opencode",
-        )
-    except Exception:  # noqa: BLE001 — exec failure reads as "unknown"
-        probe = ""
-    probe_lines = [line.strip() for line in probe.splitlines() if line.strip()]
-    probe_result = probe_lines[-1] if probe_lines else ""
-    if probe_result == "pi":
-        agent = "pi"
-    elif probe_result == "opencode":
-        agent = "opencode"
+        _validate_provider_env_collisions(config, resolved_custom_providers(config.opencode))
+    except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix
+        return [
+            FixResult(
+                success=False,
+                name="provider credential isolation",
+                details=(
+                    f"provider credential isolation is invalid: {exc}. No credentials were "
+                    "changed; give the provider a dedicated api_key_env and retry."
+                ),
+            )
+        ]
+
+    # Resolve the persisted agent identity (association/profile), using the
+    # sandbox filesystem only as supporting evidence. A missing pi models.json
+    # is not proof of OpenCode; an unresolved/contradictory identity must not
+    # let a credential fix overwrite a secret owned by the other agent.
+    probe_result = _probe_sandbox_agent(sandbox_name)
+    agent, identity_error = _resolve_sandbox_agent(profile, probe_result)
     if agent is None:
-        agent = profile.agent if profile is not None else "opencode"
+        return [
+            FixResult(
+                success=False,
+                name="agent identity",
+                details=(
+                    f"agent identity is ambiguous: {identity_error}. No credentials were "
+                    "changed. Associate the sandbox with the correct profile "
+                    "(`sandboxctl policy sync <name> --profile <profile>`) or recreate it, "
+                    "then retry `doctor --fix`."
+                ),
+            )
+        ]
 
     # Validate the complete pi staging plan (credential isolation, provider
     # set, models, defaults, and the scoped OpenAI account key) BEFORE any

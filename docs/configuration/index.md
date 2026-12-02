@@ -200,7 +200,7 @@ keychain_service = "sandboxctl-my-llm-api-key" # optional, default shown
 | `base_url` | *(required)* | Endpoint base URL. HTTPS only — configuration is rejected otherwise |
 | `display_name` | provider id | Friendly name shown in OpenCode's model picker |
 | `models` | `[]` | Fallback model allowlist (see *Single source for model lists* below) selectable as `<provider-id>/<model-id>` |
-| `api_key_env` | `<ID>_API_KEY` (uppercased id, symbols → `_`) | Env var exported into the sandbox holding the API key |
+| `api_key_env` | `<ID>_API_KEY` (uppercased id, symbols → `_`) | Env var exported into the sandbox holding the API key. Must not collide with a sandboxctl-managed credential/env var (`GITLAB_TOKEN`, `GITHUB_TOKEN`, `MLFLOW_TRACKING_URI`, an OpenAI account alias, …) or another provider's key |
 | `keychain_service` | `sandboxctl-<id>-api-key` | Credential-store service name |
 
 **Single source for model lists.** The host OpenCode config

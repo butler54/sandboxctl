@@ -165,13 +165,20 @@ credentials, attachment records, and profile scope. Agent-scoped (pi) provider
 names also carry a naming-scheme version so a provider pinned by an older
 sandboxctl can coexist with the current identity.
 
-Built-in gateway provider names and profile ids — `github`, `google-vertex-ai`,
-`vertex-claude`, and `anthropic-direct` — are reserved for the managed
-GitHub/Vertex/Anthropic integrations. A custom provider whose generated name
-matches one is rejected before setup or create writes a provider profile, so it
-cannot replace the built-in endpoint, profile, or credential. pi's
-agent-scoped spelling (for example `github-pi-v3-<digest>`) is distinct from the
-built-in name and remains valid.
+Built-in gateway provider names and profile ids/types — `github`,
+`google-vertex-ai`, `vertex-claude`, `anthropic-direct`, and the upstream
+`anthropic` profile type used by `anthropic-direct` — are reserved for the
+managed GitHub/Vertex/Anthropic integrations. A custom provider whose generated
+name matches one is rejected before create writes a provider profile, so it
+cannot replace the built-in endpoint, profile, credential, or provider type.
+Only providers in the active profile/agent plan are validated: an out-of-scope
+provider is never registered, so a pi-only provider does not block an unrelated
+OpenCode profile. `sandboxctl setup` has no profile context and registers the
+canonical (OpenCode) id, so it skips a reserved custom registration with a
+warning instead of aborting the whole setup; create still rejects that provider
+when an OpenCode profile actually enables it. pi's agent-scoped spelling (for
+example `github-pi-v3-<digest>`) is distinct from the built-in identity and
+remains valid.
 
 OpenShell 0.1.7 limits a provider type to 64 characters. Since the same
 generated value is used as the provider name, type, profile id, and composed

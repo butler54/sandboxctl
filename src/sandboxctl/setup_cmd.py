@@ -12,7 +12,6 @@ import typer
 from sandboxctl.config import SandboxctlConfig, ensure_config_dir, find_vscode_bin, resolved_custom_providers
 from sandboxctl.credentials import get_credential, store_credential
 from sandboxctl.openshell import (
-    SandboxError,
     gateway_status,
     provider_create,
     provider_delete,
@@ -28,7 +27,7 @@ from sandboxctl.provider_profiles import (
     GOOGLE_VERTEX_AI_PROFILE,
     custom_provider_profile,
     kebab_provider_id,
-    validate_reserved_provider_names,
+    reserved_provider_name_collisions,
 )
 
 
@@ -316,26 +315,25 @@ def _write_custom_provider_yaml(config_dir: Path, provider_id: str, content: str
     return yaml_path
 
 
-def _validate_setup_provider_names(config: SandboxctlConfig) -> None:
-    """Reject custom providers that would replace a built-in gateway provider.
+def _reserved_setup_provider_ids(config: SandboxctlConfig) -> set[str]:
+    """Configured provider ids whose canonical setup registration is reserved.
 
-    Setup registers the canonical (OpenCode) gateway id for each custom
-    provider. A reserved id would overwrite the built-in GitHub/Vertex profile
-    and provider, so fail before ``providers_v2_enabled`` is set, a profile is
-    written, or any credential is stored.
+    Setup has no profile/agent context, so it registers each custom provider
+    under the canonical (OpenCode) gateway id. A reserved canonical id would
+    overwrite a built-in provider/profile before any profile can be evaluated.
+    Skip it here instead of aborting the whole first-run setup: pi's
+    agent-scoped name never collides, and create rejects the provider if an
+    OpenCode profile actually enables it.
     """
     custom_providers = resolved_custom_providers(config.opencode)
     gateway_names = {provider_id: kebab_provider_id(provider_id) for provider_id in custom_providers}
-    try:
-        validate_reserved_provider_names(gateway_names, context="sandboxctl setup")
-    except ValueError as exc:
-        raise SandboxError(f"{exc}. No provider profiles were written.") from exc
+    return {provider_id for provider_id, _gateway_name in reserved_provider_name_collisions(gateway_names)}
 
 
 def _setup_providers(config: SandboxctlConfig, github_token: str | None) -> None:
     typer.echo("\n--- Providers ---")
 
-    _validate_setup_provider_names(config)
+    reserved_custom_ids = _reserved_setup_provider_ids(config)
 
     settings_set("providers_v2_enabled", "true")
     typer.echo("  providers_v2_enabled: true")
@@ -372,6 +370,13 @@ def _setup_providers(config: SandboxctlConfig, github_token: str | None) -> None
     if custom_providers:
         account = os.environ.get("USER", "sandboxctl")
         for provider_id, provider in custom_providers.items():
+            if provider_id in reserved_custom_ids:
+                typer.echo(
+                    f"  {provider_id}: reserved for a built-in gateway provider/profile; not "
+                    "registered by setup. pi's agent-scoped id is unaffected; an OpenCode profile "
+                    "that enables this id will be rejected."
+                )
+                continue
             credential = get_credential(provider.keychain_service, account)
             if not credential:
                 typer.echo(f"  {provider_id}: no keychain entry ({provider.keychain_service}), skipped")
@@ -433,11 +438,6 @@ def run_setup(config: SandboxctlConfig) -> None:
     typer.echo("=" * 40)
     typer.echo("sandboxctl setup")
     typer.echo("=" * 40)
-
-    # A custom provider that would overwrite a built-in gateway provider is
-    # invalid config: reject before setup creates the config dir, prompts for
-    # or stores credentials, or registers any provider.
-    _validate_setup_provider_names(config)
 
     ensure_config_dir(config)
 

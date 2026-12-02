@@ -516,7 +516,13 @@ def recover(
 ) -> None:
     """Recover stopped sandboxes after host reboot or podman restart."""
     from sandboxctl import openshell as osh
-    from sandboxctl.health import ContainerState, check_container_state, recover_container
+    from sandboxctl.health import (
+        ContainerState,
+        check_container_state,
+        is_starting_wedge,
+        recover_container,
+        recover_starting_wedge,
+    )
 
     if name:
         targets = [name]
@@ -539,8 +545,20 @@ def recover(
     for sname in targets:
         state = check_container_state(sname)
         if state == ContainerState.RUNNING:
-            typer.echo(f"  {sname}: already running")
-            skipped += 1
+            if is_starting_wedge(sname):
+                # #236 review: running containers with a disconnected
+                # supervisor never recover via the STOPPED path. Route the
+                # Starting wedge into wedge recovery before skipping.
+                typer.echo(f"  {sname}: wedged in Starting — recovering")
+                if recover_starting_wedge(sname):
+                    typer.echo(f"  {sname}: recovered")
+                    recovered += 1
+                else:
+                    typer.echo(f"  {sname}: recovery failed")
+                    failed += 1
+            else:
+                typer.echo(f"  {sname}: already running")
+                skipped += 1
         elif state == ContainerState.STOPPED:
             if recover_container(sname):
                 typer.echo(f"  {sname}: recovered")

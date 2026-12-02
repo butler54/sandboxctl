@@ -306,3 +306,52 @@ class TestUpsertBashrcExport:
 
         with pytest.raises(ValueError, match="Invalid environment variable name"):
             upsert_bashrc_export("mybox", "EVIL; rm -rf", "sk-x")
+
+
+def _run_remove_script(script: str, rc_path: Path) -> None:
+    """Execute a generated removal script against a temporary .bashrc."""
+    localized = script.replace("/sandbox/.bashrc", str(rc_path))
+    subprocess.run(
+        ["bash", "-c", localized],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+class TestRemoveBashrcExport:
+    """Tests for revoking managed .bashrc exports (profile narrowing)."""
+
+    def test_removes_only_named_exports_and_is_idempotent(self, tmp_path: Path) -> None:
+        from sandboxctl.credentials import remove_bashrc_exports
+
+        rc_path = tmp_path / ".bashrc"
+        rc_path.write_text(
+            'export ENMAAS_KEY="keep"\n'
+            '  export MY_LLM_API_KEY="revoke-indented"\n'
+            'export OPENAI_API_KEY_BETA="revoke"\n'
+            "export UNRELATED=keep-me\n"
+        )
+        with patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe:
+            removed = remove_bashrc_exports("mybox", ["MY_LLM_API_KEY", "OPENAI_API_KEY_BETA", "MY_LLM_API_KEY"])
+
+        assert removed == ["MY_LLM_API_KEY", "OPENAI_API_KEY_BETA"]
+        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        assert len(scripts) == 2
+        # Idempotent: running the same removals again changes nothing.
+        for _ in range(2):
+            for script in scripts:
+                _run_remove_script(script, rc_path)
+            contents = rc_path.read_text()
+            assert 'export ENMAAS_KEY="keep"' in contents
+            assert "export UNRELATED=keep-me" in contents
+            assert "MY_LLM_API_KEY" not in contents
+            assert "OPENAI_API_KEY_BETA" not in contents
+
+    def test_invalid_variable_rejected_before_any_exec(self) -> None:
+        from sandboxctl.credentials import remove_bashrc_exports
+
+        with patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe:
+            with pytest.raises(ValueError, match="Invalid environment variable name"):
+                remove_bashrc_exports("mybox", ["GOOD_VAR", "EVIL; rm -rf"])
+        mock_pipe.assert_not_called()

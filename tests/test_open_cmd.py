@@ -1246,7 +1246,7 @@ class TestMissingSandboxGuidance:
         joined = "\n".join(lines)
         assert "unknown" in joined
         assert "sandboxctl list" in joined
-        assert "sandboxctl create mybox" in joined
+        assert "sandboxctl create --profile <profile> --name mybox" in joined
         # Not a loss: never claims the sandbox was deleted.
         assert "deleted" not in joined
 
@@ -1274,7 +1274,7 @@ class TestMissingSandboxGuidance:
         joined = "\n".join(lines)
         assert "known" in joined
         assert "recreate" in joined.lower()
-        assert "sandboxctl create mybox" in joined
+        assert "sandboxctl create --profile mybox --name mybox" in joined
         assert "unknown" not in joined
 
     def test_gateway_association_counts_as_known(self) -> None:
@@ -1288,7 +1288,7 @@ class TestMissingSandboxGuidance:
 
         joined = "\n".join(lines)
         assert "gateway association" in joined
-        assert "sandboxctl create mybox" in joined
+        assert "sandboxctl create --profile <profile> --name mybox" in joined
 
     def test_guidance_never_raises_when_lookups_fail(self) -> None:
         config = MagicMock()
@@ -1302,7 +1302,7 @@ class TestMissingSandboxGuidance:
 
         joined = "\n".join(lines)
         assert "unknown" in joined
-        assert "sandboxctl create mybox" in joined
+        assert "sandboxctl create --profile <profile> --name mybox" in joined
 
 
 class TestOpenMissingSandbox:
@@ -1321,7 +1321,7 @@ class TestOpenMissingSandbox:
             mock_guidance.return_value = [
                 "Sandbox 'ghost' is unknown — no profile, sandbox, or recorded association matches this name.",
                 "  List existing sandboxes: sandboxctl list",
-                "  Create a new one:          sandboxctl create ghost",
+                "  Create a new one:          sandboxctl create --profile <profile> --name ghost",
             ]
             open_sandbox("ghost", config)
 
@@ -1344,12 +1344,12 @@ class TestOpenMissingSandbox:
         ):
             mock_guidance.return_value = [
                 "Sandbox 'mybox' is known (profile 'mybox') but its container is gone — it was deleted or lost.",
-                "  Recreate it with: sandboxctl create mybox",
+                "  Recreate it with: sandboxctl create --profile mybox --name mybox",
             ]
             open_sandbox("mybox", config)
 
         out = capsys.readouterr().out
-        assert "Recreate it with: sandboxctl create mybox" in out
+        assert "Recreate it with: sandboxctl create --profile mybox --name mybox" in out
 
     def test_open_other_failure_does_not_print_missing_guidance(self, capsys: pytest.CaptureFixture[str]) -> None:
         report = MagicMock(

@@ -863,17 +863,20 @@ def _deep_merge_config(base: dict, overlay: dict) -> dict:
 
 
 def _opencode_runtime_config(config: SandboxctlConfig, profile: Profile | None = None) -> dict:
-    """Return OpenCode settings controlled by sandboxctl's host config."""
+    """Return OpenCode settings controlled by sandboxctl's host config.
+
+    Agent/model overrides are intentionally not emitted (#203 item 3): the
+    staged host opencode config is the single source for provider models
+    (#231). Users who need per-sandbox model overrides can set them via a
+    profile's ``[opencode.config]`` fragment, which is merged into the
+    generated config verbatim.
+    """
     host_opencode = config.opencode
     profile_opencode = profile.opencode if profile else None
     host_enabled = host_opencode.enabled_providers
     profile_enabled = profile_opencode.enabled_providers if profile_opencode else []
     host_disabled = host_opencode.disabled_providers
     profile_disabled = profile_opencode.disabled_providers if profile_opencode else []
-
-    def value(name: str) -> str:
-        profile_value = getattr(profile_opencode, name, "") if profile_opencode else ""
-        return profile_value or getattr(host_opencode, name)
 
     patch: dict = {}
     enabled_providers = profile_enabled or host_enabled
@@ -883,79 +886,10 @@ def _opencode_runtime_config(config: SandboxctlConfig, profile: Profile | None =
             msg = "Profile enabled_providers has no providers permitted by the host allowlist"
             raise ValueError(msg)
     disabled_providers = list(dict.fromkeys([*host_disabled, *profile_disabled]))
-    model = value("model")
-    build_model = value("build_model")
-    plan_model = value("plan_model")
-
-    def validate_model_provider(model_name: str | list[str]) -> None:
-        if not isinstance(model_name, str) or "/" not in model_name:
-            return
-        provider = model_name.split("/", 1)[0]
-        if provider in host_disabled or (host_enabled and provider not in host_enabled):
-            msg = f"OpenCode model provider '{provider}' is not permitted by the host policy"
-            raise ValueError(msg)
-
-    validate_model_provider(model)
-    validate_model_provider(build_model)
-    validate_model_provider(plan_model)
-
-    configured_models = getattr(host_opencode, "openai_models", {})
-    if not isinstance(configured_models, dict):
-        configured_models = {}
-    accounts = getattr(host_opencode, "openai_accounts", [])
-    if isinstance(accounts, list):
-        for model_name in (model, build_model, plan_model):
-            if not isinstance(model_name, str) or "/" not in model_name:
-                continue
-            provider, model_id = model_name.split("/", 1)
-            account = next(
-                (name for name in accounts if re.sub(r"[^a-z0-9-]", "-", f"openai-{name.lower()}") == provider),
-                None,
-            )
-            if account is None:
-                continue
-            account_models = configured_models.get(account, _OPENAI_CURATED_MODELS)
-            if model_id not in account_models:
-                msg = f"OpenCode model '{model_name}' is not listed in opencode.openai_models.{account}"
-                raise ValueError(msg)
-    # Custom OpenAI-compatible providers: when a provider declares a models
-    # allowlist, only listed models may be referenced as <provider>/<model> (#178).
-    # The allowlist follows the single-source rule (#231): the host opencode
-    # config's model list is authoritative for providers it declares;
-    # config.toml models gate only providers the host config does not declare.
-    host_model_lists = host_provider_model_entries(load_host_opencode_config())
-    custom_model_lists: dict[str, set[str]] = {}
-    for provider_id, provider in resolved_custom_providers(host_opencode).items():
-        if provider_id in host_model_lists:
-            custom_model_lists[provider_id] = set(host_model_lists[provider_id])
-        elif provider.models:
-            custom_model_lists[provider_id] = set(provider.models)
-    for model_name in (model, build_model, plan_model):
-        if not isinstance(model_name, str) or "/" not in model_name:
-            continue
-        custom_id, custom_model_id = model_name.split("/", 1)
-        if custom_id in custom_model_lists and custom_model_id not in custom_model_lists[custom_id]:
-            source = (
-                "the host opencode config"
-                if custom_id in host_model_lists
-                else f"opencode.custom_providers.{custom_id}.models"
-            )
-            msg = f"OpenCode model '{model_name}' is not listed in {source}"
-            raise ValueError(msg)
     if isinstance(enabled_providers, list) and enabled_providers:
         patch["enabled_providers"] = enabled_providers
     if isinstance(disabled_providers, list) and disabled_providers:
         patch["disabled_providers"] = disabled_providers
-    if isinstance(model, str) and model:
-        patch["model"] = model
-
-    agents: dict[str, dict[str, str]] = {}
-    if isinstance(build_model, str) and build_model:
-        agents["build"] = {"model": build_model}
-    if isinstance(plan_model, str) and plan_model:
-        agents["plan"] = {"model": plan_model}
-    if agents:
-        patch["agent"] = agents
     return patch
 
 
@@ -1969,7 +1903,6 @@ def create_sandbox(
     name = sandbox_name or profile.name
 
     model = profile.sandbox.model or config.default_model
-    opencode_config = _opencode_runtime_config(config, profile)
     typer.echo(f"{'=' * 40}")
     typer.echo(f"Creating sandbox: {name}")
     typer.echo(f"Profile: {profile.name}")
@@ -1981,12 +1914,6 @@ def create_sandbox(
         typer.echo(f"Model: {model}")
         if config.opencode.openai_accounts:
             typer.echo(f"OpenCode configured accounts: {', '.join(config.opencode.openai_accounts)}")
-        if opencode_model := opencode_config.get("model"):
-            typer.echo(f"OpenCode model: {opencode_model}")
-        agents = opencode_config.get("agent", {})
-        for agent in ("plan", "build"):
-            if agent_model := agents.get(agent, {}).get("model"):
-                typer.echo(f"OpenCode {agent} model: {agent_model}")
     typer.echo(f"{'=' * 40}\n")
 
     with tempfile.TemporaryDirectory() as stage_root, tempfile.TemporaryDirectory() as policy_root:

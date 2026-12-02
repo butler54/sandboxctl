@@ -790,7 +790,6 @@ class TestOrchestration:
         ok = MagicMock(exit_code=0, stdout="configured\n", stderr="")
         health_report = MagicMock(healthy=True)
         cfg = load_config(config_dir=tmp_dir)
-        cfg.opencode.model = "anthropic/claude-x"
         with (
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="opencode"),
@@ -816,14 +815,16 @@ class TestOrchestration:
         """
         profiles_dir = tmp_path / "profiles"
         profiles_dir.mkdir()
-        (profiles_dir / "mybox.toml").write_text('[opencode.config.agent.reviewer]\nmode = "subagent"\n')
+        (profiles_dir / "mybox.toml").write_text(
+            '[opencode.config]\nmodel = "anthropic/claude-x"\n\n[opencode.config.agent.reviewer]\nmode = "subagent"\n'
+        )
         patch_obj, _, results = self._capture_reinjected_patch(tmp_path, "mybox")
 
         assert results[-1].success is True
         assert results[-1].name == "opencode config"
         assert "re-injected" in results[-1].details
-        # The profile fragment and the model are both present — a host-only
-        # patch ({"model": ...} with no reviewer) is the regression this guards.
+        # The profile fragment (model + reviewer agent) is present — a
+        # host-only patch with no profile settings is the regression this guards.
         assert patch_obj["model"] == "anthropic/claude-x"
         assert patch_obj["agent"]["reviewer"]["mode"] == "subagent"
 
@@ -838,7 +839,9 @@ class TestOrchestration:
 
         profiles_dir = tmp_path / "profiles"
         profiles_dir.mkdir()
-        (profiles_dir / "proj.toml").write_text('[opencode.config.agent.reviewer]\nmode = "subagent"\n')
+        (profiles_dir / "proj.toml").write_text(
+            '[opencode.config]\nmodel = "anthropic/claude-x"\n\n[opencode.config.agent.reviewer]\nmode = "subagent"\n'
+        )
         cfg = load_config(config_dir=tmp_path)
         record_policy_association(cfg, "box1", "proj")
 
@@ -894,7 +897,6 @@ class TestOrchestration:
     def test_fix_sandbox_profile_resolution_error_fails_safe(self, tmp_path: Path) -> None:
         """An exception while resolving the profile is surfaced, never clobbered."""
         cfg = load_config(config_dir=tmp_path)
-        cfg.opencode.model = "anthropic/claude-x"
         health_report = MagicMock(healthy=True)
         with (
             patch("sandboxctl.doctor.diagnose", return_value=health_report),

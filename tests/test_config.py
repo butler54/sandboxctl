@@ -97,7 +97,11 @@ def test_nested_model_from_toml(tmp_path: Path) -> None:
 
 
 def test_opencode_config_from_toml(tmp_path: Path) -> None:
-    """OpenCode provider and agent defaults load from their own config section."""
+    """OpenCode provider settings load from their own config section.
+
+    The retired `model`/`build_model`/`plan_model` overrides (#203 item 3)
+    are ignored rather than rejected, like other unknown fields.
+    """
     (tmp_path / "config.toml").write_text(
         '[opencode]\nenabled_providers = ["vertex", "openai-work"]\n'
         'openai_accounts = ["work"]\n'
@@ -111,9 +115,6 @@ def test_opencode_config_from_toml(tmp_path: Path) -> None:
     cfg = load_config(config_dir=tmp_path)
     assert cfg.opencode.enabled_providers == ["vertex", "openai-work"]
     assert cfg.opencode.disabled_providers == ["github-copilot"]
-    assert cfg.opencode.model == "vertex/claude-sonnet"
-    assert cfg.opencode.build_model == "openai-work/gpt-5.6"
-    assert cfg.opencode.plan_model == "vertex/claude-opus"
     # The legacy `matilda = true` shorthand was removed; the unknown field is
     # ignored and no built-in matilda provider is materialized.
     assert resolved_custom_providers(cfg.opencode) == {}

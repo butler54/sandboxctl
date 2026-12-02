@@ -132,8 +132,9 @@ openai_accounts = ["work"]
 work = ["gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6-astra"]
 ```
 
-Accounts without a stored key are skipped. A configured default model for an
-`openai-<account>` provider must be present in that account's explicit list.
+Accounts without a stored key are skipped. `openai_accounts` remains the
+supported way to wire named OpenAI accounts explicitly; the staged host
+OpenCode config is authoritative for agent/model selection (#203 item 4).
 
 ### Custom Provider Keys (opencode)
 
@@ -151,24 +152,32 @@ provider — see *Single source for model lists* in the
 
 ### OpenCode Providers and Models
 
-Use `[opencode]` to restrict the provider/model picker and set defaults for the
-main, build, and plan agents. These settings are merged as runtime overrides, so
-they do not replace your staged OpenCode configuration.
+Use `[opencode]` to restrict the provider/model picker. These settings are
+merged as runtime overrides, so they do not replace your staged OpenCode
+configuration.
 
 ```toml
 [opencode]
 enabled_providers = ["google-vertex-anthropic", "openai-work"]
 disabled_providers = ["github-copilot"]
-model = "google-vertex-anthropic/claude-sonnet-4-5"
-build_model = "openai-work/gpt-6-luna"
-plan_model = "openai-work/gpt-6.1-sol"
 ```
-
-`build_model` selects OpenCode's build/execute agent; `plan_model` selects the
-plan agent. `model` sets the default for new sessions.
 
 `enabled_providers` is an allowlist. `disabled_providers` takes precedence if a
 provider is listed in both settings. Leave either list empty to omit that filter.
+
+> **Migration note (#203 item 3):** the `model`, `build_model`, and
+> `plan_model` overrides were removed. The staged host OpenCode config
+> (`~/.config/opencode/opencode.jsonc`) is the single source for provider
+> models and agent/model selection (#231). For per-profile overrides, declare
+> them in the profile's `[opencode.config]` fragment instead:
+
+```toml
+[opencode.config]
+model = "openai-work/gpt-6-luna"
+
+[opencode.config.agent.plan]
+model = "openai-work/gpt-6.1-sol"
+```
 
 ### OpenCode Go Key
 

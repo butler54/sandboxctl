@@ -1533,14 +1533,18 @@ def _pi_effective_pi_version(profile: Profile | None, pi_version: str | None) ->
     """Pi version used to select a vendored catalog during host-side staging.
 
     An explicit caller value (for example ``pi --version`` from a running
-    sandbox) always wins. Otherwise the documented pinned image is validated
-    against the pinned catalog; a custom image/containerfile may ship any pi
-    release, so its version is unknown before launch and validation is shape
-    only until ``post_launch_setup`` detects the real version.
+    sandbox) always wins. Without one, a profile-based build is UNKNOWN: both
+    a pre-built image and a profile-local Containerfile may ship any pi
+    release, and the Containerfile is user-editable. Assuming the pinned
+    release there would validate against the wrong OpenAI catalog and could
+    reject (or silently accept) models the sandbox's real pi cannot resolve.
+    Validation is shape-only with a warning until ``post_launch_setup`` (or
+    doctor) detects the running release. ``profile is None`` keeps the
+    historical host-only pinned assumption used by low-level staging tests.
     """
     if pi_version is not None:
         return pi_version
-    if profile is not None and (profile.sandbox.image or profile.sandbox.containerfile != "Containerfile"):
+    if profile is not None:
         return None
     return PI_VERSION
 

@@ -43,10 +43,18 @@ sync refuses and tells you to recreate the sandbox with
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `--profile, -p` | Profile to reconcile from. Recorded as the sandbox's association so future `open`/`sync` calls don't need the flag. | Recorded association, else the profile matching the sandbox name |
+| `--profile, -p` | Profile to reconcile from. Recorded as the sandbox's association so future `open`/`sync` calls don't need the flag. The agent identity captured at creation is preserved, even if the profile's `agent` value was edited. | Recorded association, else the profile matching the sandbox name |
+| `--repair-agent` | Explicitly replace the recorded agent identity with the profile's current `agent`. Only use this after verifying (or recreating) the sandbox's real agent; an ordinary sync never changes identity. | `False` |
 | `--gateway` | Gateway key to record for the sandbox. Repairs the gateway half of the association pair after a failed create cleanup, so later operations route to the gateway that actually hosts it. | Recorded gateway association |
 | `--dry-run` | Show the pending network rule changes without mutating. Writes no profile or gateway association. | `False` |
 | `--yes, -y` | Skip the confirmation prompt. | `False` |
+
+Recording a profile with `--profile` does **not** repair agent identity. The
+agent recorded when the sandbox was created remains authoritative so an
+edited profile cannot silently turn an OpenCode sandbox into a pi sandbox (or
+the reverse). If the profile and recorded identity disagree, sync preserves
+the record and prints the `--repair-agent` guidance. Legacy associations with
+no recorded identity are backfilled from the profile.
 
 ## Sandbox → profile and gateway associations
 

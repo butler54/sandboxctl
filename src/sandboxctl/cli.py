@@ -161,12 +161,22 @@ def policy_sync(
             "association write; restores the gateway half of a create's associations)."
         ),
     ),
+    repair_agent: bool = typer.Option(
+        False,
+        "--repair-agent",
+        help=(
+            "Explicitly replace the recorded agent identity with the profile's current agent. "
+            "Only use this after verifying (or recreating) the sandbox's real agent; an ordinary "
+            "policy sync preserves the recorded identity."
+        ),
+    ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show the pending changes without mutating."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip the confirmation prompt."),
 ) -> None:
     """Reload a sandbox's drifted network policy from its profile."""
     from sandboxctl.policy import (
         fix_policy_drift,
+        lookup_policy_agent,
         policy_drift_state,
         record_policy_association,
         resolve_policy_profile,
@@ -194,19 +204,41 @@ def policy_sync(
             record_gateway_association(cfg, name, gateway)
             typer.echo(f"{name}: gateway association recorded ({gateway})")
     if profile and not dry_run:
-        # Re-association is an explicit repair of the recorded identity: the
-        # profile named here is authoritative for this sandbox from now on.
+        # Recording a profile is not an agent repair. The identity captured at
+        # create time is authoritative: an edited profile must not silently
+        # relabel an existing OpenCode sandbox as pi (doctor would then
+        # re-stage the wrong agent's credentials). Only --repair-agent may
+        # change an existing identity; a legacy association with no identity
+        # is backfilled from the profile.
         from sandboxctl.profile import load_profile
 
         try:
             profile_agent = load_profile(profile, cfg).agent
         except Exception:  # noqa: BLE001 — drift reporting surfaces the bad profile
             profile_agent = None
-        record_policy_association(cfg, name, profile, profile_agent)
+        try:
+            recorded_agent = lookup_policy_agent(cfg, name)
+        except Exception:  # noqa: BLE001 — record_policy_association fails closed too
+            recorded_agent = None
+        if repair_agent:
+            identity = profile_agent
+        elif recorded_agent is not None:
+            identity = recorded_agent
+            if profile_agent is not None and profile_agent != recorded_agent:
+                typer.echo(
+                    f"{name}: recorded agent identity {recorded_agent!r} preserved; the profile now "
+                    f"says {profile_agent!r}. Use --repair-agent only after verifying the sandbox's "
+                    "real agent."
+                )
+        else:
+            identity = profile_agent
+        record_policy_association(cfg, name, profile, identity)
     elif profile:
         # The whole dry run must leave the association store byte-identical,
         # not just the gateway half.
         typer.echo(f"{name}: profile association would be recorded ({profile})")
+        if repair_agent:
+            typer.echo(f"{name}: recorded agent identity would be repaired from the profile")
     profile_name = profile or resolve_policy_profile(name, cfg)
     if profile_name is None:
         typer.echo(f"{name}: no associated profile. Pass --profile to reconcile.")
@@ -235,6 +267,8 @@ def policy_sync(
         rerun_args = ["sandboxctl", "policy", "sync", name]
         if profile:
             rerun_args += ["--profile", profile]
+        if repair_agent:
+            rerun_args += ["--repair-agent"]
         if gateway:
             rerun_args += ["--gateway", gateway]
         rerun = shlex.join(rerun_args)
@@ -390,7 +424,7 @@ def open_cmd(
     ),
     pi_only: bool = typer.Option(False, "--pi-only", help="Open the pi coding agent."),
     code: bool = typer.Option(
-        False, "--code", help="Open VS Code and the profile's coding agent (OpenCode by default)."
+        False, "--code", help="Open VS Code and the sandbox's recorded coding agent (OpenCode by default)."
     ),
     opencode_server: bool = typer.Option(False, "--opencode-server", help="OpenCode server + SSH port-forward."),
     new_session: bool = typer.Option(
@@ -399,7 +433,7 @@ def open_cmd(
         help="Start a fresh agent session instead of resuming the most recent one.",
     ),
 ) -> None:
-    """Open a sandbox (default: the profile's coding agent, resuming the most recent session)."""
+    """Open a sandbox (default: the recorded coding agent, resuming the most recent session)."""
     from sandboxctl.open_cmd import open_sandbox
 
     cfg = load_config()
@@ -418,7 +452,7 @@ def open_cmd(
         mode = "opencode-server"
     else:
         # Agent-aware default (#247): no explicit flag — open_sandbox
-        # resolves the profile's agent (pi profiles open pi, others
+        # resolves the recorded agent (pi sandboxes open pi, others
         # opencode).
         mode = None
 

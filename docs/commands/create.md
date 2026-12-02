@@ -27,8 +27,9 @@ EnMaaS is the typical one). See
 
 After creation the sandbox is auto-opened with that same agent (pass
 `--no-editor` to skip): a pi profile's sandbox auto-opens pi, an opencode
-profile's auto-opens OpenCode. `sandboxctl open` follows the profile's agent
-the same way.
+profile's auto-opens OpenCode. `sandboxctl open` follows the recorded agent
+identity the same way; an edited profile does not relabel an existing
+sandbox.
 
 ## Preflight checks
 

@@ -812,6 +812,35 @@ class MCPOAuthCheck(CredentialCheck):
 # ---------------------------------------------------------------------------
 
 
+def _scoped_provider_credentials(
+    config: SandboxctlConfig,
+    profile: Profile | None,
+) -> tuple[dict[str, str], list[str]]:
+    """Read the credentials for every in-scope custom provider, without mutating.
+
+    Returns ``(keys, missing)`` where ``keys`` maps provider id to its secret
+    and ``missing`` lists human-readable provider/service pairs. Callers use
+    this as a preflight so a provider switch cannot reuse the previous
+    provider's export when the new credential is absent.
+    """
+    from sandboxctl.create import _in_scope, _provider_credential_scope
+
+    providers = resolved_custom_providers(config.opencode)
+    allowlist, disabled = _provider_credential_scope(config, profile)
+    account = os.environ.get("USER", "")
+    keys: dict[str, str] = {}
+    missing: list[str] = []
+    for provider_id, provider in providers.items():
+        if not _in_scope({provider_id}, allowlist, disabled):
+            continue
+        key = get_credential(provider.keychain_service, account)
+        if key:
+            keys[provider_id] = key
+        else:
+            missing.append(f"{provider_id} ({provider.keychain_service})")
+    return keys, missing
+
+
 class CustomProvidersCheck(CredentialCheck):
     """Validate and inject API keys for custom OpenAI-compatible providers (#178, #205).
 
@@ -879,6 +908,24 @@ class CustomProvidersCheck(CredentialCheck):
         allowlist, disabled = _provider_credential_scope(config, profile)
         scoped = {provider_id for provider_id in providers if _in_scope({provider_id}, allowlist, disabled)}
         skipped = sorted(set(providers) - scoped)
+
+        # Read every required credential BEFORE mutating the sandbox. A
+        # provider switch that reuses an env var (A -> B, both using KEY)
+        # leaves A's key exported under KEY; injecting B's config first would
+        # hand B the old credential if B's key is missing. Refuse the whole
+        # fix instead: no revocation, no upsert, no config push.
+        scoped_keys, missing = _scoped_provider_credentials(config, profile)
+        if missing:
+            return FixResult(
+                success=False,
+                name=self.check_name,
+                details=(
+                    f"Missing credential store entries: {', '.join(missing)}. "
+                    "No credentials were changed and no agent config will be pushed; "
+                    "run: sandboxctl setup"
+                ),
+            )
+
         # Revoke previously injected exports for providers the resolved scope
         # no longer enables (#240 follow-up). Only configured providers'
         # api_key_env names are considered, so unrelated .bashrc lines are
@@ -894,29 +941,14 @@ class CustomProvidersCheck(CredentialCheck):
                     revoked_verified.append(removal.variable)
                 elif removal.status is not ExportRemovalStatus.ABSENT:
                     revocation_problems.append(removal.detail)
-        account = os.environ.get("USER", "")
         injected: list[str] = []
-        missing: list[str] = []
         for provider_id, provider in providers.items():
             if provider_id not in scoped:
                 continue
-            key = get_credential(provider.keychain_service, account)
-            if not key:
-                missing.append(provider.keychain_service)
-                continue
             # Upsert (replace-on-change) so rotated credentials propagate to
             # running sandboxes instead of being skipped by a stale export.
-            upsert_bashrc_export(sandbox_name, provider.api_key_env, key)
+            upsert_bashrc_export(sandbox_name, provider.api_key_env, scoped_keys[provider_id])
             injected.append(provider.api_key_env)
-        if missing:
-            details = f"Missing credential store entries: {', '.join(missing)}"
-            if revocation_problems:
-                details += f"; out-of-scope export(s) not removed: {'; '.join(revocation_problems)}"
-            return FixResult(
-                success=False,
-                name=self.check_name,
-                details=details,
-            )
         details = f"Injected env var(s): {', '.join(injected)}"
         if skipped:
             details += f"; skipped (not enabled for this profile): {', '.join(skipped)}"
@@ -1691,8 +1723,9 @@ def _resolve_sandbox_agent(
         return None, (
             f"the recorded agent identity {recorded_agent!r} contradicts the current profile "
             f"agent {profile.agent!r}; the profile was edited after creation. No credentials "
-            "were changed. Restore the profile's agent or re-associate explicitly with "
-            "`sandboxctl policy sync <name> --profile <profile>` after recreating the sandbox"
+            "were changed. Restore the profile's agent or explicitly repair the recorded "
+            "identity with `sandboxctl policy sync <name> --profile <profile> --repair-agent` "
+            "only after verifying or recreating the sandbox"
         )
 
     identity = recorded_agent if recorded_agent is not None else (profile.agent if profile is not None else None)
@@ -1706,6 +1739,18 @@ def _resolve_sandbox_agent(
         if probe_result == "ambiguous":
             return None, "the persisted pi identity and sandbox filesystem disagree (both pi and OpenCode markers)"
         if probe_result == "opencode":
+            if recorded_agent is None:
+                # A legacy association carries no identity of its own, so the
+                # profile is the only claim. Explicit OpenCode markers
+                # contradict that claim; trusting the edited profile would
+                # let doctor re-stage pi (and overwrite OpenCode credentials).
+                return None, (
+                    "the profile claims agent 'pi' but the sandbox has explicit OpenCode markers; "
+                    "this association predates recorded agent identity, so the profile edit cannot "
+                    "be trusted. No credentials were changed. Recreate the sandbox or run "
+                    "`sandboxctl policy sync <name> --profile <profile> --repair-agent` only after "
+                    "verifying the sandbox's real agent"
+                )
             logger.warning(
                 "sandbox %s has persisted pi identity but no pi marker; treating it as pi "
                 "(a missing models.json is not proof of OpenCode)",
@@ -1893,6 +1938,28 @@ def fix_sandbox_credentials(
                 )
             ]
 
+    # Validate every in-scope custom-provider credential before any check
+    # mutates the sandbox. This covers the provider-switch case where the old
+    # and new provider share an api_key_env: if the new key is missing, the
+    # live export still holds the old provider's secret and the new config
+    # must not be pushed. A resolved profile is required because an unknown
+    # scope cannot be validated safely.
+    if profile is not None:
+        _keys, missing_provider_credentials = _scoped_provider_credentials(config, profile)
+        if missing_provider_credentials:
+            return [
+                FixResult(
+                    success=False,
+                    name="Custom providers",
+                    details=(
+                        "Missing credential store entries: "
+                        f"{', '.join(missing_provider_credentials)}. "
+                        "No credentials were changed and no agent config was pushed; "
+                        "run: sandboxctl setup"
+                    ),
+                )
+            ]
+
     results: list[FixResult] = []
     for chk in target_checks:
         # A provider-scoped fix with no resolved profile would read the scope
@@ -1984,17 +2051,29 @@ def fix_sandbox_credentials(
                 # alias is part of the generated models.json, so a missing key
                 # fails the fix instead of leaving an unauthenticated entry.
                 try:
-                    if pi_version is None:
-                        push_pi_configuration(sandbox_name, config, profile)
-                    else:
-                        push_pi_configuration(sandbox_name, config, profile, pi_version)
+                    # Always pass the detected version, or an explicit empty
+                    # string for "unknown". Omitting the argument would let
+                    # staging re-derive the pinned default from the profile and
+                    # undo the shape-only validation above.
+                    push_pi_configuration(
+                        sandbox_name,
+                        config,
+                        profile,
+                        pi_version if pi_version is not None else "",
+                    )
                     _inject_pi_openai_account_secrets(sandbox_name, config, profile)
                 except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix
                     results.append(
                         FixResult(
                             success=False,
                             name="pi config",
-                            details=f"pi agent config re-stage failed: {exc}",
+                            details=(
+                                f"pi agent config re-stage failed: {exc}. Provider credentials were "
+                                "already refreshed, so the live config may reference a credential now "
+                                "owned by a different provider (credential/config mismatch). Re-run "
+                                "`sandboxctl doctor --fix` after fixing the upload error, or recreate "
+                                "the sandbox."
+                            ),
                         )
                     )
                 else:
@@ -2048,7 +2127,12 @@ def fix_sandbox_credentials(
             FixResult(
                 success=False,
                 name=f"{agent or 'opencode'} config",
-                details=f"Re-injection failed: {exc}",
+                details=(
+                    f"Re-injection failed: {exc}. Provider credentials were already refreshed, so "
+                    "the live config may reference a credential now owned by a different provider "
+                    "(credential/config mismatch). Re-run `sandboxctl doctor --fix` after fixing the "
+                    "upload error, or recreate the sandbox."
+                ),
             )
         )
     return results

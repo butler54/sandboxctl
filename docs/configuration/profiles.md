@@ -349,17 +349,21 @@ and model that were generated here. A stale host default is explicitly
 replaced with an enabled provider (EnMaaS first when available, otherwise
 the first sorted provider) and its own models; `enabledModels` is rewritten
 for that provider. A built-in `openai` default is validated against the
-OpenAI model catalog for the sandbox's pi release: the default image pins
-1.7.0, a 1.7.x custom image reuses that catalog, and an unknown release
-validates model id shape only with a warning (never a false rejection against
-1.7.0). A configured `[opencode.openai_models].<account>` list is checked in
+OpenAI model catalog for the sandbox's pi release. A profile-local
+Containerfile (including the default `Containerfile`) is user-editable and
+may ship any pi release, so before launch it is treated as **unknown** and
+model ids are validated for shape only with a warning (never a false
+rejection against 1.7.0). A detected 1.7.x release reuses the vendored 1.7.0
+catalog. A configured `[opencode.openai_models].<account>` list is checked in
 full, and without a scoped list the host `defaultModel` itself must be a
 catalog model when the release is known. Unavailable models fail closed
 (`pi-settings`) rather than letting pi silently select a different
 model/provider; the validated default/list is written to `enabledModels`.
 `sandboxctl create` detects `pi --version` after launch (and doctor does so
-for a running sandbox) and re-validates custom images against their actual
-release. When the host has no settings file, a minimal one is written.
+for a running sandbox) and re-validates against the actual release; doctor
+forwards an undetectable version as unknown so a re-push never falls back to
+the pinned assumption. When the host has no settings file, a minimal one is
+written.
 
 `sandboxctl create` writes the generated `models.json` and `settings.json`
 plus the optional `~/.pi/agent/{advisor.json,APPEND_SYSTEM.md}` files into
@@ -374,9 +378,10 @@ phone-homes; updates happen only via the container lifecycle), and the
 OpenCode-specific injections (`OPENCODE_PERMISSION`,
 `OPENCODE_CONFIG_CONTENT`) are skipped.
 
-A sandbox whose profile sets `agent = "pi"` opens pi by default:
-`sandboxctl open NAME` and the post-create auto-open both follow the
-profile's agent. `--pi-only` forces it explicitly (see
+A sandbox created from a pi profile opens pi by default: `sandboxctl open
+NAME` and the post-create auto-open both follow the agent identity recorded at
+creation. Editing the profile's `agent` later does not relabel an existing
+sandbox. `--pi-only` forces pi explicitly (see
 [`open`](../commands/open.md)).
 
 !!! warning "Egress allowlist residual risk"

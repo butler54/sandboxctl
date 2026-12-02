@@ -376,7 +376,38 @@ class TestPolicySyncCommand:
             result = runner.invoke(app, ["policy", "sync", "custom", "--profile", "dev", "--yes"])
         assert result.exit_code == 0
         assert lookup_policy_association(config, "custom") == "dev"
-        # Explicit re-association also records the profile's agent identity.
+        # A legacy association with no identity is backfilled from the profile.
+        assert lookup_policy_agent(config, "custom") == "opencode"
+
+    def test_sync_with_profile_preserves_recorded_agent_identity(self, tmp_path: Path) -> None:
+        """policy sync is not an agent repair: an edited profile must not
+        relabel an existing sandbox."""
+        config = _config_with_policy(tmp_path)
+        record_policy_association(config, "custom", "dev", "pi")
+        with (
+            patch("sandboxctl.cli.load_config", return_value=config),
+            patch("sandboxctl.policy.osh.policy_get_base", return_value=_CURRENT),
+        ):
+            result = runner.invoke(app, ["policy", "sync", "custom", "--profile", "dev", "--yes"])
+
+        assert result.exit_code == 0
+        assert lookup_policy_agent(config, "custom") == "pi"
+        assert "recorded agent identity 'pi' preserved" in result.output
+        assert "--repair-agent" in result.output
+
+    def test_sync_repair_agent_explicitly_changes_recorded_identity(self, tmp_path: Path) -> None:
+        config = _config_with_policy(tmp_path)
+        record_policy_association(config, "custom", "dev", "pi")
+        with (
+            patch("sandboxctl.cli.load_config", return_value=config),
+            patch("sandboxctl.policy.osh.policy_get_base", return_value=_CURRENT),
+        ):
+            result = runner.invoke(
+                app,
+                ["policy", "sync", "custom", "--profile", "dev", "--repair-agent", "--yes"],
+            )
+
+        assert result.exit_code == 0
         assert lookup_policy_agent(config, "custom") == "opencode"
 
     def test_sync_dry_run_keeps_all_associations_and_previews_both_flags(self, tmp_path: Path) -> None:

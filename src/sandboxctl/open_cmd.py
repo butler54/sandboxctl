@@ -167,21 +167,36 @@ def _warn_policy_drift(name: str, config: SandboxctlConfig) -> None:
 
 
 def _resolve_default_mode(name: str, config: SandboxctlConfig) -> str:
-    """Resolve the default open mode from the sandbox's profile agent (#247).
+    """Resolve the default open mode from the sandbox's recorded agent (#247).
 
-    The profile is resolved through the recorded sandbox → profile
-    association first (``--name`` sandboxes), the
-    sandbox-name-as-profile-name convention second. The profile's
-    ``agent`` key selects the coding agent a sandbox was built for;
-    ``open`` with no explicit mode flag launches that agent. A profile
-    that cannot be resolved or loaded (custom ``--name`` sandboxes without
-    an association, deleted or renamed profiles, invalid agent values —
-    pydantic ``ValidationError`` at load time) falls back to opencode, the
-    historical default; the Profile model validates ``agent`` against
-    SUPPORTED_AGENTS, so a successfully loaded profile's agent is always
-    supported.
+    The agent identity persisted in the association at create time is
+    authoritative. A profile is editable, so using ``profile.agent`` alone
+    would let a profile edit launch an agent the sandbox was never configured
+    for (for example an OpenCode sandbox suddenly opening pi). The profile is
+    used only when no identity is recorded (legacy associations). A
+    contradictory profile still launches the recorded agent, with explicit
+    repair guidance instead of silently following the edit. A profile that
+    cannot be resolved or loaded falls back to opencode, the historical
+    default.
     """
+    recorded_agent: str | None = None
+    try:
+        from sandboxctl.policy import lookup_policy_agent
+
+        recorded_agent = lookup_policy_agent(config, name)
+    except Exception:  # noqa: BLE001 — resolution must never break `open`
+        recorded_agent = None
+
     profile = _resolve_sandbox_profile(name, config)
+    if recorded_agent in {"pi", "opencode"}:
+        if profile is not None and profile.agent != recorded_agent:
+            typer.echo(
+                f"WARNING: profile '{profile.name}' now says agent '{profile.agent}', but this "
+                f"sandbox was created with agent '{recorded_agent}'. Launching the recorded agent. "
+                "Use `sandboxctl policy sync <name> --profile <profile> --repair-agent` only after "
+                "verifying (or recreating) the sandbox's real agent."
+            )
+        return recorded_agent
     return profile.agent if profile is not None else "opencode"
 
 
@@ -712,12 +727,12 @@ def open_sandbox(
     osh.ensure_ssh_keepalive()
 
     # Agent-aware default (#247): with no explicit mode flag, launch the
-    # profile's coding agent — pi profiles open pi, not opencode. Explicit
+    # sandbox's recorded agent — pi sandboxes open pi, not opencode. Explicit
     # flags (--pi-only, --claude-only, --shell, ...) resolve before this and
-    # never consult the profile. Mode "both" (--code) also consults the
-    # profile: it launches VS Code plus the profile's agent (pi profiles
-    # have no staged OpenCode config), falling back to the historical
-    # OpenCode default for any other or unresolved profile.
+    # never consult the profile. Mode "both" (--code) also uses the recorded
+    # agent: it launches VS Code plus that agent (pi sandboxes have no staged
+    # OpenCode config), falling back to the historical OpenCode default for
+    # any other or unresolved sandbox.
     agent = "opencode"
     if mode is None or mode == "both":
         agent = _resolve_default_mode(name, config)
@@ -776,9 +791,9 @@ def open_sandbox(
                 )
 
     # ── OpenCode (interactive) ────────────────────────────────────────────────
-    # "both" (--code): after VS Code, launch the profile's coding agent —
-    # pi for pi profiles (they have no staged OpenCode config), OpenCode
-    # for every other (or unresolved) profile.
+    # "both" (--code): after VS Code, launch the sandbox's recorded agent —
+    # pi for pi sandboxes (they have no staged OpenCode config), OpenCode
+    # for every other (or unresolved) sandbox.
     if mode == "both":
         mode = "pi" if agent == "pi" else "opencode"
 

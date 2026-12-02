@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import re
+import subprocess
+import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -239,17 +243,17 @@ class TestGitLabPATCheck:
         with (
             patch("sandboxctl.doctor.get_credential", return_value="glpat-test"),
             patch("sandboxctl.doctor.list_profiles", return_value=[]),
-            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="bashrc export: configured\n", stderr=""),
+            ) as mock_exec,
         ):
             result = GitLabPATCheck().fix("mybox", cfg)
         assert result.success is True
-        script = mock_pipe.call_args.args[1]
+        script = mock_exec.call_args.args[1]
         # Upsert semantics: an existing export is replaced, not skipped, so
         # rotated tokens propagate to running sandboxes.
-        assert (
-            r"sed -i '/^[[:space:]]*export[[:space:]]\+GITLAB_TOKEN=/d'"
-            " /sandbox/.bashrc" in script
-        )
+        assert r"sed -i '/^[[:space:]]*export[[:space:]]\+GITLAB_TOKEN=/d'" in script
         assert base64.b64encode(b"glpat-test").decode() in script
         # The plaintext token never appears in the transport script.
         assert "glpat-test" not in script
@@ -260,11 +264,14 @@ class TestGitLabPATCheck:
         with (
             patch("sandboxctl.doctor.get_credential", side_effect=["glpat-old", "glpat-new"]),
             patch("sandboxctl.doctor.list_profiles", return_value=[]),
-            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="bashrc export: configured\n", stderr=""),
+            ) as mock_exec,
         ):
             first = GitLabPATCheck().fix("mybox", cfg)
             second = GitLabPATCheck().fix("mybox", cfg)
-        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        scripts = [call.args[1] for call in mock_exec.call_args_list]
         assert first.success is True
         assert second.success is True
         assert len(scripts) == 2
@@ -272,10 +279,7 @@ class TestGitLabPATCheck:
         assert base64.b64encode(b"glpat-new").decode() in scripts[1]
         # Both scripts replace rather than skip an existing export.
         for script in scripts:
-            assert (
-                r"sed -i '/^[[:space:]]*export[[:space:]]\+GITLAB_TOKEN=/d'"
-                " /sandbox/.bashrc" in script
-            )
+            assert r"sed -i '/^[[:space:]]*export[[:space:]]\+GITLAB_TOKEN=/d'" in script
 
 
 # =========================================================================
@@ -961,42 +965,80 @@ def _write_provider_config(tmp_path: Path, profile_body: str = "[opencode]\n") -
     return load_config(config_dir=tmp_path)
 
 
-class _FakeBashrcSandbox:
-    """Apply generated sed/upsert scripts to an in-memory .bashrc.
+def _localized_exec(root: Path) -> Callable[..., MagicMock]:
+    """Run generated sandbox scripts with real bash under ``root``."""
 
-    The real shell commands are single-purpose and deterministic, so a tiny
-    interpreter is enough to verify reconciliation semantics (removal,
-    retention, idempotence) without needing a live sandbox. ``managed`` is the
-    sandbox's ownership registry: only those variables may be removed.
+    def _exec(_name: str, script: str, **_kwargs: object) -> MagicMock:
+        result = subprocess.run(
+            ["bash", "-c", script.replace("/sandbox", str(root))],
+            capture_output=True,
+            text=True,
+        )
+        return MagicMock(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
+
+    return _exec
+
+
+def _seed_opencode_auth(root: Path, auth: dict, *, managed: dict | None = None, registry: bool = True) -> Path:
+    """Create auth.json (and optionally an ownership registry) under ``root``."""
+    from sandboxctl.create import _auth_entry_fingerprint
+
+    auth_dir = root / ".local/share/opencode"
+    auth_dir.mkdir(parents=True)
+    auth_path = auth_dir / "auth.json"
+    auth_path.write_text(json.dumps(auth))
+    if registry:
+        lines = [f"{provider} {_auth_entry_fingerprint(entry)}" for provider, entry in (managed or {}).items()]
+        (auth_dir / ".sandboxctl-managed-auth").write_text("\n".join(lines) + ("\n" if lines else ""))
+    return auth_path
+
+
+class _FakeBashrcSandbox:
+    """Run generated scripts with real bash against temporary sandbox files.
+
+    ``managed`` seeds the ownership registry with the exact-line fingerprint
+    of the corresponding initial line, so removal semantics (exact-line
+    matching, unknown ownership, idempotence) are exercised by the real
+    generated shell instead of a hand-written interpreter.
     """
 
-    _REMOVE_RE = re.compile(r"export\[\[:space:\]\]\\\+([A-Za-z0-9_]+)=")
-    _UPSERT_RE = re.compile(r"printf 'export ([A-Za-z0-9_]+)=")
-    _MANAGED_RE = re.compile(r"grep -qxF -- '([A-Za-z0-9_]+)'")
-
     def __init__(self, lines: list[str], managed: set[str] | None = None) -> None:
-        self.lines = list(lines)
-        self.managed = set(managed or set())
+        self.root = Path(tempfile.mkdtemp(prefix="sctl-fake-bashrc-"))
+        self.rc = self.root / ".bashrc"
+        self.registry = self.root / ".sandboxctl-managed-exports"
+        self.rc.write_text("\n".join(lines) + ("\n" if lines else ""))
+        entries: list[str] = []
+        for variable in sorted(managed or set()):
+            for line in lines:
+                if re.match(rf"^\s*export\s+{re.escape(variable)}=", line):
+                    entries.append(f"{variable} {hashlib.sha256(line.encode()).hexdigest()}")
+                    break
+        if entries:
+            self.registry.write_text("\n".join(entries) + "\n")
+
+    @property
+    def lines(self) -> list[str]:
+        return self.rc.read_text().splitlines()
+
+    def _localize(self, script: str) -> str:
+        return script.replace("/sandbox/.bashrc", str(self.rc)).replace(
+            "/sandbox/.sandboxctl-managed-exports", str(self.registry)
+        )
+
+    def _run(self, script: str) -> MagicMock:
+        result = subprocess.run(["bash", "-c", self._localize(script)], capture_output=True, text=True)
+        return MagicMock(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
 
     def exec(self, _name: str, script: str) -> str:
-        for match in self._UPSERT_RE.finditer(script):
-            variable = match.group(1)
-            self.lines = [line for line in self.lines if not re.match(rf"^\s*export\s+{variable}=", line)]
-            self.lines.append(f'export {variable}="$(managed)"')
-            self.managed.add(variable)
         if "test -f /sandbox/.pi/agent/models.json" in script:
             return "opencode"
         return ""
 
     def exec_result(self, _name: str, script: str) -> MagicMock:
-        # Managed-export removal: the script is gated on the registry.
-        if "bashrc export" in script:
-            match = self._MANAGED_RE.search(script)
-            if match and match.group(1) in self.managed:
-                variable = match.group(1)
-                self.lines = [line for line in self.lines if not re.match(rf"^\s*export\s+{variable}=", line)]
-                self.managed.discard(variable)
-            return MagicMock(exit_code=0, stdout="bashrc export: removed\n", stderr="")
+        if "managed-exports" in script or "bashrc export" in script or "bashrc=/sandbox/.bashrc" in script:
+            return self._run(script)
+        if ".sandboxctl-managed-auth" in script and "cat " in script:
+            return MagicMock(exit_code=0, stdout="__SCTL_AUTH_REGISTRY_MISSING__\n", stderr="")
         # auth.json read: report an empty store unless a test overrides.
         if "auth.json" in script and "cat " in script:
             return MagicMock(exit_code=0, stdout="{}", stderr="")
@@ -1148,43 +1190,147 @@ class TestProviderCredentialReconcile:
         assert "OPENAI_API_KEY_BETA" in sandbox.exported()
         assert "OPENAI_API_KEY" in sandbox.exported()
 
+    def test_legacy_export_without_registry_fails_visibly(self, tmp_path: Path) -> None:
+        """Narrowing a pre-upgrade sandbox must not claim a removal it could
+        not verify; the secret stays with an explicit warning."""
+        cfg = _write_provider_config(
+            tmp_path,
+            '[opencode]\nenabled_providers = ["enmaas", "openai-alpha"]\n',
+        )
+        sandbox = _FakeBashrcSandbox(_PROVIDER_EXPORTS, managed=set())
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="sk-provider-secret"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=sandbox.exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=sandbox.exec_result),
+            patch("sandboxctl.create._refresh_opencode_configuration"),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[CustomProvidersCheck()])
+
+        reconcile = next(r for r in results if r.name == "Provider credentials")
+        assert reconcile.success is False
+        assert "not removed" in reconcile.details
+        assert "ownership" in reconcile.details
+        assert "OPENAI_API_KEY_BETA" in sandbox.exported()
+        assert "OPENAI_API_KEY" in sandbox.exported()
+
+    def test_unreadable_registry_fails_visibly(self, tmp_path: Path) -> None:
+        """A registry read failure is a visible failure, not a no-op success."""
+        cfg = _write_provider_config(
+            tmp_path,
+            '[opencode]\nenabled_providers = ["enmaas", "openai-alpha"]\n',
+        )
+        sandbox = _FakeBashrcSandbox(
+            _PROVIDER_EXPORTS,
+            managed={"OPENAI_API_KEY", "OPENAI_API_KEY_BETA"},
+        )
+        sandbox.registry.chmod(0)
+        try:
+            with (
+                patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+                patch("sandboxctl.doctor.get_credential", return_value="sk-provider-secret"),
+                patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=sandbox.exec),
+                patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=sandbox.exec_result),
+                patch("sandboxctl.create._refresh_opencode_configuration"),
+            ):
+                results = fix_sandbox_credentials("mybox", cfg, checks=[])
+        finally:
+            sandbox.registry.chmod(0o600)
+
+        reconcile = next(r for r in results if r.name == "Provider credentials")
+        assert reconcile.success is False
+        assert "not readable" in reconcile.details
+        assert "OPENAI_API_KEY_BETA" in sandbox.exported()
+
     def test_revoked_go_credential_is_removed_from_auth_json(self, tmp_path: Path) -> None:
-        """go = false removes only the managed opencode-go auth entry."""
+        """go = false removes only the verified managed opencode-go entry."""
         cfg = _write_provider_config(tmp_path)
         auth = {
             "opencode-go": {"type": "api", "key": "go-secret"},
             "anthropic": {"type": "api", "key": "user-anthropic"},
         }
-
-        def fake_exec(_name: str, script: str) -> MagicMock:
-            if "cat /sandbox/.local/share/opencode/auth.json" in script:
-                return MagicMock(exit_code=0, stdout=json.dumps(auth), stderr="")
-            match = re.search(
-                r"echo ([A-Za-z0-9+/=]+) \| base64 -d > /sandbox/.local/share/opencode/auth\.json",
-                script,
-            )
-            if match:
-                written = json.loads(base64.b64decode(match.group(1)))
-                auth.clear()
-                auth.update(written)
-                return MagicMock(exit_code=0, stdout="OpenCode authentication: revoked\n", stderr="")
-            return MagicMock(exit_code=0, stdout="", stderr="")
+        auth_path = _seed_opencode_auth(tmp_path, auth, managed={"opencode-go": auth["opencode-go"]})
 
         with (
             patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
             patch("sandboxctl.doctor.get_credential", return_value="sk-provider-secret"),
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="opencode"),
-            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=_localized_exec(tmp_path)),
             patch("sandboxctl.doctor._reconcile_provider_env_exports", return_value=None),
             patch("sandboxctl.create._refresh_opencode_configuration"),
         ):
             results = fix_sandbox_credentials("mybox", cfg, checks=[])
 
-        assert "opencode-go" not in auth
-        assert auth == {"anthropic": {"type": "api", "key": "user-anthropic"}}
+        assert json.loads(auth_path.read_text()) == {"anthropic": {"type": "api", "key": "user-anthropic"}}
         go_result = next(r for r in results if r.name == "OpenCode Go")
         assert go_result.success is True
-        assert "opencode-go" in go_result.details
+        assert "removed verified managed opencode-go" in go_result.details
+
+    def test_user_created_go_credential_is_preserved_and_reported(self, tmp_path: Path) -> None:
+        """An `opencode auth login` entry is not sandboxctl's to remove."""
+        cfg = _write_provider_config(tmp_path)
+        auth = {"opencode-go": {"type": "api", "key": "user-created"}}
+        auth_path = _seed_opencode_auth(tmp_path, auth, registry=True)
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="sk-provider-secret"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="opencode"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=_localized_exec(tmp_path)),
+            patch("sandboxctl.doctor._reconcile_provider_env_exports", return_value=None),
+            patch("sandboxctl.create._refresh_opencode_configuration"),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[])
+
+        assert json.loads(auth_path.read_text()) == auth
+        go_result = next(r for r in results if r.name == "OpenCode Go")
+        assert go_result.success is True
+        assert "not created by sandboxctl" in go_result.details
+        assert "not removed" in go_result.details
+
+    def test_legacy_go_credential_without_registry_fails_visibly(self, tmp_path: Path) -> None:
+        """Pre-upgrade ownership cannot be proven: leave the secret, no false success."""
+        cfg = _write_provider_config(tmp_path)
+        auth = {"opencode-go": {"type": "api", "key": "legacy"}}
+        auth_path = _seed_opencode_auth(tmp_path, auth, registry=False)
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="sk-provider-secret"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="opencode"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=_localized_exec(tmp_path)),
+            patch("sandboxctl.doctor._reconcile_provider_env_exports", return_value=None),
+            patch("sandboxctl.create._refresh_opencode_configuration"),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[])
+
+        assert json.loads(auth_path.read_text()) == auth
+        go_result = next(r for r in results if r.name == "OpenCode Go")
+        assert go_result.success is False
+        assert "ownership of opencode-go is unknown" in go_result.details
+        assert "not removed" in go_result.details
+
+    def test_edited_go_credential_is_not_deleted(self, tmp_path: Path) -> None:
+        """A later user edit changes the fingerprint and blocks revocation."""
+        cfg = _write_provider_config(tmp_path)
+        auth = {"opencode-go": {"type": "api", "key": "edited"}}
+        auth_path = _seed_opencode_auth(tmp_path, auth, managed={"opencode-go": {"type": "api", "key": "original"}})
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="sk-provider-secret"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="opencode"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=_localized_exec(tmp_path)),
+            patch("sandboxctl.doctor._reconcile_provider_env_exports", return_value=None),
+            patch("sandboxctl.create._refresh_opencode_configuration"),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[])
+
+        assert json.loads(auth_path.read_text()) == auth
+        go_result = next(r for r in results if r.name == "OpenCode Go")
+        assert go_result.success is False
+        assert "modified after sandboxctl created it" in go_result.details
 
     def test_in_scope_go_credential_is_preserved(self, tmp_path: Path) -> None:
         """A resolved in-scope Go credential is not deleted."""

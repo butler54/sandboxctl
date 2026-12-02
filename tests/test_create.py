@@ -16,9 +16,11 @@ import yaml
 from sandboxctl.config import CustomProviderConfig, GatewayEntry
 from sandboxctl.create import (
     ProviderPlan,
+    _auth_entry_fingerprint,
     _inject_opencode_auth_content,
     _inject_opencode_config_content,
     _refresh_opencode_configuration,
+    _remove_opencode_auth_entry,
     clone_repos,
     create_sandbox,
     generate_workspace,
@@ -858,6 +860,14 @@ class TestOpencodeConfigInjection:
         self._assert_valid_bash(script)
         assert "/sandbox/.local/share/opencode/auth.json" in script
         assert "chmod 600" in script
+        # auth.json is replaced atomically (temp + rename), never truncated in
+        # place: a failed write leaves the previous store intact.
+        assert 'atmp="${auth}.tmp.$$"' in script
+        assert '> "$atmp"' in script
+        assert 'mv "$atmp" "$auth"' in script
+        assert "> /sandbox/.local/share/opencode/auth.json" not in script
+        # Ownership is recorded for later verified revocation.
+        assert ".sandboxctl-managed-auth" in script
         # Legacy dead env-var export from older sandboxctl versions is removed.
         assert "sed -i '/^export OPENCODE_AUTH_CONTENT=/d'" in script
 
@@ -865,11 +875,18 @@ class TestOpencodeConfigInjection:
     def _auth_exec_side_effect(
         read_outcome: MagicMock, write_outcome: MagicMock, read_error: Exception | None = None
     ) -> Callable:
-        """Route the auth.json read vs write exec calls to different outcomes."""
-        read_marker = "cat /sandbox/.local/share/opencode/auth.json"
+        """Route auth.json/registry reads vs the combined write to outcomes."""
+        auth_marker = "opencode/auth.json"
+        registry_marker = ".sandboxctl-managed-auth"
 
         def _exec(name: str, script: str, **kwargs: object) -> MagicMock:
-            if read_marker in script:
+            if registry_marker in script and "cat " in script:
+                return MagicMock(
+                    exit_code=0,
+                    stdout="__SCTL_AUTH_REGISTRY_MISSING__\n",
+                    stderr="",
+                )
+            if auth_marker in script and "cat " in script:
                 if read_error is not None:
                     raise read_error
                 return read_outcome
@@ -879,10 +896,21 @@ class TestOpencodeConfigInjection:
 
     @staticmethod
     def _decoded_auth_payload(script: str) -> dict:
-        """Extract the JSON payload from the base64 transport in the script."""
-        match = re.search(r"echo ([A-Za-z0-9+/=]+) \| base64 -d >", script)
-        assert match, f"no base64 auth payload found in script: {script[:200]}"
-        return json.loads(base64.b64decode(match.group(1)))
+        """Extract the JSON auth payload from the atomic write script.
+
+        The script now writes two base64 blobs (ownership registry first,
+        auth.json second); select the one that decodes to a JSON object.
+        """
+        blobs = re.findall(r"printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d >", script)
+        for blob in blobs:
+            try:
+                payload = json.loads(base64.b64decode(blob))
+            except ValueError:
+                continue
+            if isinstance(payload, dict):
+                return payload
+        msg = f"no JSON auth payload found in script: {script[:200]}"
+        raise AssertionError(msg)
 
     def test_auth_content_preserves_existing_providers(self) -> None:
         """A user's `opencode auth login` entries must survive re-injection.
@@ -951,7 +979,7 @@ class TestOpencodeConfigInjection:
                 _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": "k"}})
         # No write script was executed: only the read call happened.
         assert mock_exec.call_count == 1
-        assert "cat /sandbox/.local/share/opencode/auth.json" in mock_exec.call_args[0][1]
+        assert 'cat "$f"' in mock_exec.call_args[0][1]
         # The unusable content is never echoed into the error path.
         assert existing.strip() not in str(mock_exec.call_args)
 
@@ -963,7 +991,7 @@ class TestOpencodeConfigInjection:
             with pytest.raises(SandboxError, match="refusing to overwrite"):
                 _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": "k"}})
         assert mock_exec.call_count == 1
-        assert "cat /sandbox/.local/share/opencode/auth.json" in mock_exec.call_args[0][1]
+        assert 'cat "$f"' in mock_exec.call_args[0][1]
 
     def test_auth_content_secrets_not_in_transport_script(self) -> None:
         """Plaintext credentials must never appear in the script (base64 only)."""
@@ -978,6 +1006,109 @@ class TestOpencodeConfigInjection:
         assert secret not in script
         assert "another-secret" not in script
         assert json.dumps({"opencode-go": {"type": "api", "key": secret}}) not in script
+
+    @staticmethod
+    def _real_auth_exec(root: Path) -> Callable:
+        """Run generated auth scripts against temporary files with real bash."""
+
+        def _exec(_name: str, script: str, **_kwargs: object) -> MagicMock:
+            result = subprocess.run(
+                ["bash", "-c", script.replace("/sandbox", str(root))],
+                capture_output=True,
+                text=True,
+            )
+            return MagicMock(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
+
+        return _exec
+
+    def test_auth_removal_deletes_only_verified_managed_entry(self, tmp_path: Path) -> None:
+        """The entry sandboxctl injected is removed; other providers survive."""
+        auth_path = tmp_path / ".local/share/opencode/auth.json"
+        registry_path = tmp_path / ".local/share/opencode/.sandboxctl-managed-auth"
+        exec_real = self._real_auth_exec(tmp_path)
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=exec_real):
+            _inject_opencode_auth_content("mybox", {"opencode-go": {"type": "api", "key": "go-secret"}})
+        data = json.loads(auth_path.read_text())
+        data["anthropic"] = {"type": "api", "key": "user-anthropic"}
+        auth_path.write_text(json.dumps(data))
+
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=exec_real):
+            removal = _remove_opencode_auth_entry("mybox", "opencode-go")
+
+        assert removal.status == "removed"
+        assert json.loads(auth_path.read_text()) == {"anthropic": {"type": "api", "key": "user-anthropic"}}
+        assert registry_path.read_text() == ""
+
+    def test_auth_removal_preserves_user_created_entry(self, tmp_path: Path) -> None:
+        """An `opencode auth login` entry is not sandboxctl's to delete."""
+        auth_dir = tmp_path / ".local/share/opencode"
+        auth_dir.mkdir(parents=True)
+        auth_path = auth_dir / "auth.json"
+        registry_path = auth_dir / ".sandboxctl-managed-auth"
+        original = {"opencode-go": {"type": "api", "key": "user-created"}}
+        auth_path.write_text(json.dumps(original))
+        registry_path.write_text("")
+
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=self._real_auth_exec(tmp_path)):
+            removal = _remove_opencode_auth_entry("mybox", "opencode-go")
+
+        assert removal.status == "not-managed"
+        assert "not created by sandboxctl" in removal.detail
+        assert json.loads(auth_path.read_text()) == original
+
+    def test_auth_removal_without_registry_reports_ownership_unknown(self, tmp_path: Path) -> None:
+        """Pre-upgrade managed entries cannot be proven and are not deleted."""
+        auth_dir = tmp_path / ".local/share/opencode"
+        auth_dir.mkdir(parents=True)
+        auth_path = auth_dir / "auth.json"
+        original = {"opencode-go": {"type": "api", "key": "legacy"}}
+        auth_path.write_text(json.dumps(original))
+
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=self._real_auth_exec(tmp_path)):
+            removal = _remove_opencode_auth_entry("mybox", "opencode-go")
+
+        assert removal.status == "ownership-unknown"
+        assert "not removed" in removal.detail
+        assert json.loads(auth_path.read_text()) == original
+
+    def test_auth_removal_of_edited_entry_is_preserved(self, tmp_path: Path) -> None:
+        """A later user edit changes the value fingerprint and blocks removal."""
+        auth_dir = tmp_path / ".local/share/opencode"
+        auth_dir.mkdir(parents=True)
+        auth_path = auth_dir / "auth.json"
+        registry_path = auth_dir / ".sandboxctl-managed-auth"
+        original = {"opencode-go": {"type": "api", "key": "edited-by-user"}}
+        auth_path.write_text(json.dumps(original))
+        registry_path.write_text(f"opencode-go {_auth_entry_fingerprint({'type': 'api', 'key': 'original'})}\n")
+
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=self._real_auth_exec(tmp_path)):
+            removal = _remove_opencode_auth_entry("mybox", "opencode-go")
+
+        assert removal.status == "edited"
+        assert "left in place" in removal.detail
+        assert json.loads(auth_path.read_text()) == original
+
+    def test_auth_write_failure_leaves_auth_json_intact(self, tmp_path: Path) -> None:
+        """Atomic replacement: a failed write never truncates the store."""
+        auth_dir = tmp_path / ".local/share/opencode"
+        auth_dir.mkdir(parents=True)
+        auth_path = auth_dir / "auth.json"
+        registry_path = auth_dir / ".sandboxctl-managed-auth"
+        original = {
+            "opencode-go": {"type": "api", "key": "go-secret"},
+            "anthropic": {"type": "api", "key": "user-anthropic"},
+        }
+        auth_path.write_text(json.dumps(original))
+        registry_path.write_text(f"opencode-go {_auth_entry_fingerprint(original['opencode-go'])}\n")
+        auth_dir.chmod(0o500)
+        try:
+            with patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=self._real_auth_exec(tmp_path)):
+                with pytest.raises(SandboxError, match="revocation failed"):
+                    _remove_opencode_auth_entry("mybox", "opencode-go")
+        finally:
+            auth_dir.chmod(0o700)
+        assert json.loads(auth_path.read_text()) == original
+        assert not list(auth_dir.glob("*.tmp.*"))
 
     def test_custom_provider_models_carry_context_limits(self) -> None:
         """Configured context_windows land as per-model limits in the patch."""
@@ -1271,13 +1402,17 @@ class TestPostLaunchSetup:
 
         with (
             patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="bashrc export: configured\n", stderr=""),
+            ) as mock_result,
             patch("sandboxctl.create.get_credential", side_effect=fake_get_credential),
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
             patch("sandboxctl.context.restore_claude_context", return_value=False),
         ):
             post_launch_setup("mybox", profile, config)
 
-        scripts = [c[0][1] for c in mock_pipe.call_args_list]
+        scripts = [c[0][1] for c in mock_pipe.call_args_list] + [c[0][1] for c in mock_result.call_args_list]
         assert any("OPENAI_API_KEY_WORK=" in s for s in scripts)
         assert any("OPENAI_API_KEY_PERSONAL=" in s for s in scripts)
         # First account (work) also sets the default OPENAI_API_KEY
@@ -1594,13 +1729,19 @@ class TestPostLaunchSetup:
 
         with (
             patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="bashrc export: configured\n", stderr=""),
+            ) as mock_result,
             patch("sandboxctl.create.get_credential", side_effect=fake_get_credential),
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
             patch("sandboxctl.context.restore_claude_context", return_value=False),
         ):
             post_launch_setup("mybox", profile, config)
 
-        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        scripts = [call.args[1] for call in mock_pipe.call_args_list] + [
+            call.args[1] for call in mock_result.call_args_list
+        ]
         example_scripts = [script for script in scripts if "EXAMPLE_API_KEY" in script]
         assert len(example_scripts) == 1
         assert "example-secret" not in example_scripts[0]
@@ -1669,13 +1810,18 @@ class TestPostLaunchSetup:
 
         with (
             patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="bashrc export: configured\n", stderr=""),
+            ) as mock_result,
             patch("sandboxctl.create.get_credential", return_value="glpat-test-token"),
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
             patch("sandboxctl.context.restore_claude_context", return_value=False),
         ):
             post_launch_setup("mybox", profile, config)
 
-        token_calls = [c for c in mock_pipe.call_args_list if "GITLAB_TOKEN" in str(c)]
+        all_calls = list(mock_pipe.call_args_list) + list(mock_result.call_args_list)
+        token_calls = [c for c in all_calls if "GITLAB_TOKEN" in str(c)]
         assert len(token_calls) >= 2  # token injection + credential helper
         inject_call = [c for c in token_calls if "/sandbox/.bashrc" in str(c)]
         assert len(inject_call) == 1
@@ -2201,6 +2347,10 @@ def test_create_injects_mlflow_uri() -> None:
             patch("sandboxctl.create.mlflow_cmd.check_mlflow_health", return_value=True) as mock_health,
             patch("sandboxctl.create.mlflow_cmd.start_mlflow_container") as mock_start,
             patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_exec,
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="bashrc export: configured\n", stderr=""),
+            ) as mock_result,
             patch("sandboxctl.openshell.sandbox_upload"),
             patch("sandboxctl.context.restore_claude_context", return_value=False),
             patch("sandboxctl.create.get_credential", return_value=None),
@@ -2216,12 +2366,13 @@ def test_create_injects_mlflow_uri() -> None:
 
             # Injection script upserts (sed-delete + append) the
             # host-gateway hostname, base64-transported like other secrets
-            injection_calls = [c for c in mock_exec.call_args_list if "MLFLOW_TRACKING_URI" in str(c)]
+            all_calls = list(mock_exec.call_args_list) + list(mock_result.call_args_list)
+            injection_calls = [c for c in all_calls if "MLFLOW_TRACKING_URI" in str(c)]
             assert len(injection_calls) == 1
             script = injection_calls[0][0][1]
             assert "export[[:space:]]\\+MLFLOW_TRACKING_URI=" in script
             encoded = base64.b64encode(b"http://host.openshell.internal:5050").decode()
-            assert f"printf %%s {encoded} | base64 -d" in script
+            assert f"printf %s {encoded} | base64 -d" in script
 
     # Scenario 2: managed mode, down-then-recovered → start called, injection proceeds
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -2235,6 +2386,10 @@ def test_create_injects_mlflow_uri() -> None:
             patch("sandboxctl.create.mlflow_cmd.wait_for_mlflow_health", return_value=True) as mock_wait,
             patch("sandboxctl.create.mlflow_cmd.start_mlflow_container") as mock_start,
             patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_exec,
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="bashrc export: configured\n", stderr=""),
+            ) as mock_result,
             patch("sandboxctl.openshell.sandbox_upload"),
             patch("sandboxctl.context.restore_claude_context", return_value=False),
             patch("sandboxctl.create.get_credential", return_value=None),
@@ -2244,13 +2399,14 @@ def test_create_injects_mlflow_uri() -> None:
             mock_home.return_value = Path(tmpdir) / "nonexistent"
             post_launch_setup("test-sandbox", profile, config)
 
-            # Initial check down → start → retry loop reports healthy
+            # Initial check down → start → retry loop succeeded
             assert mock_health.call_count == 1
             mock_wait.assert_called_once()
             mock_start.assert_called_once_with(Path(tmpdir), 5050)
 
             # Injection still happened
-            injection_calls = [c for c in mock_exec.call_args_list if "MLFLOW_TRACKING_URI" in str(c)]
+            all_calls = list(mock_exec.call_args_list) + list(mock_result.call_args_list)
+            injection_calls = [c for c in all_calls if "MLFLOW_TRACKING_URI" in str(c)]
             assert len(injection_calls) == 1
 
     # Scenario 3: managed mode, stays down → create fails (fail-closed)
@@ -2319,6 +2475,10 @@ def test_create_injects_mlflow_uri() -> None:
             patch("sandboxctl.create.mlflow_cmd.check_mlflow_health", return_value=True) as mock_health,
             patch("sandboxctl.create.mlflow_cmd.start_mlflow_container") as mock_start,
             patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_exec,
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="bashrc export: configured\n", stderr=""),
+            ) as mock_result,
             patch("sandboxctl.openshell.sandbox_upload"),
             patch("sandboxctl.context.restore_claude_context", return_value=False),
             patch("sandboxctl.create.get_credential", return_value=None),
@@ -2334,11 +2494,12 @@ def test_create_injects_mlflow_uri() -> None:
             mock_start.assert_not_called()
 
             # Injection with user URI (base64-transported upsert)
-            injection_calls = [c for c in mock_exec.call_args_list if "MLFLOW_TRACKING_URI" in str(c)]
+            all_calls = list(mock_exec.call_args_list) + list(mock_result.call_args_list)
+            injection_calls = [c for c in all_calls if "MLFLOW_TRACKING_URI" in str(c)]
             assert len(injection_calls) == 1
             script = injection_calls[0][0][1]
             encoded = base64.b64encode(external_uri.encode()).decode()
-            assert f"printf %%s {encoded} | base64 -d" in script
+            assert f"printf %s {encoded} | base64 -d" in script
 
     # Scenario 6: external mode, down → create fails
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -2389,6 +2550,10 @@ def test_mlflow_upsert_rewrites_changed_uri() -> None:
                 patch("sandboxctl.create.mlflow_cmd.check_mlflow_health", return_value=True),
                 patch("sandboxctl.create.mlflow_cmd.start_mlflow_container"),
                 patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_exec,
+                patch(
+                    "sandboxctl.openshell.sandbox_exec_pipe_result",
+                    return_value=MagicMock(exit_code=0, stdout="bashrc export: configured\n", stderr=""),
+                ) as mock_result,
                 patch("sandboxctl.openshell.sandbox_upload"),
                 patch("sandboxctl.context.restore_claude_context", return_value=False),
                 patch("sandboxctl.create.get_credential", return_value=None),
@@ -2396,7 +2561,8 @@ def test_mlflow_upsert_rewrites_changed_uri() -> None:
                 patch("sandboxctl.create.Path.home", return_value=Path(tmpdir) / "nonexistent"),
             ):
                 post_launch_setup("test-sandbox", profile, config)
-            injection_calls = [c for c in mock_exec.call_args_list if "MLFLOW_TRACKING_URI" in str(c)]
+            all_calls = list(mock_exec.call_args_list) + list(mock_result.call_args_list)
+            injection_calls = [c for c in all_calls if "MLFLOW_TRACKING_URI" in str(c)]
             assert len(injection_calls) == 1
             return injection_calls[0][0][1]
 
@@ -2408,13 +2574,13 @@ def test_mlflow_upsert_rewrites_changed_uri() -> None:
         assert "sed -i '/^[[:space:]]*export[[:space:]]\\+MLFLOW_TRACKING_URI=/d'" in script_first
         assert "grep -q MLFLOW_TRACKING_URI" not in script_first
         encoded_first = base64.b64encode(b"http://host.openshell.internal:5050").decode()
-        assert f"printf %%s {encoded_first} | base64 -d" in script_first
+        assert f"printf %s {encoded_first} | base64 -d" in script_first
 
         # Second create with a changed port: the script rewrites the line
         script_second = _run(5051)
         encoded_second = base64.b64encode(b"http://host.openshell.internal:5051").decode()
-        assert f"printf %%s {encoded_second} | base64 -d" in script_second
-        assert f"printf %%s {encoded_first} | base64 -d" not in script_second
+        assert f"printf %s {encoded_second} | base64 -d" in script_second
+        assert f"printf %s {encoded_first} | base64 -d" not in script_second
 
 
 def test_pi_mlflow_notice_no_injection(capsys: pytest.CaptureFixture[str]) -> None:

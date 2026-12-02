@@ -16,7 +16,12 @@ from pathlib import Path
 
 from sandboxctl import openshell as osh
 from sandboxctl.config import SandboxctlConfig, resolved_custom_providers
-from sandboxctl.credentials import get_credential, remove_bashrc_exports, upsert_bashrc_export
+from sandboxctl.credentials import (
+    ExportRemovalStatus,
+    get_credential,
+    remove_bashrc_exports,
+    upsert_bashrc_export,
+)
 from sandboxctl.health import diagnose
 from sandboxctl.models import SSH_DEPRECATION_MESSAGE, CredentialConfig, Profile
 from sandboxctl.policy import (
@@ -880,8 +885,14 @@ class CustomProvidersCheck(CredentialCheck):
         # removed.
         scoped_env_vars = {providers[provider_id].api_key_env for provider_id in scoped}
         revoked_env_vars = sorted({provider.api_key_env for provider in providers.values()} - scoped_env_vars)
+        revoked_verified: list[str] = []
+        revocation_problems: list[str] = []
         if revoked_env_vars:
-            remove_bashrc_exports(sandbox_name, revoked_env_vars)
+            for removal in remove_bashrc_exports(sandbox_name, revoked_env_vars):
+                if removal.status is ExportRemovalStatus.REMOVED:
+                    revoked_verified.append(removal.variable)
+                elif removal.status is not ExportRemovalStatus.ABSENT:
+                    revocation_problems.append(removal.detail)
         account = os.environ.get("USER", "")
         injected: list[str] = []
         missing: list[str] = []
@@ -897,18 +908,23 @@ class CustomProvidersCheck(CredentialCheck):
             upsert_bashrc_export(sandbox_name, provider.api_key_env, key)
             injected.append(provider.api_key_env)
         if missing:
+            details = f"Missing credential store entries: {', '.join(missing)}"
+            if revocation_problems:
+                details += f"; out-of-scope export(s) not removed: {'; '.join(revocation_problems)}"
             return FixResult(
                 success=False,
                 name=self.check_name,
-                details=f"Missing credential store entries: {', '.join(missing)}",
+                details=details,
             )
         details = f"Injected env var(s): {', '.join(injected)}"
         if skipped:
             details += f"; skipped (not enabled for this profile): {', '.join(skipped)}"
-        if revoked_env_vars:
-            details += f"; revoked out-of-scope export(s): {', '.join(revoked_env_vars)}"
+        if revoked_verified:
+            details += f"; revoked verified out-of-scope export(s): {', '.join(revoked_verified)}"
+        if revocation_problems:
+            details += f"; out-of-scope export(s) not removed: {'; '.join(revocation_problems)}"
         return FixResult(
-            success=True,
+            success=not revocation_problems,
             name=self.check_name,
             details=details,
         )
@@ -1516,11 +1532,27 @@ def _reconcile_provider_env_exports(
     if not revoked:
         return None
 
-    removed = remove_bashrc_exports(sandbox_name, revoked)
+    removals = remove_bashrc_exports(sandbox_name, revoked)
+    removed = [removal.variable for removal in removals if removal.status is ExportRemovalStatus.REMOVED]
+    absent = [removal.variable for removal in removals if removal.status is ExportRemovalStatus.ABSENT]
+    problems = [
+        removal.detail
+        for removal in removals
+        if removal.status not in {ExportRemovalStatus.REMOVED, ExportRemovalStatus.ABSENT}
+    ]
+    parts: list[str] = []
+    if removed:
+        parts.append(f"Removed verified out-of-scope managed export(s): {', '.join(removed)}")
+    if absent:
+        parts.append(f"No managed out-of-scope export remained for: {', '.join(absent)}")
+    if problems:
+        parts.append(f"Out-of-scope export(s) not removed: {'; '.join(problems)}")
     return FixResult(
-        success=True,
+        # Never report success for an out-of-scope secret that is still
+        # present but could not be verified as sandboxctl-owned.
+        success=not problems,
         name="Provider credentials",
-        details=f"Removed out-of-scope managed export(s): {', '.join(removed)}",
+        details=". ".join(parts),
     )
 
 
@@ -1540,6 +1572,9 @@ def _reconcile_opencode_go_credential(
     if profile is None:
         return None
     from sandboxctl.create import (
+        _AUTH_ABSENT,
+        _AUTH_NOT_MANAGED,
+        _AUTH_REMOVED,
         _OPENCODE_GO_PROVIDER_ID,
         _in_scope,
         _provider_credential_scope,
@@ -1550,14 +1585,19 @@ def _reconcile_opencode_go_credential(
     go_enabled = bool(getattr(config.opencode, "go", False))
     if go_enabled and _in_scope({_OPENCODE_GO_PROVIDER_ID}, allowlist, disabled):
         return None
-    removed = _remove_opencode_auth_entry(sandbox_name, _OPENCODE_GO_PROVIDER_ID)
-    if not removed:
+
+    removal = _remove_opencode_auth_entry(sandbox_name, _OPENCODE_GO_PROVIDER_ID)
+    if removal.status == _AUTH_ABSENT:
         return None
-    return FixResult(
-        success=True,
-        name="OpenCode Go",
-        details="Removed out-of-scope opencode-go credential from auth.json",
-    )
+    if removal.status == _AUTH_REMOVED:
+        return FixResult(success=True, name="OpenCode Go", details=removal.detail)
+    if removal.status == _AUTH_NOT_MANAGED:
+        # The entry belongs to the user (for example `opencode auth login`).
+        # Preserve it, but never claim it was removed.
+        return FixResult(success=True, name="OpenCode Go", details=removal.detail)
+    # Legacy registry or a later user edit: ownership cannot be proved. Fail
+    # visibly rather than deleting a credential sandboxctl may not own.
+    return FixResult(success=False, name="OpenCode Go", details=removal.detail)
 
 
 def fix_sandbox_credentials(

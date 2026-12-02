@@ -510,7 +510,7 @@ class TestPostLaunchSetup:
         ):
             post_launch_setup("mybox", profile, config)
 
-        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        scripts = _all_scripts(mock_pipe, mock_result)
         # API key is injected as MY_LLM_API_KEY, base64-encoded (never plaintext).
         env_scripts = [s for s in scripts if "MY_LLM_API_KEY=" in s]
         assert len(env_scripts) == 1
@@ -551,6 +551,15 @@ ENMAAS = CustomProviderConfig(
     models=["glm-5"],
     api_key_env="ENMAAS_KEY",
 )
+
+
+def _ok_result() -> MagicMock:
+    return MagicMock(exit_code=0, stdout="configured\n", stderr="")
+
+
+def _all_scripts(mock_pipe: MagicMock, mock_result: MagicMock) -> list[str]:
+    """Upserts now go through the checked result helper; collect both."""
+    return [call.args[1] for call in mock_pipe.call_args_list] + [call.args[1] for call in mock_result.call_args_list]
 
 
 def _scoped_config(tmp_path: Path) -> SandboxctlConfig:
@@ -598,7 +607,7 @@ class TestCredentialScoping:
         ):
             post_launch_setup("mybox", profile, config)
 
-        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        scripts = _all_scripts(mock_pipe, mock_result)
         env_scripts = [s for s in scripts if "ENMAAS_KEY=" in s]
         assert len(env_scripts) == 1
         # Out-of-scope secrets never reach any exec script.
@@ -629,13 +638,14 @@ class TestCredentialScoping:
 
         with (
             patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=_ok_result()) as mock_result,
             patch("sandboxctl.create.get_credential", side_effect=_all_credentials_present),
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
             patch("sandboxctl.context.restore_claude_context", return_value=False),
         ):
             post_launch_setup("mybox", profile, config)
 
-        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        scripts = _all_scripts(mock_pipe, mock_result)
         assert any("ENMAAS_KEY=" in s for s in scripts)
         assert not any("MY_LLM_API_KEY=" in s for s in scripts)
 
@@ -646,13 +656,14 @@ class TestCredentialScoping:
 
         with (
             patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=_ok_result()) as mock_result,
             patch("sandboxctl.create.get_credential", side_effect=_all_credentials_present),
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
             patch("sandboxctl.context.restore_claude_context", return_value=False),
         ):
             post_launch_setup("mybox", profile, config)
 
-        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        scripts = _all_scripts(mock_pipe, mock_result)
         assert any("ENMAAS_KEY=" in s for s in scripts)
         assert any("MY_LLM_API_KEY=" in s for s in scripts)
         assert any("OPENAI_API_KEY_WORK=" in s for s in scripts)
@@ -670,13 +681,14 @@ class TestCredentialScoping:
 
         with (
             patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=_ok_result()) as mock_result,
             patch("sandboxctl.create.get_credential", side_effect=_all_credentials_present),
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
             patch("sandboxctl.context.restore_claude_context", return_value=False),
         ):
             post_launch_setup("mybox", profile, config)
 
-        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        scripts = _all_scripts(mock_pipe, mock_result)
         # The first account still backs the built-in provider.
         assert any("OPENAI_API_KEY=" in s and "base64" in s for s in scripts)
         # But its named alias is out of scope and never injected.
@@ -694,13 +706,14 @@ class TestCredentialScoping:
 
         with (
             patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=_ok_result()) as mock_result,
             patch("sandboxctl.create.get_credential", side_effect=_all_credentials_present),
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
             patch("sandboxctl.context.restore_claude_context", return_value=False),
         ):
             post_launch_setup("mybox", profile, config)
 
-        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        scripts = _all_scripts(mock_pipe, mock_result)
         assert any("OPENAI_API_KEY_WORK=" in s for s in scripts)
         assert not any("OPENAI_API_KEY=" in s for s in scripts)
         assert not any("OPENAI_API_KEY_PERSONAL=" in s for s in scripts)
@@ -719,13 +732,14 @@ class TestCredentialScoping:
 
         with (
             patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=_ok_result()) as mock_result,
             patch("sandboxctl.create.get_credential", side_effect=_all_credentials_present),
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
             patch("sandboxctl.context.restore_claude_context", return_value=False),
         ):
             post_launch_setup("mybox", profile, config)
 
-        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        scripts = _all_scripts(mock_pipe, mock_result)
         assert any("OPENAI_API_KEY_WORK=" in s for s in scripts)
         assert not any("OPENAI_API_KEY=" in s for s in scripts)
 
@@ -790,13 +804,14 @@ class TestCredentialScoping:
 
         with (
             patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=_ok_result()) as mock_result,
             patch("sandboxctl.create.get_credential", side_effect=only_enmaas),
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
             patch("sandboxctl.context.restore_claude_context", return_value=False),
         ):
             post_launch_setup("mybox", profile, config)  # must not raise
 
-        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        scripts = _all_scripts(mock_pipe, mock_result)
         assert any("ENMAAS_KEY=" in s for s in scripts)
 
 
@@ -899,19 +914,17 @@ class TestCustomProvidersCheck:
         )
         with (
             patch("sandboxctl.doctor.get_credential", return_value="sk-x"),
-            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=_ok_result()) as mock_result,
         ):
             result = CustomProvidersCheck().fix("mybox", config)
         assert result.success is True
         assert "MY_LLM_API_KEY" in result.details
-        script = mock_pipe.call_args.args[1]
+        script = mock_result.call_args.args[1]
         # Upsert semantics: an existing export is replaced, not skipped, so
         # rotated credentials propagate to running sandboxes. Indented and
         # legacy double-quoted forms are matched too.
-        assert (
-            r"sed -i '/^[[:space:]]*export[[:space:]]\+MY_LLM_API_KEY=/d'"
-            " /sandbox/.bashrc" in script
-        )
+        assert r"sed -i '/^[[:space:]]*export[[:space:]]\+MY_LLM_API_KEY=/d'" in script
         assert base64.b64encode(b"sk-x").decode() in script
         # The plaintext secret never appears in the transport script.
         assert "sk-x" not in script
@@ -925,11 +938,12 @@ class TestCustomProvidersCheck:
         scripts: list[str] = []
         with (
             patch("sandboxctl.doctor.get_credential", side_effect=["sk-old", "sk-new"]),
-            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=_ok_result()) as mock_result,
         ):
             first = CustomProvidersCheck().fix("mybox", config)
             second = CustomProvidersCheck().fix("mybox", config)
-            scripts = [call.args[1] for call in mock_pipe.call_args_list]
+            scripts = [call.args[1] for call in mock_result.call_args_list]
         assert first.success is True
         assert second.success is True
         assert len(scripts) == 2
@@ -937,10 +951,7 @@ class TestCustomProvidersCheck:
         assert base64.b64encode(b"sk-new").decode() in scripts[1]
         # Both scripts replace rather than skip an existing export.
         for script in scripts:
-            assert (
-                r"sed -i '/^[[:space:]]*export[[:space:]]\+MY_LLM_API_KEY=/d'"
-                " /sandbox/.bashrc" in script
-            )
+            assert r"sed -i '/^[[:space:]]*export[[:space:]]\+MY_LLM_API_KEY=/d'" in script
 
     def test_fix_missing_credential_fails(self, tmp_path: Path) -> None:
         config = SandboxctlConfig(
@@ -1007,13 +1018,19 @@ class TestCustomProvidersCheck:
         assert result.success is True
         assert "ENMAAS_KEY" in result.details
         assert "MY_LLM_API_KEY" not in result.details.split("revoked")[0]
-        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        scripts = _all_scripts(mock_pipe, mock_result)
         assert any("ENMAAS_KEY=" in s for s in scripts)
         # The now-disabled provider's previously injected export is revoked
         # through the result-checking reconciler (no key material is
         # transported for it), while the enabled one is upserted normally.
-        revoke_scripts = [call.args[1] for call in mock_result.call_args_list]
-        assert any(r"export[[:space:]]\+MY_LLM_API_KEY=/d" in s for s in revoke_scripts)
+        revoke_scripts = [
+            call.args[1]
+            for call in mock_result.call_args_list
+            if "bashrc export" in call.args[1] and "MY_LLM_API_KEY" in call.args[1]
+        ]
+        assert revoke_scripts
+        # Revocation is fingerprint-gated and transports no key material.
+        assert all("managed-exports" in s for s in revoke_scripts)
         assert not any("base64 -d" in s and "MY_LLM_API_KEY" in s for s in scripts + revoke_scripts)
 
 

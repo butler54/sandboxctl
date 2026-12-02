@@ -792,7 +792,9 @@ class TestPostLaunchPiGating:
         ):
             post_launch_setup("mybox", profile, config)
 
-        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        scripts = [call.args[1] for call in mock_pipe.call_args_list] + [
+            call.args[1] for call in mock_result.call_args_list
+        ]
         return scripts, mock_result
 
     def test_pi_skips_opencode_injections(self, tmp_path: Path) -> None:
@@ -949,11 +951,13 @@ class TestPushPiConfiguration:
             patch(
                 "sandboxctl.openshell.sandbox_exec_pipe_result",
                 side_effect=_pi_exec_result_fake(_read_absent(), _read_ok({"defaultProvider": "enmaas"})),
-            ),
+            ) as mock_result,
         ):
             push_pi_configuration("mybox", config)
 
-        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        scripts = [call.args[1] for call in mock_pipe.call_args_list] + [
+            call.args[1] for call in mock_result.call_args_list
+        ]
         assert any("mkdir -p /sandbox/.pi/agent" in s for s in scripts)
         assert any("export PI_OFFLINE=" in s for s in scripts)
         # Both the offline and telemetry-off exports are re-asserted,

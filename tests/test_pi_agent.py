@@ -3458,6 +3458,7 @@ class TestPolicyPiBinaries:
                 launcher,
                 "/usr/lib/node_modules/@earendil-works/**",
                 "/sandbox/.pi/agent/npm/node_modules/**",
+                "/usr/bin/node",
             ]
 
     def test_pi_expansion_does_not_touch_opencode_rules(self, tmp_path: Path) -> None:
@@ -3472,6 +3473,8 @@ class TestPolicyPiBinaries:
         assert "/usr/local/bin/pi" not in rendered
         assert "/usr/bin/pi" not in rendered
         assert "@earendil-works" not in rendered
+        # The node interpreter rides along with the pi launcher only.
+        assert "/usr/bin/node" not in rendered
 
     def test_provider_profile_carries_pi_binaries(self) -> None:
         profile = yaml.safe_load(
@@ -3482,6 +3485,10 @@ class TestPolicyPiBinaries:
         assert "/usr/bin/pi" in binaries
         assert "/usr/lib/node_modules/@earendil-works/**" in binaries
         assert "/sandbox/.pi/agent/npm/node_modules/**" in binaries
+        # The pi launcher is a node-shebang script: the kernel exec path of
+        # its direct connections is the interpreter, which the composed
+        # _provider_* egress policy must therefore allow.
+        assert "/usr/bin/node" in binaries
         # The whole npm tree is deliberately NOT allowlisted (F7).
         assert "/sandbox/.pi/agent/npm/**" not in binaries
         # The opencode paths are still carried (agent-agnostic profile).

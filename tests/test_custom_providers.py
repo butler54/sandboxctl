@@ -287,6 +287,9 @@ class TestCustomProviderProfile:
             }
         ]
         assert "/usr/local/bin/opencode" in profile["binaries"]
+        # pi's interpreter rides along: the pi launcher is a node-shebang
+        # script, so its kernel exec path must be allowlisted too.
+        assert "/usr/bin/node" in profile["binaries"]
 
     def test_profile_explicit_port(self) -> None:
         profile = yaml.safe_load(custom_provider_profile("my-llm", "My LLM", "https://host.example.com:8443/v1", "K"))

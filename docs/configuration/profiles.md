@@ -399,7 +399,12 @@ sandbox. `--pi-only` forces pi explicitly (see
     directory, but a process already running as the sandbox user could still
     plant executables inside `node_modules`. Every other allowlisted root is
     root-owned image content; the pi agent directory is the one deliberate
-    exception.
+    exception. The interpreter `/usr/bin/node` is also allowlisted (the pi
+    launcher is a node-shebang script, so its connections resolve to the
+    interpreter), which means any node script can reach pi's provider
+    endpoints — but that is already implied by the user-writable
+    `node_modules` glob above, so the allowlist is interpreter-bypassable by
+    construction either way.
 
 !!! warning "pi config files must not be symlinks"
     Staging rejects symlinked pi config files outright — dangling or valid
@@ -437,7 +442,9 @@ binary path. This works around OpenShell deployments that cannot resolve the
 launcher symlink from the sandbox filesystem. The same auto-expansion applies
 to pi: a policy allowlisting `/usr/local/bin/pi` or `/usr/bin/pi` also gets
 pi's package-tree paths (`/usr/lib/node_modules/@earendil-works/**` and
-`/sandbox/.pi/agent/npm/node_modules/**`).
+`/sandbox/.pi/agent/npm/node_modules/**`) plus `/usr/bin/node`, because the
+pi launcher is a node-shebang script — the kernel exec path of connections
+the launcher opens directly is the interpreter, not `/usr/bin/pi`.
 
 To update every local policy for OpenCode scoped npm packages and
 Copilot executable attribution, preview then apply the included migration:

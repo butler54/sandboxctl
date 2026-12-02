@@ -2,6 +2,20 @@
 
 <!-- version list -->
 
+## v2.6.11 (2026-12-02)
+
+### Bug Fixes
+
+- **open**: Caller-credential readiness and lifecycle-safe cleanup
+  ([`bd73f6e`](https://github.com/butler54/sandboxctl/commit/bd73f6ed3e054f2556b29ef450dad45e56eedfaa))
+
+- **recover**: Require verified container identity before podman actions
+  ([`aff1ab3`](https://github.com/butler54/sandboxctl/commit/aff1ab3fe46af2fdc3cb7fd80f8adfdaba598709))
+
+- **redaction**: Redact structured secrets recursively
+  ([`8f3249a`](https://github.com/butler54/sandboxctl/commit/8f3249a2d22573c406532c53c4bb28fae62b8855))
+
+
 ## v2.6.10 (2026-12-02)
 
 ### Bug Fixes

@@ -783,9 +783,11 @@ def doctor(
     """Diagnose sandbox health, credentials, and profile readiness."""
     from sandboxctl import openshell as osh
     from sandboxctl.doctor import (
+        RemoteMcpStatus,
         check_host_credentials,
         check_policy_drift,
         check_profile_readiness,
+        check_remote_mcp_auth,
         fix_policy_drift,
         fix_sandbox_credentials,
     )
@@ -897,6 +899,26 @@ def doctor(
             if not ssh_result.passed and ssh_result.fix_hint:
                 typer.echo(f"    Fix: {ssh_result.fix_hint}")
 
+    # Section 2d: Remote MCP auth status (#239/#242) — advisory only; a
+    # declared-but-not-connected server never fails the doctor run (the
+    # OAuth handshake needs an interactive browser).
+    mcp_statuses: dict[str, RemoteMcpStatus] = {}
+    if sandbox_names:
+        typer.echo("\n--- Remote MCP ---")
+        for sname in sandbox_names:
+            mcp_status = check_remote_mcp_auth(sname, cfg)
+            mcp_statuses[sname] = mcp_status
+            if mcp_status.error is not None:
+                typer.echo(f"  ? {sname}: {mcp_status.error}")
+            elif not mcp_status.declared:
+                typer.echo(f"  ✓ {sname}: no remote MCP servers declared")
+            elif not mcp_status.not_connected:
+                typer.echo(f"  ✓ {sname}: {len(mcp_status.declared)} remote MCP server(s) connected")
+            else:
+                typer.echo(f"  ! {sname}: remote MCP server(s) not connected: {', '.join(mcp_status.not_connected)}")
+                for server in mcp_status.not_connected:
+                    typer.echo(f"    Fix: sandboxctl mcp-auth {sname} {server}")
+
     # Section 3: Running policy state
     if sandbox_names:
         typer.echo("\n--- Policy State ---")
@@ -933,6 +955,15 @@ def doctor(
                 ssh_fix = fix_inbound_ssh(sname)
                 symbol = "✓" if ssh_fix.success else "✗"
                 typer.echo(f"  {symbol} {sname}: {ssh_fix.details}")
+
+        # Remote MCP auth has no automated fix (the OAuth handshake needs a
+        # browser); --fix surfaces the exact command instead.
+        needing_auth = {sname: st for sname, st in mcp_statuses.items() if st.not_connected}
+        if needing_auth:
+            typer.echo("\n--- Fix: Remote MCP ---")
+            for sname, mcp_status in needing_auth.items():
+                for server in mcp_status.not_connected:
+                    typer.echo(f"  ! {sname}: no automated fix — run: sandboxctl mcp-auth {sname} {server}")
 
         typer.echo("\n--- Fix: Credential Injection ---")
         targets = sandbox_names if sandbox_names else []

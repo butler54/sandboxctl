@@ -67,6 +67,27 @@ from the host and reports which alias resolved. `doctor --fix` re-syncs
 keepalive block. See [SSH troubleshooting](../troubleshooting-ssh.md) for the
 full alias chain and manual fix steps.
 
+## Remote MCP
+
+For every checked sandbox, doctor reports a *Remote MCP* section covering
+remote MCP servers (flat V1 `mcp` entries with `type = "remote"`) declared in
+the sandbox's associated profile `[opencode.config]` fragment and/or in the
+sandbox's live `OPENCODE_CONFIG_CONTENT`. It runs `opencode mcp list` inside
+the sandbox and, for each declared server that is **not** connected, prints a
+warning with the exact remediation:
+
+```
+  ! mybox: remote MCP server(s) not connected: atlassian
+    Fix: sandboxctl mcp-auth mybox atlassian
+```
+
+The check is advisory: it never fails the doctor run (the OAuth handshake
+needs an interactive browser, so there is no automated `--fix` — `--fix`
+only repeats the `sandboxctl mcp-auth` command for each unconnected server).
+Sandboxes with no remote MCP declarations pass with
+`no remote MCP servers declared`, and no tokens are ever printed. See
+[mcp-auth](mcp-auth.md) for the per-sandbox auth lifecycle.
+
 ## Egress diagnostics
 
 For every running sandbox, doctor also runs a static egress correlation: it

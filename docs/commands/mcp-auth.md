@@ -80,6 +80,28 @@ successful run, opencode refreshes the session on its own. You need to run it
 again only after recreating the sandbox (`sandboxctl restart`) or after the
 grant is revoked server-side.
 
+### Lifecycle
+
+- **Auth is per-sandbox.** The OAuth grant lives inside the sandbox (in
+  opencode's credential store there), not on the host. A re-created sandbox
+  starts with no grant and must be re-authed with `sandboxctl mcp-auth` for
+  every remote server it uses.
+- **Credential DB staging is intentionally not implemented.** Remote-server
+  OAuth grants are not staged from the host keychain into the sandbox (and
+  not exported out of it): copying refresh tokens between credential stores
+  is unverified and risks silent rotation invalidation (a rotated refresh
+  token can invalidate the copy mid-session). Each sandbox completes its own
+  handshake.
+- **Detecting missing auth.** `sandboxctl doctor <sandbox>` reports a
+  *Remote MCP* section: for every remote MCP server declared via the
+  profile's `[opencode.config]` fragment (or present in the sandbox's live
+  `OPENCODE_CONFIG_CONTENT`), it checks `opencode mcp list` inside the
+  sandbox and warns with the exact remediation
+  (`sandboxctl mcp-auth <sandbox> <server>`) for any server that is not
+  connected. The warning never fails the doctor run, and no tokens are
+  printed.
+
+
 ## Caveats
 
 - **No credential staging/export.** Unlike local-keychain MCP credentials

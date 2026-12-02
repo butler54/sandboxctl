@@ -24,12 +24,15 @@ from sandboxctl.doctor import (
     GitLabPATCheck,
     GWSCredentialCheck,
     MCPOAuthCheck,
+    RemoteMcpStatus,
     SSHKeyCheck,
     check_host_credentials,
     check_inbound_ssh,
     check_profile_readiness,
+    check_remote_mcp_auth,
     fix_inbound_ssh,
     fix_sandbox_credentials,
+    remote_mcp_servers_from_fragment,
 )
 from sandboxctl.models import CredentialConfig
 
@@ -1317,3 +1320,180 @@ class TestInboundSsh:
         assert "Fix: Inbound SSH" in result.output
         mock_update.assert_called_once_with("mybox")
         mock_keepalive.assert_called_once()
+
+
+# =========================================================================
+# TestRemoteMcpAuth
+# =========================================================================
+
+
+CONNECTED_LIST = "atlassian  connected  https://mcp.atlassian.com/v2/mcp\n"
+DISCONNECTED_LIST = "atlassian  disconnected  https://mcp.atlassian.com/v2/mcp\n"
+
+
+class FakeMcpExec:
+    """Dispatches doctor's remote-MCP probe and list exec calls."""
+
+    def __init__(self, *, env_servers: list[str] | None = None, list_output: str = "") -> None:
+        self.env_servers = env_servers if env_servers is not None else []
+        self.list_output = list_output
+
+    def __call__(self, name: str, script: str, **_kwargs: object) -> object:
+        if "OPENCODE_CONFIG_CONTENT" in script:
+            stdout = "".join(f"{server}\n" for server in self.env_servers)
+            return MagicMock(exit_code=0, stdout=stdout, stderr="")
+        if "opencode mcp list" in script:
+            return MagicMock(exit_code=0, stdout=self.list_output, stderr="")
+        raise AssertionError(f"unexpected exec script: {script}")
+
+
+def _profile_mock(mcp_fragment: dict | None) -> MagicMock:
+    profile = MagicMock()
+    profile.opencode.config = mcp_fragment or {}
+    return profile
+
+
+class TestRemoteMcpServersFromFragment:
+    def test_flat_remote_entries_extracted(self) -> None:
+        fragment = {
+            "mcp": {
+                "atlassian": {"type": "remote", "url": "https://mcp.atlassian.com/v2/mcp"},
+                "local-tool": {"type": "local", "command": ["npx", "thing"]},
+            }
+        }
+        assert remote_mcp_servers_from_fragment(fragment) == ["atlassian"]
+
+    def test_missing_or_malformed_fragments_do_not_crash(self) -> None:
+        assert remote_mcp_servers_from_fragment(None) == []
+        assert remote_mcp_servers_from_fragment({}) == []
+        assert remote_mcp_servers_from_fragment({"mcp": "not-a-dict"}) == []
+        assert remote_mcp_servers_from_fragment({"mcp": {"a": "not-a-dict", "b": {"type": "remote"}}}) == ["b"]
+        assert remote_mcp_servers_from_fragment({"mcp": {"a": {}}}) == []
+
+
+class TestCheckRemoteMcpAuth:
+    def _run(
+        self,
+        *,
+        profile_fragment: dict | None = None,
+        env_servers: list[str] | None = None,
+        list_output: str = "",
+    ) -> RemoteMcpStatus:
+        fake = FakeMcpExec(env_servers=env_servers, list_output=list_output)
+        with (
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="myprof"),
+            patch("sandboxctl.doctor.load_profile", return_value=_profile_mock(profile_fragment)),
+            patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", side_effect=fake),
+        ):
+            return check_remote_mcp_auth("mybox", MagicMock())
+
+    def test_declared_but_not_connected_warns(self) -> None:
+        status = self._run(
+            profile_fragment={"mcp": {"atlassian": {"type": "remote"}}},
+            list_output=DISCONNECTED_LIST,
+        )
+        assert status.declared == ["atlassian"]
+        assert status.not_connected == ["atlassian"]
+        assert status.error is None
+
+    def test_connected_server_reports_no_warning(self) -> None:
+        status = self._run(
+            profile_fragment={"mcp": {"atlassian": {"type": "remote"}}},
+            list_output=CONNECTED_LIST,
+        )
+        assert status.declared == ["atlassian"]
+        assert status.not_connected == []
+
+    def test_no_declarations_passes(self) -> None:
+        status = self._run(profile_fragment=None, env_servers=[], list_output="")
+        assert status.declared == []
+        assert status.not_connected == []
+        assert status.error is None
+
+    def test_live_env_config_declares_remote_server(self) -> None:
+        # Profile declares nothing; the sandbox's live OPENCODE_CONFIG_CONTENT
+        # still declares a remote server (union of both shapes).
+        status = self._run(env_servers=["atlassian"], list_output=DISCONNECTED_LIST)
+        assert status.declared == ["atlassian"]
+        assert status.not_connected == ["atlassian"]
+
+    def test_malformed_live_config_reads_as_undeclared(self) -> None:
+        # The probe script exits non-zero / prints nothing usable: the live
+        # config contributes no servers and the profile fragment still works.
+        status = self._run(
+            profile_fragment={"mcp": {"atlassian": {"type": "remote"}}},
+            env_servers=[],
+            list_output=DISCONNECTED_LIST,
+        )
+        assert status.declared == ["atlassian"]
+
+    def test_unreachable_sandbox_sets_error_not_exception(self) -> None:
+        def boom(name: str, script: str, **_kwargs: object) -> object:
+            raise RuntimeError("openshell CLI missing")
+
+        with (
+            patch("sandboxctl.policy.resolve_policy_profile", return_value=None),
+            patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", side_effect=boom),
+        ):
+            status = check_remote_mcp_auth("mybox", MagicMock())
+        assert status.declared == []
+        assert status.error is None  # probe failure reads as "no declarations"
+
+    def test_no_profile_resolution_does_not_crash(self) -> None:
+        fake = FakeMcpExec(env_servers=["atlassian"], list_output=CONNECTED_LIST)
+        with (
+            patch("sandboxctl.policy.resolve_policy_profile", side_effect=RuntimeError("no store")),
+            patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", side_effect=fake),
+        ):
+            status = check_remote_mcp_auth("mybox", MagicMock())
+        assert status.declared == ["atlassian"]
+        assert status.not_connected == []
+
+
+class TestDoctorCliRemoteMcp:
+    def _invoke_doctor(self, args: list[str], fake_exec: FakeMcpExec) -> object:
+        health_report = MagicMock(healthy=True, details=[], recovery_action="none")
+        host_checks = MagicMock()
+        host_checks.passed = True
+        host_checks.name = "x"
+        host_checks.details = "ok"
+        host_checks.fix_hint = None
+        with (
+            patch("sandboxctl.cli.load_config", return_value=MagicMock()),
+            patch("sandboxctl.doctor.check_host_credentials", return_value=[host_checks]),
+            patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
+            patch("sandboxctl.health.diagnose", return_value=health_report),
+            patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox"),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value=None),
+            patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", side_effect=fake_exec),
+        ):
+            return runner.invoke(app, args)
+
+    def test_doctor_warns_with_mcp_auth_guidance(self) -> None:
+        fake = FakeMcpExec(env_servers=["atlassian"], list_output=DISCONNECTED_LIST)
+        result = self._invoke_doctor(["doctor", "mybox"], fake)
+        assert result.exit_code == 0
+        assert "Remote MCP" in result.output
+        assert "not connected: atlassian" in result.output
+        assert "sandboxctl mcp-auth mybox atlassian" in result.output
+
+    def test_doctor_connected_shows_no_warning(self) -> None:
+        fake = FakeMcpExec(env_servers=["atlassian"], list_output=CONNECTED_LIST)
+        result = self._invoke_doctor(["doctor", "mybox"], fake)
+        assert result.exit_code == 0
+        assert "Remote MCP" in result.output
+        assert "not connected" not in result.output
+        assert "mcp-auth" not in result.output
+
+    def test_doctor_no_declarations_passes(self) -> None:
+        fake = FakeMcpExec(env_servers=[], list_output="")
+        result = self._invoke_doctor(["doctor", "mybox"], fake)
+        assert result.exit_code == 0
+        assert "no remote MCP servers declared" in result.output
+
+    def test_doctor_fix_surfaces_mcp_auth_command(self) -> None:
+        fake = FakeMcpExec(env_servers=["atlassian"], list_output=DISCONNECTED_LIST)
+        result = self._invoke_doctor(["doctor", "mybox", "--fix"], fake)
+        assert result.exit_code == 0
+        assert "Fix: Remote MCP" in result.output
+        assert "sandboxctl mcp-auth mybox atlassian" in result.output

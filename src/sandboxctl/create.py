@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+import zlib
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
@@ -546,7 +547,10 @@ def provider_gateway_name(provider: ResolvedCustomProvider, agent: str | None, e
     if env_var == provider.api_key_env:
         return provider.id
     agent_token = re.sub(r"[^a-z0-9]+", "-", (agent or "agent").lower()).strip("-") or "agent"
-    digest = hashlib.sha256(f"{agent}\0{provider.id}\0{env_var}".encode()).hexdigest()[:8]
+    # A non-cryptographic checksum is enough to keep names short and stable.
+    # The credential reference is not secret material, but the gateway name is
+    # derived from it so two references can never share a provider object.
+    digest = f"{zlib.crc32(f'{agent}\0{provider.id}\0{env_var}'.encode()):08x}"
     return f"{provider.id}-{agent_token}-{digest}"
 
 

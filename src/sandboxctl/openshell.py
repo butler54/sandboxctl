@@ -578,7 +578,9 @@ class _SshConfigBlock:
 # Ownership marker recorded in every block sandboxctl writes. Without it, a
 # workspace-scoped alias (``openshell-foo.default``) is indistinguishable from
 # the bare alias of a sandbox literally named ``foo.default`` (#R3), so an
-# unmarked block can never be assumed to belong to ``foo``.
+# unmarked dotted block can never be assumed to belong to either sandbox (#R4):
+# the collision is symmetric, so an unmarked alias is ambiguous in both
+# directions and only an ownership marker can resolve it.
 _MANAGED_MARKER_RE = re.compile(
     r"^\s*#\s*sandboxctl-managed-sandbox:\s*(?P<name>\S+)\s*$",
     re.IGNORECASE,
@@ -589,6 +591,17 @@ def _is_sandbox_alias(pattern: str, name: str) -> bool:
     """True when ``pattern`` is shaped like one of this sandbox's aliases."""
     bare = f"openshell-{name}"
     return pattern == bare or (pattern.startswith(f"{bare}.") and len(pattern) > len(bare) + 1)
+
+
+def _alias_is_dotted(pattern: str) -> bool:
+    """True when ``pattern`` is a dotted (workspace-scoped-shaped) alias.
+
+    ``openshell-<name>.<workspace>`` is also the bare alias of a sandbox
+    literally named ``<name>.<workspace>``. Only an alias with no dot after
+    the ``openshell-`` prefix identifies exactly one sandbox, so an unmarked
+    dotted alias must always be treated as ambiguous.
+    """
+    return "." in pattern.removeprefix("openshell-")
 
 
 def _mentions_managed_alias(line: str, aliases: frozenset[str]) -> bool:
@@ -723,12 +736,14 @@ def update_local_ssh_config(name: str, *, gateway: str | None = None) -> None:
     ``# sandboxctl-managed-sandbox: <name>`` marker, so one sandbox's update
     never has to guess whether ``openshell-foo.default`` belongs to sandbox
     ``foo`` (canonical workspace alias) or to sandbox ``foo.default`` (bare
-    alias). An unmarked legacy block is only replaced through its bare alias
-    ``openshell-<name>``, which is unambiguous; an unmarked workspace-scoped
-    alias is refused. A marked block owned by another sandbox, an unparsable
-    managed Host line, a block that mixes in unrelated patterns, or duplicate
-    managed blocks also refuse safely: a warning is emitted and the file is
-    left unchanged rather than corrupted.
+    alias). The collision is symmetric, so an unmarked dotted alias is
+    ambiguous in both directions: an unmarked legacy block is only replaced
+    through the un-dotted bare alias ``openshell-<name>``, which uniquely
+    names one sandbox. An unmarked dotted alias is refused for ``foo`` and for
+    ``foo.default`` alike. A marked block owned by another sandbox, an
+    unparsable managed Host line, a block that mixes in unrelated patterns, or
+    duplicate managed blocks also refuse safely: a warning is emitted and the
+    file is left unchanged rather than corrupted.
     """
     ssh_config_dir = Path.home() / ".config" / "openshell"
     ssh_config_dir.mkdir(parents=True, exist_ok=True)
@@ -794,14 +809,16 @@ def update_local_ssh_config(name: str, *, gateway: str | None = None) -> None:
             continue
         if not matched:
             continue
-        # Legacy unmarked block. The bare alias uniquely names this sandbox;
-        # a dotted alias could be another sandbox's bare alias.
-        ambiguous = [pattern for pattern in matched if pattern != bare_alias]
+        # Legacy unmarked block. Only an un-dotted bare alias identifies a
+        # single sandbox; a dotted alias may be another sandbox's bare alias
+        # or workspace-scoped alias, whichever name we are updating. Marker
+        # ownership is required before a dotted alias can be replaced.
+        ambiguous = [pattern for pattern in matched if pattern != bare_alias or _alias_is_dotted(pattern)]
         if ambiguous:
             _warn_ssh_config(
                 f"Refusing to update ~/.config/openshell/ssh_config: alias(es) {', '.join(ambiguous)} "
-                f"for sandbox '{name}' are ambiguous (a dotted sandbox name may own them); "
-                "add the sandboxctl ownership marker or update that sandbox explicitly"
+                f"for sandbox '{name}' are ambiguous (a dotted alias may be another sandbox's "
+                "workspace-scoped alias); add the sandboxctl ownership marker to claim it"
             )
             return
         unrelated = [pattern for pattern in block.patterns if pattern not in managed_aliases]

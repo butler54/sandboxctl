@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.24 (2026-12-02)
+
+### Bug Fixes
+
+- **provider**: Scope the account/custom provider id collision check
+  ([`43b4974`](https://github.com/butler54/sandboxctl/commit/43b4974d3fc4221631096ade7261f3012e149a78))
+
+
 ## v2.8.23 (2026-12-02)
 
 ### Bug Fixes

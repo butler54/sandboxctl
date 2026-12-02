@@ -910,10 +910,11 @@ class CustomProvidersCheck(CredentialCheck):
         skipped = sorted(set(providers) - scoped)
 
         # Read every required credential BEFORE mutating the sandbox. A
-        # provider switch that reuses an env var (A -> B, both using KEY)
-        # leaves A's key exported under KEY; injecting B's config first would
-        # hand B the old credential if B's key is missing. Refuse the whole
-        # fix instead: no revocation, no upsert, no config push.
+        # provider switch that reused an env var (A -> B, both using KEY)
+        # would leave A's key exported under KEY. The configuration layer now
+        # rejects reuse across all configured providers, but keep this
+        # preflight: a missing key must abort before any export or config
+        # change, never fall back to the previous provider's secret.
         scoped_keys, missing = _scoped_provider_credentials(config, profile)
         if missing:
             return FixResult(
@@ -926,21 +927,13 @@ class CustomProvidersCheck(CredentialCheck):
                 ),
             )
 
-        # Revoke previously injected exports for providers the resolved scope
-        # no longer enables (#240 follow-up). Only configured providers'
-        # api_key_env names are considered, so unrelated .bashrc lines are
-        # untouched; a shared env name retained by an in-scope provider is not
-        # removed.
-        scoped_env_vars = {providers[provider_id].api_key_env for provider_id in scoped}
-        revoked_env_vars = sorted({provider.api_key_env for provider in providers.values()} - scoped_env_vars)
-        revoked_verified: list[str] = []
-        revocation_problems: list[str] = []
-        if revoked_env_vars:
-            for removal in remove_bashrc_exports(sandbox_name, revoked_env_vars):
-                if removal.status is ExportRemovalStatus.REMOVED:
-                    revoked_verified.append(removal.variable)
-                elif removal.status is not ExportRemovalStatus.ABSENT:
-                    revocation_problems.append(removal.detail)
+        # Inject first, revoke nothing here. Out-of-scope exports are removed
+        # by _reconcile_provider_env_exports only after the regenerated agent
+        # config has been pushed: revoking a still-referenced variable before
+        # the push would break the old config if the push failed. Each upsert
+        # is atomic, and env names are unique per configured provider, so a
+        # partially failed batch cannot hand one provider another provider's
+        # key. The caller aborts the config push when this fix fails.
         injected: list[str] = []
         for provider_id, provider in providers.items():
             if provider_id not in scoped:
@@ -952,12 +945,8 @@ class CustomProvidersCheck(CredentialCheck):
         details = f"Injected env var(s): {', '.join(injected)}"
         if skipped:
             details += f"; skipped (not enabled for this profile): {', '.join(skipped)}"
-        if revoked_verified:
-            details += f"; revoked verified out-of-scope export(s): {', '.join(revoked_verified)}"
-        if revocation_problems:
-            details += f"; out-of-scope export(s) not removed: {'; '.join(revocation_problems)}"
         return FixResult(
-            success=not revocation_problems,
+            success=True,
             name=self.check_name,
             details=details,
         )
@@ -1849,9 +1838,11 @@ def fix_sandbox_credentials(
 
     try:
         from sandboxctl.create import (
+            _assert_pi_auth_store_safe,
             _detect_pi_version,
             _effective_custom_providers,
             _inject_pi_openai_account_secrets,
+            _pi_generated_provider_ids,
             _plan_pi_staging,
             _refresh_opencode_configuration,
             _require_pi_openai_account_credential,
@@ -1926,6 +1917,10 @@ def fix_sandbox_credentials(
                 pi_version=pi_version if pi_version is not None else "",
             )
             _require_pi_openai_account_credential(config, profile)
+            # pi's own credential store owns a provider id before the
+            # generated ${ENV} reference. Refuse before any credential check
+            # mutates the sandbox or a new endpoint receives a stored key.
+            _assert_pi_auth_store_safe(sandbox_name, _pi_generated_provider_ids(config, profile))
         except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix
             return [
                 FixResult(
@@ -1961,6 +1956,7 @@ def fix_sandbox_credentials(
             ]
 
     results: list[FixResult] = []
+    failed_checks: list[CredentialCheck] = []
     for chk in target_checks:
         # A provider-scoped fix with no resolved profile would read the scope
         # as "everything configured" (profile=None) and inject a broader
@@ -1981,42 +1977,49 @@ def fix_sandbox_credentials(
                     ),
                 )
             )
+            failed_checks.append(chk)
             continue
         try:
-            results.append(chk.fix(sandbox_name, config, profile))
+            result = chk.fix(sandbox_name, config, profile)
         except Exception as exc:  # noqa: BLE001
-            results.append(
-                FixResult(
-                    success=False,
-                    name=chk.check_name,
-                    details=f"Injection failed: {exc}",
-                )
+            result = FixResult(
+                success=False,
+                name=chk.check_name,
+                details=f"Injection failed: {exc}",
             )
+        results.append(result)
+        if not result.success:
+            failed_checks.append(chk)
 
-    # Reconcile managed provider exports after the fixes: a profile that was
-    # narrowed since the sandbox was created must revoke the now out-of-scope
-    # secrets (and a missing key must not leave a previously injected one
-    # behind). Only resolved profiles have a knowable scope.
-    try:
-        # CustomProvidersCheck revokes its own out-of-scope exports; only
-        # account for them here when that check is not part of this run.
-        runs_custom_check = any(isinstance(chk, CustomProvidersCheck) for chk in target_checks)
-        provider_reconcile = _reconcile_provider_env_exports(
-            sandbox_name,
-            config,
-            profile,
-            include_custom=not runs_custom_check,
-        )
-        if provider_reconcile is not None:
-            results.append(provider_reconcile)
-    except Exception as exc:  # noqa: BLE001
+    # Provider credentials and agent config must move together. If any
+    # provider injection failed (including a partial multi-provider batch),
+    # stop before revoking old exports or pushing a config that could
+    # reference a key that was not installed. Each upsert is atomic and env
+    # names are unique across configured providers, so the already-set keys
+    # remain owned by their own provider; the old config is untouched and
+    # still matches the old credentials.
+    provider_injection_failed = profile is not None and any(
+        isinstance(chk, CustomProvidersCheck) for chk in failed_checks
+    )
+    if provider_injection_failed:
         results.append(
             FixResult(
                 success=False,
                 name="Provider credentials",
-                details=f"Scope reconciliation failed: {exc}",
+                details=(
+                    "Provider credential injection failed; no agent config was pushed and "
+                    "out-of-scope exports were not revoked. The live config therefore still "
+                    "matches its previous credentials (no credential/config mismatch), but "
+                    "the requested provider change was not applied. Fix the injection error "
+                    "and re-run `sandboxctl doctor --fix`."
+                ),
             )
         )
+        return results
+
+    # Reconcile managed provider exports only after all credential injections
+    # succeeded and the agent config is pushed (second pass below), so a push
+    # failure never leaves a still-referenced variable revoked.
 
     # Re-push the sandbox's agent configuration (#247): the regenerated
     # OPENCODE_CONFIG_CONTENT patch for opencode sandboxes, the staged pi
@@ -2069,8 +2072,8 @@ def fix_sandbox_credentials(
                             name="pi config",
                             details=(
                                 f"pi agent config re-stage failed: {exc}. Provider credentials were "
-                                "already refreshed, so the live config may reference a credential now "
-                                "owned by a different provider (credential/config mismatch). Re-run "
+                                "already refreshed, but the live config was not replaced, so it still "
+                                "uses its previous credential references. Re-run "
                                 "`sandboxctl doctor --fix` after fixing the upload error, or recreate "
                                 "the sandbox."
                             ),
@@ -2128,11 +2131,37 @@ def fix_sandbox_credentials(
                 success=False,
                 name=f"{agent or 'opencode'} config",
                 details=(
-                    f"Re-injection failed: {exc}. Provider credentials were already refreshed, so "
-                    "the live config may reference a credential now owned by a different provider "
-                    "(credential/config mismatch). Re-run `sandboxctl doctor --fix` after fixing the "
-                    "upload error, or recreate the sandbox."
+                    f"Re-injection failed: {exc}. Provider credentials were already refreshed, but "
+                    "the live config was not replaced, so it still uses its previous credential "
+                    "references. Re-run `sandboxctl doctor --fix` after fixing the upload error, or "
+                    "recreate the sandbox."
                 ),
             )
         )
+
+    # Revoke out-of-scope managed exports only after the regenerated config is
+    # live. A credential is never removed while the old config could still
+    # reference it, and the new config can only reference keys injected above.
+    config_push_failed = any(
+        not result.success and result.name in {"pi config", "opencode config", f"{agent or 'opencode'} config"}
+        for result in results
+    )
+    if profile is not None:
+        if not config_push_failed:
+            try:
+                provider_reconcile = _reconcile_provider_env_exports(sandbox_name, config, profile)
+                if provider_reconcile is not None:
+                    results.append(provider_reconcile)
+            except Exception as exc:  # noqa: BLE001
+                results.append(
+                    FixResult(
+                        success=False,
+                        name="Provider credentials",
+                        details=(
+                            f"Scope reconciliation failed after the config push: {exc}. The new "
+                            "config only references injected in-scope keys, but an out-of-scope "
+                            "managed export may remain until this is re-run."
+                        ),
+                    )
+                )
     return results

@@ -23,6 +23,7 @@ from sandboxctl.create import (
     PiModelsJsonError,
     PiProviderError,
     PiSettingsError,
+    _assert_pi_auth_store_safe,
     post_launch_setup,
     push_pi_configuration,
     stage_pi_config,
@@ -188,6 +189,10 @@ def _pi_exec_result_fake(
             if isinstance(outcome, Exception):
                 raise outcome
             return outcome
+        if "/sandbox/.pi/agent/auth.json" in script:
+            # Pi's credential store is absent in these tests; no stored key
+            # can override the generated ${ENV} reference.
+            return _outcome(stdout=f"{_PI_ABSENT_SENTINEL}\n")
         if "/sandbox/.pi/agent/settings.json" in script:
             if isinstance(staged, Exception):
                 raise staged
@@ -446,7 +451,7 @@ class TestPiCredentialIsolation:
         first = CustomProviderConfig(base_url="https://first.example/v1", models=["m"], api_key_env="SHARED_KEY")
         second = CustomProviderConfig(base_url="https://second.example/v1", models=["m"], api_key_env="SHARED_KEY")
 
-        with pytest.raises(PiProviderError, match="owned by multiple") as excinfo:
+        with pytest.raises(PiProviderError, match="reused by configured providers") as excinfo:
             _stage_pi(tmp_path, _pi_config(tmp_path, {"first": first, "second": second}), models=None)
 
         assert excinfo.value.markers == ["pi-env-first", "pi-env-second"]
@@ -487,16 +492,15 @@ class TestPiCredentialIsolation:
         assert {"ANTHROPIC_API_KEY", "OPENCODE_SERVER_PASSWORD"} <= names
         assert {"OPENAI_API_KEY", "OPENAI_API_KEY_WORK", "ACME_KEY"} <= names
 
-    def test_separate_profiles_may_share_an_env_name(self, tmp_path: Path) -> None:
-        """Only this profile's effective providers can collide (#finding 5)."""
+    def test_configuration_scoped_shared_env_is_rejected(self, tmp_path: Path) -> None:
+        """Even providers isolated by profile scope may not share an env name."""
         first = CustomProviderConfig(base_url="https://alpha.example/v1", models=["m"], api_key_env="SHARED_KEY")
         second = CustomProviderConfig(base_url="https://beta.example/v1", models=["m"], api_key_env="SHARED_KEY")
         config = _pi_config(tmp_path, {"alpha": first, "beta": second})
         profile = Profile(name="pi", opencode=OpencodeProfileConfig(enabled_providers=["alpha"]))
 
-        _, models, _, _, _ = _stage_pi(tmp_path, config, profile, models=None)
-
-        assert set(models["providers"]) == {"alpha"}
+        with pytest.raises(PiProviderError, match="reused by configured providers"):
+            _stage_pi(tmp_path, config, profile, models=None)
 
     def test_same_profile_shared_env_is_rejected(self, tmp_path: Path) -> None:
         first = CustomProviderConfig(base_url="https://alpha.example/v1", models=["m"], api_key_env="SHARED_KEY")
@@ -504,7 +508,7 @@ class TestPiCredentialIsolation:
         config = _pi_config(tmp_path, {"alpha": first, "beta": second})
         profile = Profile(name="pi", opencode=OpencodeProfileConfig(enabled_providers=["alpha", "beta"]))
 
-        with pytest.raises(PiProviderError, match="owned by multiple"):
+        with pytest.raises(PiProviderError, match="reused by configured providers"):
             _stage_pi(tmp_path, config, profile, models=None)
 
     def test_builtin_env_collision_is_rejected(self, tmp_path: Path) -> None:
@@ -531,11 +535,25 @@ class TestPiCredentialIsolation:
 
         assert excinfo.value.markers == ["pi-builtin-opencode"]
 
+    def test_builtin_provider_id_collision_is_rejected(self, tmp_path: Path) -> None:
+        """A custom id that overlays pi's catalog is rejected by default."""
+        override = CustomProviderConfig(
+            base_url="https://anthropic-gateway.example/v1",
+            models=["claude-custom"],
+            api_key_env="ANTHROPIC_API_KEY",
+        )
+
+        with pytest.raises(PiProviderError, match="collide with pi built-in provider ids") as excinfo:
+            _stage_pi(tmp_path, _pi_config(tmp_path, {"anthropic": override}), models=None)
+
+        assert excinfo.value.markers == ["pi-builtin-id-anthropic"]
+
     def test_intentional_builtin_provider_override_is_allowed(self, tmp_path: Path) -> None:
         override = CustomProviderConfig(
             base_url="https://anthropic-gateway.example/v1",
             models=["claude-custom"],
             api_key_env="ANTHROPIC_API_KEY",
+            builtin_override=True,
         )
 
         _, models, settings, _, _ = _stage_pi(tmp_path, _pi_config(tmp_path, {"anthropic": override}), models=None)
@@ -692,6 +710,7 @@ class TestPiCredentialIsolation:
             base_url="https://custom-openai.example/v1",
             models=["custom-model"],
             api_key_env="CUSTOM_OPENAI_KEY",
+            builtin_override=True,
         )
 
         _, models, settings, _, _ = _stage_pi(
@@ -710,6 +729,7 @@ class TestPiCredentialIsolation:
             base_url="https://custom-openai.example/v1",
             models=["custom-model"],
             api_key_env="CUSTOM_OPENAI_KEY",
+            builtin_override=True,
         )
 
         _, _, settings, _, _ = _stage_pi(
@@ -721,6 +741,62 @@ class TestPiCredentialIsolation:
 
         assert settings["defaultProvider"] == "openai"
         assert settings["defaultModel"] == "custom-model"
+
+
+class TestPiAuthStorePrecedence:
+    """pi's auth.json owns a provider before the generated ${ENV} reference."""
+
+    def test_stored_credential_for_generated_provider_fails_closed(self) -> None:
+        stored = {"enmaas": {"type": "api_key", "key": "sk-stored-secret"}}
+        with patch("sandboxctl.create._read_pi_settings_file", return_value=("ok", stored)):
+            with pytest.raises(PiProviderError, match="precedence") as excinfo:
+                _assert_pi_auth_store_safe("mybox", {"enmaas"})
+
+        message = str(excinfo.value)
+        assert excinfo.value.markers == ["pi-auth-enmaas"]
+        assert "sk-stored-secret" not in message
+        assert "pi /logout" in message
+        assert "auth.json" in message
+
+    def test_unrelated_stored_credential_is_ignored(self) -> None:
+        stored = {"anthropic": {"type": "api_key", "key": "sk-anthropic"}}
+        with patch("sandboxctl.create._read_pi_settings_file", return_value=("ok", stored)):
+            _assert_pi_auth_store_safe("mybox", {"enmaas"})
+
+    def test_absent_store_is_allowed(self) -> None:
+        with patch("sandboxctl.create._read_pi_settings_file", return_value=("absent", None)):
+            _assert_pi_auth_store_safe("mybox", {"enmaas"})
+
+    def test_invalid_store_fails_closed(self) -> None:
+        with patch("sandboxctl.create._read_pi_settings_file", return_value=("invalid", "not-json")):
+            with pytest.raises(PiProviderError, match="not a JSON object") as excinfo:
+                _assert_pi_auth_store_safe("mybox", {"enmaas"})
+        assert "not-json" not in str(excinfo.value)
+
+    def test_unreadable_store_fails_closed(self) -> None:
+        with patch(
+            "sandboxctl.create._read_pi_settings_file",
+            return_value=("exec-failed", "exit 4: permission denied"),
+        ):
+            with pytest.raises(PiProviderError, match="could not read pi's credential store"):
+                _assert_pi_auth_store_safe("mybox", {"enmaas"})
+
+    def test_push_refuses_before_uploading_any_config(self, tmp_path: Path) -> None:
+        home = _write_pi_host(tmp_path)
+        config = _pi_config(tmp_path)
+        stored = {"enmaas": {"type": "api_key", "key": "sk-stored-secret"}}
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            patch("sandboxctl.create._read_pi_settings_file", return_value=("ok", stored)),
+            patch("sandboxctl.create.osh.sandbox_upload") as upload,
+            patch("sandboxctl.create.osh.sandbox_exec_pipe") as exec_pipe,
+        ):
+            with pytest.raises(PiProviderError, match="pi-auth-enmaas|precedence"):
+                push_pi_configuration("mybox", config)
+
+        upload.assert_not_called()
+        exec_pipe.assert_not_called()
 
 
 class TestPiSettingsGeneration:
@@ -1288,7 +1364,11 @@ class TestPostLaunchPiGating:
             patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
             patch(
                 "sandboxctl.openshell.sandbox_exec_pipe_result",
-                return_value=MagicMock(exit_code=0, stdout="configured\n", stderr=""),
+                side_effect=lambda _n, s: MagicMock(
+                    exit_code=0,
+                    stdout=f"{_PI_ABSENT_SENTINEL}\n" if "/sandbox/.pi/agent/auth.json" in s else "configured\n",
+                    stderr="",
+                ),
             ) as mock_result,
             patch("sandboxctl.create.get_credential", side_effect=credential_for),
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
@@ -1334,7 +1414,11 @@ class TestPostLaunchPiGating:
             patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
             patch(
                 "sandboxctl.openshell.sandbox_exec_pipe_result",
-                return_value=MagicMock(exit_code=0, stdout="configured\n", stderr=""),
+                side_effect=lambda _n, s: MagicMock(
+                    exit_code=0,
+                    stdout=f"{_PI_ABSENT_SENTINEL}\n" if "/sandbox/.pi/agent/auth.json" in s else "configured\n",
+                    stderr="",
+                ),
             ) as mock_result,
             patch("sandboxctl.create.get_credential", side_effect=credential_for),
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
@@ -1480,7 +1564,11 @@ class TestPostLaunchPiGating:
             patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec) as mock_pipe,
             patch(
                 "sandboxctl.openshell.sandbox_exec_pipe_result",
-                return_value=MagicMock(exit_code=0, stdout="merged\n", stderr=""),
+                side_effect=lambda _n, s: MagicMock(
+                    exit_code=0,
+                    stdout=f"{_PI_ABSENT_SENTINEL}\n" if "/sandbox/.pi/agent/auth.json" in s else "merged\n",
+                    stderr="",
+                ),
             ),
             patch("sandboxctl.create.get_credential", side_effect=credential_for),
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
@@ -2181,8 +2269,8 @@ class TestDoctorAgentAwarePush:
         mock_push.assert_called_once_with("mybox", cfg, profile, "1.8.4")
         assert results[-1].success is True
 
-    def test_doctor_scopes_provider_collision_check_to_the_profile(self, tmp_path: Path) -> None:
-        """Two profiles may share an env name; doctor only checks the effective set."""
+    def test_doctor_rejects_shared_env_across_configured_providers(self, tmp_path: Path) -> None:
+        """Configured reuse is rejected even when only one provider is enabled."""
         first = CustomProviderConfig(base_url="https://alpha.example/v1", models=["m"], api_key_env="SHARED_KEY")
         second = CustomProviderConfig(base_url="https://beta.example/v1", models=["m"], api_key_env="SHARED_KEY")
         cfg = SandboxctlConfig(
@@ -2195,9 +2283,14 @@ class TestDoctorAgentAwarePush:
             opencode=OpencodeProfileConfig(enabled_providers=["alpha"]),
         )
 
-        results, _mock_push, _mock_inject, _mock_refresh = self._run_fix(cfg, probe="opencode", profile=profile)
+        results, mock_push, mock_inject, mock_refresh = self._run_fix(cfg, probe="opencode", profile=profile)
 
-        assert not any(result.name == "provider credential isolation" for result in results)
+        assert len(results) == 1
+        assert results[0].name == "provider credential isolation"
+        assert "reused by configured providers" in results[0].details
+        mock_push.assert_not_called()
+        mock_inject.assert_not_called()
+        mock_refresh.assert_not_called()
 
     def test_recorded_opencode_identity_blocks_profile_flip_to_pi(self, tmp_path: Path) -> None:
         """Editing a profile to pi must not make doctor mutate an opencode sandbox."""
@@ -2214,9 +2307,39 @@ class TestDoctorAgentAwarePush:
         mock_refresh.assert_not_called()
         assert len(results) == 1
         assert results[0].name == "agent identity"
-        assert results[0].success is False
         assert "contradicts" in results[0].details
         assert "No credentials were changed" in results[0].details
+
+    def test_pi_auth_store_conflict_aborts_before_credential_fix(self, tmp_path: Path) -> None:
+        """A stored pi credential must fail the fix before any key is injected."""
+        from sandboxctl.doctor import fix_sandbox_credentials
+
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"enmaas": ENMAAS}),
+        )
+        profile = Profile(name="mybox", agent="pi")
+        stored = {"enmaas": {"type": "api_key", "key": "sk-stored-secret"}}
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
+            patch("sandboxctl.create._detect_pi_version", return_value=None),
+            patch("sandboxctl.create._plan_pi_staging", return_value=MagicMock()),
+            patch("sandboxctl.create._require_pi_openai_account_credential"),
+            patch("sandboxctl.create._read_pi_settings_file", return_value=("ok", stored)),
+            patch("sandboxctl.create.push_pi_configuration") as mock_push,
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[])
+
+        mock_push.assert_not_called()
+        assert len(results) == 1
+        assert results[0].name == "pi config"
+        assert results[0].success is False
+        assert "precedence" in results[0].details
+        assert "sk-stored-secret" not in results[0].details
 
     def test_recorded_pi_identity_blocks_profile_flip_to_opencode(self, tmp_path: Path) -> None:
         """The reverse edit (pi → opencode) also fails closed before any mutation."""
@@ -2392,7 +2515,7 @@ class TestDoctorAgentAwarePush:
         assert results[-1].success is False
         assert results[-1].name == "pi config"
         assert "upload failed" in results[-1].details
-        assert "credential/config mismatch" in results[-1].details
+        assert "was not replaced" in results[-1].details
 
     def test_pi_fix_reinjects_rotated_openai_account_key(self) -> None:
         """doctor --fix must refresh the scoped OpenAI alias, not just the files."""

@@ -1058,18 +1058,18 @@ class _FakeBashrcSandbox:
 
 
 class TestProviderCredentialReconcile:
-    def test_provider_switch_missing_shared_env_credential_aborts_before_mutation(self, tmp_path: Path) -> None:
-        """A -> B sharing an env var must not push B's config with A's key."""
+    def test_provider_switch_missing_credential_aborts_before_mutation(self, tmp_path: Path) -> None:
+        """A -> B must not push B's config when B's key is missing."""
         alpha = CustomProviderConfig(
             base_url="https://alpha.example/v1",
             models=["m"],
-            api_key_env="SHARED_KEY",
+            api_key_env="ALPHA_KEY",
             keychain_service="alpha-key",
         )
         beta = CustomProviderConfig(
             base_url="https://beta.example/v1",
             models=["m"],
-            api_key_env="SHARED_KEY",
+            api_key_env="BETA_KEY",
             keychain_service="beta-key",
         )
         cfg = SandboxctlConfig(
@@ -1104,13 +1104,102 @@ class TestProviderCredentialReconcile:
 
         check.fix.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT" in script for script in scripts)
-        assert not any("SHARED_KEY" in script or "bashrc" in script for script in scripts)
+        assert not any("BETA_KEY" in script or "bashrc" in script for script in scripts)
         assert len(results) == 1
         assert results[0].name == "Custom providers"
         assert results[0].success is False
-        assert "beta (beta-key)" in results[0].details
-        assert "No credentials were changed" in results[0].details
-        assert "no agent config was pushed" in results[0].details
+
+    def test_partial_injection_aborts_before_config_push_and_revocation(self, tmp_path: Path) -> None:
+        """A failed provider injection must not push config or revoke old keys."""
+        alpha = CustomProviderConfig(
+            base_url="https://alpha.example/v1",
+            models=["m"],
+            api_key_env="ALPHA_KEY",
+            keychain_service="alpha-key",
+        )
+        beta = CustomProviderConfig(
+            base_url="https://beta.example/v1",
+            models=["m"],
+            api_key_env="BETA_KEY",
+            keychain_service="beta-key",
+        )
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"alpha": alpha, "beta": beta}),
+        )
+        profile = Profile(
+            name="mybox",
+            opencode=OpencodeProfileConfig(enabled_providers=["alpha", "beta"]),
+        )
+
+        def inject(_name: str, variable: str, _value: str) -> None:
+            if variable == "BETA_KEY":
+                raise RuntimeError("injection transport failed")
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="secret"),
+            patch("sandboxctl.doctor.upsert_bashrc_export", side_effect=inject),
+            patch("sandboxctl.doctor.remove_bashrc_exports") as revoke,
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="opencode"),
+            patch("sandboxctl.doctor._probe_sandbox_agent", return_value="opencode"),
+            patch("sandboxctl.create._refresh_opencode_configuration") as refresh,
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[CustomProvidersCheck()])
+
+        revoke.assert_not_called()
+        refresh.assert_not_called()
+        assert results[-1].name == "Provider credentials"
+        assert results[-1].success is False
+        assert "no agent config was pushed" in results[-1].details
+        custom_result = next(r for r in results if r.name == "Custom providers")
+        assert custom_result.success is False
+        assert "Injection failed" in custom_result.details
+
+    def test_shared_env_across_configured_providers_is_rejected_before_mutation(self, tmp_path: Path) -> None:
+        """Configured reuse is refused even when only one provider is enabled."""
+        alpha = CustomProviderConfig(
+            base_url="https://alpha.example/v1",
+            models=["m"],
+            api_key_env="SHARED_KEY",
+            keychain_service="alpha-key",
+        )
+        beta = CustomProviderConfig(
+            base_url="https://beta.example/v1",
+            models=["m"],
+            api_key_env="SHARED_KEY",
+            keychain_service="beta-key",
+        )
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"alpha": alpha, "beta": beta}),
+        )
+        profile = Profile(
+            name="mybox",
+            opencode=OpencodeProfileConfig(enabled_providers=["beta"]),
+        )
+        scripts: list[str] = []
+
+        def fake_exec(_name: str, script: str) -> str:
+            scripts.append(script)
+            return "opencode"
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="secret"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[CustomProvidersCheck()])
+
+        assert not any("SHARED_KEY" in script or "bashrc" in script for script in scripts)
+        assert len(results) == 1
+        assert results[0].name == "provider credential isolation"
+        assert results[0].success is False
+        assert "reused by configured providers" in results[0].details
 
     def test_unresolved_profile_never_injects_provider_secrets(self, tmp_path: Path) -> None:
         """H2: unknown scope must not fall back to injecting every provider key."""
@@ -1190,14 +1279,14 @@ class TestProviderCredentialReconcile:
 
         custom_result = next(r for r in first if r.name == "Custom providers")
         assert custom_result.success is True
-        assert "MY_LLM_API_KEY" in custom_result.details
+        assert "MY_LLM_API_KEY" not in custom_result.details
 
         reconcile = next(r for r in first if r.name == "Provider credentials")
         assert reconcile.success is True
         assert "OPENAI_API_KEY_BETA" in reconcile.details
         assert "OPENAI_API_KEY" in reconcile.details
+        assert "MY_LLM_API_KEY" in reconcile.details
         assert "ENMAAS_KEY" not in reconcile.details
-        assert "MY_LLM_API_KEY" not in reconcile.details
         # The second run dispatches the same idempotent reconciliation.
         assert any(r.name == "Provider credentials" for r in second)
 

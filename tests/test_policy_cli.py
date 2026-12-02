@@ -367,7 +367,7 @@ class TestPolicySyncCommand:
         assert result.exit_code == 1
         assert "no associated profile" in result.output
 
-    def test_sync_with_profile_records_association(self, tmp_path: Path) -> None:
+    def test_sync_with_profile_leaves_legacy_identity_unset(self, tmp_path: Path) -> None:
         config = _config_with_policy(tmp_path)
         with (
             patch("sandboxctl.cli.load_config", return_value=config),
@@ -376,8 +376,11 @@ class TestPolicySyncCommand:
             result = runner.invoke(app, ["policy", "sync", "custom", "--profile", "dev", "--yes"])
         assert result.exit_code == 0
         assert lookup_policy_association(config, "custom") == "dev"
-        # A legacy association with no identity is backfilled from the profile.
-        assert lookup_policy_agent(config, "custom") == "opencode"
+        # A legacy association is not an agent repair: the mutable profile
+        # must not be persisted as an authoritative identity.
+        assert lookup_policy_agent(config, "custom") is None
+        assert "agent identity remains unset" in result.output
+        assert "--repair-agent" in result.output
 
     def test_sync_with_profile_preserves_recorded_agent_identity(self, tmp_path: Path) -> None:
         """policy sync is not an agent repair: an edited profile must not

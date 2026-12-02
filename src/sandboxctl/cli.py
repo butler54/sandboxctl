@@ -231,8 +231,19 @@ def policy_sync(
                     "real agent."
                 )
         else:
-            identity = profile_agent
+            # A legacy association (created before identities were persisted)
+            # has no authoritative identity. An ordinary sync must not infer
+            # one from the mutable profile: doctor would then treat the
+            # profile's claim as persisted evidence even when the sandbox's
+            # markers contradict it. Leave it unset; only --repair-agent or an
+            # independent verification may set it.
+            identity = None
         record_policy_association(cfg, name, profile, identity)
+        if identity is None and recorded_agent is None:
+            typer.echo(
+                f"{name}: agent identity remains unset (legacy association); use --repair-agent "
+                "only after verifying the sandbox's real agent."
+            )
     elif profile:
         # The whole dry run must leave the association store byte-identical,
         # not just the gateway half.

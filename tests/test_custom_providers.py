@@ -1002,8 +1002,13 @@ class TestCustomProvidersCheck:
         # The out-of-scope provider is reported as skipped, not missing.
         assert "sandboxctl-my-llm-api-key" not in result.details
 
-    def test_fix_skips_disabled_provider(self, tmp_path: Path) -> None:
-        """fix() injects only the profile-enabled provider's key (#240)."""
+    def test_fix_skips_disabled_provider_and_defers_revocation(self, tmp_path: Path) -> None:
+        """fix() injects only the profile-enabled provider's key (#240).
+
+        Out-of-scope exports are revoked by doctor after the regenerated
+        config is pushed, not by the check itself, so a push failure never
+        leaves a still-referenced variable revoked.
+        """
         config = SandboxctlConfig(
             config_dir=tmp_path,
             opencode=OpencodeConfig(custom_providers={"enmaas": ENMAAS, "my-llm": MY_LLM}),
@@ -1018,21 +1023,12 @@ class TestCustomProvidersCheck:
             result = CustomProvidersCheck().fix("mybox", config, profile)
         assert result.success is True
         assert "ENMAAS_KEY" in result.details
-        assert "MY_LLM_API_KEY" not in result.details.split("revoked")[0]
+        assert "MY_LLM_API_KEY" not in result.details
         scripts = _all_scripts(mock_pipe, mock_result)
         assert any("ENMAAS_KEY=" in s for s in scripts)
-        # The now-disabled provider's previously injected export is revoked
-        # through the result-checking reconciler (no key material is
-        # transported for it), while the enabled one is upserted normally.
-        revoke_scripts = [
-            call.args[1]
-            for call in mock_result.call_args_list
-            if "bashrc export" in call.args[1] and "MY_LLM_API_KEY" in call.args[1]
-        ]
-        assert revoke_scripts
-        # Revocation is fingerprint-gated and transports no key material.
-        assert all("managed-exports" in s for s in revoke_scripts)
-        assert not any("base64 -d" in s and "MY_LLM_API_KEY" in s for s in scripts + revoke_scripts)
+        # No revocation happens here: that would break the live config if the
+        # subsequent agent-config push failed.
+        assert not any("MY_LLM_API_KEY" in s for s in scripts)
 
 
 # ---------------------------------------------------------------------------

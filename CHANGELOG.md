@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.4 (2026-12-02)
+
+### Bug Fixes
+
+- **agent**: Atomic credential transitions and authoritative identity
+  ([`1384e97`](https://github.com/butler54/sandboxctl/commit/1384e9742aeebcb92f9cfea070df95a8190f370f))
+
+
 ## v2.8.3 (2026-12-02)
 
 ### Bug Fixes

@@ -59,6 +59,81 @@ class PolicyIncludeError(ValueError):
     """A policy fragment is invalid or outside the configured profiles directory."""
 
 
+def _rule_endpoint_identities(rule: dict) -> set[tuple[str, int]]:
+    """Return the (host, port) identities a network policy rule covers.
+
+    A rule may carry its endpoint inline (L4 shorthand) and/or under an
+    ``endpoints`` list; both shapes are collected, mirroring the endpoint
+    traversal used for enforcement/settings sync in create.py.
+    """
+    endpoints = [rule, *(rule.get("endpoints") if isinstance(rule.get("endpoints"), list) else [])]
+    identities: set[tuple[str, int]] = set()
+    for endpoint in endpoints:
+        if not isinstance(endpoint, dict):
+            continue
+        host, port = endpoint.get("host"), endpoint.get("port")
+        if isinstance(host, str) and isinstance(port, int):
+            identities.add((host, port))
+    return identities
+
+
+def find_provider_overlap(policy_data: object, provider_rules: dict[str, set[tuple[str, int]]]) -> str | None:
+    """Detect host:port overlap between composed ``_provider_*`` rules and hand-authored rules (#218).
+
+    ``provider_rules`` maps composed rule names (``_provider_<id>``) to the
+    (host, port) identities they cover — either composed locally at create
+    time or read back from a sandbox's effective policy at sync time. Any
+    host:port shared with a non-``_provider_`` rule in ``policy_data`` is an
+    error regardless of whether explicit metadata values conflict: L4-vs-REST
+    and absent-vs-present metadata differences pass the gateway's ambiguity
+    validation yet break clients at runtime (issue #218, incident 2). Returns
+    an actionable message, or None when no rule overlaps.
+    """
+    network_policies = policy_data.get("network_policies", {}) if isinstance(policy_data, dict) else {}
+    if not isinstance(network_policies, dict):
+        return None
+    for provider_rule, identities in provider_rules.items():
+        if not identities:
+            continue
+        for name, rule in network_policies.items():
+            if name.startswith("_provider_") or not isinstance(rule, dict):
+                continue
+            overlap = identities & _rule_endpoint_identities(rule)
+            if overlap:
+                host, port = sorted(overlap)[0]
+                return (
+                    f"network policy rule '{name}' overlaps composed provider rule "
+                    f"'{provider_rule}' on {host}:{port}. Composed _provider_* rules are "
+                    "authoritative for provider egress — remove the hand-authored "
+                    f"'{name}' rule from the profile policy"
+                )
+    return None
+
+
+def effective_provider_rules(sandbox_name: str) -> dict[str, set[tuple[str, int]]]:
+    """Return the composed ``_provider_*`` rules of a sandbox's effective policy.
+
+    Best effort: when the effective (provider-composed) policy cannot be
+    retrieved, returns empty — the gateway's own validation still applies.
+    """
+    try:
+        output = osh.policy_get_full(sandbox_name)
+    except OSError:
+        return {}
+    try:
+        effective = json.loads(output)["policy"]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return {}
+    network_policies = effective.get("network_policies", {}) if isinstance(effective, dict) else {}
+    if not isinstance(network_policies, dict):
+        return {}
+    return {
+        name: _rule_endpoint_identities(rule)
+        for name, rule in network_policies.items()
+        if name.startswith("_provider_") and isinstance(rule, dict)
+    }
+
+
 def _binary_path(entry: object) -> str | None:
     """Return a binary path from OpenShell's canonical object or a legacy string."""
     if isinstance(entry, str):
@@ -391,6 +466,14 @@ def fix_policy_drift(sandbox_name: str, config: SandboxctlConfig) -> FixResult:
         return FixResult(False, "Policy drift", state.details)
 
     profile_name = resolve_policy_profile(sandbox_name, config) or sandbox_name
+    desired = yaml.safe_load(state.rendered) or {}
+    # Fail closed before reloading: a hand-authored rule that overlaps a
+    # composed _provider_* rule passes the gateway's ambiguity validation when
+    # the metadata differs subtly (L4 vs REST, absent vs present) yet breaks
+    # clients at runtime (#218).
+    overlap = find_provider_overlap(desired, effective_provider_rules(sandbox_name))
+    if overlap:
+        return FixResult(False, "Policy drift", f"policy reload rejected: {overlap}")
     try:
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "policy.yaml"

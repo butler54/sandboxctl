@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -389,3 +390,91 @@ class TestLifecycleIntegration:
         ):
             open_sandbox("dev", config, mode="shell")
         connect.assert_called_once_with("dev")
+
+
+class TestPolicySyncProviderOverlap:
+    """#218: policy sync must reject hand-authored rules overlapping composed _provider_* rules."""
+
+    _OVERLAPPING = json.dumps(
+        {
+            "policy": {
+                "network_policies": {"_provider_matilda": {"endpoints": [{"host": "matilda.example.com", "port": 443}]}}
+            }
+        }
+    )
+
+    def test_sync_rejects_overlapping_hand_authored_rule(self, tmp_path: Path) -> None:
+        config = _config_with_policy(tmp_path)
+        (tmp_path / "profiles" / "dev" / "policy.yaml").write_text(
+            "network_policies:\n  matilda: {host: matilda.example.com, port: 443}\n"
+        )
+        with (
+            patch("sandboxctl.policy.osh.policy_get_base", return_value=_DRIFTED),
+            patch("sandboxctl.policy.osh.policy_get_full", return_value=self._OVERLAPPING),
+            patch("sandboxctl.policy.osh.policy_set") as policy_set,
+        ):
+            result = fix_policy_drift("dev", config)
+        assert not result.success
+        assert "_provider_matilda" in result.details
+        assert "'matilda'" in result.details
+        assert re.search(r"matilda\.example\.com:443", result.details)
+        policy_set.assert_not_called()
+
+    def test_sync_command_reports_rejection(self, tmp_path: Path) -> None:
+        config = _config_with_policy(tmp_path)
+        (tmp_path / "profiles" / "dev" / "policy.yaml").write_text(
+            "network_policies:\n  matilda: {host: matilda.example.com, port: 443}\n"
+        )
+        with (
+            patch("sandboxctl.cli.load_config", return_value=config),
+            patch("sandboxctl.policy.osh.policy_get_base", return_value=_DRIFTED),
+            patch("sandboxctl.policy.osh.policy_get_full", return_value=self._OVERLAPPING),
+            patch("sandboxctl.policy.osh.policy_set") as policy_set,
+        ):
+            result = runner.invoke(app, ["policy", "sync", "dev", "--yes"])
+        assert result.exit_code == 1
+        assert re.search(r"matilda\.example\.com:443", result.output)
+        assert "_provider_matilda" in result.output
+        policy_set.assert_not_called()
+
+    def test_sync_without_overlap_reloads(self, tmp_path: Path) -> None:
+        config = _config_with_policy(tmp_path)
+        (tmp_path / "profiles" / "dev" / "policy.yaml").write_text(
+            "network_policies:\n  other: {host: other.example.com, port: 443}\n"
+        )
+        # render_policy normalizes L4 endpoint rules with the OpenShell 0.1
+        # compatibility default, so the expected active policy carries it too.
+        desired = json.dumps(
+            {
+                "policy": {
+                    "network_policies": {
+                        "other": {
+                            "host": "other.example.com",
+                            "port": 443,
+                            "allow_uninspected_credentials": True,
+                        }
+                    }
+                }
+            }
+        )
+        with (
+            patch("sandboxctl.policy.osh.policy_get_base", side_effect=[_DRIFTED, desired, desired]),
+            patch("sandboxctl.policy.osh.policy_get_full", return_value=self._OVERLAPPING),
+            patch("sandboxctl.policy.osh.policy_set") as policy_set,
+        ):
+            result = fix_policy_drift("dev", config)
+        assert result.success
+        policy_set.assert_called_once()
+
+    def test_sync_proceeds_when_effective_policy_unreadable(self, tmp_path: Path) -> None:
+        """Best effort: the gateway's own ambiguity validation still applies."""
+        config = _config_with_policy(tmp_path)
+        desired = json.dumps({"policy": {"network_policies": {"example": {"binaries": [{"path": "/usr/bin/curl"}]}}}})
+        with (
+            patch("sandboxctl.policy.osh.policy_get_base", side_effect=[_DRIFTED, desired, desired]),
+            patch("sandboxctl.policy.osh.policy_get_full", return_value="not json {"),
+            patch("sandboxctl.policy.osh.policy_set") as policy_set,
+        ):
+            result = fix_policy_drift("dev", config)
+        assert result.success
+        policy_set.assert_called_once()

@@ -40,7 +40,7 @@ from sandboxctl.create import (
     stage_skills,
 )
 from sandboxctl.models import Profile, SandboxConfig, SshHostConfig, WorkspaceConfig
-from sandboxctl.openshell import SandboxError
+from sandboxctl.openshell import SandboxError, SshAliasAmbiguityError
 
 
 @pytest.fixture(autouse=True)
@@ -56,6 +56,10 @@ def _benign_exec_result(monkeypatch: pytest.MonkeyPatch) -> None:
 
     ok = MagicMock(exit_code=0, stdout="configured\n", stderr="")
     monkeypatch.setattr(osh, "sandbox_exec_pipe_result", MagicMock(return_value=ok))
+    # create preflights local SSH ambiguity by reading the user's real
+    # ~/.config/openshell/ssh_config. Keep the unit suite deterministic; tests
+    # that exercise ambiguity patch this explicitly.
+    monkeypatch.setattr(osh, "ssh_alias_ambiguity", MagicMock(return_value=None))
 
 
 class TestStageSkills:
@@ -2350,6 +2354,7 @@ class TestAssociationPreflight:
         *,
         delete_side_effect: Exception | None = None,
         active_gateway: str | None = None,
+        ssh_ambiguity: str | None = None,
     ) -> Iterator[tuple[MagicMock, MagicMock, MagicMock, MagicMock]]:
         """Patch provisioning/launch dependencies and expose the key mocks."""
         with ExitStack() as stack:
@@ -2371,6 +2376,7 @@ class TestAssociationPreflight:
                 stack.enter_context(patch(target, return_value=value))
             stack.enter_context(patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"))
             stack.enter_context(patch("sandboxctl.gateways.active_gateway_name", return_value=active_gateway))
+            stack.enter_context(patch("sandboxctl.create.osh.ssh_alias_ambiguity", return_value=ssh_ambiguity))
             stack.enter_context(patch("sandboxctl.create.resolve_build_context", return_value=(tmp_path, None)))
             stack.enter_context(
                 patch("sandboxctl.create.prepare_policy_for_apply", return_value=tmp_path / "policy.yaml")
@@ -2408,6 +2414,74 @@ class TestAssociationPreflight:
         mock_gateway.assert_not_called()
         mock_create.assert_not_called()
         assert store.read_bytes() == before
+
+    def test_ambiguous_ssh_alias_fails_before_provisioning(self, tmp_path: Path) -> None:
+        """R6: a legacy unmarked alias must not leave a partially configured sandbox."""
+        config = self._config(tmp_path)
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))
+
+        with (
+            self._patched_create(
+                tmp_path,
+                ssh_ambiguity="Host block uses alias(es) openshell-test.default (ambiguous)",
+            ) as (mock_create, mock_delete, mock_ssh, mock_post),
+            pytest.raises(SandboxError, match="SSH alias for sandbox 'test' is ambiguous") as excinfo,
+        ):
+            create_sandbox(profile, config, open_editor=False)
+
+        # No provisioning side effects at all: the alias is checked read-only
+        # before gateway resolution, provider setup, or sandbox creation.
+        mock_create.assert_not_called()
+        mock_delete.assert_not_called()
+        mock_ssh.assert_not_called()
+        mock_post.assert_not_called()
+        message = str(excinfo.value)
+        assert "~/.config/openshell/ssh_config" in message
+        assert "sandboxctl-managed-sandbox: <name>" in message
+        assert "sandboxctl create --profile test --name test" in message
+
+    def test_unambiguous_ssh_alias_proceeds(self, tmp_path: Path) -> None:
+        """A safe (or absent) alias does not block normal creation."""
+        config = self._config(tmp_path)
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))
+
+        with self._patched_create(tmp_path, ssh_ambiguity=None) as (
+            mock_create,
+            _mock_delete,
+            mock_ssh,
+            mock_post,
+        ):
+            name = create_sandbox(profile, config, open_editor=False)
+
+        assert name == "test"
+        mock_create.assert_called_once()
+        mock_ssh.assert_called_once_with("test", gateway=None)
+        mock_post.assert_called_once()
+
+    def test_post_create_ambiguity_still_finishes_setup(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """R6: a late ambiguity warns, but setup/repo cloning are not skipped."""
+        config = self._config(tmp_path)
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))
+
+        with (
+            self._patched_create(tmp_path) as (mock_create, _mock_delete, mock_ssh, mock_post),
+            patch("sandboxctl.create.clone_repos", return_value=[]) as mock_clone,
+            patch("sandboxctl.create.generate_workspace") as mock_workspace,
+        ):
+            mock_ssh.side_effect = SshAliasAmbiguityError("test", "legacy unmarked dotted alias")
+            name = create_sandbox(profile, config, open_editor=False)
+
+        assert name == "test"
+        mock_create.assert_called_once()
+        mock_post.assert_called_once()
+        mock_clone.assert_called_once()
+        mock_workspace.assert_called_once()
+        output = capsys.readouterr().out
+        assert "SSH config not updated" in output
+        assert "fully configured" in output
+        assert "sandboxctl open test" in output
 
     def test_association_write_failure_cleans_up_created_sandbox(self, tmp_path: Path) -> None:
         config = self._config(tmp_path)
@@ -2509,6 +2583,65 @@ class TestAssociationPreflight:
         # No gateway association was written by this create, so gw-a's record
         # (and sandbox) must be left untouched.
         assert json.loads(store.read_text()) == original
+
+    def test_cleanup_failure_on_active_gateway_restores_concrete_key(self, tmp_path: Path) -> None:
+        """R6: recovery must restore the gateway half for an active-gateway create."""
+        config = self._config(tmp_path)
+        config.gateways = {"gw-b": GatewayEntry()}
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))
+        store = tmp_path / "sandboxes.json"
+        store.write_text(json.dumps({"sandboxes": {"test": {"gateway": "gw-a"}}}))
+
+        with (
+            self._patched_create(
+                tmp_path,
+                active_gateway="gw-b",
+                delete_side_effect=SandboxError("delete failed"),
+            ) as (_mock_create, mock_delete, _mock_ssh, _mock_post),
+            patch(
+                "sandboxctl.create.record_policy_association",
+                side_effect=AssociationStoreError("store became unwritable"),
+            ),
+            pytest.raises(SandboxError, match="could not record the profile association") as excinfo,
+        ):
+            create_sandbox(profile, config, open_editor=False)
+
+        mock_delete.assert_called_once_with("test", gateway="gw-b", resolve_association=False)
+        message = str(excinfo.value)
+        # The active gateway is also a configured key, so recovery names it
+        # explicitly: sync records the profile *and* repoints the stale gw-a
+        # association at the gateway that actually hosts the sandbox.
+        assert "sandboxctl policy sync test --profile test --gateway gw-b" in message
+        assert "profile and gateway associations" in message
+
+    def test_cleanup_failure_active_gateway_without_key_gives_reset_guidance(self, tmp_path: Path) -> None:
+        """An unconfigured active gateway must not be recorded as a bogus key."""
+        config = self._config(tmp_path)
+        config.gateways = {}
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))
+        store = tmp_path / "sandboxes.json"
+        store.write_text(json.dumps({"sandboxes": {"test": {"gateway": "gw-a"}}}))
+
+        with (
+            self._patched_create(
+                tmp_path,
+                active_gateway="gw-active",
+                delete_side_effect=SandboxError("delete failed"),
+            ) as (_mock_create, _mock_delete, _mock_ssh, _mock_post),
+            patch(
+                "sandboxctl.create.record_policy_association",
+                side_effect=AssociationStoreError("store became unwritable"),
+            ),
+            pytest.raises(SandboxError, match="could not record the profile association") as excinfo,
+        ):
+            create_sandbox(profile, config, open_editor=False)
+
+        message = str(excinfo.value)
+        assert "sandboxctl policy sync test --profile test'" in message
+        assert "reset its gateway association to the active gateway 'gw-active'" in message
+        assert str(store) in message
+        # Never suggest recording a raw active name that is not a key.
+        assert "--gateway gw-active" not in message
 
     def test_gateway_association_recovery_restores_gateway(self, tmp_path: Path) -> None:
         """A failed gateway association reports a command that restores both halves."""

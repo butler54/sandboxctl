@@ -1321,6 +1321,7 @@ class TestOpenDefaultMode:
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
             patch("sandboxctl.create.stage_pi_config", return_value=2),
             patch("sandboxctl.create.setup_providers", return_value=[]),
+            patch("sandboxctl.create.osh.ssh_alias_ambiguity", return_value=None),
             patch("sandboxctl.create.osh.sandbox_create"),
             patch("sandboxctl.create.osh.update_local_ssh_config"),
             patch("sandboxctl.create.osh.policy_set"),

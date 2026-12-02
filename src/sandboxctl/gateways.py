@@ -52,6 +52,23 @@ def resolve_openshell_name(config: SandboxctlConfig, gateway_key: str) -> str:
     return entry.openshell_name or gateway_key
 
 
+def gateway_key_for_name(config: SandboxctlConfig, openshell_name: str | None) -> str | None:
+    """Return the configured key whose openshell name is ``openshell_name``.
+
+    Recovery guidance must only recommend ``policy sync --gateway <key>`` for a
+    key that actually resolves: recording the raw active-gateway *name* when it
+    is not configured would create an association that every later operation
+    rejects (FR-008). Returns None when no configured key maps to the name.
+    """
+    if not openshell_name:
+        return None
+    entries = config.gateways if isinstance(config.gateways, dict) else {}
+    for key, entry in entries.items():
+        if (entry.openshell_name or key) == openshell_name:
+            return key
+    return None
+
+
 def configured_gateways(config: SandboxctlConfig) -> list[str]:
     """All configured gateway keys plus the active gateway name, deduplicated.
 

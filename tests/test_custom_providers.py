@@ -460,6 +460,7 @@ network_policies:
             patch("sandboxctl.create.get_credential", side_effect=credential_for),
             patch("sandboxctl.create.osh.provider_profile_import"),
             patch("sandboxctl.create.osh.provider_create"),
+            patch("sandboxctl.create.osh.ssh_alias_ambiguity", return_value=None),
             patch("sandboxctl.create.osh.sandbox_create") as mock_create,
             patch("sandboxctl.create.osh.policy_set"),
             patch("sandboxctl.create.osh.update_local_ssh_config"),

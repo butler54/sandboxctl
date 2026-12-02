@@ -217,14 +217,55 @@ OPENCODE_SERVER_LOG = "/sandbox/.opencode-server.log"
 # Backoff schedule for the readiness poll: ~30s total cap.
 _OPENCODE_SERVER_BACKOFF = (0.5, 1.0, 1.0, 2.0, 3.0, 5.0, 8.0, 10.0)
 
+# /api/info is unauthenticated on older builds and requires auth on newer
+# ones; a 401/403 still proves the server is listening and answering HTTP.
+_OPENCODE_SERVER_READY_STATUSES = frozenset({401, 403})
+
+# Credential material that must never reach the terminal from the server log.
+_REDACT_AUTH_HEADER = re.compile(r"(?i)\b(Authorization\s*:\s*(?:Bearer|Basic)\s+)\S+")
+_REDACT_SECRET_PAIR = re.compile(
+    r"(?i)(\b[\"']?[A-Za-z0-9_]*(?:access[_-]?token|refresh[_-]?token|password|passwd|api[_-]?key|secret|token)"
+    r"[\"']?\s*[:=]\s*[\"']?)([^\s\"',;}\]]+)"
+)
+# OpenCode 2.x prints an auto-generated credential as "server password <value>".
+_REDACT_SPACED_PASSWORD = re.compile(r"(?i)(\bserver\s+password\s+)(\S+)")
+_REDACT_CLI_SECRET = re.compile(r"(?i)(--(?:password|token|secret)[= ]+)\S+")
+
+
+def _opencode_server_status(name: str, *, authenticated: bool = False) -> int | None:
+    """Return the HTTP status ``/api/info`` reports, or None on probe failure.
+
+    Uses ``curl -w '%{http_code}'`` instead of ``curl -f`` so an HTTP error
+    response (notably 401 on OpenCode 2.x) is distinguishable from a
+    connection error or timeout. When ``authenticated`` is set, the probe
+    sources the sandbox ``.bashrc`` and sends basic auth (``opencode``
+    username) from the exported ``OPENCODE_SERVER_PASSWORD`` — the secret
+    itself never appears in the exec script or in printed output.
+    """
+    source = ". /sandbox/.bashrc >/dev/null 2>&1 || true; " if authenticated else ""
+    auth = ' -u "opencode:$OPENCODE_SERVER_PASSWORD"' if authenticated else ""
+    script = (
+        f"{source}curl -s -o /dev/null -w '%{{http_code}}' --max-time 5{auth} "
+        f"http://localhost:{OPENCODE_SERVER_SANDBOX_PORT}/api/info"
+    )
+    outcome = osh.sandbox_exec_pipe_result(name, script)
+    if outcome.exit_code != 0:
+        return None
+    match = re.fullmatch(r"\s*(\d{3})\s*", outcome.stdout or "")
+    return int(match.group(1)) if match else None
+
+
+def _opencode_server_ready(status: int | None) -> bool:
+    """Return True for a listening server, including its auth challenge."""
+    if status is None:
+        return False
+    return 200 <= status < 300 or status in _OPENCODE_SERVER_READY_STATUSES
+
 
 def _opencode_server_healthy(name: str) -> bool:
-    """Return True when the sandbox's OpenCode server answers /api/info."""
-    outcome = osh.sandbox_exec_pipe_result(
-        name,
-        f"curl -sf http://localhost:{OPENCODE_SERVER_SANDBOX_PORT}/api/info -o /dev/null",
-    )
-    return outcome.exit_code == 0
+    """Return True when the sandbox's OpenCode server is listening."""
+    authenticated = bool(os.environ.get("OPENCODE_SERVER_PASSWORD"))
+    return _opencode_server_ready(_opencode_server_status(name, authenticated=authenticated))
 
 
 def _wait_for_opencode_server(name: str) -> bool:
@@ -234,6 +275,57 @@ def _wait_for_opencode_server(name: str) -> bool:
             return True
         time.sleep(delay)
     return _opencode_server_healthy(name)
+
+
+def _redact_server_log(text: str) -> str:
+    """Strip credentials from a server log tail before printing it."""
+    if not text:
+        return text
+    redacted = _REDACT_AUTH_HEADER.sub(r"\1[REDACTED]", text)
+    redacted = _REDACT_SECRET_PAIR.sub(r"\1[REDACTED]", redacted)
+    redacted = _REDACT_SPACED_PASSWORD.sub(r"\1[REDACTED]", redacted)
+    return _REDACT_CLI_SECRET.sub(r"\1[REDACTED]", redacted)
+
+
+def _launch_opencode_server(name: str, sandbox_port: int) -> int | None:
+    """Start ``opencode serve`` in the sandbox and return its PID, if known."""
+    out = osh.sandbox_exec_pipe(
+        name,
+        ". /sandbox/.bashrc >/dev/null 2>&1 || true; "
+        f"nohup opencode serve --port {sandbox_port} --hostname 0.0.0.0 "
+        f"> {OPENCODE_SERVER_LOG} 2>&1 & echo $!",
+    )
+    if not isinstance(out, str):
+        return None
+    match = re.search(r"(?m)^\s*(\d+)\s*$", out)
+    return int(match.group(1)) if match else None
+
+
+def _stop_opencode_server(name: str, pid: int | None, sandbox_port: int) -> None:
+    """Best-effort stop of a server this launch started (failure cleanup)."""
+    if pid is not None:
+        command = f"kill {pid} 2>/dev/null || true"
+    else:
+        # PID capture failed: fall back to a port-scoped match. The anchor
+        # keeps this cleanup shell (whose argv contains the pattern) safe.
+        command = f"pkill -f '(^|/)opencode serve --port {sandbox_port}( |$)' 2>/dev/null || true"
+    try:
+        osh.sandbox_exec_pipe(name, command)
+    except Exception:  # noqa: BLE001, S110 — cleanup must never mask the real failure
+        pass
+
+
+def _terminate_tunnel(host_port: int, sandbox_port: int) -> None:
+    """Best-effort stop of the host-side forward from a failed launch."""
+    try:
+        subprocess.run(  # noqa: S603, S607
+            ["pkill", "-f", f"localhost:{host_port}:localhost:{sandbox_port}"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:  # noqa: BLE001, S110 — cleanup must never mask the real failure
+        pass
 
 
 def _opencode_major_version(name: str) -> int | None:
@@ -286,6 +378,9 @@ def _establish_tunnel(ssh_host: str, host_port: int, sandbox_port: int) -> None:
     ]
     result = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603, S607
     if result.returncode != 0:
+        # ExitOnForwardFailure should prevent a daemon from lingering, but
+        # kill any partially-started forward for this exact port pair anyway.
+        _terminate_tunnel(host_port, sandbox_port)
         typer.echo(f"ERROR: SSH port-forward failed (exit {result.returncode}): {' '.join(cmd)}")
         stderr = result.stderr.strip()
         if stderr:
@@ -297,6 +392,8 @@ def _open_opencode_server(name: str) -> None:
     """Harden the --opencode-server flow: readiness, idempotency, tunnel."""
     sandbox_port = OPENCODE_SERVER_SANDBOX_PORT
     ssh_host = _resolve_ssh_host_with_resync(name)
+    started_server = False
+    server_pid: int | None = None
 
     # Idempotency: if a server already answers /api/info, do not start a
     # second one — just (re-)establish the tunnel below.
@@ -311,24 +408,28 @@ def _open_opencode_server(name: str) -> None:
             upsert_bashrc_export(name, "OPENCODE_SERVER_PASSWORD", password)
             typer.echo("OpenCode server auth: enabled (OPENCODE_SERVER_PASSWORD staged in sandbox)")
 
-        osh.sandbox_exec_pipe(
-            name,
-            ". /sandbox/.bashrc >/dev/null 2>&1 || true; "
-            f"nohup opencode serve --port {sandbox_port} --hostname 0.0.0.0 "
-            f"> {OPENCODE_SERVER_LOG} 2>&1 & echo $!",
-        )
+        server_pid = _launch_opencode_server(name, sandbox_port)
+        started_server = True
         typer.echo("Waiting for OpenCode server to become ready...")
         if not _wait_for_opencode_server(name):
+            # A failed launch must not leave the daemon (or a tunnel) behind.
+            _stop_opencode_server(name, server_pid, sandbox_port)
             typer.echo("ERROR: OpenCode server did not become ready within 30s.")
-            typer.echo(f"--- tail of {OPENCODE_SERVER_LOG} ---")
+            typer.echo(f"--- tail of {OPENCODE_SERVER_LOG} (credentials redacted) ---")
             log_tail = osh.sandbox_exec_pipe(name, f"tail -n 40 {OPENCODE_SERVER_LOG} 2>/dev/null")
-            typer.echo(log_tail or "(no log output)")
+            typer.echo(_redact_server_log(log_tail) or "(no log output)")
             raise typer.Exit(1)
 
     # Tunnel: keep the sandbox-side port fixed; fall back to the next free
     # host port when 4096 is already in use on the host.
-    host_port = _pick_host_port()
-    _establish_tunnel(ssh_host, host_port, sandbox_port)
+    try:
+        host_port = _pick_host_port()
+        _establish_tunnel(ssh_host, host_port, sandbox_port)
+    except typer.Exit:
+        # No forward is usable; stop the server only when this launch started it.
+        if started_server:
+            _stop_opencode_server(name, server_pid, sandbox_port)
+        raise
 
     typer.echo(f"OpenCode server ready at http://localhost:{host_port} (sandbox port {sandbox_port})")
     typer.echo(f"  Log: {OPENCODE_SERVER_LOG}")

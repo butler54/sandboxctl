@@ -59,11 +59,14 @@ sandbox (port 4096, bound to 0.0.0.0) and forwards it to the host with
 `ssh -fNL`. The lifecycle is hardened so a successful command means a
 usable server:
 
-- **Readiness**: after starting `opencode serve`, the command polls
-  `curl -sf http://localhost:4096/api/info` inside the sandbox with backoff
-  (up to ~30s). Success is reported only once the server answers. On
-  timeout, the tail of `/sandbox/.opencode-server.log` is printed and the
-  command exits non-zero.
+- **Readiness**: after starting `opencode serve`, the command probes
+  `http://localhost:4096/api/info` inside the sandbox with backoff (up to
+  ~30s) and checks the HTTP status. Success is reported once the endpoint
+  answers 2xx — or 401/403, because OpenCode 2.x protects `/api/info` and
+  its auth challenge still proves the server is listening. When
+  `OPENCODE_SERVER_PASSWORD` is configured the probe sends basic auth
+  (`opencode` user) so it gets a 200. On timeout, the command stops the
+  server it started and prints a redacted log tail, then exits non-zero.
 - **Idempotency**: if a server already answers `/api/info`, no second
   `opencode serve` is started — the tunnel is simply (re-)established.
 - **Tunnel**: the forward uses `ExitOnForwardFailure=yes` and captures ssh

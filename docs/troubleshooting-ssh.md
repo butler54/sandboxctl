@@ -121,10 +121,15 @@ block). The tunnel itself is an `ssh -fNL` forward from a host port to
 `localhost:4096` inside the sandbox:
 
 - **Readiness**: the command only reports success after the server answers
-  `/api/info` inside the sandbox (polled with backoff, ~30s cap). If it
-  never comes up, the tail of `/sandbox/.opencode-server.log` is printed —
-  read it for the actual `opencode serve` error (bad port, missing binary,
-  crashed startup).
+  `/api/info` inside the sandbox (polled with backoff, ~30s cap). An HTTP
+  401/403 counts as "listening": OpenCode 2.x protects `/api/info`, and the
+  auth challenge still proves the server is up. When
+  `OPENCODE_SERVER_PASSWORD` is configured the probe also sends basic auth
+  so a 200 is returned. If the server never comes up, the command stops the
+  `opencode serve` process it started and prints a **redacted** tail of
+  `/sandbox/.opencode-server.log` — read it for the actual startup error
+  (bad port, missing binary, crashed startup). Credentials are never
+  printed.
 - **Idempotency**: re-running `open --opencode-server` against a sandbox
   whose server is already healthy does **not** start a second server; it
   just re-establishes the tunnel. "Port already in use" errors from the
@@ -134,7 +139,9 @@ block). The tunnel itself is an `ssh -fNL` forward from a host port to
   URL reflects it. The sandbox-side port stays 4096.
 - **Tunnel errors**: ssh runs with `ExitOnForwardFailure=yes` and captured
   stderr, so a failed forward exits non-zero with the ssh error message and
-  the failing command, instead of printing a success banner.
+  the failing command, instead of printing a success banner. A failed launch
+  also stops any `opencode serve` process it started, so no daemon is left
+  behind.
 - **Auth**: set `OPENCODE_SERVER_PASSWORD` in the host environment before
   running `open --opencode-server` to enable basic auth on the server. The
   password is staged into the sandbox's `.bashrc` (base64-encoded) and is

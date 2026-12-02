@@ -2182,6 +2182,101 @@ class TestCreateSandbox:
         # Association recorded for later routing (FR-003)
         assert lookup_gateway_association(config, "test") == "k8s-prod"
 
+    def test_create_persists_opencode_provider_attachments(self, tmp_path: Path) -> None:
+        """The provider identities attached at create are recorded with the association."""
+        from sandboxctl.config import OpencodeConfig, SandboxctlConfig
+        from sandboxctl.policy import lookup_opencode_provider_attachments
+
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                custom_providers={
+                    "example": CustomProviderConfig(
+                        base_url="https://api.example.com/v1",
+                        api_key_env="EXAMPLE_KEY",
+                    )
+                },
+            ),
+        )
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.create.stage_skills", return_value=0),
+            patch("sandboxctl.create.stage_agents", return_value=0),
+            patch("sandboxctl.create.stage_claude_settings"),
+            patch("sandboxctl.create.stage_claude_state"),
+            patch("sandboxctl.create.stage_opencode_config", return_value=False),
+            patch("sandboxctl.create.stage_opencode_plugins", return_value=0),
+            patch("sandboxctl.create.stage_opencode_agents", return_value=0),
+            patch("sandboxctl.create.stage_opencode_commands", return_value=0),
+            patch("sandboxctl.create.stage_credentials", return_value=[]),
+            patch("sandboxctl.create.prepare_policy_for_apply", return_value=tmp_path / "policy.yaml"),
+            patch("sandboxctl.create.plan_providers", return_value=[]),
+            patch("sandboxctl.create.setup_providers", return_value=["example"]),
+            patch("sandboxctl.create.osh.sandbox_create"),
+            patch("sandboxctl.create.osh.policy_set"),
+            patch("sandboxctl.create.osh.update_local_ssh_config"),
+            patch("sandboxctl.create.post_launch_setup"),
+            patch("sandboxctl.create.clone_repos", return_value=[]),
+            patch("sandboxctl.create.generate_workspace"),
+        ):
+            create_sandbox(profile, config, open_editor=False)
+
+        assert lookup_opencode_provider_attachments(config, "test") == {
+            "example": ("https://api.example.com/v1", "EXAMPLE_KEY")
+        }
+
+    def test_create_does_not_persist_unattached_providers(self, tmp_path: Path) -> None:
+        """A provider that was not registered/attached is absent from the record."""
+        from sandboxctl.config import OpencodeConfig, SandboxctlConfig
+        from sandboxctl.policy import lookup_opencode_provider_attachments
+
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                custom_providers={
+                    "enabled-provider": CustomProviderConfig(
+                        base_url="https://enabled.example.com/v1",
+                        api_key_env="ENABLED_KEY",
+                    ),
+                    "disabled-provider": CustomProviderConfig(
+                        base_url="https://disabled.example.com/v1",
+                        api_key_env="DISABLED_KEY",
+                    ),
+                },
+                disabled_providers=["disabled-provider"],
+            ),
+        )
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.create.stage_skills", return_value=0),
+            patch("sandboxctl.create.stage_agents", return_value=0),
+            patch("sandboxctl.create.stage_claude_settings"),
+            patch("sandboxctl.create.stage_claude_state"),
+            patch("sandboxctl.create.stage_opencode_config", return_value=False),
+            patch("sandboxctl.create.stage_opencode_plugins", return_value=0),
+            patch("sandboxctl.create.stage_opencode_agents", return_value=0),
+            patch("sandboxctl.create.stage_opencode_commands", return_value=0),
+            patch("sandboxctl.create.stage_credentials", return_value=[]),
+            patch("sandboxctl.create.prepare_policy_for_apply", return_value=tmp_path / "policy.yaml"),
+            patch("sandboxctl.create.plan_providers", return_value=[]),
+            patch("sandboxctl.create.setup_providers", return_value=["enabled-provider"]),
+            patch("sandboxctl.create.osh.sandbox_create"),
+            patch("sandboxctl.create.osh.policy_set"),
+            patch("sandboxctl.create.osh.update_local_ssh_config"),
+            patch("sandboxctl.create.post_launch_setup"),
+            patch("sandboxctl.create.clone_repos", return_value=[]),
+            patch("sandboxctl.create.generate_workspace"),
+        ):
+            create_sandbox(profile, config, open_editor=False)
+
+        assert lookup_opencode_provider_attachments(config, "test") == {
+            "enabled-provider": ("https://enabled.example.com/v1", "ENABLED_KEY")
+        }
+
     def test_create_unknown_gateway_key_fails_before_provisioning(self, tmp_path: Path) -> None:
         """005 FR-008: an unknown gateway key is loud before anything runs."""
         profile = Profile(
@@ -2757,7 +2852,14 @@ class TestAssociationPreflight:
         mock_delete.assert_not_called()
         sandboxes = json.loads(store.read_text())["sandboxes"]
         assert sandboxes["existing"] == {"profile": "dev"}
-        assert sandboxes["test"] == {"profile": "test", "agent": "opencode"}
+        assert sandboxes["test"] == {
+            "profile": "test",
+            "agent": "opencode",
+            # No custom providers were configured, but the empty set is still
+            # recorded: it proves no provider was attached at create, so a
+            # later provider addition must be refused as a live transition.
+            "opencode_provider_attachments": "{}",
+        }
 
 
 def test_create_injects_mlflow_uri() -> None:

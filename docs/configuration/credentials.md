@@ -187,11 +187,17 @@ provider id, endpoint, and variable name, so it still applies live.
 OpenCode keeps `api_key_env` verbatim, but its custom-provider *identity* has
 the same recreation rule: changing a provider's id, `base_url`, or
 `api_key_env` on a running sandbox requires recreation because the gateway
-attached the old provider and egress rule. Same-endpoint key rotation is still
-a live operation. Doctor compares live provider ownership before injecting a
-key and refuses reusing a variable that the live config assigns to a different
-provider or endpoint. A missing/unreadable live provider identity is unknown
-and fails closed rather than reporting a stale-egress success.
+attached the old provider and egress rule. Create persists the attached
+provider identities in the sandbox association; doctor compares the desired
+set against that record, so enabling a provider that was disabled at create is
+refused even though its block was already declared in the live config. A
+provider add/remove is therefore a recreate operation, not a live push.
+Same-endpoint key rotation is still a live operation. Doctor compares live
+provider ownership before injecting a key and refuses reusing a variable that
+the live config assigns to a different provider or endpoint. For a sandbox
+with no persisted attachment record (pre-upgrade), an absent/unreadable live
+provider identity is unknown and fails closed rather than reporting a
+stale-egress success.
 
 ### OpenCode Providers and Models
 

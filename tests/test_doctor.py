@@ -968,12 +968,31 @@ _PROVIDER_EXPORTS = [
 
 
 def _write_provider_config(tmp_path: Path, profile_body: str = "[opencode]\n") -> SandboxctlConfig:
-    """Write a provider-heavy host config and a ``mybox`` profile."""
+    """Write a provider-heavy host config and a ``mybox`` profile.
+
+    The sandbox is modelled as one created from this profile: the provider
+    identities the gateway would have attached are persisted, so doctor's
+    live-transition guard compares against them rather than treating the
+    (absent) live patch as a first push.
+    """
+    from sandboxctl.create import _planned_opencode_attachment_identity
+    from sandboxctl.policy import record_policy_association
+    from sandboxctl.profile import load_profile
+
     (tmp_path / "config.toml").write_text(_PROVIDER_CONFIG)
     profiles = tmp_path / "profiles"
     profiles.mkdir(exist_ok=True)
     (profiles / "mybox.toml").write_text(profile_body)
-    return load_config(config_dir=tmp_path)
+    cfg = load_config(config_dir=tmp_path)
+    profile = load_profile("mybox", cfg)
+    record_policy_association(
+        cfg,
+        "mybox",
+        "mybox",
+        "opencode",
+        opencode_provider_attachments=_planned_opencode_attachment_identity(cfg, profile),
+    )
+    return cfg
 
 
 def _isolated_env() -> dict[str, str]:
@@ -1084,8 +1103,10 @@ class _FakeBashrcSandbox:
 
 
 class TestProviderCredentialReconcile:
-    def test_provider_switch_missing_credential_aborts_before_mutation(self, tmp_path: Path) -> None:
-        """A -> B must not push B's config when B's key is missing."""
+    def test_missing_provider_credential_aborts_before_mutation(self, tmp_path: Path) -> None:
+        """An attached provider with no key must not get a config push."""
+        from sandboxctl.policy import record_policy_association
+
         alpha = CustomProviderConfig(
             base_url="https://alpha.example/v1",
             models=["m"],
@@ -1104,7 +1125,17 @@ class TestProviderCredentialReconcile:
         )
         profile = Profile(
             name="mybox",
-            opencode=OpencodeProfileConfig(enabled_providers=["beta"]),
+            opencode=OpencodeProfileConfig(enabled_providers=["alpha", "beta"]),
+        )
+        record_policy_association(
+            cfg,
+            "mybox",
+            "mybox",
+            "opencode",
+            opencode_provider_attachments={
+                "alpha": (alpha.base_url, "ALPHA_KEY"),
+                "beta": (beta.base_url, "BETA_KEY"),
+            },
         )
         check = MagicMock()
         check.check_name = "Custom providers"
@@ -1141,6 +1172,8 @@ class TestProviderCredentialReconcile:
 
     def test_partial_injection_aborts_before_config_push_and_revocation(self, tmp_path: Path) -> None:
         """A failed provider injection must not push config or revoke old keys."""
+        from sandboxctl.policy import record_policy_association
+
         alpha = CustomProviderConfig(
             base_url="https://alpha.example/v1",
             models=["m"],
@@ -1160,6 +1193,16 @@ class TestProviderCredentialReconcile:
         profile = Profile(
             name="mybox",
             opencode=OpencodeProfileConfig(enabled_providers=["alpha", "beta"]),
+        )
+        record_policy_association(
+            cfg,
+            "mybox",
+            "mybox",
+            "opencode",
+            opencode_provider_attachments={
+                "alpha": (alpha.base_url, "ALPHA_KEY"),
+                "beta": (beta.base_url, "BETA_KEY"),
+            },
         )
 
         def inject(_name: str, variable: str, _value: str) -> None:
@@ -2728,11 +2771,13 @@ class TestOpenCodeProviderIdentityTransition:
         *,
         checks: list | None = None,
         refresh: MagicMock | None = None,
+        cfg: SandboxctlConfig | None = None,
     ) -> tuple[list[FixResult], list[str], MagicMock, MagicMock]:
-        cfg = SandboxctlConfig(
-            config_dir=tmp_path,
-            opencode=OpencodeConfig(custom_providers={"gateway": provider}),
-        )
+        if cfg is None:
+            cfg = SandboxctlConfig(
+                config_dir=tmp_path,
+                opencode=OpencodeConfig(custom_providers={"gateway": provider}),
+            )
         profile = Profile(name="mybox", agent="opencode")
         scripts: list[str] = []
 
@@ -2849,6 +2894,140 @@ class TestOpenCodeProviderIdentityTransition:
         assert "Recreate the sandbox" in results[0].details
         upsert.assert_not_called()
         refresh.assert_not_called()
+
+    def test_enabling_provider_disabled_at_create_is_refused(self, tmp_path: Path) -> None:
+        """The attachment set, not the declared patch blocks, decides safety."""
+        from sandboxctl.policy import record_policy_association
+
+        gateway = self._provider("https://api.example/v1")
+        second = self._provider("https://second.example/v1", env="SECOND_KEY")
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                custom_providers={"gateway": gateway, "second": second},
+                disabled_providers=["second"],
+            ),
+        )
+        # At create only the enabled provider was registered and attached.
+        record_policy_association(
+            cfg,
+            "mybox",
+            "mybox",
+            "opencode",
+            opencode_provider_attachments={"gateway": (gateway.base_url, "GATEWAY_KEY")},
+        )
+        # Enabling the second provider must not pass just because its block
+        # was already declared in the live OPENCODE_CONFIG_CONTENT.
+        cfg.opencode.disabled_providers = []
+        live = {
+            "gateway": {"baseURL": gateway.base_url, "env": "GATEWAY_KEY"},
+            "second": {"baseURL": second.base_url, "env": "SECOND_KEY"},
+        }
+
+        results, scripts, upsert, refresh = self._fix(tmp_path, second, live, cfg=cfg)
+
+        assert len(results) == 1
+        assert results[0].name == "provider identity"
+        assert results[0].success is False
+        assert "added second" in results[0].details
+        assert "Recreate the sandbox" in results[0].details
+        upsert.assert_not_called()
+        refresh.assert_not_called()
+        assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
+
+    def test_persisted_attachment_endpoint_change_is_refused(self, tmp_path: Path) -> None:
+        old = self._provider("https://old.example/v1")
+        new = self._provider("https://new.example/v1")
+        from sandboxctl.policy import record_policy_association
+
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": new}),
+        )
+        record_policy_association(
+            cfg,
+            "mybox",
+            "mybox",
+            "opencode",
+            opencode_provider_attachments={"gateway": (old.base_url, "GATEWAY_KEY")},
+        )
+        live = {"gateway": {"baseURL": old.base_url, "env": "GATEWAY_KEY"}}
+
+        results, _, upsert, refresh = self._fix(tmp_path, new, live, cfg=cfg)
+
+        assert results[0].success is False
+        assert "changes endpoint" in results[0].details
+        upsert.assert_not_called()
+        refresh.assert_not_called()
+
+    def test_persisted_attachment_removal_is_refused(self, tmp_path: Path) -> None:
+        gateway = self._provider("https://api.example/v1")
+        second = self._provider("https://second.example/v1", env="SECOND_KEY")
+        from sandboxctl.policy import record_policy_association
+
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": gateway}),
+        )
+        record_policy_association(
+            cfg,
+            "mybox",
+            "mybox",
+            "opencode",
+            opencode_provider_attachments={
+                "gateway": (gateway.base_url, "GATEWAY_KEY"),
+                "second": (second.base_url, "SECOND_KEY"),
+            },
+        )
+        live = {
+            "gateway": {"baseURL": gateway.base_url, "env": "GATEWAY_KEY"},
+            "second": {"baseURL": second.base_url, "env": "SECOND_KEY"},
+        }
+
+        results, _, upsert, refresh = self._fix(tmp_path, gateway, live, cfg=cfg)
+
+        assert results[0].success is False
+        assert "removed second" in results[0].details
+        upsert.assert_not_called()
+        refresh.assert_not_called()
+
+    def test_persisted_attachment_same_endpoint_rotation_is_allowed(self, tmp_path: Path) -> None:
+        provider = self._provider("https://api.example/v1")
+        from sandboxctl.policy import record_policy_association
+
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": provider}),
+        )
+        record_policy_association(
+            cfg,
+            "mybox",
+            "mybox",
+            "opencode",
+            opencode_provider_attachments={"gateway": (provider.base_url, "GATEWAY_KEY")},
+        )
+        refresh = MagicMock()
+
+        # The persisted attachment proves the identity; an absent patch alone
+        # is no longer treated as a first push.
+        results, _, _, refresh = self._fix(tmp_path, provider, None, checks=[], refresh=refresh, cfg=cfg)
+
+        assert all(result.success for result in results)
+        refresh.assert_called_once_with("mybox", ANY, ANY, check_live_transition=True)
+
+    def test_absent_patch_with_unknown_attachment_state_requires_recreation(self, tmp_path: Path) -> None:
+        provider = self._provider("https://api.example/v1")
+
+        results, scripts, upsert, refresh = self._fix(tmp_path, provider, None)
+
+        assert len(results) == 1
+        assert results[0].name == "provider identity"
+        assert results[0].success is False
+        assert "attachment state is unknown" in results[0].details
+        assert "Recreate the sandbox" in results[0].details
+        upsert.assert_not_called()
+        refresh.assert_not_called()
+        assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
 
 
 class TestOpenCodeProviderTransitionUnit:

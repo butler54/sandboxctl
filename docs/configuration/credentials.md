@@ -150,6 +150,31 @@ provider — see *Single source for model lists* in the
 > is no longer free). Declare any OpenAI-compatible provider under
 > `[opencode.custom_providers.<id>]` instead.
 
+### pi Provider Credentials (endpoint-versioned)
+
+For `agent = "pi"` sandboxes, the generated `~/.pi/agent/models.json` does not
+reference the configured `api_key_env` verbatim. sandboxctl derives an
+endpoint-specific name instead:
+
+```
+PI_<PROVIDER>_<first8hex(sha256(normalized base_url))>_API_KEY
+```
+
+`<PROVIDER>` comes from `api_key_env` (default `<ID>_API_KEY`) with a trailing
+`_API_KEY` or `_KEY` removed. Normalization lowercases the scheme and host,
+drops a redundant `:443`, and strips a trailing path slash; the path and query
+remain part of the identity. The same endpoint always yields the same name, and
+changing the endpoint always yields a different one.
+
+This makes credential transitions safe: after an endpoint change the new config
+references a variable the old shell does not have, so a stale session fails
+closed instead of sending the previous provider's key to the new endpoint.
+Restart or re-source running sessions to pick up the new export. A safe
+transition is allowed; the one unsafe legacy shape — the same credential
+reference used for a different endpoint — is refused with guidance to recreate
+the sandbox. opencode credentials are unchanged and keep `api_key_env`
+verbatim.
+
 ### OpenCode Providers and Models
 
 Use `[opencode]` to restrict the provider/model picker. These settings are

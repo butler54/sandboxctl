@@ -829,9 +829,12 @@ def open_sandbox(
 
         # Inline PI_OFFLINE/PI_TELEMETRY (#247): the exec machinery runs
         # `bash -lc`, which may not source .bashrc — the inline assignment
-        # makes the offline/telemetry-off guarantees hold for every launch,
-        # while the .bashrc export keeps covering interactive shells.
-        launch = f"cd {quoted_dir} && PI_OFFLINE=1 PI_TELEMETRY=0 pi"
+        # makes the offline/telemetry-off guarantees hold for every launch.
+        # Source .bashrc first so endpoint-versioned provider credentials are
+        # present in a *new* session: doctor --fix re-exports them there, while
+        # a session started before the push stays stale and pi fails closed
+        # (it never falls back to the previous endpoint's key).
+        launch = f". /sandbox/.bashrc >/dev/null 2>&1 || true; cd {quoted_dir} && PI_OFFLINE=1 PI_TELEMETRY=0 pi"
         if new_session:
             typer.echo(f"Launching pi (new session) in: {base_dir}")
             result = osh.sandbox_exec_interactive(name, launch)

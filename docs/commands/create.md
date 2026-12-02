@@ -31,6 +31,12 @@ profile's auto-opens OpenCode. `sandboxctl open` follows the recorded agent
 identity the same way; an edited profile does not relabel an existing
 sandbox.
 
+pi provider credentials are endpoint-versioned
+(`PI_<PROVIDER>_<endpoint-hash>_API_KEY`) rather than using `api_key_env`
+verbatim, so changing a provider's `base_url` can never reuse the previous
+endpoint's key. See
+[pi provider credentials](../configuration/credentials.md#pi-provider-credentials-endpoint-versioned).
+
 ## Preflight checks
 
 Before provisioning anything, create validates the association store and the

@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.0 (2026-12-02)
+
+### Features
+
+- **pi**: Generate provider config from enabled sandboxctl providers
+  ([`aad4663`](https://github.com/butler54/sandboxctl/commit/aad4663a11d2517d55f33ce0c6a787021933b458))
+
+
 ## v2.7.3 (2026-12-02)
 
 ### Bug Fixes

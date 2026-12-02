@@ -1379,6 +1379,38 @@ class TestPiPonytailConfig:
         staged = stage_dir / ".config" / "ponytail" / "config.json"
         assert staged.read_text() == '{"defaultMode": "off"}\n'
 
+    def test_bom_prefixed_config_is_staged_verbatim(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        """Upstream strips a UTF-8 BOM before parsing, so a BOM'd off-config counts as off."""
+        raw = '\ufeff{"defaultMode": "off"}\n'.encode()
+        home = self._write_ponytail_host(tmp_path, None)
+        ponytail_dir = home / ".config" / "ponytail"
+        ponytail_dir.mkdir(parents=True)
+        (ponytail_dir / "config.json").write_bytes(raw)
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with patch("sandboxctl.create.Path.home", return_value=home):
+            assert stage_pi_ponytail_config(stage_dir) is True
+
+        staged = stage_dir / ".config" / "ponytail" / "config.json"
+        assert staged.read_bytes() == raw
+        assert "Warning" not in capsys.readouterr().out
+
+    def test_invalid_utf8_host_config_warns_and_skips(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        """Undecodable bytes warn and skip instead of crashing pi sandbox creation."""
+        home = self._write_ponytail_host(tmp_path, None)
+        ponytail_dir = home / ".config" / "ponytail"
+        ponytail_dir.mkdir(parents=True)
+        (ponytail_dir / "config.json").write_bytes(b'{"defaultMode": "\xff\xfeoff"}\n')
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with patch("sandboxctl.create.Path.home", return_value=home):
+            assert stage_pi_ponytail_config(stage_dir) is False
+
+        assert not (stage_dir / ".config" / "ponytail").exists()
+        assert "could not parse host ponytail config" in capsys.readouterr().out
+
     def test_missing_host_config_is_fine(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         home = self._write_ponytail_host(tmp_path, None)
         stage_dir = tmp_path / "stage"
@@ -1487,12 +1519,13 @@ class TestPiPonytailConfig:
             create_sandbox(profile, config, open_editor=False)  # type: ignore[arg-type]
         return captured["content"]
 
+    @pytest.mark.parametrize("host_content", ['{"defaultMode": "off"}\n', '\ufeff{"defaultMode": "off"}\n'])
     def test_create_stages_ponytail_config_for_pi_agent(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], host_content: str
     ) -> None:
         from sandboxctl.models import SandboxConfig
 
-        home = self._write_ponytail_host(tmp_path, '{"defaultMode": "off"}\n')
+        home = self._write_ponytail_host(tmp_path, host_content)
         profile = Profile(name="test", agent="pi", sandbox=SandboxConfig(image="ghcr.io/org/img:v1"))
         policy_dir = tmp_path / "profiles" / "test"
         policy_dir.mkdir(parents=True)
@@ -1508,7 +1541,7 @@ class TestPiPonytailConfig:
 
         content = self._create_and_capture_ponytail(profile, config, home)
 
-        assert content == '{"defaultMode": "off"}\n'
+        assert content == host_content
         assert "pi ponytail config: staged" in capsys.readouterr().out
 
     def test_create_does_not_stage_ponytail_config_for_opencode_agent(self, tmp_path: Path) -> None:

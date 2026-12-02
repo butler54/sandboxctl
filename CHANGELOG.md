@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.3 (2026-12-02)
+
+### Bug Fixes
+
+- **pi**: Separate ownership, persist agent identity, and complete provider rules
+  ([`09ef5dc`](https://github.com/butler54/sandboxctl/commit/09ef5dc32dee01e5cee64515e3aec6a990ae0297))
+
+
 ## v2.8.2 (2026-12-02)
 
 ### Bug Fixes

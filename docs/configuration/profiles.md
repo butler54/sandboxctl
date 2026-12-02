@@ -297,14 +297,35 @@ file, declare a mismatched `apiKey`, or have no usable models only warn
 while at least one enabled provider is valid. A mismatched provider is
 **never staged**: its injected credential belongs to a different provider,
 so one provider's key must not authenticate against another's endpoint.
-Providers other than the enabled ones in that file are staged verbatim; any
-of them declaring a literal (`${VAR}`-free) `apiKey` triggers a non-fatal
-warning naming the provider, since the value would be copied into the
-sandbox. If the host `settings.json` names a `defaultProvider` that provider
-scope removes (for example a profile enabling only Acme while the host
-default is EnMaaS), `create` replaces it with a validated in-scope provider
-and rewrites `defaultModel`/`enabledModels` from that provider's own models.
-A `defaultProvider` that `models.json` never declares still fails loudly.
+When a configured fallback model list is used, `create` also synthesizes
+those pi-valid model entries into the staged `models.json` (settings and
+models definitions must agree), and malformed model definitions fail loudly
+instead of producing a readiness report with no usable model.
+
+Endpoint identity is validated too: the provider-level `baseUrl` and any
+model-level URL override must use the same scheme/host/port as the
+configured `[opencode.custom_providers.<id>].base_url`; a stale or
+model-specific override is dropped (or fails when no usable provider
+remains) so the injected key cannot travel to another endpoint.
+
+Every staged provider — including ones that are not configured as custom
+providers — must use a credential sandboxctl manages for it. An
+unconfigured provider's `${VAR}`/`$VAR` reference is kept only when that
+provider id owns the variable (for example an OpenAI account backing
+built-in `openai`); a reference borrowed from another provider, or a
+variable sandboxctl does not manage for it, is dropped with a warning. One
+provider's secret is therefore never attached to another provider's
+endpoint. Any remaining provider declaring a literal (non-env-reference)
+`apiKey` triggers a non-fatal warning naming the provider, since the value
+would be copied into the sandbox.
+
+If the host `settings.json` names a `defaultProvider` that provider scope
+removes (for example a profile enabling only Acme while the host default is
+EnMaaS), or a built-in pi provider name that `models.json` does not declare,
+`create` replaces it with a validated in-scope provider and rewrites
+`defaultModel`/`enabledModels` from that provider's own models. A
+non-built-in `defaultProvider` that `models.json` never declares still fails
+loudly.
 `sandboxctl create` stages the host's
 `~/.pi/agent/{models.json,settings.json,advisor.json,APPEND_SYSTEM.md}` into
 `/sandbox/.pi/agent/` — the sandbox image owns the pi binary, its npm

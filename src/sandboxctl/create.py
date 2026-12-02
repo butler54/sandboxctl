@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import typer
 import yaml
@@ -42,9 +43,72 @@ logger = logging.getLogger(__name__)
 _REPO_RE = re.compile(r"^[a-zA-Z0-9._/-]+$")
 
 # pi's models.json apiKey forms that keep secrets out of the staged file: an
-# env-var reference such as ${ENMAAS_KEY} is resolved by pi from the sandbox
-# environment; anything else is a literal copied verbatim into the sandbox.
-_PI_ENV_API_KEY_RE = re.compile(r"^\$\{[^}]+\}$")
+# env-var reference such as ${ENMAAS_KEY} or $ENMAAS_KEY is resolved by pi from
+# the sandbox environment; anything else (including pi's literal $$ / $!
+# escapes and !command forms) is copied verbatim. The captured group is the
+# variable name so staging can verify that the reference is owned by the
+# provider rather than borrowed from another one. Both interpolation spellings
+# must be recognized: otherwise $ACME_KEY on an unconfigured provider would
+# bypass the ownership check and still deliver Acme's key.
+_PI_ENV_API_KEY_RE = re.compile(r"^\$(?:\{([^}]+)\}|([A-Za-z_][A-Za-z0-9_]*))$")
+
+# Built-in provider ids pi can resolve without a models.json entry. A host
+# settings.json may name one as its defaultProvider even when the provider is
+# not declared (or was dropped as unowned); create replaces it with a
+# validated in-scope provider instead of failing on the built-in name.
+_PI_BUILTIN_PROVIDERS = frozenset(
+    {
+        "amazon-bedrock",
+        "anthropic",
+        "ant-ling",
+        "azure",
+        "azure-openai-responses",
+        "baseten",
+        "cerebras",
+        "cloudflare-ai-gateway",
+        "cloudflare-workers-ai",
+        "deepseek",
+        "fireworks",
+        "github-copilot",
+        "google",
+        "google-vertex",
+        "groq",
+        "huggingface",
+        "kimi-coding",
+        "meta",
+        "minimax",
+        "minimax-cn",
+        "mistral",
+        "moonshotai",
+        "moonshotai-cn",
+        "nvidia",
+        "openai",
+        "openai-codex",
+        "opencode",
+        "opencode-go",
+        "openrouter",
+        "qwen-token-plan",
+        "qwen-token-plan-cn",
+        "qwen-token-plan-individual",
+        "qwen-token-plan-individual-cn",
+        "radius",
+        "together",
+        "typesafe",
+        "vercel-ai-gateway",
+        "xai",
+        "xiaomi",
+        "xiaomi-token-plan-ams",
+        "xiaomi-token-plan-cn",
+        "xiaomi-token-plan-sgp",
+        "zai",
+        "zai-coding-cn",
+    }
+)
+
+# model-level keys that can override a provider's base URL. pi's canonical
+# spelling is baseUrl; the other forms are accepted defensively so an
+# alternate spelling cannot smuggle the key past endpoint validation.
+_PI_MODEL_URL_KEYS = ("baseUrl", "baseURL", "base_url", "url")
 
 # Backward-compatible model IDs used when no account-specific list is configured.
 # Newer models should be added through [opencode.openai_models] in config.toml.
@@ -464,22 +528,105 @@ def stage_opencode_commands(stage_dir: Path) -> int:
 def _pi_provider_model_ids(models_data: object, provider_id: str) -> list[str]:
     """Model ids declared by a provider in a parsed models.json.
 
-    pi's models.json declares each provider's models as either plain id
-    strings or objects with an ``id`` key; both forms are collected so the
-    minimal-settings fallback can mirror what pi will actually read.
+    pi's models.json schema requires every ``models`` entry to be an object
+    with a non-empty string ``id`` (plain strings are rejected by pi). Ids are
+    collected so the minimal-settings fallback can mirror what pi actually
+    reads.
+
+    Malformed definitions fail loudly instead of being silently ignored: a
+    provider whose ``models`` is not a list, or whose entry has no non-empty
+    string ``id`` / is not an object, cannot be loaded by pi. Staging it would
+    leave doctor reporting ready while pi has no usable model.
     """
     providers = models_data.get("providers") if isinstance(models_data, dict) else None
     entry = providers.get(provider_id) if isinstance(providers, dict) else None
     models = entry.get("models") if isinstance(entry, dict) else None
-    if not isinstance(models, list):
+    if models is None:
         return []
+    if not isinstance(models, list):
+        msg = f"pi models.json providers.{provider_id}.models must be a list"
+        raise PiProviderError(msg, [f"pi-models-{provider_id}"])
     ids: list[str] = []
-    for model in models:
-        if isinstance(model, str):
-            ids.append(model)
-        elif isinstance(model, dict) and isinstance(model.get("id"), str):
-            ids.append(model["id"])
+    for index, model in enumerate(models):
+        model_id = model.get("id") if isinstance(model, dict) else None
+        if not isinstance(model_id, str) or not model_id.strip():
+            msg = (
+                f"pi models.json providers.{provider_id}.models[{index}] must be an object with a non-empty string 'id'"
+            )
+            raise PiProviderError(msg, [f"pi-models-{provider_id}"])
+        ids.append(model_id)
     return ids
+
+
+def _pi_synthesize_models(provider: ResolvedCustomProvider, model_ids: list[str]) -> list[dict]:
+    """Synthesize pi-valid model entries for a provider's fallback model ids.
+
+    A configured fallback (``[opencode.custom_providers.<id>].models`` or the
+    EnMaaS curated defaults) is written into ``settings.json`` as
+    defaultModel/enabledModels. pi also needs the same models registered in
+    ``models.json``; without them the settings name models pi cannot resolve.
+    The synthesized entries use pi's object form and are validated by the
+    same ``_pi_provider_model_ids`` parser before staging.
+    """
+    entries: list[dict] = []
+    for model_id in model_ids:
+        entry: dict = {"id": model_id, "name": model_id}
+        context_window = provider.context_windows.get(model_id)
+        if context_window is not None:
+            entry["contextWindow"] = context_window
+        entries.append(entry)
+    return entries
+
+
+def _pi_url_identity(value: object) -> tuple[str, str, int] | None:
+    """Return (scheme, host, port) for an HTTP(S) URL, or None when invalid.
+
+    Only the endpoint identity is compared (not the path): pi is allowed to
+    use a different path on the configured host, but a credential must never
+    travel to a different scheme/host/port than the provider config declares.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname.lower() if parsed.hostname else ""
+    if scheme not in ("http", "https") or not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, host, port
+
+
+def _pi_provider_endpoint_mismatch(entry: dict, provider: ResolvedCustomProvider) -> bool:
+    """Whether a provider entry (or a model override) targets another endpoint.
+
+    The provider-level ``baseUrl`` must match the configured endpoint's
+    scheme/host/port. Every model that declares its own URL must match too:
+    a model-level override is an effective endpoint change and would receive
+    the injected credential even when the provider-level URL looks correct.
+    """
+    expected = _pi_url_identity(provider.base_url)
+    if expected is None:
+        return True
+    if _pi_url_identity(entry.get("baseUrl")) != expected:
+        return True
+    models = entry.get("models")
+    if not isinstance(models, list):
+        return False
+    for model in models:
+        if not isinstance(model, dict):
+            continue
+        for key in _PI_MODEL_URL_KEYS:
+            if key in model and _pi_url_identity(model.get(key)) != expected:
+                return True
+    return False
 
 
 def _pi_settings_model_ids(models_data: object, provider: ResolvedCustomProvider) -> list[str]:
@@ -551,6 +698,24 @@ def _reject_pi_symlink(path: Path) -> None:
         raise ValueError(msg)
 
 
+def _pi_api_key_env_name(entry: object) -> str | None:
+    """The environment variable named by an apiKey reference, or None.
+
+    Returns None for literals and other pi key forms (``$$``, ``$!``,
+    ``!command``). The variable name is not a secret; the apiKey value itself
+    never leaves this function.
+    """
+    if not isinstance(entry, dict):
+        return None
+    api_key = entry.get("apiKey")
+    if not isinstance(api_key, str):
+        return None
+    match = _PI_ENV_API_KEY_RE.match(api_key)
+    if match is None:
+        return None
+    return match.group(1) or match.group(2)
+
+
 def _has_literal_api_key(entry: object) -> bool:
     """Whether a provider entry declares a literal (non env-ref) apiKey.
 
@@ -614,9 +779,10 @@ class PiProviderError(ValueError):
 
     Carries the doctor readiness marker ``pi-provider`` plus per-provider
     markers in ``markers`` (``pi-provider-<id>`` for a missing entry,
-    ``pi-apikey-<id>`` for an apiKey mismatch, ``pi-models-<id>`` for a
-    provider with no usable model definitions), so doctor readiness can
-    report the failure class per provider without string-matching messages.
+    ``pi-apikey-<id>`` for an apiKey mismatch, ``pi-endpoint-<id>`` for a
+    base URL/model endpoint mismatch, ``pi-models-<id>`` for a provider with
+    no usable or malformed model definitions), so doctor readiness can report
+    the failure class per provider without string-matching messages.
     """
 
     readiness_marker = "pi-provider"
@@ -644,6 +810,7 @@ class _PiProviderStatus:
     valid: tuple[str, ...] = ()
     missing: tuple[str, ...] = ()
     mismatched: tuple[str, ...] = ()
+    endpoint_mismatched: tuple[str, ...] = ()
     unusable: tuple[str, ...] = ()
 
 
@@ -654,15 +821,19 @@ def _classify_pi_providers(
     """Classify every enabled custom provider against the parsed models.json.
 
     A provider is valid only when its entry exists, its ``apiKey`` is exactly
-    ``${<api_key_env>}``, and it declares usable model definitions (see
-    ``_pi_settings_model_ids``). Mismatched entries are never staged because
-    the injected credential belongs to a different provider.
+    ``${<api_key_env>}``, its effective endpoint matches the configured
+    ``base_url`` (including model-level URL overrides), and it declares
+    usable model definitions (see ``_pi_settings_model_ids``). Mismatched
+    entries are never staged because either the injected credential belongs
+    to a different provider or it would travel to an endpoint this provider
+    does not own.
     """
     entries = models_data.get("providers") if isinstance(models_data, dict) else None
     entries = entries if isinstance(entries, dict) else {}
     valid: list[str] = []
     missing: list[str] = []
     mismatched: list[str] = []
+    endpoint_mismatched: list[str] = []
     unusable: list[str] = []
     for provider_id, provider in providers.items():
         entry = entries.get(provider_id)
@@ -670,6 +841,8 @@ def _classify_pi_providers(
             missing.append(provider_id)
         elif entry.get("apiKey") != f"${{{provider.api_key_env}}}":
             mismatched.append(provider_id)
+        elif _pi_provider_endpoint_mismatch(entry, provider):
+            endpoint_mismatched.append(provider_id)
         elif not _pi_settings_model_ids(models_data, provider):
             unusable.append(provider_id)
         else:
@@ -678,6 +851,7 @@ def _classify_pi_providers(
         valid=tuple(valid),
         missing=tuple(missing),
         mismatched=tuple(mismatched),
+        endpoint_mismatched=tuple(endpoint_mismatched),
         unusable=tuple(unusable),
     )
 
@@ -725,6 +899,13 @@ def _load_and_validate_pi_models_json(
                 for provider_id in sorted(status.mismatched)
             ),
             *(
+                f"providers.{provider_id}: effective endpoint does not match the "
+                f"configured base_url {providers[provider_id].base_url!r} "
+                "(provider-level baseUrl and model-level URL overrides must use "
+                "the same scheme/host/port)"
+                for provider_id in sorted(status.endpoint_mismatched)
+            ),
+            *(
                 f"providers.{provider_id}: no usable models list in models.json and no "
                 "configured models for the provider (add the models pi should use)"
                 for provider_id in sorted(status.unusable)
@@ -739,6 +920,7 @@ def _load_and_validate_pi_models_json(
             msg,
             [f"pi-provider-{p}" for p in sorted(status.missing)]
             + [f"pi-apikey-{p}" for p in sorted(status.mismatched)]
+            + [f"pi-endpoint-{p}" for p in sorted(status.endpoint_mismatched)]
             + [f"pi-models-{p}" for p in sorted(status.unusable)],
         )
     # At least one enabled provider is present and valid: the remaining
@@ -754,6 +936,13 @@ def _load_and_validate_pi_models_json(
         logger.warning(
             "pi models.json providers.%s.apiKey is not the expected env-var "
             "reference; the provider is not staged for pi (%s)",
+            provider_id,
+            models_src,
+        )
+    for provider_id in status.endpoint_mismatched:
+        logger.warning(
+            "pi models.json providers.%s effective endpoint does not match its "
+            "configured base_url; the provider is not staged for pi (%s)",
             provider_id,
             models_src,
         )
@@ -780,9 +969,10 @@ def validate_pi_models_json(
     between the two callers.
 
     A provider passes when it is present in ``models.json`` with an
-    ``apiKey`` of exactly ``${<api_key_env>}`` and has usable model
-    definitions (its models.json ``models`` list, its configured models, or —
-    for EnMaaS only — the curated defaults). Returns
+    ``apiKey`` of exactly ``${<api_key_env>}``, an effective endpoint matching
+    the configured ``base_url`` (provider-level and model-level URLs), and
+    usable model definitions (its models.json ``models`` list, its configured
+    models, or — for EnMaaS only — the curated defaults). Returns
     ``(models_data, valid_provider_ids)``. Raises FileNotFoundError (missing
     file), PiModelsJsonError (bad JSON / not an object), or PiProviderError
     (no usable enabled provider). The apiKey value is never echoed: a
@@ -822,6 +1012,60 @@ def _literal_pi_provider_ids(providers: dict, exclude: set[str] | None = None) -
     ]
 
 
+def _pi_credential_env_owners(config: SandboxctlConfig) -> dict[str, set[str]]:
+    """Map every sandboxctl-managed credential env var to the provider ids it backs.
+
+    Custom providers own their configured ``api_key_env``. OpenAI accounts own
+    ``OPENAI_API_KEY_<NAME>`` for the generated ``openai-<name>`` provider, and
+    the first account also owns the built-in ``openai`` provider's
+    ``OPENAI_API_KEY`` alias. Staging checks this map so an unconfigured
+    provider cannot reference a variable that belongs to somebody else.
+    """
+    owners: dict[str, set[str]] = {}
+    for provider_id, provider in resolved_custom_providers(config.opencode).items():
+        owners.setdefault(provider.api_key_env, set()).add(provider_id)
+    accounts = getattr(config.opencode, "openai_accounts", [])
+    if isinstance(accounts, list):
+        for index, account in enumerate(accounts):
+            if not isinstance(account, str):
+                continue
+            suffix = re.sub(r"[^A-Z0-9]", "_", account.upper())
+            generated_id = re.sub(r"[^a-z0-9-]", "-", f"openai-{account.lower()}")
+            owners.setdefault(f"OPENAI_API_KEY_{suffix}", set()).add(generated_id)
+            if index == 0:
+                owners.setdefault("OPENAI_API_KEY", set()).add("openai")
+    return owners
+
+
+def _pi_credential_reference_issue(
+    provider_id: str,
+    entry: object,
+    configured_provider_ids: set[str],
+    owners: dict[str, set[str]],
+) -> str | None:
+    """Why an unconfigured provider's apiKey env reference must not be staged.
+
+    A configured provider's reference was already validated against its own
+    ``api_key_env``. An unconfigured provider may only use a managed variable
+    when the same provider id owns it (an explicit alias, e.g. an OpenAI
+    account backing built-in ``openai``). A reference to another provider's
+    variable is borrowed and would send that provider's secret to this
+    endpoint; a variable sandboxctl does not manage is unowned and cannot be
+    verified. Both are refused (None means the reference is acceptable).
+    """
+    variable = _pi_api_key_env_name(entry)
+    if variable is None:
+        return None
+    if provider_id in configured_provider_ids:
+        return None
+    if provider_id in owners.get(variable, set()):
+        return None
+    if variable in owners:
+        other_owners = ", ".join(sorted(owners[variable]))
+        return f"references {variable}, which belongs to {other_owners} (borrowed credential)"
+    return f"references {variable}, which sandboxctl does not manage for this provider (unowned credential)"
+
+
 def _sanitize_pi_models_scope(
     models_data: dict,
     config: SandboxctlConfig,
@@ -833,16 +1077,20 @@ def _sanitize_pi_models_scope(
 
     Staging copies the host ``models.json``, so any provider it declares is
     visible inside the sandbox. Providers in ``exclude`` (enabled providers
-    whose apiKey does not match their configured ``${<api_key_env>}``) are
-    always dropped: their injected credential belongs to a different
-    provider, so staging them would let one provider's secret authenticate
-    against another's endpoint. With a resolved profile, providers outside
-    the effective allowlist/denylist are dropped too so a pi re-stage can
-    never widen credential availability. With no profile the scope is
-    unknown: an env-reference-only file is safe to stage, but a literal
-    ``apiKey`` is an actual provider secret and staging it would leak a
-    credential with no way to tell whether the sandbox is entitled to it.
-    Refuse loudly instead.
+    whose apiKey does not match their configured ``${<api_key_env>}`` or whose
+    effective endpoint differs) are always dropped: their injected credential
+    belongs to a different provider or would travel to an endpoint this
+    provider does not own, so staging them would let one provider's secret
+    authenticate against another's endpoint. With a resolved profile,
+    providers outside the effective allowlist/denylist are dropped too so a pi
+    re-stage can never widen credential availability. With no profile the
+    scope is unknown, so literal ``apiKey`` values are refused outright.
+
+    Every remaining provider — configured or not — is also checked against
+    the managed credential-ownership map: an env reference borrowed from a
+    different provider, or a variable sandboxctl does not manage for it, is
+    dropped with a warning. Configuring pi must never attach another
+    provider's secret to an arbitrary endpoint.
 
     Returns True when the models data was modified.
     """
@@ -851,15 +1099,32 @@ def _sanitize_pi_models_scope(
         return False
 
     excluded = exclude or set()
+    configured_ids = set(resolved_custom_providers(config.opencode))
+    owners = _pi_credential_env_owners(config)
+    drop_reasons: dict[str, str] = {}
+
+    allowlist, disabled = _provider_credential_scope(config, profile)
+    for provider_id, entry in providers.items():
+        if provider_id in excluded:
+            drop_reasons[provider_id] = "mismatched apiKey or endpoint"
+            continue
+        if profile is not None and not _in_scope({provider_id}, allowlist, disabled):
+            drop_reasons[provider_id] = "outside the profile credential scope"
+            continue
+        issue = _pi_credential_reference_issue(provider_id, entry, configured_ids, owners)
+        if issue is not None:
+            drop_reasons[provider_id] = issue
+
+    for provider_id, reason in drop_reasons.items():
+        providers.pop(provider_id, None)
+        logger.warning(
+            "pi models.json provider %r was not staged: %s (%s)",
+            provider_id,
+            reason,
+            models_src,
+        )
+
     if profile is None:
-        dropped = [provider_id for provider_id in providers if provider_id in excluded]
-        for provider_id in dropped:
-            providers.pop(provider_id, None)
-        if dropped:
-            logger.warning(
-                "pi models.json provider(s) with a mismatched apiKey were not staged: %s",
-                ", ".join(sorted(dropped)),
-            )
         literal = _literal_pi_provider_ids(providers)
         if literal:
             declared = ", ".join(sorted(literal))
@@ -871,23 +1136,7 @@ def _sanitize_pi_models_scope(
                 "${MY_PROVIDER_API_KEY} instead of literal apiKey values."
             )
             raise ValueError(msg)
-        return bool(dropped)
-
-    allowlist, disabled = _provider_credential_scope(config, profile)
-    dropped = [
-        provider_id
-        for provider_id in providers
-        if provider_id in excluded or not _in_scope({provider_id}, allowlist, disabled)
-    ]
-    for provider_id in dropped:
-        providers.pop(provider_id, None)
-    if dropped:
-        logger.warning(
-            "pi models.json provider(s) with a mismatched apiKey or outside the profile "
-            "credential scope were not staged: %s",
-            ", ".join(sorted(dropped)),
-        )
-    return bool(dropped)
+    return bool(drop_reasons)
 
 
 def _select_pi_default_provider(valid_provider_ids: list[str]) -> str:
@@ -915,8 +1164,10 @@ def _pi_default_is_stageable(
 
     Non-configurable providers that remain in models.json (built-in providers
     such as ``openai``) are left alone. A configured provider must also be
-    validated — present, credential-matched, and with usable models — so a
-    host default that ``create`` can never use is replaced instead of staged.
+    validated — present, credential-matched, endpoint-matched, and with usable
+    models — so a host default that ``create`` can never use is replaced
+    instead of staged. A built-in name that models.json never declares is
+    handled by the caller as a replaceable default, not a hard failure.
     """
     if provider_id not in staged_provider_ids:
         return False
@@ -958,9 +1209,11 @@ def _plan_pi_staging(
     """Plan the exact pi models/settings staged by ``create`` (no writes).
 
     Shared by ``stage_pi_config`` and doctor's readiness probe so both callers
-    agree: only validated in-scope providers are staged, and a host
-    defaultProvider that would be dropped is replaced by a validated in-scope
-    provider with that provider's own model selection. Returns
+    agree: only validated in-scope providers are staged, a host defaultProvider
+    that would be dropped (including a built-in name absent from models.json)
+    is replaced by a validated in-scope provider with that provider's own
+    model selection, fallback models are synthesized into models.json, and
+    optional config symlinks are rejected. Returns
     ``(models_data, settings, models_modified)``.
     """
     custom_providers = _pi_enabled_custom_providers(config, profile)
@@ -977,6 +1230,10 @@ def _plan_pi_staging(
     if models_src.is_symlink():
         msg = f"pi config file is a symlink: {models_src}"
         raise PiModelsJsonError(msg)
+    # Optional files are validated in the shared plan too: doctor must report
+    # the same symlink failure create would hit instead of reporting ready.
+    for filename in ("advisor.json", "APPEND_SYSTEM.md"):
+        _reject_pi_symlink(pi_src / filename)
     models_data, status = _load_and_validate_pi_models_json(models_src, custom_providers)
     original_provider_ids = set(models_data["providers"]) if isinstance(models_data.get("providers"), dict) else set()
     models_modified = _sanitize_pi_models_scope(
@@ -984,7 +1241,7 @@ def _plan_pi_staging(
         config,
         profile,
         models_src,
-        exclude=set(status.mismatched),
+        exclude=set(status.mismatched) | set(status.endpoint_mismatched),
     )
     staged_providers = models_data.get("providers")
     staged_provider_ids = set(staged_providers) if isinstance(staged_providers, dict) else set()
@@ -994,6 +1251,25 @@ def _plan_pi_staging(
         # sanitation keeps them. Fail loud rather than stage an unusable file.
         msg = "pi staging dropped every validated custom provider from the staged models.json"
         raise PiProviderError(msg, ["pi-provider"])
+
+    # A staged provider with malformed model definitions would make pi reject
+    # the file (or expose no model at all): validate every remaining provider,
+    # not just the configured ones.
+    if isinstance(staged_providers, dict):
+        for provider_id in sorted(staged_providers):
+            _pi_provider_model_ids(models_data, provider_id)
+
+    # A provider validated through its configured fallback models still needs
+    # those models registered in models.json for pi to resolve them. Synthesize
+    # pi-valid object entries and record that the staged file changed.
+    if isinstance(staged_providers, dict):
+        for provider_id in valid_provider_ids:
+            if _pi_provider_model_ids(models_data, provider_id):
+                continue
+            model_ids = _pi_settings_model_ids(models_data, custom_providers[provider_id])
+            staged_providers[provider_id]["models"] = _pi_synthesize_models(custom_providers[provider_id], model_ids)
+            models_modified = True
+
     _warn_pi_literal_api_keys(
         staged_providers if isinstance(staged_providers, dict) else {},
         models_src,
@@ -1017,7 +1293,7 @@ def _plan_pi_staging(
             set(custom_providers),
         )
     ):
-        if default_provider not in original_provider_ids:
+        if default_provider not in original_provider_ids and default_provider not in _PI_BUILTIN_PROVIDERS:
             declared = ", ".join(sorted(staged_provider_ids)) or "none"
             msg = (
                 f"Host pi settings.json defaultProvider '{default_provider}' is not a "
@@ -1045,12 +1321,15 @@ def stage_pi_config(stage_dir: Path, config: SandboxctlConfig, profile: Profile 
     into /sandbox/.pi/agent/. models.json is required — pi cannot reach any
     model without it — and validated against the profile's effective
     enabled custom providers: at least one of them must be present in the
-    file's ``providers`` with an ``apiKey`` of exactly ``${<api_key_env>}``
-    and usable model definitions (see ``_pi_enabled_custom_providers``).
-    Mismatched providers and providers outside the profile scope are dropped
-    from the staged models.json; a host defaultProvider that would be
-    dropped is replaced by a validated in-scope provider. advisor.json /
-    APPEND_SYSTEM.md are optional (skipped silently when absent).
+    file's ``providers`` with an ``apiKey`` of exactly ``${<api_key_env>}``,
+    an effective endpoint matching the configured base_url, and usable model
+    definitions (see ``_pi_enabled_custom_providers``). Mismatched,
+    endpoint-mismatched, borrowed-credential, and out-of-scope providers are
+    dropped from the staged models.json; a host defaultProvider that would be
+    dropped (including a built-in name absent from models.json) is replaced
+    by a validated in-scope provider, and fallback models are synthesized
+    into models.json. advisor.json / APPEND_SYSTEM.md are optional (skipped
+    silently when absent), but a symlink to either is rejected.
 
     settings.json is copied with the image-owned keys (packages, changelog
     bookkeeping) stripped — the image's own declarations live in

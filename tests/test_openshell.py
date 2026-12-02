@@ -16,7 +16,7 @@ from sandboxctl.openshell import (
     ensure_ssh_keepalive,
     gateway_status,
     provider_create,
-    provider_identity_from_profile,
+    provider_identity_from_adc_profile,
     provider_profile_import,
     sandbox_create,
     sandbox_delete,
@@ -29,6 +29,7 @@ from sandboxctl.openshell import (
     sandbox_wait_deleted,
     ssh_alias_ambiguity,
     update_local_ssh_config,
+    verify_provider_reuse,
 )
 from sandboxctl.provider_profiles import GOOGLE_VERTEX_AI_PROFILE
 
@@ -991,13 +992,24 @@ class TestProviderCreate:
             assert "--type" in create_cmd
             assert "google-vertex-ai" in create_cmd
 
-    def test_already_exists_with_verified_identity_is_reused(self) -> None:
-        """A pinned provider is reused only when its recorded identity matches (#121)."""
-        identity = provider_identity_from_profile(
-            "google-vertex-ai",
-            ("GOOGLE_VERTEX_AI_SERVICE_ACCOUNT_TOKEN",),
-            GOOGLE_VERTEX_AI_PROFILE,
+    def test_already_exists_with_verified_adc_identity_rotates_refresh_material(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A pinned ADC provider is rotated to the current gcloud account (#ADC-reuse)."""
+        adc_path = tmp_path / "application_default_credentials.json"
+        adc_path.write_text(
+            json.dumps(
+                {
+                    "type": "authorized_user",
+                    "client_id": "test-client-id.apps.googleusercontent.com",
+                    "client_secret": "test-client-secret",
+                    "refresh_token": "test-refresh-token",
+                }
+            )
         )
+        monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(adc_path))
+        identity = provider_identity_from_adc_profile("google-vertex-ai", GOOGLE_VERTEX_AI_PROFILE)
+        assert identity.credential_keys == ("GOOGLE_VERTEX_AI_TOKEN",)
         responses = [
             MagicMock(returncode=0, stdout="", stderr=""),
             MagicMock(returncode=1, stdout="", stderr="message: provider already exists"),
@@ -1009,7 +1021,60 @@ class TestProviderCreate:
                             {
                                 "name": "vertex-claude",
                                 "type": "google-vertex-ai",
-                                "credential_keys": ["GOOGLE_VERTEX_AI_SERVICE_ACCOUNT_TOKEN"],
+                                "credential_keys": ["GOOGLE_VERTEX_AI_TOKEN"],
+                                "config_keys": [],
+                                "labels": {_PROVIDER_IDENTITY_LABEL: identity.digest()},
+                            }
+                        ],
+                        "next_page_token": "",
+                    }
+                ),
+                stderr="",
+            ),
+            MagicMock(returncode=0, stdout="configured", stderr=""),
+            MagicMock(returncode=0, stdout="rotated", stderr=""),
+        ]
+        with patch("sandboxctl.openshell._run", side_effect=responses) as mock_run:
+            provider_create("vertex-claude", "google-vertex-ai", from_gcloud_adc=True, identity=identity)
+
+        calls = [call[0][0] for call in mock_run.call_args_list]
+        assert calls[-2][:4] == ["openshell", "provider", "refresh", "configure"]
+        assert calls[-2][calls[-2].index("--credential-key") + 1] == "GOOGLE_VERTEX_AI_TOKEN"
+        assert calls[-2][calls[-2].index("--strategy") + 1] == "oauth2_refresh_token"
+        assert "client_id=test-client-id.apps.googleusercontent.com" in calls[-2]
+        assert calls[-1] == [
+            "openshell",
+            "provider",
+            "refresh",
+            "rotate",
+            "vertex-claude",
+            "--credential-key",
+            "GOOGLE_VERTEX_AI_TOKEN",
+        ]
+        # Secrets use the env indirection, never argv.
+        assert not any("test-client-secret" in arg or "test-refresh-token" in arg for arg in calls[-2])
+        configure_env = mock_run.call_args_list[-2].kwargs["env"]
+        assert configure_env["_SANDBOXCTL_GCLOUD_ADC_CLIENT_SECRET"] == "test-client-secret"
+        assert configure_env["_SANDBOXCTL_GCLOUD_ADC_REFRESH_TOKEN"] == "test-refresh-token"
+
+    def test_already_exists_with_missing_adc_fails_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without current ADC, a pinned ADC provider is never reused."""
+        monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(tmp_path / "missing.json"))
+        identity = provider_identity_from_adc_profile("google-vertex-ai", GOOGLE_VERTEX_AI_PROFILE)
+        responses = [
+            MagicMock(returncode=0, stdout="", stderr=""),
+            MagicMock(returncode=1, stdout="", stderr="message: provider already exists"),
+            MagicMock(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "providers": [
+                            {
+                                "name": "vertex-claude",
+                                "type": "google-vertex-ai",
+                                "credential_keys": ["GOOGLE_VERTEX_AI_TOKEN"],
                                 "config_keys": [],
                                 "labels": {_PROVIDER_IDENTITY_LABEL: identity.digest()},
                             }
@@ -1020,8 +1085,82 @@ class TestProviderCreate:
                 stderr="",
             ),
         ]
-        with patch("sandboxctl.openshell._run", side_effect=responses):
-            provider_create("vertex-claude", "google-vertex-ai", from_gcloud_adc=True, identity=identity)
+        with patch("sandboxctl.openshell._run", side_effect=responses) as mock_run:
+            with pytest.raises(SandboxError, match="cannot read gcloud Application Default Credentials"):
+                provider_create("vertex-claude", "google-vertex-ai", from_gcloud_adc=True, identity=identity)
+
+        calls = [call[0][0] for call in mock_run.call_args_list]
+        assert not any("refresh" in call for call in calls)
+
+    def test_verify_replaces_unpinned_mismatched_provider(self) -> None:
+        """An unpinned provider is verified-deleted before recreation."""
+        requested = ProviderIdentity(provider_type="my-llm", credential_keys=("MY_LLM_API_KEY",))
+        existing = {
+            "name": "my-llm",
+            "type": "my-llm",
+            "credential_keys": ["MY_LLM_API_KEY"],
+            "config_keys": [],
+            "labels": {_PROVIDER_IDENTITY_LABEL: "obsolete-digest"},
+        }
+        with (
+            patch("sandboxctl.openshell._lookup_existing_provider", side_effect=[existing, None]),
+            patch("sandboxctl.openshell._run", return_value=MagicMock(returncode=0, stdout="", stderr="")) as mock_run,
+        ):
+            assert verify_provider_reuse("my-llm", requested) is False
+
+        assert mock_run.call_args[0][0] == ["openshell", "provider", "delete", "my-llm"]
+
+    def test_verify_replaces_unlabelled_unpinned_provider(self) -> None:
+        """A provider predating identity labels can be upgraded without manual deletion."""
+        requested = ProviderIdentity(provider_type="my-llm", credential_keys=("MY_LLM_API_KEY",))
+        existing = {
+            "name": "my-llm",
+            "type": "my-llm",
+            "credential_keys": ["MY_LLM_API_KEY"],
+            "config_keys": [],
+        }
+        with (
+            patch("sandboxctl.openshell._lookup_existing_provider", side_effect=[existing, None]),
+            patch("sandboxctl.openshell._run", return_value=MagicMock(returncode=0, stdout="", stderr="")),
+        ):
+            assert verify_provider_reuse("my-llm", requested) is False
+
+    def test_verify_pinned_mismatched_provider_still_fails_closed(self) -> None:
+        """A pinned provider cannot be replaced; the mismatch is fatal."""
+        requested = ProviderIdentity(provider_type="my-llm", credential_keys=("MY_LLM_API_KEY",))
+        existing = {
+            "name": "my-llm",
+            "type": "my-llm",
+            "credential_keys": ["MY_LLM_API_KEY"],
+            "config_keys": [],
+            "labels": {_PROVIDER_IDENTITY_LABEL: "obsolete-digest"},
+        }
+        with (
+            patch("sandboxctl.openshell._lookup_existing_provider", return_value=existing),
+            patch(
+                "sandboxctl.openshell._run",
+                return_value=MagicMock(returncode=1, stdout="", stderr="provider is pinned"),
+            ),
+            pytest.raises(SandboxError, match="pinned or the gateway refused to delete it"),
+        ):
+            verify_provider_reuse("my-llm", requested)
+
+    def test_verify_matching_provider_is_not_deleted(self) -> None:
+        identity = provider_identity_from_adc_profile("google-vertex-ai", GOOGLE_VERTEX_AI_PROFILE)
+        existing = {
+            "name": "vertex-claude",
+            "type": "google-vertex-ai",
+            "credential_keys": ["GOOGLE_VERTEX_AI_TOKEN"],
+            "config_keys": [],
+            "labels": {_PROVIDER_IDENTITY_LABEL: identity.digest()},
+        }
+        with (
+            patch("sandboxctl.openshell._lookup_existing_provider", return_value=existing),
+            patch("sandboxctl.openshell._run") as mock_run,
+        ):
+            assert verify_provider_reuse("vertex-claude", identity) is True
+
+        mock_run.assert_not_called()
 
     def test_same_reference_rotation_updates_pinned_provider(self) -> None:
         """A rotated secret under an unchanged reference must be pushed to the provider."""

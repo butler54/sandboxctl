@@ -455,9 +455,12 @@ network_policies:
         ):
             setup_providers(config, profile=profile)
 
-        mock_create.assert_any_call(expected_name, "my-llm", f"{expected}=sk-custom", gateway=None, identity=ANY)
-        profile_yaml = yaml.safe_load((tmp_path / "providers" / "my-llm.yaml").read_text())
+        mock_create.assert_any_call(expected_name, expected_name, f"{expected}=sk-custom", gateway=None, identity=ANY)
+        profile_yaml = yaml.safe_load((tmp_path / "providers" / f"{expected_name}.yaml").read_text())
+        assert profile_yaml["id"] == expected_name
         assert profile_yaml["credentials"][0]["env_vars"] == [expected]
+        # pi has its own profile id; the canonical OpenCode profile is untouched.
+        assert not (tmp_path / "providers" / "my-llm.yaml").exists()
 
     def test_pi_and_opencode_same_endpoint_use_distinct_gateway_providers(self, tmp_path: Path) -> None:
         """Both agents may target one endpoint without sharing a provider identity.
@@ -469,12 +472,19 @@ network_policies:
         config = _config_with_custom_providers(tmp_path)
         opencode_profile = Profile(name="oc", agent="opencode")
         pi_profile = Profile(name="pi", agent="pi")
-        opencode_plan = next(p for p in plan_providers(config, profile=opencode_profile) if p.create_type == "my-llm")
-        pi_plan = next(p for p in plan_providers(config, profile=pi_profile) if p.create_type == "my-llm")
+        opencode_plan = next(p for p in plan_providers(config, profile=opencode_profile) if p.name == "my-llm")
+        pi_plan = next(
+            p for p in plan_providers(config, profile=pi_profile) if p.create_type is not None and p.name != "my-llm"
+        )
 
         assert opencode_plan.name == "my-llm"
         assert pi_plan.name != opencode_plan.name
-        assert pi_plan.create_type == opencode_plan.create_type == "my-llm"
+        # Distinct credential references must own distinct provider profiles:
+        # sharing one profile id let either agent's import rewrite the other's
+        # credential declaration and composed egress policy.
+        assert opencode_plan.profile_id == opencode_plan.create_type == "my-llm"
+        assert pi_plan.profile_id == pi_plan.create_type == pi_plan.name
+        assert opencode_plan.yaml_path != pi_plan.yaml_path
         opencode_identity = _provider_plan_identity(opencode_plan)
         pi_identity = _provider_plan_identity(pi_plan)
         assert opencode_identity is not None and pi_identity is not None
@@ -539,6 +549,15 @@ network_policies:
             ("MY_LLM_API_KEY",),
             (pi_identity.credential_keys[0],),
         }
+        # Creating pi after OpenCode (or vice versa) must not rewrite the other
+        # agent's profile file: ids, credentials, and endpoints stay isolated.
+        opencode_profile_yaml = yaml.safe_load((tmp_path / "providers" / "my-llm.yaml").read_text())
+        pi_profile_yaml = yaml.safe_load((tmp_path / "providers" / f"{pi_plan.name}.yaml").read_text())
+        assert opencode_profile_yaml["id"] == "my-llm"
+        assert opencode_profile_yaml["credentials"][0]["env_vars"] == ["MY_LLM_API_KEY"]
+        assert pi_profile_yaml["id"] == pi_plan.name
+        assert pi_profile_yaml["credentials"][0]["env_vars"] == [pi_identity.credential_keys[0]]
+        assert opencode_profile_yaml["endpoints"] == pi_profile_yaml["endpoints"]
 
     def test_rejected_endpoint_change_has_no_profile_side_effects(self, tmp_path: Path) -> None:
         """A pinned provider mismatch fails before the global profile is written/imported."""
@@ -566,15 +585,83 @@ network_policies:
         with (
             patch("sandboxctl.create.get_credential", return_value="sk-custom"),
             patch("sandboxctl.openshell._provider_list_entries", return_value=existing),
+            # The gateway refuses the replacement because a running sandbox
+            # pins the provider.
+            patch(
+                "sandboxctl.openshell._run",
+                return_value=MagicMock(returncode=1, stdout="", stderr="provider is pinned"),
+            ),
             patch("sandboxctl.create.osh.provider_profile_import") as mock_import,
             patch("sandboxctl.create.osh.provider_create") as mock_create,
-            pytest.raises(SandboxError, match="identity differs"),
+            pytest.raises(SandboxError, match="pinned or the gateway refused"),
         ):
             setup_providers(config, profile=profile, plans=plans)
 
         mock_import.assert_not_called()
         mock_create.assert_not_called()
         assert not (tmp_path / "providers" / "my-llm.yaml").exists()
+
+    def test_unpinned_endpoint_change_replaces_provider_and_profile(self, tmp_path: Path) -> None:
+        """An unpinned mismatched provider is verified-deleted, then recreated."""
+        config = _config_with_custom_providers(tmp_path)
+        profile = Profile(name="test", agent="opencode")
+        plans = plan_providers(config, profile=profile)
+        old_identity = ProviderIdentity(
+            provider_type="my-llm",
+            credential_keys=("MY_LLM_API_KEY",),
+            endpoints=(("old.example.com", "443", "", "rest"),),
+        )
+        existing = [
+            {
+                "name": "my-llm",
+                "type": "my-llm",
+                "credential_keys": ["MY_LLM_API_KEY"],
+                "config_keys": [],
+                "labels": {_PROVIDER_IDENTITY_LABEL: old_identity.digest()},
+            }
+        ]
+        lookups = [[*existing], []]
+
+        with (
+            patch("sandboxctl.create.get_credential", return_value="sk-custom"),
+            patch("sandboxctl.openshell._provider_list_entries", side_effect=lambda _gateway=None: lookups.pop(0)),
+            patch("sandboxctl.openshell._run", return_value=MagicMock(returncode=0, stdout="", stderr="")),
+            patch("sandboxctl.create.osh.provider_profile_import") as mock_import,
+            patch("sandboxctl.create.osh.provider_create") as mock_create,
+        ):
+            assert setup_providers(config, profile=profile, plans=plans) == ["my-llm"]
+
+        mock_import.assert_called_once()
+        mock_create.assert_called_once()
+        new_profile = yaml.safe_load((tmp_path / "providers" / "my-llm.yaml").read_text())
+        assert new_profile["endpoints"][0]["host"] == "host.example.com"
+
+    def test_unlabelled_unpinned_provider_is_replaced(self, tmp_path: Path) -> None:
+        """Upgrading a provider that predates identity labels needs no manual delete."""
+        config = _config_with_custom_providers(tmp_path)
+        profile = Profile(name="test", agent="opencode")
+        plans = plan_providers(config, profile=profile)
+        existing = [
+            {
+                "name": "my-llm",
+                "type": "my-llm",
+                "credential_keys": ["MY_LLM_API_KEY"],
+                "config_keys": [],
+            }
+        ]
+        lookups = [[*existing], []]
+
+        with (
+            patch("sandboxctl.create.get_credential", return_value="sk-custom"),
+            patch("sandboxctl.openshell._provider_list_entries", side_effect=lambda _gateway=None: lookups.pop(0)),
+            patch("sandboxctl.openshell._run", return_value=MagicMock(returncode=0, stdout="", stderr="")),
+            patch("sandboxctl.create.osh.provider_profile_import") as mock_import,
+            patch("sandboxctl.create.osh.provider_create") as mock_create,
+        ):
+            assert setup_providers(config, profile=profile, plans=plans) == ["my-llm"]
+
+        mock_import.assert_called_once()
+        mock_create.assert_called_once()
 
     def test_enabled_provider_without_credential_still_fails_closed(self, tmp_path: Path) -> None:
         """#205 remains: an in-scope provider with no key aborts before create."""

@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.10 (2026-12-02)
+
+### Bug Fixes
+
+- **opencode**: Validate merged provider identities and unknown attachments
+  ([`ccf37dd`](https://github.com/butler54/sandboxctl/commit/ccf37dd5b3ffc998c575ba392ae5ead3e91a9564))
+
+
 ## v2.8.9 (2026-12-02)
 
 ### Bug Fixes

@@ -10,11 +10,10 @@ names, a Kubernetes type hint, and sandbox associations.
 
 from __future__ import annotations
 
-import json
 import os
-import tempfile
 from pathlib import Path
 
+from sandboxctl import associations
 from sandboxctl.config import GatewayEntry, SandboxctlConfig
 
 # ---------------------------------------------------------------------------
@@ -91,45 +90,26 @@ def gateway_targets(config: SandboxctlConfig) -> list[str | None]:
 # ---------------------------------------------------------------------------
 
 
-def _associations_path(config: SandboxctlConfig) -> Path:
-    return config.config_dir / "sandboxes.json"
-
-
-def _load_associations(config: SandboxctlConfig) -> dict[str, dict[str, str]]:
-    try:
-        data = json.loads(_associations_path(config).read_text())
-    except (OSError, ValueError, TypeError):
-        return {}
-    sandboxes = data.get("sandboxes") if isinstance(data, dict) else None
-    return sandboxes if isinstance(sandboxes, dict) else {}
-
-
-def _store_associations(config: SandboxctlConfig, sandboxes: dict[str, dict[str, str]]) -> None:
-    path = _associations_path(config)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".sandboxes-", suffix=".json")
-    try:
-        with os.fdopen(fd, "w") as handle:
-            json.dump({"sandboxes": sandboxes}, handle, indent=2)
-            handle.write("\n")
-        os.replace(tmp_name, path)
-    except BaseException:
-        Path(tmp_name).unlink(missing_ok=True)
-        raise
-
-
 def record_gateway_association(config: SandboxctlConfig, sandbox_name: str, gateway_key: str) -> None:
-    """Persist which gateway a sandbox was created on (key form)."""
-    sandboxes = _load_associations(config)
+    """Persist which gateway a sandbox was created on (key form).
+
+    A damaged store raises :class:`~sandboxctl.associations.AssociationStoreError`
+    rather than being overwritten.
+    """
+    sandboxes = associations.load(config)
     entry = sandboxes.get(sandbox_name, {})
     entry["gateway"] = gateway_key
     sandboxes[sandbox_name] = entry
-    _store_associations(config, sandboxes)
+    associations.store(config, sandboxes)
 
 
 def lookup_gateway_association(config: SandboxctlConfig, sandbox_name: str) -> str | None:
-    """Return the gateway key recorded for a sandbox, or None."""
-    entry = _load_associations(config).get(sandbox_name)
+    """Return the gateway key recorded for a sandbox, or None.
+
+    Only a missing store means "no association"; an unreadable or corrupt
+    store raises instead of silently falling back to the active gateway.
+    """
+    entry = associations.load(config).get(sandbox_name)
     if not isinstance(entry, dict):
         return None
     key = entry.get("gateway")
@@ -137,8 +117,11 @@ def lookup_gateway_association(config: SandboxctlConfig, sandbox_name: str) -> s
 
 
 def remove_gateway_association(config: SandboxctlConfig, sandbox_name: str) -> None:
-    """Drop a sandbox's gateway association (e.g. after deletion)."""
-    sandboxes = _load_associations(config)
+    """Drop a sandbox's gateway association (e.g. after deletion).
+
+    A damaged store raises rather than being overwritten.
+    """
+    sandboxes = associations.load(config)
     entry = sandboxes.get(sandbox_name)
     if isinstance(entry, dict) and "gateway" in entry:
         del entry["gateway"]
@@ -146,7 +129,7 @@ def remove_gateway_association(config: SandboxctlConfig, sandbox_name: str) -> N
             sandboxes[sandbox_name] = entry
         else:
             del sandboxes[sandbox_name]
-        _store_associations(config, sandboxes)
+        associations.store(config, sandboxes)
 
 
 def resolve_gateway_for_sandbox(sandbox_name: str, config: SandboxctlConfig) -> str | None:
@@ -155,7 +138,9 @@ def resolve_gateway_for_sandbox(sandbox_name: str, config: SandboxctlConfig) -> 
     Returns the openshell gateway name for a sandbox, or None (= the
     CLI-active gateway, today's behavior, FR-001). A recorded association
     whose key is no longer configured fails loudly (FR-008) — never a
-    silent redirect to the active gateway.
+    silent redirect to the active gateway. An unreadable or corrupt
+    association store also fails loudly, so a damaged store can never
+    route operations to the active gateway.
     """
     key = lookup_gateway_association(config, sandbox_name)
     if not key:

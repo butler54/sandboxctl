@@ -18,7 +18,12 @@ from sandboxctl.config import (
     load_config,
     resolved_custom_providers,
 )
-from sandboxctl.create import create_sandbox, post_launch_setup, setup_providers
+from sandboxctl.create import (
+    create_sandbox,
+    pi_versioned_api_key_env,
+    post_launch_setup,
+    setup_providers,
+)
 from sandboxctl.doctor import CustomProvidersCheck
 from sandboxctl.models import OpencodeProfileConfig, Profile
 from sandboxctl.provider_profiles import custom_provider_profile
@@ -417,6 +422,27 @@ network_policies:
         requested = [call.args[0] for call in mock_get.call_args_list]
         assert "sandboxctl-my-llm-api-key" not in requested
         assert not (tmp_path / "providers" / "my-llm.yaml").exists()
+
+    def test_pi_provider_registers_versioned_env(self, tmp_path: Path) -> None:
+        """The gateway provider profile/env match pi's generated reference."""
+        config = _config_with_custom_providers(tmp_path)
+        profile = Profile(name="pi", agent="pi")
+        resolved = resolved_custom_providers(config.opencode)["my-llm"]
+        expected = pi_versioned_api_key_env(resolved.api_key_env, resolved.base_url)
+
+        def credential_for(service: str, account: str) -> str | None:
+            return "sk-custom" if service == "sandboxctl-my-llm-api-key" else None
+
+        with (
+            patch("sandboxctl.create.get_credential", side_effect=credential_for),
+            patch("sandboxctl.create.osh.provider_profile_import"),
+            patch("sandboxctl.create.osh.provider_create") as mock_create,
+        ):
+            setup_providers(config, profile=profile)
+
+        mock_create.assert_any_call("my-llm", "my-llm", f"{expected}=sk-custom", gateway=None)
+        profile_yaml = yaml.safe_load((tmp_path / "providers" / "my-llm.yaml").read_text())
+        assert profile_yaml["credentials"][0]["env_vars"] == [expected]
 
     def test_enabled_provider_without_credential_still_fails_closed(self, tmp_path: Path) -> None:
         """#205 remains: an in-scope provider with no key aborts before create."""
@@ -953,6 +979,30 @@ class TestCustomProvidersCheck:
         # Both scripts replace rather than skip an existing export.
         for script in scripts:
             assert r"sed '/^[[:space:]]*export[[:space:]]\+MY_LLM_API_KEY=/d'" in script
+
+    def test_fix_uses_endpoint_versioned_var_for_pi(self, tmp_path: Path) -> None:
+        """doctor --fix injects the same versioned name pi's models.json uses."""
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"my-llm": MY_LLM}),
+        )
+        profile = Profile(name="pi", agent="pi")
+        resolved = resolved_custom_providers(config.opencode)["my-llm"]
+        expected = pi_versioned_api_key_env(resolved.api_key_env, resolved.base_url)
+
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value="sk-x"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=_ok_result()) as mock_result,
+        ):
+            result = CustomProvidersCheck().fix("mybox", config, profile)
+
+        assert result.success is True
+        assert expected in result.details
+        assert expected != MY_LLM.api_key_env
+        script = mock_result.call_args.args[1]
+        assert rf"export[[:space:]]\+{expected}=" in script
+        assert "sk-x" not in script
 
     def test_fix_missing_credential_fails(self, tmp_path: Path) -> None:
         config = SandboxctlConfig(

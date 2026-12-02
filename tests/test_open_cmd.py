@@ -558,7 +558,10 @@ class TestShellQuoting:
 
     def test_both_pi_quotes_repo_with_space(self) -> None:
         cmd = self._run_mode("both", "my project")
-        assert "cd '/sandbox/workspace/my project' && PI_OFFLINE=1 PI_TELEMETRY=0 pi" in cmd
+        assert (
+            ". /sandbox/.bashrc >/dev/null 2>&1 || true; "
+            "cd '/sandbox/workspace/my project' && PI_OFFLINE=1 PI_TELEMETRY=0 pi" in cmd
+        )
 
     def test_plain_repo_path_renders_unquoted(self) -> None:
         cmd = self._run_mode("opencode", "my-project")

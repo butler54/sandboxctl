@@ -76,9 +76,10 @@ and the scoped account credential) before it mutates any credential; an
 invalid plan fails without changing secrets. It also fails closed when
 `/sandbox/.pi/agent/auth.json` already stores a credential for a generated
 provider id: pi gives stored credentials precedence over the generated
-`${<api_key_env>}` reference, so a stored key would be used (and could be sent
-to a changed endpoint). Remove the entry with `pi /logout <provider>` (or delete
-that provider's object from `auth.json`) and configure it through sandboxctl.
+endpoint-versioned env reference, so a stored key would be used (and could be
+sent to a changed endpoint). Remove the entry with `pi /logout <provider>` (or
+delete that provider's object from `auth.json`) and configure it through
+sandboxctl.
 
 A valid plan is re-staged and the scoped custom-provider and OpenAI account
 credentials are re-injected, so rotated keys reach a running pi sandbox. Every
@@ -86,12 +87,22 @@ in-scope custom-provider credential is read before any mutation. Provider
 credentials and agent config are published in a safe order: inject new keys,
 push the regenerated config, then revoke out-of-scope exports. If any
 injection fails, doctor aborts before the push and revocation, so the live
-config still matches its old credentials. If the config upload fails after
-credentials were refreshed, doctor reports the credential/config mismatch and
-tells you to re-run after fixing the upload error or recreate the sandbox.
-Already-running shells keep their old environment (`.bashrc` is read only at
-shell start), so re-source the shell (`exec bash`) or restart the sandbox to
-pick up a changed provider key.
+config still matches its old credentials.
+
+The pi config push is atomic: models.json and settings.json are uploaded to a
+private staging directory and committed together with rollback, so a failed
+settings write never leaves a half-updated agent directory. If the push fails
+after credentials were refreshed, both files are rolled back unchanged and
+doctor reports that the live pair still uses its previous references. Re-run
+after fixing the error, or recreate the sandbox.
+
+pi custom-provider credentials are named by endpoint (see
+[pi provider credentials](../configuration/credentials.md#pi-provider-credentials-endpoint-versioned)),
+so a changed endpoint always produces a new variable. Already-running shells
+keep their old environment (`.bashrc` is read only at shell start): restart or
+re-source them (`exec bash`). A session that started before the change cannot
+see the new variable and fails closed — it never falls back to the previous
+endpoint's key.
 
 Agent identity comes from the agent persisted in the sandbox association at
 creation. Only an explicit `policy sync --profile <profile> --repair-agent`

@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -24,6 +26,10 @@ from sandboxctl.create import (
     PiProviderError,
     PiSettingsError,
     _assert_pi_auth_store_safe,
+    _assert_pi_credential_transition_safe,
+    _pi_atomic_commit_script,
+    _provider_api_key_env,
+    pi_versioned_api_key_env,
     post_launch_setup,
     push_pi_configuration,
     stage_pi_config,
@@ -72,6 +78,12 @@ ACME = CustomProviderConfig(
     api_key_env="ACME_KEY",
     keychain_service="sandboxctl-acme-key",
 )
+
+
+def _pi_env(provider: CustomProviderConfig) -> str:
+    """The endpoint-versioned credential var pi config must reference."""
+    return pi_versioned_api_key_env(provider.api_key_env, provider.base_url)
+
 
 ACME_MODELS_JSON = json.dumps(
     {
@@ -184,7 +196,9 @@ def _pi_exec_result_fake(
             if isinstance(image, Exception):
                 raise image
             return image
-        if "base64 -d > /sandbox/.pi/agent/settings.json" in script:
+        if "sandboxctl-pi-atomic-commit" in script:
+            return _outcome(stdout="committed\n")
+        if "base64 -d > " in script and "settings.json" in script:
             outcome = write if write is not None else _outcome(stdout="merged\n")
             if isinstance(outcome, Exception):
                 raise outcome
@@ -193,7 +207,10 @@ def _pi_exec_result_fake(
             # Pi's credential store is absent in these tests; no stored key
             # can override the generated ${ENV} reference.
             return _outcome(stdout=f"{_PI_ABSENT_SENTINEL}\n")
-        if "/sandbox/.pi/agent/settings.json" in script:
+        if "/sandbox/.pi/agent/models.json" in script:
+            # The live config is absent: a re-push has no transition to check.
+            return _read_absent()
+        if "settings.json" in script:
             if isinstance(staged, Exception):
                 raise staged
             return staged
@@ -326,7 +343,7 @@ class TestGeneratePiModels:
         assert entry["baseUrl"] == provider.base_url
         assert entry["name"] == "Acme Gateway"
         assert entry["api"] == "openai-completions"
-        assert entry["apiKey"] == "${ACME_KEY}"
+        assert entry["apiKey"] == f"${{{_pi_env(provider)}}}"
 
     def test_merges_matching_host_model_metadata_only(self, tmp_path: Path) -> None:
         model_id = ENMAAS_MODELS[0]
@@ -374,7 +391,7 @@ class TestGeneratePiModels:
         # Provider-level endpoint/api/credential always come from sandboxctl.
         assert models["providers"]["enmaas"]["baseUrl"] == ENMAAS.base_url
         assert models["providers"]["enmaas"]["api"] == "openai-completions"
-        assert models["providers"]["enmaas"]["apiKey"] == "${ENMAAS_KEY}"
+        assert models["providers"]["enmaas"]["apiKey"] == f"${{{_pi_env(ENMAAS)}}}"
 
     def test_missing_host_models_uses_configured_models(self, tmp_path: Path) -> None:
         _, models, _, _, _ = _stage_pi(tmp_path, _pi_config(tmp_path), models=None)
@@ -558,7 +575,7 @@ class TestPiCredentialIsolation:
 
         _, models, settings, _, _ = _stage_pi(tmp_path, _pi_config(tmp_path, {"anthropic": override}), models=None)
 
-        assert models["providers"]["anthropic"]["apiKey"] == "${ANTHROPIC_API_KEY}"
+        assert models["providers"]["anthropic"]["apiKey"] == f"${{{_pi_env(override)}}}"
         assert settings["defaultProvider"] == "anthropic"
 
     def test_openai_account_alias_is_not_borrowable(self, tmp_path: Path) -> None:
@@ -720,7 +737,7 @@ class TestPiCredentialIsolation:
             settings={"defaultProvider": "openai", "defaultModel": "custom-model"},
         )
 
-        assert models["providers"]["openai"]["apiKey"] == "${CUSTOM_OPENAI_KEY}"
+        assert models["providers"]["openai"]["apiKey"] == f"${{{_pi_env(override)}}}"
         assert models["providers"]["openai"]["baseUrl"] == "https://custom-openai.example/v1"
         assert settings["defaultModel"] == "custom-model"
 
@@ -741,6 +758,194 @@ class TestPiCredentialIsolation:
 
         assert settings["defaultProvider"] == "openai"
         assert settings["defaultModel"] == "custom-model"
+
+
+class TestPiEndpointVersionedCredentials:
+    """Credentials are versioned by endpoint so a change can never cross-pair."""
+
+    def test_name_is_deterministic_and_endpoint_specific(self) -> None:
+        first = pi_versioned_api_key_env("ENMAAS_KEY", "https://api.example/v1")
+        again = pi_versioned_api_key_env("ENMAAS_KEY", "https://api.example/v1")
+        other = pi_versioned_api_key_env("ENMAAS_KEY", "https://other.example/v1")
+
+        assert first == again
+        assert first != other
+        assert re.fullmatch(r"PI_ENMAAS_[0-9a-f]{8}_API_KEY", first)
+        # The base suffix is normalised, so _KEY and _API_KEY converge.
+        assert pi_versioned_api_key_env("ENMAAS_API_KEY", "https://api.example/v1") == first
+
+    def test_endpoint_normalization_is_stable_not_weakened(self) -> None:
+        canonical = pi_versioned_api_key_env("ENMAAS_KEY", "https://api.example/v1")
+        assert pi_versioned_api_key_env("ENMAAS_KEY", "HTTPS://API.EXAMPLE/v1/") == canonical
+        assert pi_versioned_api_key_env("ENMAAS_KEY", "https://api.example:443/v1") == canonical
+        # Path and query are part of the endpoint identity.
+        assert pi_versioned_api_key_env("ENMAAS_KEY", "https://api.example/v2") != canonical
+        assert pi_versioned_api_key_env("ENMAAS_KEY", "https://api.example/v1?region=eu") != canonical
+
+    def test_changed_endpoint_references_a_new_var_and_never_the_old_one(self, tmp_path: Path) -> None:
+        old_endpoint = "https://old.example/v1"
+        new_endpoint = "https://new.example/v1"
+        old_provider = CustomProviderConfig(base_url=old_endpoint, models=["m"], api_key_env="ENMAAS_KEY")
+        new_provider = CustomProviderConfig(base_url=new_endpoint, models=["m"], api_key_env="ENMAAS_KEY")
+
+        _, old_models, _, _, _ = _stage_pi(tmp_path, _pi_config(tmp_path, {"enmaas": old_provider}), models=None)
+        # A fresh temp home keeps the two staging runs independent.
+        tmp_new = tmp_path / "new"
+        tmp_new.mkdir()
+        _, new_models, _, _, _ = _stage_pi(tmp_new, _pi_config(tmp_new, {"enmaas": new_provider}), models=None)
+
+        old_ref = old_models["providers"]["enmaas"]["apiKey"]
+        new_ref = new_models["providers"]["enmaas"]["apiKey"]
+        assert old_ref != new_ref
+        # The stale shell still exports only the old variable; the new config
+        # references a variable that shell cannot supply, so pi fails closed
+        # instead of sending the old key to the new endpoint.
+        stale_shell = {old_ref.removeprefix("${").removesuffix("}"): "old-key"}
+        new_name = new_ref.removeprefix("${").removesuffix("}")
+        assert new_name not in stale_shell
+
+    def test_historical_env_reuse_across_swap_is_safe(self, tmp_path: Path) -> None:
+        """Same provider id + same base env name, different endpoints -> safe."""
+        first = CustomProviderConfig(base_url="https://first.example/v1", models=["m"], api_key_env="ENMAAS_KEY")
+        second = CustomProviderConfig(base_url="https://second.example/v1", models=["m"], api_key_env="ENMAAS_KEY")
+
+        _, first_models, _, _, _ = _stage_pi(tmp_path, _pi_config(tmp_path, {"enmaas": first}), models=None)
+        tmp_second = tmp_path / "second"
+        tmp_second.mkdir()
+        _, second_models, _, _, _ = _stage_pi(tmp_second, _pi_config(tmp_second, {"enmaas": second}), models=None)
+
+        first_ref = first_models["providers"]["enmaas"]["apiKey"]
+        second_ref = second_models["providers"]["enmaas"]["apiKey"]
+        assert first_ref != second_ref
+        # The configured supertype name is never referenced by generated pi config.
+        assert first_ref != "${ENMAAS_KEY}"
+        assert second_ref != "${ENMAAS_KEY}"
+        # opencode keeps using the configured name verbatim.
+        assert _provider_api_key_env(ENMAAS, "opencode") == "ENMAAS_KEY"
+        assert _provider_api_key_env(ENMAAS, "pi").startswith("PI_ENMAAS_")
+
+    def test_live_transition_with_same_ref_and_new_endpoint_is_refused(self) -> None:
+        live = {"providers": {"enmaas": {"baseUrl": "https://old.example/v1", "apiKey": "${ENMAAS_KEY}"}}}
+        staged = {"providers": {"enmaas": {"baseUrl": "https://new.example/v1", "apiKey": "${ENMAAS_KEY}"}}}
+
+        with pytest.raises(PiProviderError, match="keeps the same credential reference") as excinfo:
+            _assert_pi_credential_transition_safe("box", live, staged)
+
+        assert excinfo.value.markers == ["pi-transition-enmaas"]
+
+    def test_safe_live_transition_warns_about_restart(self, capsys: pytest.CaptureFixture) -> None:
+        live = {"providers": {"enmaas": {"baseUrl": "https://old.example/v1", "apiKey": "${ENMAAS_KEY}"}}}
+        staged = {
+            "providers": {
+                "enmaas": {
+                    "baseUrl": "https://new.example/v1",
+                    "apiKey": "${" + pi_versioned_api_key_env("ENMAAS_KEY", "https://new.example/v1") + "}",
+                }
+            }
+        }
+
+        _assert_pi_credential_transition_safe("box", live, staged)
+
+        out = capsys.readouterr().out
+        assert "endpoint changed" in out
+        assert "fail closed" in out
+        assert "restart or re-source" in out
+
+
+class TestPiAtomicConfigCommit:
+    """models.json and settings.json are committed as one all-or-nothing unit."""
+
+    @staticmethod
+    def _layout(tmp_path: Path) -> tuple[Path, Path]:
+        base = tmp_path / "agent"
+        stage = tmp_path / "agent" / ".stage"
+        base.mkdir()
+        stage.mkdir()
+        (base / "models.json").write_text('{"old": "models"}\n')
+        (base / "settings.json").write_text('{"old": "settings"}\n')
+        (stage / "models.json").write_text('{"new": "models"}\n')
+        (stage / "settings.json").write_text('{"new": "settings"}\n')
+        return base, stage
+
+    def test_commit_updates_both_files(self, tmp_path: Path) -> None:
+        base, stage = self._layout(tmp_path)
+        script = _pi_atomic_commit_script(str(base), str(stage), ["models.json", "settings.json"])
+
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+
+        assert result.returncode == 0, result.stderr
+        assert "committed" in result.stdout
+        assert (base / "models.json").read_text() == '{"new": "models"}\n'
+        assert (base / "settings.json").read_text() == '{"new": "settings"}\n'
+        assert not stage.exists()
+
+    def test_commit_rolls_back_both_when_settings_move_fails(self, tmp_path: Path) -> None:
+        base, stage = self._layout(tmp_path)
+        original_models = (base / "models.json").read_text()
+        original_settings = (base / "settings.json").read_text()
+
+        # A PATH shim makes only the move onto settings.json fail. models.json
+        # has already moved at that point, so this exercises real rollback.
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        real_mv = shutil.which("mv")
+        assert real_mv is not None
+        shim = bin_dir / "mv"
+        shim.write_text(
+            "#!/bin/sh\n"
+            "for last; do :; done\n"
+            'case "$last" in\n'
+            "  */settings.json) echo 'simulated settings write failure' >&2; exit 1 ;;\n"
+            "esac\n"
+            f'exec {real_mv} "$@"\n'
+        )
+        shim.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}:{env['PATH']}"
+        script = _pi_atomic_commit_script(str(base), str(stage), ["models.json", "settings.json"])
+
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False, env=env)
+
+        assert result.returncode != 0
+        assert "rolled back" in result.stderr
+        # Both live files are exactly what they were before the push.
+        assert (base / "models.json").read_text() == original_models
+        assert (base / "settings.json").read_text() == original_settings
+        assert not stage.exists()
+
+    def test_commit_removes_new_file_on_rollback(self, tmp_path: Path) -> None:
+        """A file that did not exist before is removed, not left half-created."""
+        base = tmp_path / "agent"
+        stage = tmp_path / "agent" / ".stage"
+        base.mkdir()
+        stage.mkdir()
+        (base / "models.json").write_text('{"old": "models"}\n')
+        (stage / "models.json").write_text('{"new": "models"}\n')
+        (stage / "settings.json").write_text('{"new": "settings"}\n')
+
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        real_mv = shutil.which("mv")
+        assert real_mv is not None
+        shim = bin_dir / "mv"
+        shim.write_text(
+            "#!/bin/sh\n"
+            "for last; do :; done\n"
+            'case "$last" in\n'
+            "  */settings.json) exit 1 ;;\n"
+            "esac\n"
+            f'exec {real_mv} "$@"\n'
+        )
+        shim.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}:{env['PATH']}"
+        script = _pi_atomic_commit_script(str(base), str(stage), ["models.json", "settings.json"])
+
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False, env=env)
+
+        assert result.returncode != 0
+        assert (base / "models.json").read_text() == '{"old": "models"}\n'
+        assert not (base / "settings.json").exists()
 
 
 class TestPiAuthStorePrecedence:
@@ -1393,7 +1598,7 @@ class TestPostLaunchPiGating:
         """The shared custom-provider secret injection stays for pi sandboxes."""
         scripts, _ = self._run(tmp_path, Profile(name="test", mlflow=False, agent="pi"))
 
-        env_scripts = [s for s in scripts if "export ENMAAS_KEY=" in s]
+        env_scripts = [s for s in scripts if f"export {_pi_env(ENMAAS)}=" in s]
         assert len(env_scripts) == 1
         # The key never appears in plaintext (base64 transport).
         assert "enmaas-secret" not in env_scripts[0]
@@ -1505,7 +1710,9 @@ class TestPostLaunchPiGating:
             post_launch_setup("mybox", Profile(name="test", mlflow=False, agent="pi"), config)
 
         merge_calls = [
-            c.args[1] for c in mock_result.call_args_list if "base64 -d > /sandbox/.pi/agent/settings.json" in c.args[1]
+            c.args[1]
+            for c in mock_result.call_args_list
+            if "base64 -d > " in c.args[1] and "settings.json" in c.args[1]
         ]
         assert len(merge_calls) == 1
         merged = _json_loads_b64(_b64_payload(merge_calls[0]))
@@ -1540,7 +1747,7 @@ class TestPostLaunchPiGating:
         assert "image-settings.json" in out
         assert "rebuild" in out
         # No merge write was attempted.
-        assert not any("base64 -d > /sandbox/.pi/agent/settings.json" in str(c) for c in mock_result.call_args_list)
+        assert not any("base64 -d > " in str(c) and "settings.json" in str(c) for c in mock_result.call_args_list)
 
     def test_pi_still_gets_codebase_memory_mcp(self, tmp_path: Path) -> None:
         """F5: the codebase-memory registration is agent-agnostic — a pi
@@ -1613,12 +1820,15 @@ class TestPushPiConfiguration:
         assert any("export PI_TELEMETRY=" in s for s in scripts)
 
         uploaded = {call.args[2] for call in mock_upload.call_args_list}
-        assert uploaded == {
-            "/sandbox/.pi/agent/APPEND_SYSTEM.md",
-            "/sandbox/.pi/agent/advisor.json",
-            "/sandbox/.pi/agent/models.json",
-            "/sandbox/.pi/agent/settings.json",
+        assert {path.rsplit("/", 1)[-1] for path in uploaded} == {
+            "APPEND_SYSTEM.md",
+            "advisor.json",
+            "models.json",
+            "settings.json",
         }
+        # Nothing is uploaded straight into the live agent dir: the private
+        # staging path is committed atomically afterwards.
+        assert all("/.sandboxctl-stage-" in path for path in uploaded)
 
     def test_missing_enabled_provider_fails_loud(self, tmp_path: Path) -> None:
         home = _write_pi_host(tmp_path)
@@ -1654,7 +1864,9 @@ class TestPushPiConfiguration:
             push_pi_configuration("mybox", config)
 
         merge_calls = [
-            c.args[1] for c in mock_result.call_args_list if "base64 -d > /sandbox/.pi/agent/settings.json" in c.args[1]
+            c.args[1]
+            for c in mock_result.call_args_list
+            if "base64 -d > " in c.args[1] and "settings.json" in c.args[1]
         ]
         assert len(merge_calls) == 1
         merged = _json_loads_b64(_b64_payload(merge_calls[0]))
@@ -1683,7 +1895,7 @@ class TestPushPiConfiguration:
         assert "WARNING" in out
         assert "image-settings.json" in out
         # PI_OFFLINE is still re-asserted despite the warning.
-        assert not any("base64 -d > /sandbox/.pi/agent/settings.json" in str(c) for c in mock_result.call_args_list)
+        assert not any("base64 -d > " in str(c) and "settings.json" in str(c) for c in mock_result.call_args_list)
 
     def test_repush_merge_write_failure_fails_loud(self, tmp_path: Path) -> None:
         """A failed merge write is an operational error, not image age."""
@@ -1799,7 +2011,10 @@ class TestOpenPiMode:
             open_sandbox("mybox", config, mode="pi")
 
         # F11: inline PI_OFFLINE/PI_TELEMETRY — bash -lc may not source .bashrc.
-        mock_exec.assert_called_once_with("mybox", "cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi --continue")
+        mock_exec.assert_called_once_with(
+            "mybox",
+            ". /sandbox/.bashrc >/dev/null 2>&1 || true; cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi --continue",
+        )
 
     def test_falls_back_to_fresh_when_continue_fails(self) -> None:
         report = MagicMock(healthy=True)
@@ -1815,8 +2030,11 @@ class TestOpenPiMode:
         assert mock_exec.call_count == 2
         first_cmd = mock_exec.call_args_list[0][0][1]
         second_cmd = mock_exec.call_args_list[1][0][1]
-        assert first_cmd == "cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi --continue"
-        assert second_cmd == "cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi"
+        assert (
+            first_cmd
+            == ". /sandbox/.bashrc >/dev/null 2>&1 || true; cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi --continue"
+        )
+        assert second_cmd == ". /sandbox/.bashrc >/dev/null 2>&1 || true; cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi"
 
     def test_new_session_skips_continue_flag(self) -> None:
         report = MagicMock(healthy=True)
@@ -1829,7 +2047,9 @@ class TestOpenPiMode:
         ):
             open_sandbox("mybox", config, mode="pi", new_session=True)
 
-        mock_exec.assert_called_once_with("mybox", "cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi")
+        mock_exec.assert_called_once_with(
+            "mybox", ". /sandbox/.bashrc >/dev/null 2>&1 || true; cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi"
+        )
 
     def test_uses_default_repo_when_set(self) -> None:
         report = MagicMock(healthy=True)
@@ -1887,7 +2107,10 @@ class TestOpenDefaultMode:
         ):
             open_sandbox("mybox", config)  # no mode arg
 
-        mock_exec.assert_called_once_with("mybox", "cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi --continue")
+        mock_exec.assert_called_once_with(
+            "mybox",
+            ". /sandbox/.bashrc >/dev/null 2>&1 || true; cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi --continue",
+        )
 
     def test_default_mode_resolves_opencode_when_profile_missing(self) -> None:
         """F3: no profile to consult → historical opencode default."""
@@ -1982,7 +2205,10 @@ class TestOpenDefaultMode:
         ):
             create_sandbox(profile, config, open_editor=True)
 
-        mock_exec.assert_called_once_with("test", "cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi --continue")
+        mock_exec.assert_called_once_with(
+            "test",
+            ". /sandbox/.bashrc >/dev/null 2>&1 || true; cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi --continue",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2076,7 +2302,9 @@ class TestOpenDefaultModeAssociation:
             open_sandbox("mybox", config)  # no mode arg
 
         mock_exec.assert_called_once_with(
-            "mybox", "cd /sandbox/workspace/my-project && PI_OFFLINE=1 PI_TELEMETRY=0 pi --continue"
+            "mybox",
+            ". /sandbox/.bashrc >/dev/null 2>&1 || true; "
+            "cd /sandbox/workspace/my-project && PI_OFFLINE=1 PI_TELEMETRY=0 pi --continue",
         )
 
     def test_renamed_profile_falls_back_to_opencode(self, tmp_path: Path) -> None:
@@ -2515,7 +2743,7 @@ class TestDoctorAgentAwarePush:
         assert results[-1].success is False
         assert results[-1].name == "pi config"
         assert "upload failed" in results[-1].details
-        assert "was not replaced" in results[-1].details
+        assert "rolled back unchanged" in results[-1].details
 
     def test_pi_fix_reinjects_rotated_openai_account_key(self) -> None:
         """doctor --fix must refresh the scoped OpenAI alias, not just the files."""
@@ -2807,7 +3035,10 @@ class TestCliPiOnly:
             result = runner.invoke(app, ["open", "mybox", "--pi-only"])
 
         assert result.exit_code == 0
-        mock_exec.assert_called_once_with("mybox", "cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi --continue")
+        mock_exec.assert_called_once_with(
+            "mybox",
+            ". /sandbox/.bashrc >/dev/null 2>&1 || true; cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi --continue",
+        )
 
     def test_open_default_resolves_pi_for_pi_profile(self) -> None:
         """F3: bare `sandboxctl open NAME` launches the profile's agent."""
@@ -2830,7 +3061,10 @@ class TestCliPiOnly:
             result = runner.invoke(app, ["open", "mybox"])
 
         assert result.exit_code == 0
-        mock_exec.assert_called_once_with("mybox", "cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi --continue")
+        mock_exec.assert_called_once_with(
+            "mybox",
+            ". /sandbox/.bashrc >/dev/null 2>&1 || true; cd /sandbox && PI_OFFLINE=1 PI_TELEMETRY=0 pi --continue",
+        )
 
     def test_open_default_resolves_opencode_without_profile(self) -> None:
         from typer.testing import CliRunner

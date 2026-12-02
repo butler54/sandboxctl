@@ -903,11 +903,12 @@ class CustomProvidersCheck(CredentialCheck):
                 name=self.check_name,
                 details="No custom providers configured",
             )
-        from sandboxctl.create import _in_scope, _provider_credential_scope
+        from sandboxctl.create import _in_scope, _provider_api_key_env, _provider_credential_scope
 
         allowlist, disabled = _provider_credential_scope(config, profile)
         scoped = {provider_id for provider_id in providers if _in_scope({provider_id}, allowlist, disabled)}
         skipped = sorted(set(providers) - scoped)
+        agent = profile.agent if profile is not None else None
 
         # Read every required credential BEFORE mutating the sandbox. A
         # provider switch that reused an env var (A -> B, both using KEY)
@@ -940,8 +941,10 @@ class CustomProvidersCheck(CredentialCheck):
                 continue
             # Upsert (replace-on-change) so rotated credentials propagate to
             # running sandboxes instead of being skipped by a stale export.
-            upsert_bashrc_export(sandbox_name, provider.api_key_env, scoped_keys[provider_id])
-            injected.append(provider.api_key_env)
+            # pi uses the endpoint-versioned name, matching its models.json.
+            env_var = _provider_api_key_env(provider, agent)
+            upsert_bashrc_export(sandbox_name, env_var, scoped_keys[provider_id])
+            injected.append(env_var)
         details = f"Injected env var(s): {', '.join(injected)}"
         if skipped:
             details += f"; skipped (not enabled for this profile): {', '.join(skipped)}"
@@ -1527,16 +1530,25 @@ def _provider_secret_env_scope(
     """
     from sandboxctl.create import (
         _in_scope,
+        _provider_api_key_env,
         _provider_credential_scope,
     )
 
     allowlist, disabled = _provider_credential_scope(config, profile)
+    agent = profile.agent if profile is not None else None
     # env var -> provider ids it serves. A shared env name is retained when
     # any of its owners remains in scope.
     managed: dict[str, set[str]] = {}
     if include_custom:
         for provider_id, provider in resolved_custom_providers(config.opencode).items():
-            managed.setdefault(provider.api_key_env, set()).add(provider_id)
+            versioned = _provider_api_key_env(provider, agent)
+            managed.setdefault(versioned, set()).add(provider_id)
+            if agent == "pi" and provider.api_key_env != versioned:
+                # Legacy pi sandboxes may still carry the unversioned export.
+                # It is never referenced by the regenerated config; keeping it
+                # in the managed set means it is revoked together with the
+                # versioned name if the provider leaves this profile's scope.
+                managed.setdefault(provider.api_key_env, set()).add(provider_id)
 
     accounts = getattr(config.opencode, "openai_accounts", [])
     if isinstance(accounts, list):
@@ -2072,10 +2084,12 @@ def fix_sandbox_credentials(
                             name="pi config",
                             details=(
                                 f"pi agent config re-stage failed: {exc}. Provider credentials were "
-                                "already refreshed, but the live config was not replaced, so it still "
-                                "uses its previous credential references. Re-run "
-                                "`sandboxctl doctor --fix` after fixing the upload error, or recreate "
-                                "the sandbox."
+                                "already refreshed, but models.json/settings.json are committed "
+                                "atomically, so the live pair was rolled back unchanged and still uses "
+                                "its previous credential references. Re-run "
+                                "`sandboxctl doctor --fix` after fixing the error, or recreate the "
+                                "sandbox. If the endpoint changed, restart or re-source running pi "
+                                "sessions so they see the new versioned credential variable."
                             ),
                         )
                     )

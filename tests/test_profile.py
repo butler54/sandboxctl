@@ -40,10 +40,22 @@ def test_load_profile_fills_default_model(tmp_path: Path) -> None:
 def test_load_profile_opencode_settings(tmp_path: Path) -> None:
     profiles_dir = tmp_path / "profiles"
     profiles_dir.mkdir()
-    (profiles_dir / "test.toml").write_text('[opencode]\nenabled_providers = ["openai"]\nmodel = "openai/gpt-5.6"\n')
+    (profiles_dir / "test.toml").write_text('[opencode]\nenabled_providers = ["openai"]\n')
     profile = load_profile("test", load_config(config_dir=tmp_path))
     assert profile.opencode.enabled_providers == ["openai"]
-    assert profile.opencode.model == "openai/gpt-5.6"
+
+
+def test_load_profile_opencode_model_via_config_fragment(tmp_path: Path) -> None:
+    """Model overrides moved to [opencode.config] fragments (#203 item 3)."""
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+    (profiles_dir / "test.toml").write_text(
+        '[opencode]\n\n[opencode.config]\nmodel = "openai/gpt-5.6"\n\n'
+        '[opencode.config.agent.build]\nmodel = "openai/gpt-5.6"\n'
+    )
+    profile = load_profile("test", load_config(config_dir=tmp_path))
+    assert profile.opencode.config["model"] == "openai/gpt-5.6"
+    assert profile.opencode.config["agent"]["build"]["model"] == "openai/gpt-5.6"
 
 
 def test_load_profile_opencode_config_fragment(tmp_path: Path) -> None:

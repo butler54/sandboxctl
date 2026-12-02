@@ -18,7 +18,7 @@ from sandboxctl.config import (
     load_config,
     resolved_custom_providers,
 )
-from sandboxctl.create import _opencode_runtime_config, post_launch_setup, setup_providers
+from sandboxctl.create import post_launch_setup, setup_providers
 from sandboxctl.doctor import CustomProvidersCheck
 from sandboxctl.models import Profile
 from sandboxctl.provider_profiles import custom_provider_profile
@@ -519,47 +519,6 @@ class TestSetupCmdProviders:
 
 
 # ---------------------------------------------------------------------------
-# _opencode_runtime_config model validation
-# ---------------------------------------------------------------------------
-
-
-class TestRuntimeConfigModelValidation:
-    def test_listed_model_accepted(self, tmp_path: Path) -> None:
-        config = SandboxctlConfig(
-            config_dir=tmp_path,
-            opencode=OpencodeConfig(
-                custom_providers={"my-llm": MY_LLM},
-                model="my-llm/llm-1",
-            ),
-        )
-        assert _opencode_runtime_config(config)["model"] == "my-llm/llm-1"
-
-    def test_unlisted_model_rejected(self, tmp_path: Path) -> None:
-        config = SandboxctlConfig(
-            config_dir=tmp_path,
-            opencode=OpencodeConfig(
-                custom_providers={"my-llm": MY_LLM},
-                model="my-llm/llm-unknown",
-            ),
-        )
-        with pytest.raises(
-            ValueError,
-            match="OpenCode model 'my-llm/llm-unknown' is not listed in opencode.custom_providers.my-llm.models",
-        ):
-            _opencode_runtime_config(config)
-
-    def test_any_model_accepted_without_allowlist(self, tmp_path: Path) -> None:
-        config = SandboxctlConfig(
-            config_dir=tmp_path,
-            opencode=OpencodeConfig(
-                custom_providers={"open": CustomProviderConfig(base_url="https://host.example.com/v1")},
-                model="open/anything-goes",
-            ),
-        )
-        assert _opencode_runtime_config(config)["model"] == "open/anything-goes"
-
-
-# ---------------------------------------------------------------------------
 # doctor check
 # ---------------------------------------------------------------------------
 
@@ -823,41 +782,6 @@ class TestHostConfigModelPrecedence:
             '{\n  // comment\n  "url": "https://host.example.com/v1", // trailing\n  "a": ["x", /* inline */ "y",],\n}'
         )
         assert json.loads(_strip_jsonc(text)) == {"url": "https://host.example.com/v1", "a": ["x", "y"]}
-
-
-class TestHostConfigModelValidation:
-    """_opencode_runtime_config allowlist follows the same precedence (#231)."""
-
-    def test_host_list_gates_validation(self, tmp_path: Path) -> None:
-        home = tmp_path / "home"
-        _write_host_config(home, '{"provider": {"my-llm": {"models": {"llm-host": {}}}}}')
-        config = SandboxctlConfig(
-            config_dir=tmp_path,
-            opencode=OpencodeConfig(
-                custom_providers={"my-llm": MY_LLM},
-                model="my-llm/llm-host",
-            ),
-        )
-        with patch("sandboxctl.create.Path.home", return_value=home):
-            # llm-host is not in the config.toml list, but the host config
-            # declares it — the host list is authoritative.
-            assert _opencode_runtime_config(config)["model"] == "my-llm/llm-host"
-
-    def test_host_list_rejects_unknown_model(self, tmp_path: Path) -> None:
-        home = tmp_path / "home"
-        _write_host_config(home, '{"provider": {"my-llm": {"models": {"llm-host": {}}}}}')
-        config = SandboxctlConfig(
-            config_dir=tmp_path,
-            opencode=OpencodeConfig(
-                custom_providers={"my-llm": MY_LLM},
-                model="my-llm/llm-typo",
-            ),
-        )
-        with (
-            patch("sandboxctl.create.Path.home", return_value=home),
-            pytest.raises(ValueError, match="not listed in the host opencode config"),
-        ):
-            _opencode_runtime_config(config)
 
 
 # ---------------------------------------------------------------------------

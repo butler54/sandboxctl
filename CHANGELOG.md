@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.7.2 (2026-12-02)
+
+### Bug Fixes
+
+- **pi**: Isolate staged credentials and require usable models
+  ([`276b070`](https://github.com/butler54/sandboxctl/commit/276b0704f5e92b44407a8066c9ed3bfbd1c9fd05))
+
+
 ## v2.7.1 (2026-12-02)
 
 ### Bug Fixes

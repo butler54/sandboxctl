@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.6.1 (2026-12-02)
+
+### Bug Fixes
+
+- **config**: Make credential scoping consistent at create time
+  ([`dd8c1c3`](https://github.com/butler54/sandboxctl/commit/dd8c1c350178eaa814411033039082e1a2f987d6))
+
+
 ## v2.6.0 (2026-12-02)
 
 ### Features

@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.1.1 (2026-12-02)
+
+### Bug Fixes
+
+- **policy**: Reject hand-authored rules overlapping composed provider rules
+  ([`4791662`](https://github.com/butler54/sandboxctl/commit/4791662e345380f88e8df1bcb9f194d11c2d104f))
+
+
 ## v2.1.0 (2026-12-02)
 
 ### Features

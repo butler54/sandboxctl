@@ -2,6 +2,20 @@
 
 <!-- version list -->
 
+## v2.6.18 (2026-12-02)
+
+### Bug Fixes
+
+- **cli**: Keep gateway dry-run read-only and validate keys first
+  ([`465ceb4`](https://github.com/butler54/sandboxctl/commit/465ceb49c165dafc224cfe9cad7e036369fa2828))
+
+- **open**: Preserve managed ssh ownership on editor launch
+  ([`c7530fa`](https://github.com/butler54/sandboxctl/commit/c7530fae2456f6550c4ea836cec8d6facbc3a4d3))
+
+- **ssh**: Scan all blocks for ambiguity and check actual candidates
+  ([`8abe694`](https://github.com/butler54/sandboxctl/commit/8abe694e5aac5f6f698d8f7a7c0fa798ef64468f))
+
+
 ## v2.6.17 (2026-12-02)
 
 ### Bug Fixes

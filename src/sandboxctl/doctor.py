@@ -1116,7 +1116,9 @@ class RemoteMcpStatus:
     The check is advisory: ``not_connected`` servers are surfaced with the
     exact ``sandboxctl mcp-auth`` remediation, but the doctor run never
     fails because of them (auth needs an interactive browser handshake).
-    ``error`` is set only when the sandbox could not be probed at all.
+    ``error`` is set when the sandbox/config could not be probed at all or
+    when ``opencode mcp list`` failed, so unknown status is never reported as
+    "not connected".
     """
 
     declared: list[str] = field(default_factory=list)
@@ -1257,11 +1259,19 @@ def check_remote_mcp_auth(sandbox_name: str, config: SandboxctlConfig) -> Remote
     list_script = "source /sandbox/.bashrc 2>/dev/null\nopencode mcp list 2>&1"
     try:
         outcome = osh.sandbox_exec_pipe_result(sandbox_name, list_script)
-        list_output = outcome.stdout + "\n" + outcome.stderr
     except Exception as exc:  # noqa: BLE001 — unreachable sandbox / missing CLI
         status.error = f"could not run 'opencode mcp list' in the sandbox: {exc}"
         return status
+    if outcome.exit_code != 0:
+        # A failed listing says nothing about connection state. Never turn its
+        # (possibly error-text) output into a false "not connected" verdict.
+        status.error = (
+            f"'opencode mcp list' failed in the sandbox (exit {outcome.exit_code}); "
+            "remote MCP connection status unknown"
+        )
+        return status
 
+    list_output = outcome.stdout + "\n" + outcome.stderr
     from sandboxctl.mcp_auth import mcp_server_connected
 
     status.not_connected = [server for server in declared if not mcp_server_connected(list_output, server)]

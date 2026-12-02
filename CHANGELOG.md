@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.22 (2026-12-02)
+
+### Bug Fixes
+
+- **provider**: Reject collisions with reserved gateway provider names
+  ([`616ceb6`](https://github.com/butler54/sandboxctl/commit/616ceb645985c393f56c791a8c8870a9aa4b6356))
+
+
 ## v2.8.21 (2026-12-02)
 
 ### Bug Fixes

@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.6.19 (2026-12-02)
+
+### Bug Fixes
+
+- **create**: Preflight ssh ambiguity and complete gateway recovery guidance
+  ([`813107e`](https://github.com/butler54/sandboxctl/commit/813107e0b419942c1e0c035d45d8f7352e57bee9))
+
+
 ## v2.6.18 (2026-12-02)
 
 ### Bug Fixes

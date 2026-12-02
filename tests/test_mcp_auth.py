@@ -346,6 +346,63 @@ class TestExtraction:
             assert leaked not in tail
         assert "<redacted>" in tail
 
+    def test_sanitize_log_tail_redacts_pretty_printed_multiline_credentials(self) -> None:
+        # Regression: tailing BEFORE redaction split a pretty-printed
+        # credential object, so nested generic "value" keys (which are not
+        # credential-looking on their own) leaked on continuation lines.
+        log = "\n".join(
+            [
+                "starting OAuth flow",
+                "{",
+                '  "credentials": {',
+                '    "value": "SECRET-NESTED-VALUE",',
+                '    "nested": [',
+                '      {"value": "SECRET-ARRAY-VALUE"}',
+                "    ]",
+                "  }",
+                "}",
+                "waiting for callback",
+            ]
+        )
+        tail = "\n".join(sanitize_log_tail(log))
+        assert "SECRET-NESTED-VALUE" not in tail
+        assert "SECRET-ARRAY-VALUE" not in tail
+        assert "<redacted>" in tail
+        # Surrounding non-secret lines remain useful.
+        assert "starting OAuth flow" in tail
+        assert "waiting for callback" in tail
+
+    def test_sanitize_log_tail_redacts_multiline_nested_arrays_and_escapes(self) -> None:
+        payload = {
+            "payload": {
+                "items": [
+                    {"access_token": "SECRET-ARRAY-TOKEN"},
+                    {"nested": [{"client_secret": "SECRET-NESTED-CLIENT"}]},
+                ],
+                "headers": [{"Authorization": "Bearer SECRET-BEARER"}],
+            },
+            "credentials": {
+                "value": "SECRET-DEEP-LEAF",
+                "items": [{"value": "SECRET-CREDENTIAL-ARRAY-VALUE"}],
+                "private_key": "-----BEGIN PRIVATE KEY-----\nSECRET-BODY\n-----END PRIVATE KEY-----",
+                "note": 'quoted "and" \\ escaped',
+            },
+        }
+        log = "response body=" + json.dumps(payload, indent=2) + "\nrequest complete\n"
+        tail = "\n".join(sanitize_log_tail(log))
+        for leaked in (
+            "SECRET-ARRAY-TOKEN",
+            "SECRET-NESTED-CLIENT",
+            "SECRET-BEARER",
+            "SECRET-DEEP-LEAF",
+            "SECRET-CREDENTIAL-ARRAY-VALUE",
+            "SECRET-BODY",
+            "PRIVATE KEY-----",
+        ):
+            assert leaked not in tail
+        assert "<redacted>" in tail
+        assert "request complete" in tail
+
     def test_sanitize_log_tail_redacts_tokens(self) -> None:
         log = "\n".join(f"line{i}" for i in range(20)) + "\n"
         log += "error: refresh_token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig\ncode=SplxlOBeZQQYbYS6WxSbIA\n"
@@ -611,6 +668,29 @@ class TestMcpAuthCommand:
         assert any("/tmp/opencode-mcp-auth-atlassian-test-run.log" in script for script in _kill_scripts(exec_mock)), (
             "auth log must be removed on timeout"
         )
+
+    def test_timeout_tail_redacts_multiline_credentials_before_printing(self) -> None:
+        # Regression: the timeout path printed a tail of raw lines, exposing
+        # nested "value" secrets from a pretty-printed credential object.
+        log = (
+            AUTH_LOG
+            + "token response:\n"
+            + "{\n"
+            + '  "credentials": {\n'
+            + '    "value": "TIMEOUT-SECRET-VALUE",\n'
+            + '    "items": [{"value": "TIMEOUT-ARRAY-SECRET"}]\n'
+            + "  }\n"
+            + "}\n"
+        )
+        exec_mock = FakeExec(log_lines=[log], list_outputs=[])
+        proc = _forward_proc()
+        result = _invoke(exec_mock, proc)
+        assert result.exit_code == 1
+        assert "Tail of /tmp/opencode-mcp-auth-atlassian-test-run.log" in result.output
+        assert "TIMEOUT-SECRET-VALUE" not in result.output
+        assert "TIMEOUT-ARRAY-SECRET" not in result.output
+        assert "<redacted>" in result.output
+        proc.terminate.assert_called_once()
 
     def test_missing_authorize_url_is_actionable(self) -> None:
         exec_mock = FakeExec(log_lines=["starting up...\n"])

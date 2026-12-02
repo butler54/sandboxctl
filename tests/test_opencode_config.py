@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -106,8 +107,10 @@ def test_go_auth_uses_opencode_runtime_auth_override() -> None:
     absent = MagicMock(exit_code=1, stdout="", stderr="")
 
     def _exec(name: str, script: str, **kwargs: object) -> MagicMock:
-        # The read call (cat auth.json) reports no existing file.
-        if "cat /sandbox/.local/share/opencode/auth.json" in script:
+        # Missing registry, and no existing auth file.
+        if ".sandboxctl-managed-auth" in script and "cat " in script:
+            return MagicMock(exit_code=0, stdout="__SCTL_AUTH_REGISTRY_MISSING__\n", stderr="")
+        if "opencode/auth.json" in script and "cat " in script:
             return absent
         return ok
 
@@ -115,8 +118,12 @@ def test_go_auth_uses_opencode_runtime_auth_override() -> None:
         _inject_opencode_auth_content("test", {"opencode-go": {"type": "api", "key": "secret"}})
 
     script = sandbox_exec.call_args.args[1]
-    encoded = script.split("echo ")[1].split(" |", 1)[0]
-    assert json.loads(base64.b64decode(encoded)) == {"opencode-go": {"type": "api", "key": "secret"}}
+    payloads = [
+        json.loads(base64.b64decode(blob))
+        for blob in re.findall(r"printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d >", script)
+        if base64.b64decode(blob).lstrip().startswith(b"{")
+    ]
+    assert payloads == [{"opencode-go": {"type": "api", "key": "secret"}}]
     # opencode reads credentials from auth.json, not an env var.
     assert "/sandbox/.local/share/opencode/auth.json" in script
     assert "chmod 600" in script

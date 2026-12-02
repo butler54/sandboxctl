@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import re
 import shutil
@@ -10,6 +11,12 @@ import subprocess
 import sys
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sandboxctl.openshell import ExecOutcome
 
 
 class CredentialBackend(ABC):
@@ -187,7 +194,9 @@ _ENV_VAR_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 #: Registry of environment variables sandboxctl itself injected into a
 #: sandbox's ``.bashrc``. It is the sole source of ownership: reconciliation
 #: must never remove a variable just because its name matches a configured
-#: provider, since the line could be user-authored. One variable per line.
+#: provider, since the line could be user-authored. Each line is
+#: ``<VARIABLE> <sha256(exact managed line)>``; the hash proves the line is
+#: still exactly what sandboxctl wrote and is never a secret.
 _MANAGED_EXPORTS_PATH = "/sandbox/.sandboxctl-managed-exports"
 
 
@@ -195,13 +204,51 @@ class BashrcExportError(RuntimeError):
     """A managed ``.bashrc`` export operation failed inside the sandbox."""
 
 
-def _checked_sandbox_exec(sandbox_name: str, script: str, *, action: str) -> None:
+class ExportRemovalStatus(StrEnum):
+    """Outcome of trying to revoke one managed ``.bashrc`` export."""
+
+    REMOVED = "removed"
+    ABSENT = "absent"
+    NOT_MANAGED = "not-managed"
+    OWNERSHIP_UNKNOWN = "ownership-unknown"
+    EDITED = "edited"
+
+
+@dataclass(frozen=True)
+class ExportRemovalResult:
+    """Verified outcome for one variable, including why nothing was removed."""
+
+    variable: str
+    status: ExportRemovalStatus
+    detail: str
+
+    @property
+    def removed(self) -> bool:
+        return self.status is ExportRemovalStatus.REMOVED
+
+
+def _managed_export_line(variable: str, value: str) -> str:
+    """Return the exact line :func:`upsert_bashrc_export` writes."""
+    encoded = base64.b64encode(value.encode()).decode()
+    return f'export {variable}="$(printf %s {encoded} | base64 -d)"'
+
+
+def _line_fingerprint(line: str) -> str:
+    """Hash an exact managed line; the registry never stores the secret."""
+    return hashlib.sha256(line.encode()).hexdigest()
+
+
+def _checked_sandbox_exec(sandbox_name: str, script: str, *, action: str) -> ExecOutcome:
     """Run a sandbox script and raise when it exits non-zero.
 
     ``sandbox_exec_pipe`` returns stdout only and silently discards the exit
     status, which made a failed revocation look successful. Revocation paths
     must use this result-checking helper and surface the failure to the
     caller instead of swallowing it.
+
+    Returns:
+        The executed command's outcome so callers can inspect its status
+        token (for example ``ownership-unknown``).
     """
     # Deferred import to avoid a circular import: openshell (indirectly)
     # imports this module, and tests patch ``sandboxctl.openshell``.
@@ -214,6 +261,7 @@ def _checked_sandbox_exec(sandbox_name: str, script: str, *, action: str) -> Non
         if details:
             message = f"{message}: {details[:200]}"
         raise BashrcExportError(message)
+    return outcome
 
 
 def upsert_bashrc_export(sandbox_name: str, variable: str, value: str) -> None:
@@ -230,74 +278,190 @@ def upsert_bashrc_export(sandbox_name: str, variable: str, value: str) -> None:
     The base64 alphabet is shell-safe, so a value containing quotes,
     ``$``, or backticks cannot terminate the quoting and inject commands
     when the profile is sourced.
-    """
-    if not _ENV_VAR_PATTERN.fullmatch(variable):
-        msg = f"Invalid environment variable name: {variable!r}"
-        raise ValueError(msg)
-    # Deferred import to avoid a circular import: openshell (indirectly)
-    # imports this module, and tests patch ``sandboxctl.openshell``.
-    from sandboxctl import openshell as osh
 
-    encoded = base64.b64encode(value.encode()).decode()
-    script = (
-        f"sed -i '/^[[:space:]]*export[[:space:]]\\+{variable}=/d' "
-        f"/sandbox/.bashrc 2>/dev/null; "
-        f"printf 'export {variable}=\"$(printf %%s {encoded} | base64 -d)\"\\n' "
-        f">> /sandbox/.bashrc && "
-        f"{{ grep -qxF -- '{variable}' {_MANAGED_EXPORTS_PATH} 2>/dev/null || "
-        f"printf '%s\\n' '{variable}' >> {_MANAGED_EXPORTS_PATH}; }}"
-    )
-    osh.sandbox_exec_pipe(sandbox_name, script)
-
-
-def remove_bashrc_export(sandbox_name: str, variable: str) -> bool:
-    """Remove a sandboxctl-managed ``export VARIABLE=`` line from ``.bashrc``.
-
-    Only valid environment variable names are accepted, so the generated
-    ``sed`` expression cannot be broadened into an arbitrary pattern. Like
-    :func:`upsert_bashrc_export`, this matches indented and legacy forms and
-    is idempotent: deleting an absent line succeeds without changing the
-    file.
-
-    Ownership is tracked explicitly in ``_MANAGED_EXPORTS_PATH``: a variable
-    is only removed when the sandbox's registry records that sandboxctl
-    injected it. A matching, user-authored export line is therefore never
-    deleted. The registry entry is dropped in the same command after a
-    successful removal.
-
-    Unlike the old stdout-only implementation, the command is executed with
-    the result-checking helper: a failed ``sed`` or registry update raises
-    :class:`BashrcExportError` instead of being reported as success.
-
-    Returns:
-        ``True`` once the removal command has succeeded.
+    The registry records the hash of the exact line written, not merely the
+    variable name. Removal can therefore delete precisely sandboxctl's line
+    while leaving a later user edit of the same variable untouched. Registry
+    and profile writes are checked and verified; failure raises
+    :class:`BashrcExportError` instead of silently leaving an unrecorded
+    secret.
     """
     if not _ENV_VAR_PATTERN.fullmatch(variable):
         msg = f"Invalid environment variable name: {variable!r}"
         raise ValueError(msg)
 
-    # The registry lookup gates the destructive step. Missing registry means
-    # no sandboxctl-owned exports are known (legacy sandbox or user profile).
+    line = _managed_export_line(variable, value)
+    fingerprint = _line_fingerprint(line)
     script = (
+        "bashrc=/sandbox/.bashrc; "
         f"registry={_MANAGED_EXPORTS_PATH}; "
-        f'if [ ! -f "$registry" ] || ! grep -qxF -- \'{variable}\' "$registry"; then '
-        'echo "bashrc export: not managed"; exit 0; fi; '
-        "if [ -f /sandbox/.bashrc ]; then "
-        f"sed -i '/^[[:space:]]*export[[:space:]]\\+{variable}=/d' /sandbox/.bashrc "
-        '|| { echo "failed to remove export line" >&2; exit 1; }; fi; '
-        'tmp="${registry}.tmp.$$"; '
-        f'grep -vxF -- \'{variable}\' "$registry" > "$tmp"; '
-        'status=$?; if [ "$status" -gt 1 ]; then rm -f "$tmp"; '
-        'echo "failed to update managed-exports registry" >&2; exit 1; fi; '
-        'mv "$tmp" "$registry" || { rm -f "$tmp"; '
+        'if [ -e "$bashrc" ]; then '
+        f"sed -i '/^[[:space:]]*export[[:space:]]\\+{variable}=/d' \"$bashrc\" "
+        '|| { echo "failed to replace export line" >&2; exit 1; }; fi; '
+        f"printf '%s\\n' '{line}' >> \"$bashrc\" "
+        '|| { echo "failed to write export line" >&2; exit 1; }; '
+        f"grep -qxF -- '{line}' \"$bashrc\" "
+        '|| { echo "failed to verify export line" >&2; exit 1; }; '
+        # Replace only this variable's registry entries, preserving others.
+        'rtmp="${registry}.tmp.$$"; '
+        '{ if [ -f "$registry" ]; then '
+        f"grep -vE '^{variable}([[:space:]]|$)' \"$registry\" "
+        '|| { status=$?; if [ "$status" -gt 1 ]; then rm -f "$rtmp"; '
+        'echo "failed to read managed-exports registry" >&2; exit 1; fi; }; fi; '
+        f"printf '%s %s\\n' '{variable}' '{fingerprint}'; "
+        '} > "$rtmp" || { rm -f "$rtmp"; '
+        'echo "failed to write managed-exports registry" >&2; exit 1; }; '
+        'mv "$rtmp" "$registry" || { rm -f "$rtmp"; '
         'echo "failed to replace managed-exports registry" >&2; exit 1; }; '
-        'echo "bashrc export: removed"'
+        f"grep -qxF -- '{variable} {fingerprint}' \"$registry\" "
+        '|| { echo "failed to verify managed-exports registry" >&2; exit 1; }; '
+        'echo "bashrc export: configured"'
     )
-    _checked_sandbox_exec(sandbox_name, script, action=f"removing managed export {variable}")
-    return True
+    _checked_sandbox_exec(sandbox_name, script, action=f"updating managed export {variable}")
 
 
-def remove_bashrc_exports(sandbox_name: str, variables: Iterable[str]) -> list[str]:
+def remove_bashrc_export(sandbox_name: str, variable: str) -> ExportRemovalResult:
+    """Remove exactly the sandboxctl-managed line(s) for ``variable``.
+
+    Ownership is recorded per line as a SHA-256 fingerprint of the exact line
+    :func:`upsert_bashrc_export` wrote. Removal therefore:
+
+    * deletes only lines whose full content still matches a recorded
+      fingerprint — a line the user later edited (even if it keeps the same
+      variable name) is preserved and reported as ``edited``;
+    * distinguishes a missing registry (legacy sandbox: ownership unknown),
+      an unreadable registry (visible failure), a registry with no entry for
+      this variable (user-owned), and a bare legacy entry without a
+      fingerprint (ownership unknown);
+    * verifies the removal before returning ``removed``, and raises
+      :class:`BashrcExportError` if the profile or registry cannot be read,
+      written, or verified.
+
+    Idempotent: an absent managed line returns ``absent`` and still cleans a
+    stale registry entry.
+    """
+    if not _ENV_VAR_PATTERN.fullmatch(variable):
+        msg = f"Invalid environment variable name: {variable!r}"
+        raise ValueError(msg)
+
+    # `sha256sum` verifies per-line ownership. Without it we cannot safely
+    # identify the managed line, so fail visibly instead of guessing.
+    script = (
+        "command -v sha256sum >/dev/null 2>&1 "
+        '|| { echo "sha256sum unavailable; cannot verify managed export ownership" >&2; exit 1; }; '
+        "bashrc=/sandbox/.bashrc; "
+        f"registry={_MANAGED_EXPORTS_PATH}; "
+        'if [ -e "$bashrc" ] && [ ! -r "$bashrc" ]; then '
+        'echo ".bashrc is not readable" >&2; exit 1; fi; '
+        'has_line() { [ -f "$bashrc" ] && grep -qE ' + f"'{_export_pattern(variable)}'" + ' "$bashrc"; }; '
+        # Missing registry: distinguish a legacy managed-looking secret from
+        # a line that simply is not there. Never delete without ownership.
+        'if [ ! -e "$registry" ]; then '
+        'if has_line; then echo "bashrc export: ownership-unknown"; '
+        'echo "ownership unknown; not removed (no ownership registry)" >&2; '
+        'else echo "bashrc export: absent"; fi; exit 0; fi; '
+        'if [ ! -r "$registry" ]; then '
+        'echo "managed-exports registry is not readable" >&2; exit 1; fi; '
+        # A bare legacy entry has no fingerprint: ownership cannot be proven.
+        f"entry_count=$(awk -v v='{variable}' '$1 == v {{count++}} END {{print count+0}}' \"$registry\") "
+        '|| { echo "failed to read managed-exports registry" >&2; exit 1; }; '
+        f"hash_count=$(awk -v v='{variable}' '$1 == v && NF >= 2 {{count++}} END {{print count+0}}' \"$registry\") "
+        '|| { echo "failed to read managed-exports registry" >&2; exit 1; }; '
+        'if [ "$entry_count" -eq 0 ]; then '
+        'if has_line; then echo "bashrc export: not-managed"; '
+        'else echo "bashrc export: absent"; fi; exit 0; fi; '
+        'if [ "$entry_count" -ne "$hash_count" ]; then '
+        'echo "bashrc export: ownership-unknown"; '
+        'echo "ownership unknown; not removed (legacy registry has no line fingerprint)" >&2; '
+        "exit 0; fi; "
+        f"hashes=$(awk -v v='{variable}' '$1 == v && NF >= 2 {{print $2}}' \"$registry\") "
+        '|| { echo "failed to read managed-exports registry" >&2; exit 1; }; '
+        "removed_count=0; "
+        # Rewrite .bashrc, dropping only exact line-hash matches.
+        'if [ -f "$bashrc" ]; then '
+        'btmp="${bashrc}.tmp.$$"; : > "$btmp" '
+        '|| { echo "failed to create .bashrc temporary file" >&2; exit 1; }; '
+        'while IFS= read -r line || [ -n "$line" ]; do '
+        "digest=$(printf '%s' \"$line\" | sha256sum | awk '{print $1}') "
+        '|| { rm -f "$btmp"; echo "failed to fingerprint .bashrc line" >&2; exit 1; }; '
+        'if printf \'%s\\n\' "$hashes" | grep -qxF -- "$digest"; then '
+        "removed_count=$((removed_count + 1)); "
+        'else printf \'%s\\n\' "$line" >> "$btmp" '
+        '|| { rm -f "$btmp"; echo "failed to rewrite .bashrc" >&2; exit 1; }; fi; '
+        'done < "$bashrc"; '
+        'mv "$btmp" "$bashrc" || { rm -f "$btmp"; '
+        'echo "failed to replace .bashrc" >&2; exit 1; }; fi; '
+        # Verify no recorded managed line remains before claiming success.
+        'if [ -f "$bashrc" ]; then '
+        'while IFS= read -r line || [ -n "$line" ]; do '
+        "digest=$(printf '%s' \"$line\" | sha256sum | awk '{print $1}') "
+        '|| { echo "failed to verify .bashrc" >&2; exit 1; }; '
+        'if printf \'%s\\n\' "$hashes" | grep -qxF -- "$digest"; then '
+        'echo "failed to verify removal of managed export" >&2; exit 1; fi; '
+        'done < "$bashrc"; fi; '
+        # Drop this variable's registry entries atomically.
+        'rtmp="${registry}.tmp.$$"; '
+        f"awk -v v='{variable}' '$1 != v' \"$registry\" > \"$rtmp\" "
+        '|| { rm -f "$rtmp"; echo "failed to update managed-exports registry" >&2; exit 1; }; '
+        'mv "$rtmp" "$registry" || { rm -f "$rtmp"; '
+        'echo "failed to replace managed-exports registry" >&2; exit 1; }; '
+        f"if grep -qE '^{variable}([[:space:]]|$)' \"$registry\"; then "
+        'echo "failed to verify managed-exports registry update" >&2; exit 1; fi; '
+        'if [ "$removed_count" -gt 0 ]; then echo "bashrc export: removed"; '
+        'elif has_line; then echo "bashrc export: edited"; '
+        'else echo "bashrc export: absent"; fi'
+    )
+    outcome = _checked_sandbox_exec(sandbox_name, script, action=f"removing managed export {variable}")
+    status = _parse_removal_status(outcome.stdout)
+    detail = _removal_detail(variable, status)
+    if status is ExportRemovalStatus.OWNERSHIP_UNKNOWN and "legacy registry" in (outcome.stderr or ""):
+        detail = (
+            f"ownership of {variable} is unknown (legacy registry has no line fingerprint); "
+            "not removed (remove it manually, or re-run setup to record ownership)"
+        )
+    return ExportRemovalResult(variable=variable, status=status, detail=detail)
+
+
+def _export_pattern(variable: str) -> str:
+    """Shell ERE matching any export line for ``variable`` (incl. indented)."""
+    return f"^[[:space:]]*export[[:space:]]+{variable}="
+
+
+def _parse_removal_status(stdout: str) -> ExportRemovalStatus:
+    """Parse the final ``bashrc export: <status>`` token from the sandbox."""
+    matches = re.findall(r"^bashrc export: ([a-z-]+)\s*$", stdout or "", re.MULTILINE)
+    if not matches:
+        msg = f"managed export removal returned no verifiable status: {(stdout or '').strip()[:200]!r}"
+        raise BashrcExportError(msg)
+    try:
+        return ExportRemovalStatus(matches[-1])
+    except ValueError as exc:
+        msg = f"managed export removal returned unknown status: {matches[-1]!r}"
+        raise BashrcExportError(msg) from exc
+
+
+def _removal_detail(variable: str, status: ExportRemovalStatus) -> str:
+    if status is ExportRemovalStatus.REMOVED:
+        return f"removed verified managed export {variable}"
+    if status is ExportRemovalStatus.ABSENT:
+        return f"no managed export {variable} present"
+    if status is ExportRemovalStatus.NOT_MANAGED:
+        return (
+            f"{variable} is not recorded as sandboxctl-managed (ownership unknown); left in place "
+            "(remove it manually if it is no longer wanted)"
+        )
+    if status is ExportRemovalStatus.EDITED:
+        return (
+            f"{variable} was modified after sandboxctl created it; ownership is not verified, "
+            "so it was left in place (remove it manually if it is no longer wanted)"
+        )
+    return (
+        f"ownership of {variable} is unknown (no verified line fingerprint); not removed "
+        "(remove it manually, or re-run setup/doctor to record ownership)"
+    )
+
+
+def remove_bashrc_exports(sandbox_name: str, variables: Iterable[str]) -> list[ExportRemovalResult]:
     """Remove several sandboxctl-managed exports from a sandbox's ``.bashrc``.
 
     Names are validated and de-duplicated first, so a bad name fails before
@@ -305,13 +469,13 @@ def remove_bashrc_exports(sandbox_name: str, variables: Iterable[str]) -> list[s
     :func:`remove_bashrc_export`.
 
     Returns:
-        The sorted variable names whose removal was dispatched.
+        One :class:`ExportRemovalResult` per sorted, de-duplicated variable,
+        including explicit ``ownership-unknown``/``edited`` outcomes instead
+        of silently claiming a removal.
     """
     names = sorted(set(variables))
     for variable in names:
         if not _ENV_VAR_PATTERN.fullmatch(variable):
             msg = f"Invalid environment variable name: {variable!r}"
             raise ValueError(msg)
-    for variable in names:
-        remove_bashrc_export(sandbox_name, variable)
-    return names
+    return [remove_bashrc_export(sandbox_name, variable) for variable in names]

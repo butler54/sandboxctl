@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import copy
 import dataclasses
+import hashlib
 import json
 import logging
 import os
@@ -859,11 +860,45 @@ def _inject_opencode_config_content(name: str, patch: dict) -> None:
         raise SandboxError(msg)
 
 
+_OPENCODE_AUTH_PATH = "/sandbox/.local/share/opencode/auth.json"
+#: Registry of provider entries sandboxctl itself injected into auth.json.
+#: Each line is ``<provider-id> <sha256(canonical JSON entry)>``. The hash is
+#: an ownership fingerprint, not a secret; a user-created or later-edited
+#: entry never matches and is therefore never deleted.
+_OPENCODE_AUTH_REGISTRY_PATH = "/sandbox/.local/share/opencode/.sandboxctl-managed-auth"
+_AUTH_PROVIDER_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+_AUTH_REMOVED = "removed"
+_AUTH_ABSENT = "absent"
+_AUTH_NOT_MANAGED = "not-managed"
+_AUTH_OWNERSHIP_UNKNOWN = "ownership-unknown"
+_AUTH_EDITED = "edited"
+
+
+@dataclasses.dataclass(frozen=True)
+class AuthEntryRemoval:
+    """Outcome of an auth.json provider revocation, with explicit ownership."""
+
+    provider_id: str
+    status: str
+    detail: str
+
+    @property
+    def removed(self) -> bool:
+        return self.status == _AUTH_REMOVED
+
+
+def _auth_entry_fingerprint(entry: object) -> str:
+    """Hash a canonical provider entry; auth.json values never enter a log."""
+    canonical = json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
 def _read_existing_opencode_auth(name: str) -> dict:
     """Read the sandbox's current opencode auth.json without ever losing it.
 
     Distinguishes "no existing file" (``cat`` exits non-zero with empty
-    output) from "could not read it safely": a transport/exec error or
+    output) from "could not read it safely": a permission/transport error or
     non-empty output that is not a JSON object raises instead of returning
     ``{}``, because ``_inject_opencode_auth_content`` would then overwrite
     the on-disk credential store — a transient read failure must never
@@ -871,7 +906,12 @@ def _read_existing_opencode_auth(name: str) -> dict:
 
     Secret contents are never surfaced in logs or error messages.
     """
-    read_script = "cat /sandbox/.local/share/opencode/auth.json 2>/dev/null"
+    read_script = (
+        f"f={_OPENCODE_AUTH_PATH}; "
+        'if [ -d "$f" ]; then echo "opencode auth.json is not a regular file" >&2; exit 5; fi; '
+        'if [ -e "$f" ] && [ ! -r "$f" ]; then echo "opencode auth.json is not readable" >&2; exit 4; fi; '
+        'cat "$f" 2>/dev/null'
+    )
     try:
         outcome = osh.sandbox_exec_pipe_result(name, read_script)
     except Exception as exc:  # noqa: BLE001 - any transport/exec failure
@@ -880,8 +920,16 @@ def _read_existing_opencode_auth(name: str) -> dict:
             "(exec/transport error); refusing to overwrite it"
         ) from exc
     raw = (outcome.stdout or "").strip()
+    details = (outcome.stderr or "").strip()
+    if outcome.exit_code != 0:
+        if outcome.exit_code == 1 and not raw and not details:
+            # cat rc != 0 with no output: the file is simply absent.
+            return {}
+        message = f"could not read existing opencode auth.json in sandbox '{name}' (rc={outcome.exit_code})"
+        if details:
+            message = f"{message}: {details[:200]}"
+        raise SandboxError(message)
     if not raw:
-        # cat rc != 0 with empty stdout: the file is simply absent.
         return {}
     try:
         existing = json.loads(raw)
@@ -894,6 +942,83 @@ def _read_existing_opencode_auth(name: str) -> dict:
             f"existing opencode auth.json in sandbox '{name}' is not a JSON object; refusing to overwrite it"
         )
     return existing
+
+
+def _read_managed_auth_registry(name: str) -> tuple[dict[str, str], bool]:
+    """Read the auth ownership registry.
+
+    Returns ``(entries, present)``. ``present=False`` distinguishes a
+    pre-upgrade sandbox (no registry: ownership cannot be proven) from an
+    existing registry with no entry for a provider (user-created). An
+    unreadable registry raises rather than silently becoming "unmanaged".
+    """
+    script = (
+        f"registry={_OPENCODE_AUTH_REGISTRY_PATH}; "
+        'if [ ! -e "$registry" ]; then echo "__SCTL_AUTH_REGISTRY_MISSING__"; exit 0; fi; '
+        'if [ -d "$registry" ] || [ ! -r "$registry" ]; then '
+        'echo "managed auth registry is not readable" >&2; exit 1; fi; '
+        'cat "$registry"'
+    )
+    outcome = osh.sandbox_exec_pipe_result(name, script)
+    if outcome.exit_code != 0:
+        details = (outcome.stderr or outcome.stdout or "").strip()
+        message = f"managed auth registry read failed (rc={outcome.exit_code})"
+        if details:
+            message = f"{message}: {details[:200]}"
+        raise SandboxError(message)
+    raw = (outcome.stdout or "").strip()
+    if raw == "__SCTL_AUTH_REGISTRY_MISSING__":
+        return {}, False
+    entries: dict[str, str] = {}
+    for line in raw.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        # A bare legacy entry has no fingerprint and cannot authorize a
+        # deletion; keep it with an empty digest so removal reports unknown.
+        entries[parts[0]] = parts[1] if len(parts) >= 2 else ""
+    return entries, True
+
+
+def _write_auth_state_script(
+    auth: dict,
+    registry: dict[str, str],
+    *,
+    action: str,
+    registry_first: bool = True,
+) -> str:
+    """Build an atomic auth.json + ownership-registry writer.
+
+    Both files are written to temporaries and renamed into place; auth.json
+    is never truncated in place. For injection (``registry_first=True``) the
+    registry is replaced first so a failed auth write can never leave an
+    unrecorded managed secret; for revocation the auth write goes first so a
+    registry failure cannot leave a secret whose ownership was just erased.
+    Either way the original auth.json is intact when a write fails.
+    """
+    auth_encoded = base64.b64encode(json.dumps(auth).encode()).decode()
+    registry_text = "".join(f"{provider_id} {digest}\n" for provider_id, digest in sorted(registry.items()))
+    registry_encoded = base64.b64encode(registry_text.encode()).decode()
+    registry_step = (
+        'rtmp="${registry}.tmp.$$"; '
+        f"printf '%s' '{registry_encoded}' | base64 -d > \"$rtmp\" "
+        '&& chmod 600 "$rtmp" && mv "$rtmp" "$registry" '
+        '|| { rm -f "$rtmp"; echo "failed to update managed auth registry" >&2; exit 1; }; '
+    )
+    auth_step = (
+        'atmp="${auth}.tmp.$$"; '
+        f"printf '%s' '{auth_encoded}' | base64 -d > \"$atmp\" "
+        '&& chmod 600 "$atmp" && mv "$atmp" "$auth" '
+        '|| { rm -f "$atmp"; echo "failed to write opencode auth.json atomically" >&2; exit 1; }; '
+    )
+    steps = registry_step + auth_step if registry_first else auth_step + registry_step
+    return (
+        "opencode_dir=/sandbox/.local/share/opencode; "
+        'mkdir -p "$opencode_dir" || { echo "failed to create opencode directory" >&2; exit 1; }; '
+        f"auth={_OPENCODE_AUTH_PATH}; registry={_OPENCODE_AUTH_REGISTRY_PATH}; "
+        f"{steps}"
+        f'echo "OpenCode authentication: {action}"'
+    )
 
 
 def _inject_opencode_auth_content(name: str, auth: dict) -> None:
@@ -911,16 +1036,25 @@ def _inject_opencode_auth_content(name: str, auth: dict) -> None:
     file cannot be read safely (transport error or unparseable content), the
     write is refused outright rather than clobbering it with only the new
     entries — see ``_read_existing_opencode_auth``.
+
+    Each injected entry is recorded in the ownership registry with a
+    fingerprint of its canonical value so a later revocation can prove that
+    sandboxctl created that exact entry before deleting it. Writes are
+    atomic (temporary file + rename).
     """
+    for provider_id in auth:
+        if not _AUTH_PROVIDER_ID_RE.fullmatch(str(provider_id)):
+            msg = f"Invalid auth provider id: {provider_id!r}"
+            raise ValueError(msg)
     existing = _read_existing_opencode_auth(name)
     merged = {**existing, **auth}
-    encoded = base64.b64encode(json.dumps(merged).encode()).decode()
+    registry, _present = _read_managed_auth_registry(name)
+    new_registry = {provider_id: digest for provider_id, digest in registry.items() if provider_id not in auth}
+    for provider_id, entry in auth.items():
+        new_registry[str(provider_id)] = _auth_entry_fingerprint(entry)
     script = (
         "sed -i '/^export OPENCODE_AUTH_CONTENT=/d' /sandbox/.bashrc 2>/dev/null; "
-        "mkdir -p /sandbox/.local/share/opencode && "
-        f"echo {encoded} | base64 -d > /sandbox/.local/share/opencode/auth.json && "
-        "chmod 600 /sandbox/.local/share/opencode/auth.json && "
-        'echo "OpenCode authentication: configured"'
+        f"{_write_auth_state_script(merged, new_registry, action='configured')}"
     )
     outcome = osh.sandbox_exec_pipe_result(name, script)
     if outcome.exit_code != 0 or "configured" not in outcome.stdout:
@@ -931,30 +1065,59 @@ def _inject_opencode_auth_content(name: str, auth: dict) -> None:
         raise SandboxError(msg)
 
 
-def _remove_opencode_auth_entry(name: str, provider_id: str) -> bool:
-    """Remove one sandboxctl-managed provider entry from opencode ``auth.json``.
+def _remove_opencode_auth_entry(name: str, provider_id: str) -> AuthEntryRemoval:
+    """Remove only a verified sandboxctl-managed provider from ``auth.json``.
 
     Revoking a provider (for example turning ``go`` off or narrowing the
     profile allowlist) must delete the previously injected credential from
     the sandbox's real auth store, not just stop re-injecting it. Entries for
-    every other provider are preserved: the file is read with
-    :func:`_read_existing_opencode_auth` (which refuses to destroy an
-    unreadable store) and only ``provider_id`` is removed.
+    every other provider are preserved.
 
-    Returns ``True`` when an entry was removed; ``False`` when the file or
-    entry is absent (idempotent). A failed write raises ``SandboxError``.
+    Ownership is proved by comparing the current entry's fingerprint with the
+    one recorded when sandboxctl injected it. A user-created entry, a later
+    user edit, a legacy sandbox with no registry, and a bare legacy registry
+    entry are all left in place with an explicit non-removal status. Writes
+    use a temporary file + atomic rename; a failure leaves auth.json intact
+    and raises ``SandboxError``.
     """
+    if not _AUTH_PROVIDER_ID_RE.fullmatch(provider_id):
+        msg = f"Invalid auth provider id: {provider_id!r}"
+        raise ValueError(msg)
     existing = _read_existing_opencode_auth(name)
     if provider_id not in existing:
-        return False
-    existing.pop(provider_id)
-    encoded = base64.b64encode(json.dumps(existing).encode()).decode()
-    script = (
-        "mkdir -p /sandbox/.local/share/opencode && "
-        f"echo {encoded} | base64 -d > /sandbox/.local/share/opencode/auth.json && "
-        "chmod 600 /sandbox/.local/share/opencode/auth.json && "
-        'echo "OpenCode authentication: revoked"'
-    )
+        return AuthEntryRemoval(provider_id, _AUTH_ABSENT, f"no {provider_id} entry present")
+    registry, present = _read_managed_auth_registry(name)
+    if not present:
+        return AuthEntryRemoval(
+            provider_id,
+            _AUTH_OWNERSHIP_UNKNOWN,
+            f"ownership of {provider_id} is unknown (no ownership registry); not removed "
+            "(remove it manually, or re-run setup to record ownership)",
+        )
+    if provider_id not in registry:
+        return AuthEntryRemoval(
+            provider_id,
+            _AUTH_NOT_MANAGED,
+            f"{provider_id} was not created by sandboxctl; left in place (not removed)",
+        )
+    expected = registry[provider_id]
+    if not expected:
+        return AuthEntryRemoval(
+            provider_id,
+            _AUTH_OWNERSHIP_UNKNOWN,
+            f"ownership of {provider_id} is unknown (legacy registry has no fingerprint); "
+            "not removed (remove it manually)",
+        )
+    if _auth_entry_fingerprint(existing[provider_id]) != expected:
+        return AuthEntryRemoval(
+            provider_id,
+            _AUTH_EDITED,
+            f"{provider_id} was modified after sandboxctl created it; ownership is not verified, "
+            "so it was left in place (remove it manually)",
+        )
+    new_auth = {key: value for key, value in existing.items() if key != provider_id}
+    new_registry = {key: digest for key, digest in registry.items() if key != provider_id}
+    script = _write_auth_state_script(new_auth, new_registry, action="revoked", registry_first=False)
     outcome = osh.sandbox_exec_pipe_result(name, script)
     if outcome.exit_code != 0 or "revoked" not in outcome.stdout:
         details = outcome.stderr.strip() or outcome.stdout.strip()
@@ -962,7 +1125,12 @@ def _remove_opencode_auth_entry(name: str, provider_id: str) -> bool:
         if details:
             msg = f"{msg}: {details[:200]}"
         raise SandboxError(msg)
-    return True
+    verified = _read_existing_opencode_auth(name)
+    if provider_id in verified:
+        raise SandboxError(
+            f"opencode auth.json revocation could not be verified in sandbox '{name}'; {provider_id} is still present"
+        )
+    return AuthEntryRemoval(provider_id, _AUTH_REMOVED, f"removed verified managed {provider_id} entry")
 
 
 def _inject_env_secret(name: str, variable: str, value: str) -> None:

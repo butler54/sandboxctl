@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
+import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -220,7 +222,7 @@ def _run_upsert_script(script: str, rc_path: Path, registry_path: Path) -> None:
     )
 
 
-def _real_exec(rc_path: Path, registry_path: Path) -> Callable[..., MagicMock]:
+def _real_exec(rc_path: Path, registry_path: Path, env: dict[str, str] | None = None) -> Callable[..., MagicMock]:
     """Route sandbox exec calls to a real bash process on temporary files."""
 
     def _exec(_name: str, script: str, **_kwargs: object) -> MagicMock:
@@ -228,6 +230,7 @@ def _real_exec(rc_path: Path, registry_path: Path) -> Callable[..., MagicMock]:
             ["bash", "-c", _localize_script(script, rc_path, registry_path)],
             capture_output=True,
             text=True,
+            env=env,
         )
         return MagicMock(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
 
@@ -259,12 +262,9 @@ class TestUpsertBashrcExport:
             upsert_bashrc_export("mybox", "MY_LLM_API_KEY", "sk-x")
         script = mock_exec.call_args.args[1]
         assert mock_exec.call_args.args[0] == "mybox"
-        # Existing export lines (including indented variants) are deleted
-        # first so rotation propagates.
-        assert (
-            r"sed -i '/^[[:space:]]*export[[:space:]]\+MY_LLM_API_KEY=/d'"
-            ' "$bashrc"' in script
-        )
+        # Existing export lines (including indented variants) are removed
+        # while staging a private replacement, so rotation propagates.
+        assert r"sed '/^[[:space:]]*export[[:space:]]\+MY_LLM_API_KEY=/d'" ' "$bashrc" > "$btmp"' in script
         # The value travels base64-encoded and is decoded at source time;
         # the plaintext never appears in the transport script.
         encoded = base64.b64encode(b"sk-x").decode()
@@ -355,6 +355,8 @@ class TestUpsertBashrcExport:
         with patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=_real_exec(rc_path, registry_path)):
             with pytest.raises(BashrcExportError, match="managed-exports registry"):
                 upsert_bashrc_export("mybox", "MY_LLM_API_KEY", "sk-x")
+        assert rc_path.read_text() == ""
+        assert "MY_LLM_API_KEY" not in rc_path.read_text()
 
     def test_unreadable_registry_update_is_visible(self, tmp_path: Path) -> None:
         from sandboxctl.credentials import BashrcExportError, upsert_bashrc_export
@@ -371,6 +373,112 @@ class TestUpsertBashrcExport:
         finally:
             registry_path.chmod(0o600)
 
+    def test_upsert_preserves_restrictive_mode_under_world_readable_umask(self, tmp_path: Path) -> None:
+        """Rotating a secret under umask 022 must not publish .bashrc."""
+        from sandboxctl.credentials import upsert_bashrc_export
+
+        rc_path = tmp_path / ".bashrc"
+        rc_path.write_text("export OTHER=keep\n")
+        rc_path.chmod(0o600)
+        registry_path = tmp_path / ".sandboxctl-managed-exports"
+
+        previous = os.umask(0o022)
+        try:
+            with patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=_real_exec(rc_path, registry_path)):
+                upsert_bashrc_export("mybox", "MY_LLM_API_KEY", "sk-x")
+        finally:
+            os.umask(previous)
+
+        assert rc_path.stat().st_mode & 0o777 == 0o600
+        assert registry_path.stat().st_mode & 0o777 == 0o600
+        assert _source_var(rc_path, "MY_LLM_API_KEY") == "sk-x"
+        # No staging artifacts survive the successful commit.
+        assert list(tmp_path.glob(".*.tmp.*")) == []
+        assert list(tmp_path.glob(".*.bak.*")) == []
+
+    def test_new_profile_is_private_under_world_readable_umask(self, tmp_path: Path) -> None:
+        from sandboxctl.credentials import upsert_bashrc_export
+
+        rc_path = tmp_path / ".bashrc"
+        registry_path = tmp_path / ".sandboxctl-managed-exports"
+
+        previous = os.umask(0o022)
+        try:
+            with patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=_real_exec(rc_path, registry_path)):
+                upsert_bashrc_export("mybox", "MY_LLM_API_KEY", "sk-x")
+        finally:
+            os.umask(previous)
+
+        assert rc_path.stat().st_mode & 0o777 == 0o600
+
+    def test_upsert_is_consistent_and_idempotent(self, tmp_path: Path) -> None:
+        """Repeated upserts leave exactly one managed line and registry entry."""
+        from sandboxctl.credentials import upsert_bashrc_export
+
+        rc_path = tmp_path / ".bashrc"
+        rc_path.write_text("export OTHER=keep\n")
+        rc_path.chmod(0o600)
+        registry_path = tmp_path / ".sandboxctl-managed-exports"
+
+        with patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=_real_exec(rc_path, registry_path)):
+            upsert_bashrc_export("mybox", "MY_LLM_API_KEY", "first")
+            upsert_bashrc_export("mybox", "MY_LLM_API_KEY", "second")
+            upsert_bashrc_export("mybox", "MY_LLM_API_KEY", "second")
+
+        contents = rc_path.read_text()
+        managed = [line for line in contents.splitlines() if "MY_LLM_API_KEY=" in line]
+        assert len(managed) == 1
+        assert "export OTHER=keep" in contents
+        assert _source_var(rc_path, "MY_LLM_API_KEY") == "second"
+        registry_lines = registry_path.read_text().splitlines()
+        assert registry_lines == [f"MY_LLM_API_KEY {_fingerprint(managed[0])}"]
+        assert rc_path.stat().st_mode & 0o777 == 0o600
+
+    def test_registry_commit_failure_rolls_back_the_export(self, tmp_path: Path) -> None:
+        """A failure after the profile rename restores both old files."""
+        from sandboxctl.credentials import BashrcExportError, _managed_export_line, upsert_bashrc_export
+
+        old_line = _managed_export_line("MY_LLM_API_KEY", "old-secret")
+        rc_path = tmp_path / ".bashrc"
+        original_rc = f"{old_line}\nexport OTHER=keep\n"
+        rc_path.write_text(original_rc)
+        rc_path.chmod(0o600)
+        registry_path = tmp_path / ".sandboxctl-managed-exports"
+        original_registry = f"MY_LLM_API_KEY {_fingerprint(old_line)}\n"
+        registry_path.write_text(original_registry)
+
+        # Interpose a failing `mv` only for the staged registry commit, so the
+        # profile rename succeeds and the rollback path is exercised.
+        fake_bin = tmp_path / "fakebin"
+        fake_bin.mkdir()
+        real_mv = shutil.which("mv")
+        assert real_mv is not None
+        fake_mv = fake_bin / "mv"
+        fake_mv.write_text(
+            "#!/bin/sh\n"
+            'last=""\n'
+            'for arg in "$@"; do last="$arg"; done\n'
+            'case "$last" in\n'
+            "  *.sandboxctl-managed-exports)\n"
+            '    case "$1" in *.tmp.*) echo "injected registry mv failure" >&2; exit 1;; esac;;\n'
+            "esac\n"
+            f'exec {real_mv} "$@"\n'
+        )
+        fake_mv.chmod(0o755)
+        env = dict(os.environ, PATH=f"{fake_bin}:{os.environ['PATH']}")
+
+        with patch(
+            "sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=_real_exec(rc_path, registry_path, env)
+        ):
+            with pytest.raises(BashrcExportError, match="managed-exports registry"):
+                upsert_bashrc_export("mybox", "MY_LLM_API_KEY", "new-secret")
+
+        assert rc_path.read_text() == original_rc
+        assert registry_path.read_text() == original_registry
+        assert rc_path.stat().st_mode & 0o777 == 0o600
+        assert "new-secret" not in rc_path.read_text()
+        assert _source_var(rc_path, "MY_LLM_API_KEY") == "old-secret"
+
     def test_invalid_variable_name_rejected(self) -> None:
         from sandboxctl.credentials import upsert_bashrc_export
 
@@ -384,6 +492,32 @@ def _fingerprint(line: str) -> str:
 
 class TestRemoveBashrcExport:
     """Tests for revoking managed .bashrc exports (profile narrowing)."""
+
+    def test_removal_preserves_restrictive_mode_under_world_readable_umask(self, tmp_path: Path) -> None:
+        """Revoking one secret under umask 022 must not expose the rest."""
+        from sandboxctl.credentials import ExportRemovalStatus, remove_bashrc_export
+
+        managed_line = 'export MY_LLM_API_KEY="managed"'
+        rc_path = tmp_path / ".bashrc"
+        rc_path.write_text(f'{managed_line}\nexport OTHER_REMAINING="still-secret"\n')
+        rc_path.chmod(0o600)
+        registry_path = tmp_path / ".sandboxctl-managed-exports"
+        registry_path.write_text(f"MY_LLM_API_KEY {_fingerprint(managed_line)}\n")
+
+        previous = os.umask(0o022)
+        try:
+            with patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=_real_exec(rc_path, registry_path)):
+                removal = remove_bashrc_export("mybox", "MY_LLM_API_KEY")
+        finally:
+            os.umask(previous)
+
+        assert removal.status is ExportRemovalStatus.REMOVED
+        assert rc_path.stat().st_mode & 0o777 == 0o600
+        contents = rc_path.read_text()
+        assert "MY_LLM_API_KEY" not in contents
+        assert 'export OTHER_REMAINING="still-secret"' in contents
+        # No private staging artifacts survive the rename.
+        assert list(tmp_path.glob(".*.tmp.*")) == []
 
     def test_removes_only_managed_named_exports_and_is_idempotent(self, tmp_path: Path) -> None:
         from sandboxctl.credentials import ExportRemovalStatus, remove_bashrc_exports

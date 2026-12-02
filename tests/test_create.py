@@ -2736,7 +2736,7 @@ def test_mlflow_upsert_rewrites_changed_uri() -> None:
         # Upsert semantics: delete any existing export line, then append the
         # new value — a changed port propagates instead of being skipped by
         # a stale "skip if present" guard, and duplicates are impossible.
-        assert "sed -i '/^[[:space:]]*export[[:space:]]\\+MLFLOW_TRACKING_URI=/d'" in script_first
+        assert r"sed '/^[[:space:]]*export[[:space:]]\+MLFLOW_TRACKING_URI=/d'" in script_first
         assert "grep -q MLFLOW_TRACKING_URI" not in script_first
         encoded_first = base64.b64encode(b"http://host.openshell.internal:5050").decode()
         assert f"printf %s {encoded_first} | base64 -d" in script_first

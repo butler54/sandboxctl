@@ -3072,6 +3072,71 @@ class TestAssociationPreflight:
         mock_ssh.assert_not_called()
         mock_post.assert_not_called()
 
+    def test_account_custom_provider_id_collision_out_of_profile_scope_is_allowed(self, tmp_path: Path) -> None:
+        """An out-of-scope custom provider cannot shadow an account on this profile."""
+        from sandboxctl.config import OpencodeConfig, SandboxctlConfig
+        from sandboxctl.models import OpencodeProfileConfig
+
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                openai_accounts=["work"],
+                custom_providers={
+                    "openai-work": CustomProviderConfig(
+                        base_url="https://custom.example/v1",
+                        models=["m"],
+                    ),
+                },
+            ),
+        )
+        # The profile enables only the built-in OpenAI provider; the colliding
+        # custom provider is configured on the host but not injected here.
+        profile = Profile(
+            name="test",
+            sandbox=SandboxConfig(image="img:v1"),
+            opencode=OpencodeProfileConfig(enabled_providers=["openai"]),
+        )
+
+        with self._patched_create(tmp_path) as (mock_create, mock_delete, mock_ssh, mock_post):
+            create_sandbox(profile, config, open_editor=False)
+
+        mock_create.assert_called_once()
+        mock_delete.assert_not_called()
+        mock_ssh.assert_called_once()
+        mock_post.assert_called_once()
+
+    def test_account_custom_provider_id_collision_both_in_profile_scope_is_rejected(self, tmp_path: Path) -> None:
+        """Both providers active in the profile still collide before provisioning."""
+        from sandboxctl.config import OpencodeConfig, SandboxctlConfig
+        from sandboxctl.models import OpencodeProfileConfig
+
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                openai_accounts=["work"],
+                custom_providers={
+                    "openai-work": CustomProviderConfig(
+                        base_url="https://custom.example/v1",
+                        models=["m"],
+                    ),
+                },
+            ),
+        )
+        profile = Profile(
+            name="test",
+            sandbox=SandboxConfig(image="img:v1"),
+            opencode=OpencodeProfileConfig(enabled_providers=["openai", "openai-work"]),
+        )
+
+        with self._patched_create(tmp_path) as (mock_create, mock_delete, mock_ssh, mock_post):
+            with pytest.raises(SandboxError, match="collides with the provider id generated"):
+                create_sandbox(profile, config, open_editor=False)
+
+        mock_create.assert_not_called()
+        mock_delete.assert_not_called()
+        mock_ssh.assert_not_called()
+        mock_post.assert_not_called()
+
     def test_ambiguous_ssh_alias_fails_before_provisioning(self, tmp_path: Path) -> None:
         """R6: a legacy unmarked alias must not leave a partially configured sandbox."""
         config = self._config(tmp_path)

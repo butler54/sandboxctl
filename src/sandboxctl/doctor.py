@@ -1993,8 +1993,9 @@ def fix_sandbox_credentials(
                 # publishes a provider the gateway did not register/attach.
                 # An OpenAI account alias and a custom provider with the same
                 # id would also silently swap endpoints, so reject that before
-                # any credential is injected.
-                _assert_opencode_openai_provider_id_collisions(sandbox_name, config)
+                # any credential is injected. Scope the check to this profile
+                # so a provider disabled here does not block the re-push.
+                _assert_opencode_openai_provider_id_collisions(sandbox_name, config, profile)
                 _assert_opencode_merged_provider_ownership(sandbox_name, config, profile)
                 _assert_opencode_live_transition_safe(sandbox_name, config, profile)
         except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix

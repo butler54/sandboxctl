@@ -2586,7 +2586,11 @@ def _openai_account_provider_ids(account: str, index: int) -> set[str]:
     return ids
 
 
-def _assert_opencode_openai_provider_id_collisions(name: str, config: SandboxctlConfig) -> None:
+def _assert_opencode_openai_provider_id_collisions(
+    name: str,
+    config: SandboxctlConfig,
+    profile: Profile | None = None,
+) -> None:
     """Refuse a custom provider id that an OpenAI account alias would shadow.
 
     The generated ``openai-<account>`` block is merged before custom provider
@@ -2596,11 +2600,18 @@ def _assert_opencode_openai_provider_id_collisions(name: str, config: Sandboxctl
     account's built-in ``openai`` entry and custom providers in distinct
     namespaces, so callers gate this check on the agent. It also catches
     in-memory config mutations made after generic config load.
+
+    Only custom providers inside this profile's effective credential scope
+    can be active in the generated sandbox config, so a provider isolated in
+    another profile must not block creation. An in-scope provider still
+    collides even when the account alias is also in scope (the two blocks
+    share one provider id).
     """
+    scoped_custom_providers = _effective_custom_providers(config, profile)
     try:
         validate_openai_provider_id_collisions(
             list(config.opencode.openai_accounts),
-            config.opencode.custom_providers,
+            scoped_custom_providers,
         )
     except ValueError as exc:
         raise SandboxError(f"sandbox '{name}': {exc}. No credentials or config were written.") from exc
@@ -3416,7 +3427,7 @@ def _refresh_opencode_configuration(
         validate_openai_account_aliases(list(config.opencode.openai_accounts))
     except ValueError as exc:
         raise SandboxError(f"sandbox '{name}': {exc}. No credentials or config were written.") from exc
-    _assert_opencode_openai_provider_id_collisions(name, config)
+    _assert_opencode_openai_provider_id_collisions(name, config, profile)
     if check_live_transition and profile is not None:
         _assert_live_provider_env_ownership(name, config, profile, profile.agent)
         _assert_opencode_live_transition_safe(name, config, profile)
@@ -5222,7 +5233,9 @@ def create_sandbox(
         # Account aliases and custom provider ids share OpenCode's provider
         # namespace only; pi keeps them as distinct providers, so a pi-only
         # config must not be rejected for a name that is unambiguous there.
-        _assert_opencode_openai_provider_id_collisions(name, config)
+        # The check is scoped to this profile: a custom provider that is not
+        # enabled for the sandbox is not injected and cannot shadow an alias.
+        _assert_opencode_openai_provider_id_collisions(name, config, profile)
 
     # Likewise fail before provisioning when a legacy unmarked SSH block makes
     # the alias ambiguous: the post-create SSH update would raise only after

@@ -216,11 +216,14 @@ model = "openai-work/gpt-6-luna"
 Raw OpenCode configuration can be declared as TOML tables under
 `[opencode.config]`. sandboxctl folds the fragment into the generated
 `OPENCODE_CONFIG_CONTENT` patch, merged over (after) the configuration it
-generates — so a profile can add agents, MCP servers, model variants, or refine
-a generated provider block without maintaining a separate `opencode.json`.
+generates — so a profile can add agents, MCP servers, model variants, or
+non-identity provider settings without maintaining a separate `opencode.json`.
 `enabled_providers` and `disabled_providers` are reserved: sandboxctl re-applies
 the filters computed from the host and profile settings after merging the
-fragment, so a fragment cannot widen the credential scope.
+fragment, so a fragment cannot widen the credential scope. A managed
+provider's `baseURL` and `apiKey` are also reserved: changing either is
+rejected before provisioning/credential injection. Model lists, limits, and
+other metadata may still be refined.
 
 ```toml
 [opencode.config]
@@ -234,9 +237,10 @@ type = "remote"
 url = "https://mcp.atlassian.com/v2/mcp"
 enabled = true
 
-# Refine a provider sandboxctl generated for a custom provider.
-[opencode.config.provider.my-llm.options]
-apiKey = "{env:MY_LLM_API_KEY}"
+# Refine non-identity metadata on a generated custom-provider block.
+[opencode.config.provider.my-llm.models.gpt-6.limit]
+context = 1000000
+output = 128000
 ```
 
 Remote MCP servers like the Atlassian one above need a one-time OAuth
@@ -258,8 +262,11 @@ Merge semantics:
   preserved unless the fragment sets the same key.
 - Arrays and scalar values replace the generated value wholesale.
 - **The profile fragment wins over generated configuration on conflict**,
-  including generated provider blocks and their `options.apiKey`. Only set
-  provider keys here when you intend to override what sandboxctl injects.
+  except for a managed provider's `options.baseURL` and `options.apiKey`,
+  which are owned by sandboxctl. An override that changes either identity is
+  rejected before any credential or config is written; keep those values
+  matching the declared provider (or omit them). A new provider block also
+  may not alias a managed endpoint or credential reference.
 - Prefer `{env:VAR}` interpolation over literal secrets. The merged config is
   written to `/sandbox/.bashrc`, and OpenCode resolves `{env:VAR}` from the
   sandbox environment, keeping the secret out of the config text.

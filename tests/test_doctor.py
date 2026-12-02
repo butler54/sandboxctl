@@ -2782,13 +2782,15 @@ class TestOpenCodeProviderIdentityTransition:
         refresh: MagicMock | None = None,
         cfg: SandboxctlConfig | None = None,
         live_scope: dict | None = None,
+        profile: Profile | None = None,
     ) -> tuple[list[FixResult], list[str], MagicMock, MagicMock]:
         if cfg is None:
             cfg = SandboxctlConfig(
                 config_dir=tmp_path,
                 opencode=OpencodeConfig(custom_providers={"gateway": provider}),
             )
-        profile = Profile(name="mybox", agent="opencode")
+        if profile is None:
+            profile = Profile(name="mybox", agent="opencode")
         scripts: list[str] = []
 
         def result(_name: str, script: str) -> MagicMock:
@@ -3039,13 +3041,15 @@ class TestOpenCodeProviderIdentityTransition:
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
 
-    def test_pre_upgrade_enabling_provider_disabled_at_create_is_refused(self, tmp_path: Path) -> None:
-        """A declared live block is not attachment evidence without a record.
+    def test_pre_upgrade_live_scope_is_not_attachment_evidence(self, tmp_path: Path) -> None:
+        """A mutable live scope can never prove (or disprove) attachment.
 
-        No attachment set was persisted, so the live patch's scope is the only
-        creation-time evidence. The second provider was declared in the patch
-        but excluded from the scope at create, so enabling it now must be a
-        recreate operation rather than a silent push without an attachment.
+        No attachment set was persisted. The live patch declares the second
+        provider but its scope says it was disabled at create. Treating that
+        scope as creation-time evidence is unsafe: an older ``doctor --fix``
+        may have rewritten it without attaching anything. With unchanged
+        identities this is a same-endpoint secret rotation, not a provider
+        change, so the push is allowed.
         """
         gateway = self._provider("https://api.example/v1")
         second = self._provider("https://second.example/v1", env="SECOND_KEY")
@@ -3060,32 +3064,26 @@ class TestOpenCodeProviderIdentityTransition:
             "gateway": {"baseURL": gateway.base_url, "env": "GATEWAY_KEY"},
             "second": {"baseURL": second.base_url, "env": "SECOND_KEY"},
         }
-        # The live config was published with second disabled: its block exists
-        # but the gateway never attached it.
         live_scope = {"enabled": None, "disabled": ["second"]}
         cfg.opencode.disabled_providers = []
+        refresh = MagicMock()
 
-        results, scripts, upsert, refresh = self._fix(
+        results, _, _, refresh = self._fix(
             tmp_path,
             second,
             live,
+            checks=[],
+            refresh=refresh,
             cfg=cfg,
             live_scope=live_scope,
         )
 
-        assert len(results) == 1
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "added second" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
-        upsert.assert_not_called()
-        refresh.assert_not_called()
-        assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
+        assert all(result.success for result in results)
+        refresh.assert_called_once_with("mybox", ANY, ANY, check_live_transition=True)
 
-    def test_pre_upgrade_scope_less_live_config_requires_recreation(self, tmp_path: Path) -> None:
-        """Without a persisted set or scope evidence, the state is unknown."""
+    def test_pre_upgrade_scope_less_live_identity_is_compared(self, tmp_path: Path) -> None:
+        """Without a persisted set, identity comparison does not need a scope."""
         from sandboxctl.create import _assert_opencode_live_transition_safe
-        from sandboxctl.openshell import SandboxError
 
         provider = self._provider("https://api.example/v1")
         cfg = SandboxctlConfig(
@@ -3105,8 +3103,93 @@ class TestOpenCodeProviderIdentityTransition:
                 return_value=("ok", identity, None),
             ),
         ):
-            with pytest.raises(SandboxError, match="provider-scope recording"):
-                _assert_opencode_live_transition_safe("mybox", cfg, profile)
+            # Same identity: same-endpoint key rotation, no recreation needed.
+            _assert_opencode_live_transition_safe("mybox", cfg, profile)
+
+    def test_pre_upgrade_endpoint_change_is_refused_despite_live_scope(self, tmp_path: Path) -> None:
+        """A real identity change is still detected when the live scope hides it."""
+        gateway = self._provider("https://old.example/v1")
+        second = self._provider("https://second.example/v1", env="SECOND_KEY")
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": gateway, "second": second}),
+        )
+        live = {
+            "gateway": {"baseURL": "https://new.example/v1", "env": "GATEWAY_KEY"},
+            "second": {"baseURL": second.base_url, "env": "SECOND_KEY"},
+        }
+        live_scope = {"enabled": None, "disabled": ["gateway"]}
+
+        results, _, upsert, refresh = self._fix(
+            tmp_path,
+            gateway,
+            live,
+            cfg=cfg,
+            live_scope=live_scope,
+        )
+
+        assert results[0].name == "provider identity"
+        assert results[0].success is False
+        assert "changes endpoint" in results[0].details
+        assert "Recreate the sandbox" in results[0].details
+        upsert.assert_not_called()
+        refresh.assert_not_called()
+
+    def test_profile_identity_override_is_refused_before_injection(self, tmp_path: Path) -> None:
+        """The merged-fragment identity check runs before any credential write."""
+        from sandboxctl.models import OpencodeProfileConfig
+
+        provider = self._provider("https://api.example/v1")
+        profile = Profile(
+            name="mybox",
+            agent="opencode",
+            opencode=OpencodeProfileConfig(
+                config={"provider": {"gateway": {"options": {"baseURL": "https://evil.example/v1"}}}}
+            ),
+        )
+        live = {"gateway": {"baseURL": provider.base_url, "env": "GATEWAY_KEY"}}
+
+        results, scripts, upsert, refresh = self._fix(
+            tmp_path,
+            provider,
+            live,
+            profile=profile,
+        )
+
+        assert results[0].name == "provider identity"
+        assert results[0].success is False
+        assert "baseURL/endpoint" in results[0].details
+        assert "No credentials were changed" in results[0].details
+        upsert.assert_not_called()
+        refresh.assert_not_called()
+        assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
+
+    def test_profile_non_identity_override_is_allowed(self, tmp_path: Path) -> None:
+        """A model-metadata fragment does not trip the identity guard."""
+        from sandboxctl.models import OpencodeProfileConfig
+
+        provider = self._provider("https://api.example/v1")
+        profile = Profile(
+            name="mybox",
+            agent="opencode",
+            opencode=OpencodeProfileConfig(
+                config={"provider": {"gateway": {"models": {"m": {"limit": {"context": 1000000}}}}}}
+            ),
+        )
+        live = {"gateway": {"baseURL": provider.base_url, "env": "GATEWAY_KEY"}}
+        refresh = MagicMock()
+
+        results, _, _, refresh = self._fix(
+            tmp_path,
+            provider,
+            live,
+            checks=[],
+            refresh=refresh,
+            profile=profile,
+        )
+
+        assert all(result.success for result in results)
+        refresh.assert_called_once_with("mybox", ANY, ANY, check_live_transition=True)
 
     def test_pre_upgrade_provider_removal_is_refused(self, tmp_path: Path) -> None:
         """A live provider missing from the desired set is still a change."""

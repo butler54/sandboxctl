@@ -240,6 +240,8 @@ def _line_fingerprint(line: str) -> str:
     storage: the sandbox user can already decode the line itself, and the
     hash only answers "is this still the exact line sandboxctl wrote?".
     """
+    # codeql[py/weak-sensitive-data-hashing] — one-way identity check, not
+    # password storage; the sandbox user can already read the line.
     return hashlib.sha256(line.encode(), usedforsecurity=False).hexdigest()
 
 

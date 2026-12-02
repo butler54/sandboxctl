@@ -950,8 +950,11 @@ def provider_refresh_adc(
         name,
         "--credential-key",
         credential_key,
+        # OpenShell's CLI ValueEnum is kebab-case even though the provider
+        # profile YAML strategy is snake_case. Passing the YAML spelling here
+        # is rejected by clap before the refresh is configured.
         "--strategy",
-        "oauth2_refresh_token",
+        "oauth2-refresh-token",
         "--material",
         f"client_id={client_id}",
         "--secret-material-env",

@@ -24,6 +24,12 @@ _WORKSPACE_SCOPED_RE = (
 )
 # Supervisor sidecar (OpenShell >= 0.1.7): openshell-supervisor-{sandbox-uuid}
 _SUPERVISOR_PREFIX = "openshell-supervisor-"
+# OpenShell labels every managed container with its sandbox identity. These are
+# the only container-local evidence that can link a UUID-less legacy name to a
+# gateway-reported sandbox (#R4).
+_LABEL_SANDBOX_ID = "openshell.ai/sandbox-id"
+_LABEL_SANDBOX_NAME = "openshell.ai/sandbox-name"
+_LABEL_MANAGED = "openshell.managed"
 _UUID_RE = re.compile(_UUID_PATTERN)
 # The gateway's sandbox ID field (not any UUID-shaped token in `sandbox get`).
 _SANDBOX_ID_RE = re.compile(
@@ -644,6 +650,65 @@ def _container_uuid(container_name: str, sandbox_name: str) -> str | None:
     return match.group("uuid").lower()
 
 
+def _container_labels(container_name: str) -> dict[str, str] | None:
+    """OpenShell labels on a local podman container, or None when unreadable.
+
+    Labels are the container-local half of identity verification: unlike a
+    name, they are written by the driver and travel with the container.
+    """
+    try:
+        result = _run(["podman", "container", "inspect", container_name], env=_podman_env())
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        inspected = json.loads(result.stdout)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(inspected, dict):
+        inspected = [inspected]
+    if not isinstance(inspected, list) or not inspected:
+        return None
+    item = inspected[0]
+    if not isinstance(item, dict):
+        return None
+    config = item.get("Config")
+    labels = config.get("Labels") if isinstance(config, dict) else None
+    if labels is None:
+        return {}
+    if not isinstance(labels, dict):
+        return None
+    return {str(key): str(value) for key, value in labels.items()}
+
+
+def _legacy_container_uuid(
+    container_name: str,
+    sandbox_name: str,
+    gateway_uuids: list[str],
+) -> str | None:
+    """The gateway UUID a UUID-less legacy container declares in its labels.
+
+    A legacy name (``openshell-sandbox-{name}``) carries no UUID, so a single
+    gateway ID plus a name match does not prove the container belongs to that
+    gateway. Require the driver-written ``openshell.ai/sandbox-id`` and
+    ``openshell.ai/sandbox-name`` labels to agree with the target gateway and
+    sandbox. Missing or conflicting labels are not evidence: return None so the
+    caller refuses instead of stopping/starting a possibly foreign container.
+    """
+    labels = _container_labels(container_name)
+    if not labels:
+        return None
+    if _LABEL_MANAGED in labels and labels[_LABEL_MANAGED].strip().lower() != "true":
+        return None
+    sandbox_uuid = labels.get(_LABEL_SANDBOX_ID, "").strip().lower()
+    if sandbox_uuid not in gateway_uuids:
+        return None
+    if labels.get(_LABEL_SANDBOX_NAME) != sandbox_name:
+        return None
+    return sandbox_uuid
+
+
 def _gateway_uuids(sandbox_name: str, env: dict[str, str] | None = None) -> list[str]:
     """Sandbox ID(s) reported by the associated gateway for ``sandbox_name``.
 
@@ -687,10 +752,11 @@ def _verified_sandbox_identity(
 
     A local name match alone is never enough: the target gateway must report
     the sandbox ID, and exactly one local container must carry that UUID
-    suffix. The sole exception is a legacy (UUID-less) name, which is accepted
-    only when it is the one local candidate *and* the gateway reports exactly
-    one ID. Everything else returns ``(None, [])`` so callers refuse rather
-    than start/stop a possibly unrelated container (#R3).
+    suffix. A legacy (UUID-less) name has no suffix to match, so it is accepted
+    only when the container itself carries OpenShell labels naming both the
+    gateway-reported sandbox ID and this sandbox name. Everything else returns
+    ``(None, [])`` so callers refuse rather than start/stop a possibly
+    unrelated container (#R3/#R4).
     """
     candidates = _container_candidates(sandbox_name)
     if not candidates:
@@ -714,10 +780,13 @@ def _verified_sandbox_identity(
     if len(matched) == 1 and len(by_uuid[matched[0]]) == 1:
         return matched[0], list(by_uuid[matched[0]])
     if not matched and len(unscoped) == 1 and not by_uuid and len(gateway_uuids) == 1:
-        # Legacy container name has no UUID; a single verified gateway ID plus
-        # one locally unique legacy name is the strongest identity available.
-        return gateway_uuids[0], list(unscoped)
-    # Anything else is ambiguous or a UUID mismatch: refuse to guess.
+        # A legacy name has no UUID suffix. The name match is not identity:
+        # require the container's own OpenShell labels to link it to both this
+        # sandbox and the gateway-reported ID before recovery may touch it.
+        label_uuid = _legacy_container_uuid(unscoped[0], sandbox_name, gateway_uuids)
+        if label_uuid is not None:
+            return label_uuid, list(unscoped)
+    # Anything else is ambiguous, unlabelled, or a UUID mismatch: refuse.
     return None, []
 
 
@@ -813,6 +882,11 @@ def _report_unresolvable_wedge(
             "Match the sandbox UUID from `openshell sandbox get` (on the sandbox's associated gateway) "
             "to the container's UUID suffix, then stop the matching container explicitly."
         )
+        lines.append(
+            "For a legacy UUID-less container name, require matching labels instead: "
+            "`openshell.ai/sandbox-id` must equal that UUID and "
+            "`openshell.ai/sandbox-name` must equal this sandbox name."
+        )
     lines.extend(
         [
             "Manual recovery (volumes are preserved — never delete them):",
@@ -845,7 +919,10 @@ def _report_unverified_container_action(
             "Manual recovery (volumes are preserved — never delete them):",
             f"  openshell sandbox get {sandbox_name}    # on its associated gateway; note the sandbox UUID",
             "  podman ps -a --format '{{.Names}}' | grep openshell-",
-            "Match the sandbox UUID to the container's UUID suffix, then act explicitly, e.g.:",
+            "Match the sandbox UUID to the container's UUID suffix, or verify its labels, then act explicitly:",
+            "  podman container inspect <candidate>    # require matching labels:",
+            "    openshell.ai/sandbox-id   == the gateway sandbox UUID",
+            "    openshell.ai/sandbox-name == this sandbox name",
             "  podman start <verified-container>",
             f"  openshell sandbox start {sandbox_name}",
         ]

@@ -308,6 +308,7 @@ class TestGenerateProviderYaml:
         with (
             patch("sandboxctl.create.get_credential", return_value=None),
             patch("sandboxctl.create.osh.settings_set"),
+            patch("sandboxctl.create.osh.verify_provider_reuse", return_value=False),
             patch("sandboxctl.create.osh.provider_create") as mock_create,
             patch("sandboxctl.create.osh.provider_profile_import") as mock_import,
         ):
@@ -352,6 +353,7 @@ class TestGenerateProviderYaml:
 
         with (
             patch("sandboxctl.create.get_credential", side_effect=credential_for),
+            patch("sandboxctl.create.osh.verify_provider_reuse", return_value=False),
             patch("sandboxctl.create.osh.provider_create") as mock_create,
         ):
             providers = setup_providers(config)
@@ -364,6 +366,7 @@ class TestGenerateProviderYaml:
         config = MagicMock(vertex_project_id="", keychain_github="sandboxctl-github-token", config_dir=tmp_path)
         with (
             patch("sandboxctl.create.get_credential", return_value="token"),
+            patch("sandboxctl.create.osh.verify_provider_reuse", return_value=False),
             patch("sandboxctl.create.osh.provider_create") as mock_create,
             patch("sandboxctl.create.osh.provider_profile_import") as mock_import,
         ):
@@ -398,6 +401,7 @@ network_policies:
         config = MagicMock(vertex_project_id="", keychain_github="sandboxctl-github-token", config_dir=tmp_path)
         with (
             patch("sandboxctl.create.get_credential", return_value="token"),
+            patch("sandboxctl.create.osh.verify_provider_reuse", return_value=False),
             patch("sandboxctl.create.osh.provider_create"),
             patch("sandboxctl.create.osh.provider_profile_import") as mock_import,
         ):
@@ -2532,14 +2536,15 @@ class TestCreateSandbox:
             patch("sandboxctl.create.stage_credentials", return_value=[]),
             patch("sandboxctl.create.prepare_policy_for_apply", return_value=tmp_path / "policy.yaml"),
             patch("sandboxctl.create.get_credential", return_value="sk-test"),
-            patch("sandboxctl.create.osh.provider_profile_import"),
+            patch("sandboxctl.create.osh.provider_profile_import") as mock_import,
             patch(
-                "sandboxctl.create.osh.provider_create",
+                "sandboxctl.create.osh.verify_provider_reuse",
                 side_effect=SandboxError(
                     "gateway provider 'example' already exists but sandboxctl could not verify "
                     "that it matches this request: no sandboxctl identity label is attached"
                 ),
             ),
+            patch("sandboxctl.create.osh.provider_create"),
             patch("sandboxctl.create.osh.sandbox_create") as mock_sandbox_create,
             patch("sandboxctl.create._inject_custom_provider_secrets") as mock_inject,
             patch("sandboxctl.create.record_policy_association") as mock_record,
@@ -2548,6 +2553,7 @@ class TestCreateSandbox:
         ):
             create_sandbox(profile, config, open_editor=False)
 
+        mock_import.assert_not_called()
         mock_sandbox_create.assert_not_called()
         mock_inject.assert_not_called()
         mock_record.assert_not_called()

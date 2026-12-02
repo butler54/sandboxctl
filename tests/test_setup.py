@@ -349,6 +349,7 @@ class TestSetupProviders:
 
         with (
             patch("sandboxctl.setup_cmd.settings_set"),
+            patch("sandboxctl.setup_cmd.verify_provider_reuse", return_value=False),
             patch("sandboxctl.setup_cmd.provider_create"),
             patch("sandboxctl.setup_cmd.provider_profile_import") as mock_import,
         ):
@@ -365,10 +366,39 @@ class TestSetupProviders:
         assert "id: google-vertex-ai" in yaml_content
         assert "gcloud_adc_token" in yaml_content
 
+    def test_vertex_setup_identity_matches_create_adc_identity(self, tmp_path: Path) -> None:
+        """setup and create derive the same ADC reference, so a pinned provider verifies."""
+        from sandboxctl.config import ProvidersConfig, SandboxctlConfig
+        from sandboxctl.create import _provider_plan_identity, plan_providers
+        from sandboxctl.models import Profile
+
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            providers=ProvidersConfig(vertex_project_id="my-test-project"),
+        )
+
+        with (
+            patch("sandboxctl.setup_cmd.settings_set"),
+            patch("sandboxctl.setup_cmd.verify_provider_reuse", return_value=False),
+            patch("sandboxctl.setup_cmd.provider_create") as mock_create,
+            patch("sandboxctl.setup_cmd.provider_profile_import"),
+        ):
+            _setup_providers(config, None)
+
+        setup_identity = mock_create.call_args.kwargs["identity"]
+        assert setup_identity.credential_keys == ("GOOGLE_VERTEX_AI_TOKEN",)
+        assert "GOOGLE_VERTEX_AI_SERVICE_ACCOUNT_TOKEN" not in setup_identity.credential_keys
+
+        with patch("sandboxctl.create.get_credential", return_value=None):
+            plans = plan_providers(config, profile=Profile(name="test"))
+        vertex_plan = next(plan for plan in plans if plan.name == "vertex-claude")
+        assert setup_identity == _provider_plan_identity(vertex_plan)
+
     def test_github_provider_profile_installed_before_create(self, tmp_path: Path) -> None:
         config = MagicMock(config_dir=tmp_path, providers=MagicMock(vertex_project_id=""))
         with (
             patch("sandboxctl.setup_cmd.settings_set"),
+            patch("sandboxctl.setup_cmd.verify_provider_reuse", return_value=False),
             patch("sandboxctl.setup_cmd.provider_create") as mock_create,
             patch("sandboxctl.setup_cmd.provider_delete"),
             patch("sandboxctl.setup_cmd.provider_profile_import") as mock_import,

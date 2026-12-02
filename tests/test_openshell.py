@@ -1023,6 +1023,74 @@ class TestProviderCreate:
         with patch("sandboxctl.openshell._run", side_effect=responses):
             provider_create("vertex-claude", "google-vertex-ai", from_gcloud_adc=True, identity=identity)
 
+    def test_same_reference_rotation_updates_pinned_provider(self) -> None:
+        """A rotated secret under an unchanged reference must be pushed to the provider."""
+        identity = ProviderIdentity(provider_type="github", credential_keys=("GITHUB_TOKEN",))
+        responses = [
+            MagicMock(returncode=0, stdout="", stderr=""),
+            MagicMock(returncode=1, stdout="", stderr="message: provider already exists"),
+            MagicMock(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "providers": [
+                            {
+                                "name": "github",
+                                "type": "github",
+                                "credential_keys": ["GITHUB_TOKEN"],
+                                "config_keys": [],
+                                "labels": {_PROVIDER_IDENTITY_LABEL: identity.digest()},
+                            }
+                        ],
+                        "next_page_token": "",
+                    }
+                ),
+                stderr="",
+            ),
+            MagicMock(returncode=0, stdout="updated", stderr=""),
+        ]
+        with patch("sandboxctl.openshell._run", side_effect=responses) as mock_run:
+            provider_create("github", "github", "GITHUB_TOKEN=rotated", identity=identity)
+
+        assert mock_run.call_args_list[-1][0][0] == [
+            "openshell",
+            "provider",
+            "update",
+            "github",
+            "--credential",
+            "GITHUB_TOKEN=rotated",
+        ]
+
+    def test_same_reference_rotation_update_failure_never_reuses_stale_credential(self) -> None:
+        """If the pinned credential cannot be updated, create fails instead of reusing it."""
+        identity = ProviderIdentity(provider_type="github", credential_keys=("GITHUB_TOKEN",))
+        responses = [
+            MagicMock(returncode=0, stdout="", stderr=""),
+            MagicMock(returncode=1, stdout="", stderr="message: provider already exists"),
+            MagicMock(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "providers": [
+                            {
+                                "name": "github",
+                                "type": "github",
+                                "credential_keys": ["GITHUB_TOKEN"],
+                                "config_keys": [],
+                                "labels": {_PROVIDER_IDENTITY_LABEL: identity.digest()},
+                            }
+                        ],
+                        "next_page_token": "",
+                    }
+                ),
+                stderr="",
+            ),
+            MagicMock(returncode=1, stdout="", stderr="provider is pinned"),
+        ]
+        with patch("sandboxctl.openshell._run", side_effect=responses):
+            with pytest.raises(SandboxError, match="could not be updated after rotation"):
+                provider_create("github", "github", "GITHUB_TOKEN=rotated", identity=identity)
+
     def test_already_exists_with_unverifiable_identity_fails_closed(self) -> None:
         """Provider list failure means the attached identity is unknown: never reuse."""
         responses = [

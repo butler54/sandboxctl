@@ -56,6 +56,11 @@ removes the record. `policy show`, `policy sync`, `open`, `list`, and `doctor`
 all resolve the profile through this store, falling back to the profile whose
 name matches the sandbox.
 
+Only a missing `sandboxes.json` is treated as an empty store. If the file
+exists but cannot be read or parsed, commands fail with an actionable error
+and leave the file untouched — they never fall back to the name-matching
+profile or overwrite the damaged store. Repair or remove the file, then retry.
+
 ## Drift visibility elsewhere
 
 - `sandboxctl open NAME` prints a WARNING when the sandbox has drifted.

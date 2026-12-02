@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from typer.testing import CliRunner
@@ -318,6 +319,7 @@ class TestDoctorEgressCLI:
                 return_value=[CheckResult(passed=True, name="GitHub PAT", details="ok")],
             ),
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value=None),
             patch("sandboxctl.health.diagnose", return_value=self._mock_health()),
             patch("sandboxctl.egress.egress_report", return_value=findings),
             patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox.default"),
@@ -355,9 +357,9 @@ class TestDoctorEgressCLI:
         assert "observed (upstream log tail):" in result.output
         assert "t1 DENIED staged connection" in result.output
 
-    def test_doctor_skips_egress_section_without_sandboxes(self) -> None:
+    def test_doctor_skips_egress_section_without_sandboxes(self, tmp_path: Path) -> None:
         with (
-            patch("sandboxctl.cli.load_config", return_value=MagicMock()),
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
             patch(
                 "sandboxctl.doctor.check_host_credentials",
                 return_value=[CheckResult(passed=True, name="GitHub PAT", details="ok")],

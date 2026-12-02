@@ -12,6 +12,7 @@ from typer.testing import CliRunner
 import sandboxctl
 from sandboxctl import gateways
 from sandboxctl import openshell as osh
+from sandboxctl.associations import AssociationStoreError
 from sandboxctl.cli import app
 from sandboxctl.config import GatewayEntry, SandboxctlConfig
 from sandboxctl.openshell import SandboxError
@@ -150,6 +151,62 @@ class TestAssociationStore:
         stale = _config(tmp_path)  # same dir, gateways section removed
         with pytest.raises(SandboxError, match="k8s-prod"):
             gateways.resolve_gateway_for_sandbox("box", stale)
+
+    def test_missing_store_is_empty(self, tmp_path: Path) -> None:
+        config = _config(tmp_path, {"k8s-prod": GatewayEntry()})
+        assert not (tmp_path / "sandboxes.json").exists()
+        assert gateways.lookup_gateway_association(config, "box") is None
+        assert gateways.resolve_gateway_for_sandbox("box", config) is None
+
+    def test_corrupt_store_fails_closed_without_active_fallback(self, tmp_path: Path) -> None:
+        config = _config(tmp_path, {"k8s-prod": GatewayEntry()})
+        store = tmp_path / "sandboxes.json"
+        store.write_text("not json {")
+        before = store.read_bytes()
+
+        # No silent fallback to the active gateway (None) and no silent miss.
+        with pytest.raises(AssociationStoreError, match="not valid JSON"):
+            gateways.resolve_gateway_for_sandbox("box", config)
+        with pytest.raises(AssociationStoreError):
+            gateways.lookup_gateway_association(config, "box")
+        # Association writes refuse and preserve the damaged bytes.
+        with pytest.raises(AssociationStoreError):
+            gateways.record_gateway_association(config, "box", "k8s-prod")
+        with pytest.raises(AssociationStoreError):
+            gateways.remove_gateway_association(config, "box")
+        assert store.read_bytes() == before
+
+    def test_invalid_schema_fails_closed(self, tmp_path: Path) -> None:
+        config = _config(tmp_path, {"k8s-prod": GatewayEntry()})
+        store = tmp_path / "sandboxes.json"
+        store.write_text('{"sandboxes": {"box": {"gateway": 7}}}')
+        with pytest.raises(AssociationStoreError):
+            gateways.resolve_gateway_for_sandbox("box", config)
+        assert store.read_text() == '{"sandboxes": {"box": {"gateway": 7}}}'
+
+    def test_unreadable_store_fails_closed(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        config = _config(tmp_path, {"k8s-prod": GatewayEntry()})
+        store = tmp_path / "sandboxes.json"
+        store.write_text('{"sandboxes": {"box": {"gateway": "k8s-prod"}}}')
+        before = store.read_bytes()
+
+        def _deny(self: Path, *args: object, **kwargs: object) -> str:
+            raise PermissionError("permission denied")
+
+        monkeypatch.setattr(Path, "read_text", _deny)
+        with pytest.raises(AssociationStoreError, match="could not be read"):
+            gateways.resolve_gateway_for_sandbox("box", config)
+        monkeypatch.undo()
+        assert store.read_bytes() == before
+
+    def test_valid_store_behavior_is_unchanged(self, tmp_path: Path) -> None:
+        config = _config(tmp_path, {"k8s-prod": GatewayEntry()})
+        gateways.record_gateway_association(config, "box", "k8s-prod")
+        before = (tmp_path / "sandboxes.json").read_bytes()
+
+        assert gateways.lookup_gateway_association(config, "box") == "k8s-prod"
+        assert gateways.resolve_gateway_for_sandbox("box", config) == "k8s-prod"
+        assert (tmp_path / "sandboxes.json").read_bytes() == before
 
 
 class TestFacadeRouting:

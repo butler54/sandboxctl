@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -10,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from typer.testing import CliRunner
 
+from sandboxctl.associations import AssociationStoreError
 from sandboxctl.cli import app
 from sandboxctl.config import SandboxctlConfig
 from sandboxctl.open_cmd import open_sandbox
@@ -49,13 +51,79 @@ class TestAssociationStore:
     def test_missing_file_reads_empty(self, tmp_path: Path) -> None:
         config = _config_with_policy(tmp_path)
         assert lookup_policy_association(config, "box") is None
+        assert resolve_policy_profile("box", config) is None
 
-    def test_corrupt_file_reads_empty_and_recovers(self, tmp_path: Path) -> None:
+    def test_corrupt_file_fails_closed_and_preserves_bytes(self, tmp_path: Path) -> None:
+        config = _config_with_policy(tmp_path)
+        store = tmp_path / "sandboxes.json"
+        store.write_text("not json {")
+        before = store.read_bytes()
+
+        with pytest.raises(AssociationStoreError, match="not valid JSON"):
+            lookup_policy_association(config, "box")
+        # A write must refuse and leave the damaged store byte-identical.
+        with pytest.raises(AssociationStoreError):
+            record_policy_association(config, "box", "dev")
+        assert store.read_bytes() == before
+        assert not [p for p in tmp_path.iterdir() if p.name.startswith(".sandboxes-")]
+
+    def test_corrupt_file_never_falls_back_to_name_profile(self, tmp_path: Path) -> None:
+        """A damaged store must not resolve to the same-named profile."""
         config = _config_with_policy(tmp_path)
         (tmp_path / "sandboxes.json").write_text("not json {")
-        assert lookup_policy_association(config, "box") is None
-        record_policy_association(config, "box", "dev")
-        assert lookup_policy_association(config, "box") == "dev"
+        with pytest.raises(AssociationStoreError):
+            resolve_policy_profile("dev", config)
+
+    @pytest.mark.parametrize(
+        "contents",
+        [
+            "[]",
+            '{"sandboxes": []}',
+            '{"other": {}}',
+            '{"sandboxes": {"box": "dev"}}',
+            '{"sandboxes": {"box": {"profile": 3}}}',
+        ],
+    )
+    def test_invalid_schema_fails_closed(self, tmp_path: Path, contents: str) -> None:
+        config = _config_with_policy(tmp_path)
+        store = tmp_path / "sandboxes.json"
+        store.write_text(contents)
+
+        with pytest.raises(AssociationStoreError):
+            lookup_policy_association(config, "box")
+        with pytest.raises(AssociationStoreError):
+            record_policy_association(config, "box", "dev")
+        assert store.read_text() == contents
+
+    def test_read_error_fails_closed(self, tmp_path: Path) -> None:
+        config = _config_with_policy(tmp_path)
+        store = tmp_path / "sandboxes.json"
+        store.write_text('{"sandboxes": {"box": {"profile": "dev"}}}')
+        before = store.read_bytes()
+        store.chmod(0o000)
+        try:
+            if os.access(store, os.R_OK):
+                pytest.skip("running with permission to read mode-000 files")
+            with pytest.raises(AssociationStoreError, match="could not be read"):
+                lookup_policy_association(config, "box")
+        finally:
+            store.chmod(0o600)
+        assert store.read_bytes() == before
+
+    def test_unreadable_store_refuses_policy_write(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        config = _config_with_policy(tmp_path)
+        store = tmp_path / "sandboxes.json"
+        store.write_text('{"sandboxes": {"box": {"profile": "dev"}}}')
+        before = store.read_bytes()
+
+        def _deny(self: Path, *args: object, **kwargs: object) -> str:
+            raise PermissionError("permission denied")
+
+        monkeypatch.setattr(Path, "read_text", _deny)
+        with pytest.raises(AssociationStoreError, match="could not be read"):
+            record_policy_association(config, "box", "other")
+        monkeypatch.undo()
+        assert store.read_bytes() == before
 
     def test_remove_unknown_name_is_a_noop(self, tmp_path: Path) -> None:
         config = _config_with_policy(tmp_path)

@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v2.8.17 (2026-12-02)
+
+### Bug Fixes
+
+- **pi**: Tolerate BOM and undecodable ponytail config
+  ([#340](https://github.com/butler54/sandboxctl/pull/340),
+  [`411bd0d`](https://github.com/butler54/sandboxctl/commit/411bd0d366d083107975ef6e0e31e7d3869df61a))
+
+
 ## v2.8.16 (2026-12-02)
 
 ### Bug Fixes

@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.7 (2026-12-02)
+
+### Bug Fixes
+
+- **pi**: Require recreation for endpoint changes and report rollback truthfully
+  ([`8a122ce`](https://github.com/butler54/sandboxctl/commit/8a122cef724544a282eb2939e09c4500a7d4b011))
+
+
 ## v2.8.6 (2026-12-02)
 
 ### Bug Fixes

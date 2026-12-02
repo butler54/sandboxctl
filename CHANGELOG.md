@@ -2,6 +2,17 @@
 
 <!-- version list -->
 
+## v2.5.0 (2026-12-02)
+
+### Features
+
+- **config**: Scope credential injection to profile-enabled providers
+  ([`1635d37`](https://github.com/butler54/sandboxctl/commit/1635d37fc139b987291941c4f0f7e077db5c8312))
+
+- **mcp**: Add mcp-auth orchestration for remote OAuth servers
+  ([`92c8de3`](https://github.com/butler54/sandboxctl/commit/92c8de3e372512d50804be95aca987bc5e013a6b))
+
+
 ## v2.4.0 (2026-12-02)
 
 ### Bug Fixes

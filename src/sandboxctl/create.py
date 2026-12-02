@@ -41,7 +41,9 @@ from sandboxctl.pi_catalog import (
     supported_pi_versions,
 )
 from sandboxctl.policy import (
+    ProviderAttachmentStateError,
     find_provider_overlap,
+    lookup_opencode_provider_attachments,
     prepare_policy_for_apply,
     record_policy_association,
 )
@@ -3692,11 +3694,12 @@ def _planned_opencode_provider_identity(
     """Provider id -> (base URL, api-key env var) the next push will publish.
 
     Custom providers are emitted for every configured id (the profile scope
-    only controls secret injection/visibility), so the identity set is the
-    configured provider set. A profile ``[opencode.config]`` fragment may
-    refine a provider block (it is deep-merged last), so mirror those
-    overrides here. Endpoint-bearing built-in/account providers are not
-    gateway-attached and are intentionally excluded.
+    only controls secret injection/visibility), so this is the *declared*
+    identity set, not the gateway-attached set. A profile
+    ``[opencode.config]`` fragment may refine a provider block (it is
+    deep-merged last), so mirror those overrides here. Endpoint-bearing
+    built-in/account providers are not gateway-attached and are intentionally
+    excluded.
     """
     planned: dict[str, tuple[str | None, str | None]] = {
         provider_id: (provider.base_url, provider.api_key_env)
@@ -3722,9 +3725,30 @@ def _planned_opencode_provider_identity(
     return planned
 
 
+def _planned_opencode_attachment_identity(
+    config: SandboxctlConfig,
+    profile: Profile | None,
+) -> dict[str, tuple[str | None, str | None]]:
+    """Provider id -> (base URL, api-key env var) a recreate would attach now.
+
+    OpenShell only registers and attaches custom providers that are inside the
+    profile's effective credential scope. The OpenCode patch still declares a
+    block for every configured provider (visibility is the runtime allowlist's
+    job), so an absent live block or a declared-but-disabled provider proves
+    nothing about the gateway attachment. This set is what create persists and
+    what a live re-push must compare against.
+    """
+    allowlist, disabled = _provider_credential_scope(config, profile)
+    return {
+        provider_id: (provider.base_url, provider.api_key_env)
+        for provider_id, provider in resolved_custom_providers(config.opencode).items()
+        if _in_scope({provider_id}, allowlist, disabled)
+    }
+
+
 def _assert_opencode_provider_transition_safe(
     name: str,
-    live: dict[str, tuple[str | None, str | None]],
+    attached: dict[str, tuple[str | None, str | None]],
     desired: dict[str, tuple[str | None, str | None]],
 ) -> None:
     """Refuse endpoint/provider-identity changes on a running OpenCode sandbox.
@@ -3736,11 +3760,11 @@ def _assert_opencode_provider_transition_safe(
     same-endpoint key rotation (identical identity, new secret value) is a
     live operation.
     """
-    live_endpoints = {provider_id: entry for provider_id, entry in live.items() if entry[0] is not None}
+    attached_endpoints = {provider_id: entry for provider_id, entry in attached.items() if entry[0] is not None}
     desired_endpoints = {provider_id: entry for provider_id, entry in desired.items() if entry[0] is not None}
 
-    removed = sorted(set(live_endpoints) - set(desired_endpoints))
-    added = sorted(set(desired_endpoints) - set(live_endpoints))
+    removed = sorted(set(attached_endpoints) - set(desired_endpoints))
+    added = sorted(set(desired_endpoints) - set(attached_endpoints))
     if removed or added:
         changes: list[str] = []
         if removed:
@@ -3756,22 +3780,22 @@ def _assert_opencode_provider_transition_safe(
         )
         raise SandboxError(msg)
 
-    for provider_id in sorted(live_endpoints):
-        live_url, live_ref = live_endpoints[provider_id]
+    for provider_id in sorted(attached_endpoints):
+        attached_url, attached_ref = attached_endpoints[provider_id]
         new_url, new_ref = desired_endpoints[provider_id]
-        if live_url != new_url:
+        if attached_url != new_url:
             msg = (
                 f"sandbox '{name}': OpenCode provider '{provider_id}' changes endpoint "
-                f"({live_url!r} -> {new_url!r}) on a running sandbox. The gateway provider's "
+                f"({attached_url!r} -> {new_url!r}) on a running sandbox. The gateway provider's "
                 "egress rule still targets the old endpoint, so a live push would leave "
                 "requests denied while reporting success. No config was written. Recreate the "
                 "sandbox so the provider and egress rule are created with the new endpoint."
             )
             raise SandboxError(msg)
-        if live_ref != new_ref:
+        if attached_ref != new_ref:
             msg = (
                 f"sandbox '{name}': OpenCode provider '{provider_id}' changes credential "
-                f"reference ({live_ref!r} -> {new_ref!r}) on a running sandbox. The gateway "
+                f"reference ({attached_ref!r} -> {new_ref!r}) on a running sandbox. The gateway "
                 "provider was attached with the previous credential name, so a live push "
                 "would stop injecting the key. Same-endpoint key rotation keeps the reference "
                 "and is still supported; changing the provider identity requires recreation. "
@@ -3785,23 +3809,48 @@ def _assert_opencode_live_transition_safe(
     config: SandboxctlConfig,
     profile: Profile | None,
 ) -> None:
-    """Compare live OpenCode provider identity with the next generated patch.
+    """Compare the recorded gateway attachments with the next desired set.
 
-    An absent OPENCODE_CONFIG_CONTENT means there is no generated identity to
-    contradict (a first push). A present-but-unreadable config is *unknown*,
-    not safe, so fail closed rather than publish over an identity that cannot
-    be verified.
+    The persisted creation-time attachment set is authoritative: a provider
+    enabled after create has no gateway attachment/egress rule even though the
+    OpenCode patch declares its block, so enabling it live must not pass. When
+    no set was persisted (a pre-upgrade sandbox), the live patch is the only
+    evidence available. Its absence is *unknown*, not a first push: a running
+    sandbox with desired endpoint providers must be recreated rather than
+    silently accepting a new provider without its attachment.
     """
-    live_status, live_identity = _read_opencode_provider_identity(name)
-    if live_status == "absent":
-        return
-    if live_status != "ok":
+    desired = _planned_opencode_attachment_identity(config, profile)
+    try:
+        attachments = lookup_opencode_provider_attachments(config, name)
+    except ProviderAttachmentStateError as exc:
         msg = (
-            f"sandbox '{name}': the live OpenCode provider identity is unknown "
-            f"(OPENCODE_CONFIG_CONTENT is {live_status}). The gateway's attached providers "
-            "and egress rules cannot be verified, so a live re-push could report success "
-            "while requests still use a stale endpoint. No config was written. Recreate the "
-            "sandbox, then re-run."
+            f"sandbox '{name}': the OpenCode provider attachment state is unknown ({exc}). "
+            "The gateway's attached providers cannot be verified, so a live re-push could "
+            "report success while requests still use a stale endpoint. No config was written. "
+            "Recreate the sandbox, then re-run."
+        )
+        raise SandboxError(msg) from exc
+
+    if attachments is not None:
+        _assert_opencode_provider_transition_safe(name, attachments, desired)
+        return
+
+    # No persisted attachment state (legacy sandbox). Use the declared live
+    # identity only to prove that no provider/endpoint changed; never treat an
+    # absent patch as a safe first push.
+    live_status, live_identity = _read_opencode_provider_identity(name)
+    if live_status != "ok":
+        if not desired:
+            # Nothing endpoint-bearing would be attached, so there is no
+            # attachment transition to prove.
+            return
+        reason = "absent (no OPENCODE_CONFIG_CONTENT)" if live_status == "absent" else f"unreadable ({live_status})"
+        msg = (
+            f"sandbox '{name}': the OpenCode provider attachment state is unknown and the "
+            f"live provider identity is {reason}. The gateway's attached providers and egress "
+            "rules cannot be verified, so a live re-push could report success while the new "
+            "provider has no attachment. No config was written. Recreate the sandbox, then "
+            "re-run."
         )
         raise SandboxError(msg)
     _assert_opencode_provider_transition_safe(
@@ -4756,10 +4805,30 @@ def create_sandbox(
 
     # Record the sandbox → profile association so drift checks, `open`, and
     # `policy sync` can resolve the profile even for custom --name sandboxes.
+    # The same write records the provider identities the gateway actually
+    # attached: a later live re-push must compare against this set, not the
+    # (broader) set of provider blocks declared in OPENCODE_CONFIG_CONTENT —
+    # enabling a provider that was disabled at create has no gateway
+    # attachment or egress rule to go with it.
     # Never report success without it: clean up the just-created sandbox, or
     # name it and the recovery command when cleanup is not possible.
+    attached_providers = (
+        {
+            provider_id: identity
+            for provider_id, identity in _planned_opencode_attachment_identity(config, profile).items()
+            if provider_id in providers
+        }
+        if profile.agent == "opencode"
+        else None
+    )
     try:
-        record_policy_association(config, name, profile.name, profile.agent)
+        record_policy_association(
+            config,
+            name,
+            profile.name,
+            profile.agent,
+            opencode_provider_attachments=attached_providers,
+        )
     except Exception as exc:  # noqa: BLE001 — associate or clean up
         recovery = _association_failure_recovery(
             name,

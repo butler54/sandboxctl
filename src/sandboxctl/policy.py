@@ -428,12 +428,33 @@ class PolicyDriftState:
 # Sandbox → profile association store
 # ---------------------------------------------------------------------------
 
+# OpenCode providers the gateway registered and attached when the sandbox was
+# created, encoded as a JSON string so the shared association store keeps its
+# string-only schema. The value maps provider id to ``{"baseURL": ..., "env":
+# ...}``. It is written once at create and never updated by a live re-push:
+# OpenShell attachments and their egress rules are immutable for a sandbox's
+# lifetime.
+_OPENCODE_ATTACHMENTS_FIELD = "opencode_provider_attachments"
+
+
+class ProviderAttachmentStateError(RuntimeError):
+    """The persisted OpenCode provider attachment set cannot be read safely."""
+
+
+def _encode_opencode_attachments(attachments: dict[str, tuple[str | None, str | None]]) -> str:
+    payload = {
+        provider_id: {"baseURL": base_url, "env": env_var} for provider_id, (base_url, env_var) in attachments.items()
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
 
 def record_policy_association(
     config: SandboxctlConfig,
     sandbox_name: str,
     profile_name: str,
     agent: str | None = None,
+    *,
+    opencode_provider_attachments: dict[str, tuple[str | None, str | None]] | None = None,
 ) -> None:
     """Persist which profile and coding agent a sandbox was created from.
 
@@ -446,6 +467,13 @@ def record_policy_association(
     Doctor uses it instead of re-deriving identity from the (mutable) profile:
     editing a profile from opencode to pi must not make doctor mutate an
     existing sandbox as if it had always been pi.
+
+    ``opencode_provider_attachments`` records the provider identities the
+    gateway attached at create (OpenCode custom/OpenAI-compatible providers).
+    Live re-pushes must compare against this set, not the currently declared
+    provider blocks: enabling a provider that was disabled at create does not
+    add its gateway attachment or egress rule. Passing ``None`` (the default
+    for sync/repair paths) leaves any existing record untouched.
     """
     sandboxes = associations.load(config)
     entry = sandboxes.get(sandbox_name)
@@ -454,6 +482,8 @@ def record_policy_association(
     entry["profile"] = profile_name
     if agent is not None:
         entry["agent"] = agent
+    if opencode_provider_attachments is not None:
+        entry[_OPENCODE_ATTACHMENTS_FIELD] = _encode_opencode_attachments(opencode_provider_attachments)
     sandboxes[sandbox_name] = entry
     associations.store(config, sandboxes)
 
@@ -485,8 +515,70 @@ def lookup_policy_agent(config: SandboxctlConfig, sandbox_name: str) -> str | No
     return agent if isinstance(agent, str) and agent else None
 
 
+def lookup_opencode_provider_attachments(
+    config: SandboxctlConfig,
+    sandbox_name: str,
+) -> dict[str, tuple[str | None, str | None]] | None:
+    """Return the OpenCode provider identities attached at creation.
+
+    ``None`` means no attachment set was persisted (a sandbox created before
+    attachments were recorded, or one whose create never completed the
+    association write). Callers must treat that as *unknown*, not as an empty
+    set. A record that exists but cannot be decoded raises
+    :class:`ProviderAttachmentStateError`: a damaged record can never prove a
+    live transition safe.
+
+    An unreadable/corrupt association store raises like
+    :func:`lookup_policy_association`.
+    """
+    entry = associations.load(config).get(sandbox_name)
+    if not isinstance(entry, dict):
+        return None
+    raw = entry.get(_OPENCODE_ATTACHMENTS_FIELD)
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ProviderAttachmentStateError(
+            f"sandbox '{sandbox_name}': persisted OpenCode provider attachments are not a string; "
+            "the attachment state is unknown — recreate the sandbox"
+        )
+    try:
+        payload = json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        raise ProviderAttachmentStateError(
+            f"sandbox '{sandbox_name}': persisted OpenCode provider attachments are not valid "
+            f"JSON ({exc}); the attachment state is unknown — recreate the sandbox"
+        ) from exc
+    if not isinstance(payload, dict):
+        raise ProviderAttachmentStateError(
+            f"sandbox '{sandbox_name}': persisted OpenCode provider attachments are not an object; "
+            "the attachment state is unknown — recreate the sandbox"
+        )
+    attachments: dict[str, tuple[str | None, str | None]] = {}
+    for provider_id, value in payload.items():
+        if not isinstance(value, dict):
+            raise ProviderAttachmentStateError(
+                f"sandbox '{sandbox_name}': persisted attachment for provider {provider_id!r} is "
+                "not an object; the attachment state is unknown — recreate the sandbox"
+            )
+        base_url = value.get("baseURL")
+        env_var = value.get("env")
+        if base_url is not None and not isinstance(base_url, str):
+            raise ProviderAttachmentStateError(
+                f"sandbox '{sandbox_name}': persisted attachment for provider {provider_id!r} has "
+                "an invalid endpoint; the attachment state is unknown — recreate the sandbox"
+            )
+        if env_var is not None and not isinstance(env_var, str):
+            raise ProviderAttachmentStateError(
+                f"sandbox '{sandbox_name}': persisted attachment for provider {provider_id!r} has "
+                "an invalid credential reference; the attachment state is unknown — recreate the sandbox"
+            )
+        attachments[str(provider_id)] = (base_url, env_var)
+    return attachments
+
+
 def remove_policy_association(config: SandboxctlConfig, sandbox_name: str) -> None:
-    """Drop a sandbox's profile/agent association, preserving gateway routing.
+    """Drop a sandbox's profile/agent/attachment association, preserving gateway routing.
 
     A damaged store raises rather than being overwritten.
     """
@@ -495,7 +587,7 @@ def remove_policy_association(config: SandboxctlConfig, sandbox_name: str) -> No
     if not isinstance(entry, dict):
         return
     changed = False
-    for field in ("profile", "agent"):
+    for field in ("profile", "agent", _OPENCODE_ATTACHMENTS_FIELD):
         if field in entry:
             del entry[field]
             changed = True

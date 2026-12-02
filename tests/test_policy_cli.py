@@ -18,7 +18,9 @@ from sandboxctl.cli import app
 from sandboxctl.config import GatewayEntry, SandboxctlConfig
 from sandboxctl.open_cmd import open_sandbox
 from sandboxctl.policy import (
+    ProviderAttachmentStateError,
     fix_policy_drift,
+    lookup_opencode_provider_attachments,
     lookup_policy_agent,
     lookup_policy_association,
     policy_drift_state,
@@ -69,6 +71,41 @@ class TestAssociationStore:
         config = _config_with_policy(tmp_path)
         record_policy_association(config, "box", "dev")
         assert lookup_policy_agent(config, "box") is None
+
+    def test_provider_attachments_round_trip_and_remove(self, tmp_path: Path) -> None:
+        config = _config_with_policy(tmp_path)
+        attachments = {
+            "gateway": ("https://api.example/v1", "GATEWAY_KEY"),
+            "second": ("https://second.example/v1", "SECOND_KEY"),
+        }
+        record_policy_association(
+            config,
+            "box",
+            "dev",
+            "opencode",
+            opencode_provider_attachments=attachments,
+        )
+        assert lookup_opencode_provider_attachments(config, "box") == attachments
+
+        # Repair/sync paths that do not pass attachments preserve the record.
+        record_policy_association(config, "box", "dev", "opencode")
+        assert lookup_opencode_provider_attachments(config, "box") == attachments
+
+        remove_policy_association(config, "box")
+        assert lookup_opencode_provider_attachments(config, "box") is None
+
+    def test_provider_attachments_absent_is_none_not_empty(self, tmp_path: Path) -> None:
+        config = _config_with_policy(tmp_path)
+        record_policy_association(config, "box", "dev")
+        assert lookup_opencode_provider_attachments(config, "box") is None
+
+    def test_corrupt_provider_attachments_fail_closed(self, tmp_path: Path) -> None:
+        config = _config_with_policy(tmp_path)
+        store = tmp_path / "sandboxes.json"
+        store.write_text(json.dumps({"sandboxes": {"box": {"profile": "dev", "opencode_provider_attachments": "{}x"}}}))
+
+        with pytest.raises(ProviderAttachmentStateError, match="not valid JSON"):
+            lookup_opencode_provider_attachments(config, "box")
 
     def test_missing_file_reads_empty(self, tmp_path: Path) -> None:
         config = _config_with_policy(tmp_path)

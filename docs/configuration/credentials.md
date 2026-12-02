@@ -197,6 +197,9 @@ A profile can stage OAuth credentials for MCP servers from the host's
 `Claude Code-credentials` keychain entry into the sandbox. List the MCP server
 names under `credentials.mcp.servers` in the profile:
 
+> **Deprecated:** Claude Code support is legacy; pi and OpenCode are the
+> supported agents. This staging path still works for existing setups.
+
 ```toml
 [credentials.mcp]
 servers = ["sentry", "linear"]

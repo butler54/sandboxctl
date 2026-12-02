@@ -12,8 +12,8 @@ Safe, isolated sandboxes for using LLMs with minimal guardrails to maximize deve
 - **Cross-platform credentials** -- OS keychain integration for GitHub and GitLab tokens on macOS and Linux.
 - **Scoped Git tokens** -- per-sandbox token injection so credentials never leak across projects.
 - **Health checks and auto-recovery** -- `doctor` and `recover` commands detect drift and repair common issues automatically.
-- **Claude context management** -- backup and restore Claude Code memory, settings, and projects across sandbox lifecycle.
-- **Bundled skills** -- ships sandbox-specific Claude Code skills (network debugging, policy linting) installed automatically during setup.
+- **Claude context management** -- backup and restore Claude Code memory, settings, and projects across sandbox lifecycle. (Claude Code support is legacy and deprecated; pi and OpenCode are the supported agents.)
+- **Bundled skills** -- ships sandbox-specific Claude Code skills (network debugging, policy linting) installed automatically during setup. (Legacy; retained for existing Claude Code users.)
 - **CLI lifecycle management** -- create, open, list, backup, restore, delete, and upgrade sandboxes from a single tool.
 
 ## Prerequisites

@@ -179,6 +179,13 @@ selectable provider in OpenCode's model picker.
 > is no longer free). Declare any OpenAI-compatible provider under
 > `[opencode.custom_providers.<id>]` instead.
 
+> **Migration note (#203 item 3):** the `[opencode]` `model`, `build_model`,
+> and `plan_model` overrides were removed. The staged host OpenCode config
+> (`~/.config/opencode/`) is the single source for provider models and
+> agent/model selection (#231); per-profile model overrides go in the
+> profile's `[opencode.config]` fragment. `openai_accounts` remains the
+> supported explicit account wiring.
+
 ```toml
 [opencode.custom_providers.my-llm]
 base_url = "https://host.example.com/api/v1"   # required, HTTPS only

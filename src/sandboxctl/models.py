@@ -113,9 +113,9 @@ class OpencodeProfileConfig(BaseModel):
 
     enabled_providers: list[str] = Field(default_factory=list)
     disabled_providers: list[str] = Field(default_factory=list)
-    model: str = ""
-    build_model: str = ""
-    plan_model: str = ""
+    # Agent/model overrides belong in the [opencode.config] fragment (merged
+    # into the generated OpenCode config) or the host opencode config, which
+    # is the single source for provider models (#231, #203 item 3).
     config: dict[str, Any] = Field(default_factory=dict)
 
     model_config = {"extra": "ignore"}

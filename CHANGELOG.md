@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.3.0 (2026-12-02)
+
+### Features
+
+- **config**: Make host opencode config the single source for provider models
+  ([`b1cec82`](https://github.com/butler54/sandboxctl/commit/b1cec824eac10b38144f176da82d836fb9a17dce))
+
+
 ## v2.2.0 (2026-12-02)
 
 ### Features

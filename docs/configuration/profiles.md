@@ -183,13 +183,23 @@ setting.
 [opencode]
 enabled_providers = ["openai-work"]
 disabled_providers = ["github-copilot"]
-model = "openai-work/gpt-6-luna"
-build_model = "openai-work/gpt-6-luna"
-plan_model = "openai-work/gpt-6.1-sol"
 ```
 
 `enabled_providers` and `disabled_providers` follow the same precedence rule.
 An empty list inherits the corresponding host list.
+
+> **Migration note (#203 item 3):** the per-profile `model`, `build_model`,
+> and `plan_model` overrides were removed — the staged host OpenCode config is
+> the single source for provider models (#231). To set a model per profile,
+> declare it in the `[opencode.config]` fragment instead:
+
+```toml
+[opencode.config]
+model = "openai-work/gpt-6-luna"
+
+[opencode.config.agent.build]
+model = "openai-work/gpt-6-luna"
+```
 
 #### `[opencode.config]`
 

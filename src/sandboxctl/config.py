@@ -172,10 +172,6 @@ class OpencodeConfig(_SubConfig):
     # disabled_providers wins when an id appears in both lists.
     enabled_providers: list[str] = Field(default_factory=list)
     disabled_providers: list[str] = Field(default_factory=list)
-    # These map directly to OpenCode's global and built-in agent model settings.
-    model: str = ""
-    build_model: str = ""
-    plan_model: str = ""
 
     @model_validator(mode="after")
     def _validate_openai_models(self) -> OpencodeConfig:

@@ -1298,15 +1298,14 @@ class TestPostLaunchSetup:
             name="test",
             mlflow=False,
             opencode=OpencodeProfileConfig(
-                model="enmaas/rits/zai-org/glm-5-3",
-                build_model="enmaas/rits/zai-org/glm-5-3",
-                plan_model="enmaas/rits/zai-org/glm-5-3",
                 config={
+                    "model": "enmaas/rits/zai-org/glm-5-3",
                     "agent": {
+                        "build": {"model": "enmaas/rits/zai-org/glm-5-3"},
                         "osac-reviewer": {
                             "mode": "subagent",
                             "model": "enmaas/rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
-                        }
+                        },
                     },
                     "mcp": {
                         "atlassian": {
@@ -2758,9 +2757,6 @@ def test_create_reports_resolved_opencode_models(tmp_path: Path, capsys: pytest.
         opencode=OpencodeConfig(
             openai_accounts=["work"],
             openai_models={"work": ["gpt-6.1-sol", "gpt-6-luna", "gpt-6-sol", "gpt-6-astra"]},
-            model="openai-work/gpt-6-luna",
-            plan_model="openai-work/gpt-6.1-sol",
-            build_model="openai-work/gpt-6-luna",
         ),
     )
     profile = Profile(name="test", mlflow=False)
@@ -2787,9 +2783,11 @@ def test_create_reports_resolved_opencode_models(tmp_path: Path, capsys: pytest.
     output = capsys.readouterr().out
     assert "Model:" in output
     assert "OpenCode configured accounts: work" in output
-    assert "OpenCode model: openai-work/gpt-6-luna" in output
-    assert "OpenCode plan model: openai-work/gpt-6.1-sol" in output
-    assert "OpenCode build model: openai-work/gpt-6-luna" in output
+    # Model/build/plan overrides are retired (#203 item 3): the staged host
+    # opencode config is the single source for provider models (#231).
+    assert "OpenCode model:" not in output
+    assert "OpenCode plan model:" not in output
+    assert "OpenCode build model:" not in output
 
 
 class TestProviderOverlapRejection:

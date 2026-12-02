@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.6.21 (2026-12-02)
+
+### Bug Fixes
+
+- **cli**: Quote gateway keys in dry-run follow-up commands
+  ([`f84e579`](https://github.com/butler54/sandboxctl/commit/f84e5791c1a540e35c53a1ee9d879f91d7f21834))
+
+
 ## v2.6.20 (2026-12-02)
 
 ### Bug Fixes

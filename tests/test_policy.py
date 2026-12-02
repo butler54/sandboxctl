@@ -344,6 +344,35 @@ class TestFindProviderOverlap:
         }
         assert find_provider_overlap(policy, {}) is None
 
+    def test_wildcard_provider_host_overlap_detected(self) -> None:
+        """M3: a composed glob host covers a literal hand-authored endpoint."""
+        policy = {
+            "network_policies": {
+                "vertex": {"host": "us-central1-aiplatform.googleapis.com", "port": 443},
+            }
+        }
+        rules = {"_provider_vertex-claude": {("*-aiplatform.googleapis.com", 443)}}
+        message = find_provider_overlap(policy, rules)
+        assert message is not None
+        assert "_provider_vertex-claude" in message
+        assert re.search(r"us-central1-aiplatform\.googleapis\.com:443", message)
+
+    def test_wildcard_policy_host_overlap_detected(self) -> None:
+        """The pattern can also be on the hand-authored side."""
+        policy = {"network_policies": {"wild": {"host": "*.example.com", "port": 443}}}
+        rules = {"_provider_x": {("api.example.com", 443)}}
+        assert find_provider_overlap(policy, rules) is not None
+
+    def test_wildcard_port_overlap_detected(self) -> None:
+        policy = {"network_policies": {"wild": {"host": "api.example.com", "port": "*"}}}
+        rules = {"_provider_x": {("api.example.com", 443)}}
+        assert find_provider_overlap(policy, rules) is not None
+
+    def test_disjoint_wildcard_hosts_are_not_an_overlap(self) -> None:
+        policy = {"network_policies": {"other": {"host": "*.example.com", "port": 443}}}
+        rules = {"_provider_x": {("*-aiplatform.googleapis.com", 443)}}
+        assert find_provider_overlap(policy, rules) is None
+
     def test_empty_provider_rules_and_malformed_policy(self) -> None:
         assert find_provider_overlap({}, {"_provider_x": set()}) is None
         assert find_provider_overlap("not a mapping", {"_provider_x": {("h", 1)}}) is None

@@ -21,7 +21,8 @@ sandboxctl create --profile NAME [OPTIONS]
 
 The coding agent configured for the sandbox is selected by the profile's
 `agent` key — `"opencode"` (the default) or `"pi"` (requires at least one
-enabled custom provider; EnMaaS is the typical one). See
+enabled custom provider that is credential-matched and has usable models;
+EnMaaS is the typical one). See
 [Profiles: `agent`](../configuration/profiles.md#agent).
 
 After creation the sandbox is auto-opened with that same agent (pass

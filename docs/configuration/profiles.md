@@ -289,12 +289,23 @@ one custom provider is enabled for the profile (per
 `providers.<id>.apiKey` must read exactly the provider's env-var reference —
 `${ENMAAS_KEY}` for the `enmaas` provider (or `${ENMAAS_API_KEY}` when
 `api_key_env` is unset) — so pi consumes the same credential injection as
-opencode. Enabled providers that are missing from that file, or declare a
-mismatched `apiKey`, only warn while at least one enabled provider is valid.
-Providers other than the enabled ones in that file
-are staged verbatim; any of them declaring a literal (`${VAR}`-free) `apiKey`
-triggers a non-fatal warning naming the provider, since the value would be
-copied into the sandbox. `sandboxctl create` stages the host's
+opencode. A validated provider also needs usable model definitions: a
+`models` list in its `models.json` entry, its configured
+`[opencode.custom_providers.<id>].models`, or — for EnMaaS only — the
+curated free-tier defaults. Enabled providers that are missing from that
+file, declare a mismatched `apiKey`, or have no usable models only warn
+while at least one enabled provider is valid. A mismatched provider is
+**never staged**: its injected credential belongs to a different provider,
+so one provider's key must not authenticate against another's endpoint.
+Providers other than the enabled ones in that file are staged verbatim; any
+of them declaring a literal (`${VAR}`-free) `apiKey` triggers a non-fatal
+warning naming the provider, since the value would be copied into the
+sandbox. If the host `settings.json` names a `defaultProvider` that provider
+scope removes (for example a profile enabling only Acme while the host
+default is EnMaaS), `create` replaces it with a validated in-scope provider
+and rewrites `defaultModel`/`enabledModels` from that provider's own models.
+A `defaultProvider` that `models.json` never declares still fails loudly.
+`sandboxctl create` stages the host's
 `~/.pi/agent/{models.json,settings.json,advisor.json,APPEND_SYSTEM.md}` into
 `/sandbox/.pi/agent/` — the sandbox image owns the pi binary, its npm
 packages, and extensions, so those are never staged. The image-owned

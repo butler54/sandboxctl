@@ -68,7 +68,7 @@ ENMAAS_MODELS_JSON = json.dumps(
 ACME = CustomProviderConfig(
     base_url="https://acme.example/v1",
     display_name="Acme Gateway",
-    models=["acme/turbo"],
+    models=["turbo"],
     api_key_env="ACME_KEY",
     keychain_service="sandboxctl-acme-key",
 )
@@ -527,8 +527,8 @@ class TestStagePiConfig:
         assert json.loads((dest / "settings.json").read_text()) == {"defaultProvider": "acme"}
 
     def test_minimal_settings_follow_non_enmaas_provider(self, tmp_path: Path) -> None:
-        """No host settings.json → the minimal fallback targets the non-enmaas
-        provider (defaultProvider/enabledModels qualifiers follow it)."""
+        """No host settings.json → the minimal fallback uses the non-enmaas
+        provider's configured models, never the EnMaaS catalogue."""
         home = _write_pi_host(tmp_path, models=ACME_MODELS_JSON, settings=None)
         stage_dir = tmp_path / "stage"
         stage_dir.mkdir()
@@ -538,7 +538,9 @@ class TestStagePiConfig:
 
         settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
         assert settings["defaultProvider"] == "acme"
-        assert all(model.startswith("acme/") for model in settings["enabledModels"])
+        assert settings["defaultModel"] == "turbo"
+        assert settings["enabledModels"] == ["acme/turbo"]
+        assert not any(model.startswith("rits/") for model in settings["enabledModels"])
 
     def test_all_custom_providers_disabled_fails_loud(self, tmp_path: Path) -> None:
         """A profile disabling the only custom provider leaves pi with no
@@ -848,6 +850,119 @@ class TestStagePiConfigModelsValidation:
 
         assert staged == 4
         assert "providers.acme.apiKey is not the expected env-var reference" in caplog.text
+
+    def test_mismatched_provider_excluded_when_another_valid(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A mismatched provider entry is never staged, even when another
+        enabled provider is valid — its apiKey points at another credential."""
+        models = json.dumps(
+            {
+                "providers": {
+                    "acme": {
+                        "baseUrl": "https://acme.example/v1",
+                        "apiKey": "${ACME_KEY}",
+                        "models": [{"id": "turbo", "name": "Turbo"}],
+                    },
+                    # Mismatched: enmaas would authenticate with Acme's key.
+                    "enmaas": {
+                        "baseUrl": "https://api.enmaas.devshift.net/v1",
+                        "apiKey": "${ACME_KEY}",
+                        "models": [{"id": "rits/zai-org/glm-5-3", "name": "GLM"}],
+                    },
+                }
+            }
+        )
+        home = _write_pi_host(
+            tmp_path,
+            models=models,
+            settings={"defaultProvider": "acme", "defaultModel": "turbo", "enabledModels": ["acme/turbo"]},
+        )
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+        config = _pi_config(tmp_path, {"acme": ACME, "enmaas": ENMAAS})
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            caplog.at_level(logging.WARNING, logger="sandboxctl.create"),
+        ):
+            staged = stage_pi_config(stage_dir, config)
+
+        assert staged == 4
+        staged_models = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
+        assert set(staged_models["providers"]) == {"acme"}
+        assert "enmaas" not in staged_models["providers"]
+        assert "providers.enmaas.apiKey is not the expected env-var reference" in caplog.text
+        settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
+        assert settings["defaultProvider"] == "acme"
+        assert settings["defaultModel"] == "turbo"
+
+    def test_profile_scope_switches_host_default_to_valid_provider(self, tmp_path: Path) -> None:
+        """A profile enabling only Acme drops EnMaaS and replaces the host's
+        EnMaaS default with Acme's own model selection."""
+        models = json.dumps(
+            {
+                "providers": {
+                    "acme": {
+                        "baseUrl": "https://acme.example/v1",
+                        "apiKey": "${ACME_KEY}",
+                        "models": [{"id": "turbo", "name": "Turbo"}],
+                    },
+                    "enmaas": {
+                        "baseUrl": "https://api.enmaas.devshift.net/v1",
+                        "apiKey": "${ENMAAS_KEY}",
+                        "models": [{"id": "rits/zai-org/glm-5-3", "name": "GLM"}],
+                    },
+                }
+            }
+        )
+        home = _write_pi_host(
+            tmp_path,
+            models=models,
+            settings={
+                "defaultProvider": "enmaas",
+                "defaultModel": "rits/zai-org/glm-5-3",
+                "enabledModels": ["enmaas/rits/zai-org/glm-5-3"],
+            },
+        )
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+        profile = Profile(name="pi", opencode=OpencodeProfileConfig(enabled_providers=["acme"]))
+        config = _pi_config(tmp_path, {"acme": ACME, "enmaas": ENMAAS})
+
+        with patch("sandboxctl.create.Path.home", return_value=home):
+            staged = stage_pi_config(stage_dir, config, profile)
+
+        assert staged == 4
+        staged_models = json.loads((stage_dir / ".pi" / "agent" / "models.json").read_text())
+        assert set(staged_models["providers"]) == {"acme"}
+        settings = json.loads((stage_dir / ".pi" / "agent" / "settings.json").read_text())
+        assert settings["defaultProvider"] == "acme"
+        assert settings["defaultModel"] == "turbo"
+        assert settings["enabledModels"] == ["acme/turbo"]
+        assert "rits/zai-org/glm-5-3" not in json.dumps(settings)
+
+    def test_provider_with_matching_key_but_no_models_fails_loud(self, tmp_path: Path) -> None:
+        """A credential-matched provider with no model definitions is not
+        usable — fail clearly instead of applying EnMaaS model ids."""
+        nomodels = CustomProviderConfig(
+            base_url="https://nomodels.example/v1",
+            api_key_env="NOMODELS_KEY",
+        )
+        models = json.dumps(
+            {"providers": {"nomodels": {"baseUrl": "https://nomodels.example/v1", "apiKey": "${NOMODELS_KEY}"}}}
+        )
+        home = _write_pi_host(tmp_path, models=models, settings=None)
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            pytest.raises(ValueError, match="no usable models list"),
+        ):
+            stage_pi_config(stage_dir, _pi_config(tmp_path, {"nomodels": nomodels}))
+
+        assert not (stage_dir / ".pi" / "agent" / "settings.json").exists()
 
     def test_settings_default_provider_not_in_models_fails_loud(self, tmp_path: Path) -> None:
         models = json.dumps(
@@ -1906,6 +2021,21 @@ class TestValidatePiModelsJson:
 
         assert valid == ["acme"]
         assert data["providers"]["acme"]["apiKey"] == "${ACME_KEY}"
+
+    def test_provider_without_models_is_not_valid(self, tmp_path: Path) -> None:
+        nomodels = CustomProviderConfig(base_url="https://nomodels.example/v1", api_key_env="NOMODELS_KEY")
+        models_src = tmp_path / "models.json"
+        models_src.write_text(
+            json.dumps(
+                {"providers": {"nomodels": {"baseUrl": "https://nomodels.example/v1", "apiKey": "${NOMODELS_KEY}"}}}
+            )
+        )
+
+        with pytest.raises(PiProviderError) as excinfo:
+            validate_pi_models_json(models_src, self._providers({"nomodels": nomodels}))
+
+        assert excinfo.value.markers == ["pi-models-nomodels"]
+        assert "no usable models list" in str(excinfo.value)
 
     def test_missing_file_raises_filenotfound(self, tmp_path: Path) -> None:
         with pytest.raises(FileNotFoundError, match="models.json"):

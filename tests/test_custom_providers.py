@@ -1179,6 +1179,25 @@ class TestHostConfigModelPrecedence:
         )
         assert json.loads(_strip_jsonc(text)) == {"url": "https://host.example.com/v1", "a": ["x", "y"]}
 
+    def test_strip_jsonc_preserves_commas_and_braces_in_strings(self) -> None:
+        """Trailing-comma cleanup is string-aware and never edits string values."""
+        from sandboxctl.create import _strip_jsonc
+
+        text = (
+            "{\n"
+            '  "comma_brace": ",}",\n'
+            '  "comma_bracket": ",]",\n'
+            '  "comma_then_brace": "x, }",\n'
+            '  "nested": ["a,]", "b,}",],\n'
+            "}\n"
+        )
+        assert json.loads(_strip_jsonc(text)) == {
+            "comma_brace": ",}",
+            "comma_bracket": ",]",
+            "comma_then_brace": "x, }",
+            "nested": ["a,]", "b,}"],
+        }
+
 
 # ---------------------------------------------------------------------------
 # doctor drift check (#231)

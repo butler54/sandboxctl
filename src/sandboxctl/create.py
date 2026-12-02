@@ -155,8 +155,6 @@ def stage_claude_state(stage_dir: Path) -> None:
 
 _MLFLOW_PLUGIN_PATTERN = re.compile(r"^@mlflow/")
 
-_MLFLOW_PLUGIN_ENTRY_PATTERN = re.compile(r",\s*\"@mlflow/[^\"]*\"|\"@mlflow/[^\"]*\"\s*,|\"@mlflow/[^\"]*\"")
-
 
 def _strip_mlflow_plugin_entries(value: object) -> object:
     """Remove @mlflow/* entries from a plugin/plugins array value.
@@ -197,21 +195,22 @@ def _strip_mlflow_plugins_json(data: object) -> bool:
     return removed
 
 
-def stage_opencode_config(stage_dir: Path, config: SandboxctlConfig, mlflow_enabled: bool = False) -> bool:
+def stage_opencode_config(stage_dir: Path, config: SandboxctlConfig) -> bool:
     """Stage opencode config from host if present.
 
     Checks config.json, opencode.jsonc, and opencode.json (opencode reads all three).
     Vertex auth is handled purely via GOOGLE_VERTEX_PROJECT / GOOGLE_VERTEX_LOCATION env
     vars injected by post_launch_setup — no generated config file needed for that path.
 
-    When ``mlflow_enabled`` is false, @mlflow/* plugin entries are stripped
-    from the staged copy (both v1 ``plugin`` and v2 ``plugins`` arrays): the
-    upstream ``@mlflow/opencode`` plugin implements the v1 plugin API and
-    does not run on the opencode v2 binary the sandbox pins, so leaving the
-    entry in place only produces boot-time resolution retries. Stripping is
-    conservative — plain JSON is cleaned structurally, JSONC falls back to
-    removing the exact string entries, and anything ambiguous is left
-    untouched with a warning rather than mangled.
+    @mlflow/* plugin entries are always stripped from the staged copy (both
+    v1 ``plugin`` and v2 ``plugins`` arrays): the upstream
+    ``@mlflow/opencode`` plugin implements the v1 plugin API and does not run
+    on the opencode v2 binary the sandbox pins, so leaving the entry in place
+    only produces boot-time resolution retries. A custom opencode v1 image
+    must install the plugin itself. Stripping is structural — JSON and JSONC
+    are parsed (comments and trailing commas tolerated), only the plugin
+    arrays are rewritten, and anything ambiguous is left untouched with a
+    warning rather than mangled.
     """
     opencode_config_dir = Path.home() / ".config" / "opencode"
     for filename in ("config.json", "opencode.jsonc", "opencode.json"):
@@ -219,62 +218,59 @@ def stage_opencode_config(stage_dir: Path, config: SandboxctlConfig, mlflow_enab
         if host_file.exists():
             dest_dir = stage_dir / ".config" / "opencode"
             dest_dir.mkdir(parents=True, exist_ok=True)
-            dest = dest_dir / filename
-            if mlflow_enabled:
-                # The plugin entry is kept (a custom opencode 1.x image may
-                # legitimately use it), but the user should know the stock
-                # sandbox pins v2, which the upstream plugin does not support.
-                text = host_file.read_text()
-                if "@mlflow/" in text:
-                    typer.echo(
-                        "  Note: @mlflow/opencode plugin kept in staged config — "
-                        "the upstream plugin targets opencode v1 and does not run "
-                        "on the v2 binary this sandbox pins"
-                    )
-                shutil.copy2(host_file, dest)
-            else:
-                _stage_stripped_opencode_config(host_file, dest, filename)
+            _stage_stripped_opencode_config(host_file, dest_dir / filename, filename)
             return True
     return False
 
 
 def _stage_stripped_opencode_config(host_file: Path, dest: Path, filename: str) -> None:
-    """Copy an opencode config with @mlflow/* plugin entries removed (#194)."""
+    """Copy an opencode config with @mlflow/* plugin entries removed (#194).
+
+    The config is parsed as JSONC (string-aware comment and trailing-comma
+    removal) and only ``plugin``/``plugins`` arrays are rewritten. Unrelated
+    keys and values — including a ``"name": "@mlflow/opencode"`` value — are
+    preserved, and string contents can never be mistaken for JSON syntax.
+    When the file cannot be parsed structurally it is staged unchanged with a
+    warning: leaving the plugin entry in place is safe, mangling the user's
+    config is not.
+    """
     text = host_file.read_text()
     if "@mlflow/" not in text:
         shutil.copy2(host_file, dest)
         return
     try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        # JSONC (comments / trailing commas): strip the exact string entries
-        # at regex level. The pattern only removes whole quoted "@mlflow/..."
-        # tokens and their adjacent comma, so it cannot corrupt unrelated
-        # values; if nothing can be safely matched, warn and stage as-is.
-        stripped, n = _MLFLOW_PLUGIN_ENTRY_PATTERN.subn("", text)
-        if n == 0:
-            typer.echo(
-                f"  Warning: could not safely strip @mlflow plugin entries from {filename}; staging it unchanged"
-            )
-            shutil.copy2(host_file, dest)
-            return
-        dest.write_text(stripped)
-        typer.echo(f"  OpenCode config: stripped {n} @mlflow plugin entr{'y' if n == 1 else 'ies'}")
-        return
-    if not _strip_mlflow_plugins_json(data):
+        data = json.loads(_strip_jsonc(text))
+    except (json.JSONDecodeError, ValueError):
+        typer.echo(
+            f"  Warning: could not parse {filename} as JSONC; staging it unchanged "
+            "(the @mlflow plugin entry may still be present)"
+        )
         shutil.copy2(host_file, dest)
         return
-    dest.write_text(json.dumps(data, indent=2) + "\n")
+    if not isinstance(data, dict | list) or not _strip_mlflow_plugins_json(data):
+        shutil.copy2(host_file, dest)
+        return
+    try:
+        serialized = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False)
+    except ValueError:
+        typer.echo(
+            f"  Warning: could not safely serialise {filename} after stripping @mlflow plugin entries; "
+            "staging it unchanged"
+        )
+        shutil.copy2(host_file, dest)
+        return
+    dest.write_text(serialized + "\n")
     typer.echo("  OpenCode config: stripped @mlflow plugin entries")
 
 
 def _strip_jsonc(text: str) -> str:
     """Remove // and /* */ comments plus trailing commas from JSONC text.
 
-    A small state machine that never touches characters inside string
-    literals, so values containing ``//`` or ``/*`` survive verbatim. Used
-    only to *read* host configs (never to rewrite them), so a mis-stripped
-    file degrades to a parse warning rather than a mangled config.
+    Two string-aware state machines that never touch characters inside
+    string literals, so values containing ``//``, ``/*``, ``",}"`` or
+    ``",]"`` survive verbatim. Used to parse host configs and to rewrite
+    them structurally; a mis-stripped file degrades to a parse warning
+    rather than a mangled config.
     """
     out: list[str] = []
     i = 0
@@ -310,8 +306,42 @@ def _strip_jsonc(text: str) -> str:
             continue
         out.append(ch)
         i += 1
-    # Trailing commas before a closing brace/bracket (JSONC tolerance).
-    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+    return _strip_trailing_commas("".join(out))
+
+
+def _strip_trailing_commas(text: str) -> str:
+    """Drop commas that precede a closing brace/bracket, ignoring strings."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_string = False
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            if j < n and text[j] in "}]":
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def load_host_opencode_config() -> dict | None:
@@ -369,13 +399,12 @@ def host_provider_model_entries(host_config: dict | None) -> dict[str, dict[str,
     return entries
 
 
-def stage_opencode_plugins(stage_dir: Path, mlflow_enabled: bool = False) -> int:
+def stage_opencode_plugins(stage_dir: Path) -> int:
     """Stage opencode plugins from host ~/.config/opencode/plugins/.
 
-    When ``mlflow_enabled`` is false, host plugin directories named
-    ``@mlflow*`` are skipped (the upstream plugin does not run on the
-    pinned opencode v2). When true they are staged with a warning about
-    the v2 incompatibility.
+    Host plugin directories named ``@mlflow*`` are always skipped: the
+    upstream plugin targets opencode v1 and does not run on the pinned
+    opencode v2 binary. A custom v1 image must install it itself.
     """
     plugins_src = Path.home() / ".config" / "opencode" / "plugins"
     if not plugins_src.exists():
@@ -385,14 +414,7 @@ def stage_opencode_plugins(stage_dir: Path, mlflow_enabled: bool = False) -> int
     count = 0
     for entry in sorted(plugins_src.iterdir()):
         if entry.name.startswith("@mlflow"):
-            if mlflow_enabled:
-                typer.echo(
-                    f"  Note: staging plugin {entry.name} — the upstream "
-                    "@mlflow/opencode plugin targets opencode v1 and does not "
-                    "run on the v2 binary this sandbox pins"
-                )
-            else:
-                continue
+            continue
         dest_entry = plugins_dst / entry.name
         if entry.is_dir():
             shutil.copytree(entry, dest_entry, symlinks=False, dirs_exist_ok=True)
@@ -1583,6 +1605,11 @@ def _refresh_opencode_configuration(name: str, config: SandboxctlConfig, profile
     configured_models = getattr(config.opencode, "openai_models", {})
     if not isinstance(configured_models, dict):
         configured_models = {}
+    # Named accounts follow the same source-of-truth rule as custom providers
+    # (#231): a model list declared for the generated openai-<name> provider in
+    # the host opencode config wins outright; config.toml's openai_models (or
+    # the curated fallback) only applies when the host declares none.
+    host_models = host_provider_model_entries(load_host_opencode_config())
     account_user = os.environ.get("USER", "sandboxctl")
     allowlist, disabled = _provider_credential_scope(config, profile)
     opencode_providers: dict[str, dict] = {}
@@ -1614,13 +1641,26 @@ def _refresh_opencode_configuration(name: str, config: SandboxctlConfig, profile
                 typer.echo(f"  OpenAI ({account}): {var} configured")
         else:
             typer.echo(f"  OpenAI ({account}): key skipped (provider not enabled for this profile)")
+        # Model list precedence mirrors custom providers (#231): host config
+        # wins, configured/curated lists are fallback only.
+        declared = host_models.get(provider_id)
+        if declared:
+            configured = configured_models.get(account)
+            if configured and set(configured) != set(declared):
+                typer.echo(
+                    f"  Warning: OpenAI account '{account}' declares different models in "
+                    "config.toml and the host opencode config; the host opencode config wins"
+                )
+            models = declared
+        else:
+            models = {model: {} for model in configured_models.get(account, _OPENAI_CURATED_MODELS)}
         # Build a selectable provider block for this account (#129). apiKey uses
         # opencode's {env:VAR} interpolation so the secret stays in the env var.
         opencode_providers[provider_id] = {
             "npm": "@ai-sdk/openai",
             "name": f"OpenAI ({account})",
             "options": {"apiKey": f"{{env:OPENAI_API_KEY_{env_suffix}}}"},
-            "models": {model: {} for model in configured_models.get(account, _OPENAI_CURATED_MODELS)},
+            "models": models,
         }
 
     if config.opencode.go:
@@ -2224,9 +2264,9 @@ def create_sandbox(
             n_pi_files = stage_pi_config(stage_dir, config)
             typer.echo(f"  pi agent config: {n_pi_files} staged")
         else:
-            if stage_opencode_config(stage_dir, config, mlflow_enabled=profile.mlflow):
+            if stage_opencode_config(stage_dir, config):
                 typer.echo("  OpenCode config: staged")
-            n_oc_plugins = stage_opencode_plugins(stage_dir, mlflow_enabled=profile.mlflow)
+            n_oc_plugins = stage_opencode_plugins(stage_dir)
             if n_oc_plugins:
                 typer.echo(f"  OpenCode plugins: {n_oc_plugins} staged")
             n_oc_agents = stage_opencode_agents(stage_dir)

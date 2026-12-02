@@ -1286,6 +1286,54 @@ class TestPostLaunchSetup:
         assert list(providers["openai-work"]["models"]) == ["gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"]
         assert list(providers["openai-personal"]["models"]) == ["gpt-5.6-sol"]
 
+    def test_named_openai_account_uses_host_declared_models(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Host-declared models win for named accounts; no generated list is merged in (#231)."""
+        import base64 as _b64
+        import json as _json
+
+        config = self._make_config(tmp_path)
+        config.opencode = MagicMock(
+            openai_accounts=["work"],
+            openai_models={"work": ["generated-only"]},
+            go=False,
+        )
+        home = tmp_path / "home"
+        host_config_dir = home / ".config" / "opencode"
+        host_config_dir.mkdir(parents=True)
+        host_config_dir.joinpath("opencode.jsonc").write_text(
+            json.dumps(
+                {
+                    "provider": {
+                        "openai-work": {
+                            "models": {"gpt-host-model": {"limit": {"context": 400000}}},
+                        }
+                    }
+                }
+            )
+        )
+        profile = Profile(name="test", mlflow=False)
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="configured\n", stderr=""),
+            ) as mock_result,
+            patch("sandboxctl.create.get_credential", return_value="sk-x"),
+            patch("sandboxctl.create.Path.home", return_value=home),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        cfg_script = next(call.args[1] for call in mock_result.call_args_list if "OPENCODE_CONFIG_CONTENT" in str(call))
+        encoded = next(token for token in cfg_script.split() if token.startswith("eyJ"))
+        providers = _json.loads(_b64.b64decode(encoded))["provider"]
+        assert providers["openai-work"]["models"] == {"gpt-host-model": {"limit": {"context": 400000}}}
+        assert "generated-only" not in providers["openai-work"]["models"]
+        assert "the host opencode config wins" in capsys.readouterr().out
+
     def test_profile_opencode_config_merges_into_patch(self, tmp_path: Path) -> None:
         """[opencode.config] profile fragments deep-merge into OPENCODE_CONFIG_CONTENT."""
         import base64 as _b64
@@ -2363,8 +2411,8 @@ def test_pi_mlflow_notice_no_injection(capsys: pytest.CaptureFixture[str]) -> No
         assert capsys.readouterr().out.count("MLflow tracking requires opencode; skipping for pi agent") == 1
 
 
-def test_stage_opencode_config_strips_mlflow_plugins_when_disabled(tmp_path: Path) -> None:
-    """mlflow=false: @mlflow entries removed from both v1 plugin and v2 plugins arrays."""
+def test_stage_opencode_config_strips_mlflow_plugins(tmp_path: Path) -> None:
+    """@mlflow entries are removed from both v1 plugin and v2 plugins arrays."""
     from sandboxctl.config import SandboxctlConfig
 
     host_config_dir = tmp_path / "home" / ".config" / "opencode"
@@ -2384,7 +2432,7 @@ def test_stage_opencode_config_strips_mlflow_plugins_when_disabled(tmp_path: Pat
     config = SandboxctlConfig(config_dir=tmp_path / "sandboxctl")
 
     with patch("sandboxctl.create.Path.home", return_value=tmp_path / "home"):
-        result = stage_opencode_config(stage_dir, config, mlflow_enabled=False)
+        result = stage_opencode_config(stage_dir, config)
 
     assert result is True
     staged = json.loads((stage_dir / ".config" / "opencode" / "config.json").read_text())
@@ -2393,14 +2441,21 @@ def test_stage_opencode_config_strips_mlflow_plugins_when_disabled(tmp_path: Pat
     assert staged["theme"] == "dark"
 
 
-def test_stage_opencode_config_strips_mlflow_entries_from_jsonc(tmp_path: Path) -> None:
-    """mlflow=false: JSONC configs get regex-level stripping of exact entries."""
+def test_stage_opencode_config_strips_mlflow_entries_structurally_from_jsonc(tmp_path: Path) -> None:
+    """JSONC is parsed structurally: only plugin arrays change, unrelated values survive."""
     from sandboxctl.config import SandboxctlConfig
 
     host_config_dir = tmp_path / "home" / ".config" / "opencode"
     host_config_dir.mkdir(parents=True)
     host_config_dir.joinpath("opencode.jsonc").write_text(
-        '{\n  // mlflow tracing\n  "plugins": ["@mlflow/opencode", "other"],\n  "plugin": ["@mlflow/opencode"]\n}\n'
+        "{\n"
+        "  // mlflow tracing; comment commas, } and ] must not matter\n"
+        '  "name": "@mlflow/opencode",\n'
+        '  "plugins": ["@mlflow/opencode", "other",],\n'
+        '  "plugin": ["@mlflow/opencode",],\n'
+        '  "note": "commas, braces } and brackets ] survive",\n'
+        '  "pattern": ",}",\n'
+        "}\n"
     )
 
     stage_dir = tmp_path / "stage"
@@ -2408,32 +2463,59 @@ def test_stage_opencode_config_strips_mlflow_entries_from_jsonc(tmp_path: Path) 
     config = SandboxctlConfig(config_dir=tmp_path / "sandboxctl")
 
     with patch("sandboxctl.create.Path.home", return_value=tmp_path / "home"):
-        result = stage_opencode_config(stage_dir, config, mlflow_enabled=False)
+        result = stage_opencode_config(stage_dir, config)
 
     assert result is True
-    staged_text = (stage_dir / ".config" / "opencode" / "opencode.jsonc").read_text()
-    assert "@mlflow/" not in staged_text
-    assert '"other"' in staged_text
+    staged = json.loads((stage_dir / ".config" / "opencode" / "opencode.jsonc").read_text())
+    assert staged["plugins"] == ["other"]
+    assert staged["plugin"] == []
+    # The unrelated "@mlflow/opencode" VALUE is not a plugin entry and is kept.
+    assert staged["name"] == "@mlflow/opencode"
+    assert staged["note"] == "commas, braces } and brackets ] survive"
+    assert staged["pattern"] == ",}"
 
 
-def test_stage_opencode_config_keeps_mlflow_plugins_when_enabled(tmp_path: Path) -> None:
-    """mlflow=true: entries kept (custom opencode 1.x images may use them)."""
+def test_stage_opencode_config_strips_mlflow_plugins_even_when_mlflow_enabled(tmp_path: Path) -> None:
+    """The pinned opencode image is v2: @mlflow entries are always stripped."""
     from sandboxctl.config import SandboxctlConfig
 
     host_config_dir = tmp_path / "home" / ".config" / "opencode"
     host_config_dir.mkdir(parents=True)
-    host_config_dir.joinpath("config.json").write_text(json.dumps({"plugins": ["@mlflow/opencode"]}))
+    host_config_dir.joinpath("config.json").write_text(json.dumps({"plugins": ["@mlflow/opencode", "keep"]}))
 
     stage_dir = tmp_path / "stage"
     stage_dir.mkdir()
     config = SandboxctlConfig(config_dir=tmp_path / "sandboxctl")
 
     with patch("sandboxctl.create.Path.home", return_value=tmp_path / "home"):
-        result = stage_opencode_config(stage_dir, config, mlflow_enabled=True)
+        result = stage_opencode_config(stage_dir, config)
 
     assert result is True
     staged = json.loads((stage_dir / ".config" / "opencode" / "config.json").read_text())
-    assert staged["plugins"] == ["@mlflow/opencode"]
+    assert staged["plugins"] == ["keep"]
+
+
+def test_stage_opencode_config_malformed_jsonc_warns_and_stages_unchanged(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Unparseable JSONC is staged verbatim with a warning, never mangled."""
+    from sandboxctl.config import SandboxctlConfig
+
+    host_config_dir = tmp_path / "home" / ".config" / "opencode"
+    host_config_dir.mkdir(parents=True)
+    original = '{\n  "plugins": ["@mlflow/opencode",\n  "broken":\n}\n'
+    host_config_dir.joinpath("opencode.jsonc").write_text(original)
+
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    config = SandboxctlConfig(config_dir=tmp_path / "sandboxctl")
+
+    with patch("sandboxctl.create.Path.home", return_value=tmp_path / "home"):
+        result = stage_opencode_config(stage_dir, config)
+
+    assert result is True
+    assert (stage_dir / ".config" / "opencode" / "opencode.jsonc").read_text() == original
+    assert "could not parse opencode.jsonc as JSONC" in capsys.readouterr().out
 
 
 def test_stage_opencode_config_leaves_non_mlflow_jsonc_untouched(tmp_path: Path) -> None:
@@ -2450,14 +2532,14 @@ def test_stage_opencode_config_leaves_non_mlflow_jsonc_untouched(tmp_path: Path)
     config = SandboxctlConfig(config_dir=tmp_path / "sandboxctl")
 
     with patch("sandboxctl.create.Path.home", return_value=tmp_path / "home"):
-        result = stage_opencode_config(stage_dir, config, mlflow_enabled=False)
+        result = stage_opencode_config(stage_dir, config)
 
     assert result is True
     assert (stage_dir / ".config" / "opencode" / "opencode.jsonc").read_text() == original
 
 
-def test_stage_opencode_plugins_skips_mlflow_dirs_when_disabled(tmp_path: Path) -> None:
-    """mlflow=false: @mlflow* plugin directories are not staged."""
+def test_stage_opencode_plugins_skips_mlflow_dirs(tmp_path: Path) -> None:
+    """@mlflow* plugin directories are never staged for the pinned v2 image."""
     plugins_src = tmp_path / "home" / ".config" / "opencode" / "plugins"
     plugins_src.mkdir(parents=True)
     (plugins_src / "@mlflow").mkdir()
@@ -2469,28 +2551,11 @@ def test_stage_opencode_plugins_skips_mlflow_dirs_when_disabled(tmp_path: Path) 
     stage_dir.mkdir()
 
     with patch("sandboxctl.create.Path.home", return_value=tmp_path / "home"):
-        count = stage_opencode_plugins(stage_dir, mlflow_enabled=False)
+        count = stage_opencode_plugins(stage_dir)
 
     assert count == 1
     assert not (stage_dir / ".config" / "opencode" / "plugins" / "@mlflow").exists()
     assert (stage_dir / ".config" / "opencode" / "plugins" / "myplugin" / "index.js").exists()
-
-
-def test_stage_opencode_plugins_stages_mlflow_dirs_when_enabled(tmp_path: Path) -> None:
-    """mlflow=true: @mlflow* plugin directories staged (with v2 warning)."""
-    plugins_src = tmp_path / "home" / ".config" / "opencode" / "plugins"
-    plugins_src.mkdir(parents=True)
-    (plugins_src / "@mlflow").mkdir()
-    (plugins_src / "@mlflow" / "opencode.js").write_text("// mlflow")
-
-    stage_dir = tmp_path / "stage"
-    stage_dir.mkdir()
-
-    with patch("sandboxctl.create.Path.home", return_value=tmp_path / "home"):
-        count = stage_opencode_plugins(stage_dir, mlflow_enabled=True)
-
-    assert count == 1
-    assert (stage_dir / ".config" / "opencode" / "plugins" / "@mlflow" / "opencode.js").exists()
 
 
 def test_git_identity_injected_from_config() -> None:

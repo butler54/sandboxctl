@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 
 from sandboxctl.bundled_profiles import PROFILES
 from sandboxctl.cli import app
+from sandboxctl.openshell import SandboxError
 from sandboxctl.setup_cmd import (
     _check_prerequisites,
     _install_bundled_skills,
@@ -267,6 +268,25 @@ class TestRestartCommand:
             assert result.exit_code == 0
             mock_delete.assert_called_once_with("mybox")
             mock_create.assert_called_once()
+
+    def test_restart_failed_delete_does_not_recreate(self) -> None:
+        cfg = MagicMock()
+        prof = MagicMock()
+
+        with (
+            patch("sandboxctl.cli.load_config", return_value=cfg),
+            patch("sandboxctl.profile.load_profile", return_value=prof),
+            patch(
+                "sandboxctl.openshell.sandbox_delete",
+                side_effect=SandboxError("sandbox delete failed (exit 1): gateway unavailable"),
+            ),
+            patch("sandboxctl.create.create_sandbox") as mock_create,
+        ):
+            result = runner.invoke(app, ["restart", "mybox", "--yes"])
+        assert result.exit_code == 1
+        assert "Could not delete sandbox" in result.output
+        assert "not re-created" in result.output
+        mock_create.assert_not_called()
 
     def test_restart_missing_profile(self) -> None:
         cfg = MagicMock()

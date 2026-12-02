@@ -44,17 +44,30 @@ sync refuses and tells you to recreate the sandbox with
 | Flag | Description | Default |
 |------|-------------|---------|
 | `--profile, -p` | Profile to reconcile from. Recorded as the sandbox's association so future `open`/`sync` calls don't need the flag. | Recorded association, else the profile matching the sandbox name |
+| `--gateway` | Gateway key to record for the sandbox. Repairs the gateway half of the association pair after a failed create cleanup, so later operations route to the gateway that actually hosts it. | Recorded gateway association |
 | `--dry-run` | Show the pending network rule changes without mutating. | `False` |
 | `--yes, -y` | Skip the confirmation prompt. | `False` |
 
-## Sandbox → profile associations
+## Sandbox → profile and gateway associations
 
 `sandboxctl create` records which profile each sandbox was created from in
 `<config-dir>/sandboxes.json`, so sandboxes created with a custom
-`--name` are still compared against the right profile. `sandboxctl delete`
+`--name` are still compared against the right profile. It also records the
+gateway (by key) when the profile names one. `sandboxctl delete`
 removes the record. `policy show`, `policy sync`, `open`, `list`, and `doctor`
 all resolve the profile through this store, falling back to the profile whose
 name matches the sandbox.
+
+If a create cannot write its associations and automatic cleanup also fails,
+the reported recovery command restores **both** halves, including the gateway:
+
+```
+sandboxctl policy sync my-sandbox --profile dev --gateway k8s-prod
+```
+
+`--gateway` writes the association immediately, before drift reconciliation,
+so a sandbox on a non-active gateway is no longer left misrouted. This is also
+the manual repair path when an older create left only the profile association.
 
 Only a missing `sandboxes.json` is treated as an empty store. If the file
 exists but cannot be read or parsed, commands fail with an actionable error

@@ -21,6 +21,7 @@ from sandboxctl.openshell import (
     sandbox_get,
     sandbox_list,
     sandbox_ssh_config,
+    sandbox_wait_deleted,
     update_local_ssh_config,
 )
 
@@ -112,9 +113,43 @@ class TestSandboxExecPipe:
 class TestSandboxDelete:
     def test_delete(self) -> None:
         with patch("sandboxctl.openshell._run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
             sandbox_delete("test")
             cmd = mock_run.call_args[0][0]
             assert cmd == ["openshell", "sandbox", "delete", "test"]
+
+    def test_delete_nonzero_exit_raises(self) -> None:
+        """A failed CLI delete must not be reported as a successful deletion."""
+        with patch("sandboxctl.openshell._run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="gateway unavailable")
+            with pytest.raises(SandboxError, match="sandbox delete failed.*gateway unavailable"):
+                sandbox_delete("test")
+
+    def test_delete_confirmed_not_found_is_success(self) -> None:
+        """A confirmed missing sandbox is already deleted (idempotent delete)."""
+        with patch("sandboxctl.openshell._run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="sandbox 'test' not found")
+            sandbox_delete("test")
+
+
+class TestSandboxWaitDeleted:
+    def test_confirmed_not_found_returns(self) -> None:
+        with patch("sandboxctl.openshell._run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="sandbox 'test' not found")
+            sandbox_wait_deleted("test", timeout_seconds=1)
+
+    def test_unrelated_get_failure_raises(self) -> None:
+        """An unreachable gateway is not evidence that the sandbox is gone."""
+        with patch("sandboxctl.openshell._run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="connection refused")
+            with pytest.raises(SandboxError, match="could not confirm deletion.*connection refused"):
+                sandbox_wait_deleted("test", timeout_seconds=1)
+
+    def test_still_present_times_out(self) -> None:
+        with patch("sandboxctl.openshell._run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="Running", stderr="")
+            with pytest.raises(SandboxError, match="timed out"):
+                sandbox_wait_deleted("test", timeout_seconds=0)
 
 
 class TestSandboxList:

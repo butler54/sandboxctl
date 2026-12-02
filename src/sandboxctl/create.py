@@ -2496,34 +2496,55 @@ def _association_failure_recovery(
     *,
     profile_name: str,
     gateway: str | None,
+    gateway_key: str | None = None,
+    gateway_recorded: bool = False,
+    previous_gateway_key: str | None = None,
 ) -> str:
     """Recover from a post-create association write failure.
 
     The sandbox was created by this call, so deleting it is safe and
-    idempotent. If deletion also fails, return an actionable message that
-    identifies the orphaned sandbox and how to associate it rather than
-    leaving the user with a silent, unassociated sandbox.
+    idempotent. ``gateway`` is the *actual* gateway used for creation and is
+    passed explicitly with association resolution disabled: a stale same-name
+    association may point at another gateway, and re-resolving the name here
+    would delete the wrong sandbox.
+
+    If deletion also fails, return an actionable message that identifies the
+    orphaned sandbox and how to restore *both* associations (profile and
+    gateway) rather than leaving the user with a silently misrouted sandbox.
     """
     try:
-        osh.sandbox_delete(name, gateway=gateway)
+        osh.sandbox_delete(name, gateway=gateway, resolve_association=False)
         # Deletion is asynchronous on some backends, and the CLI delete path
-        # exits 0 even when the gateway rejects the request. Wait until the
-        # name is gone before claiming the sandbox was cleaned up.
-        osh.sandbox_wait_deleted(name, gateway=gateway)
+        # can exit 0 even when the gateway rejects the request. Wait until the
+        # name is gone before claiming the sandbox was cleaned up; a failed
+        # probe that is not a confirmed not-found raises instead.
+        osh.sandbox_wait_deleted(name, gateway=gateway, resolve_association=False)
     except Exception as exc:  # noqa: BLE001 — report, never mask the write error
+        sync_command = f"sandboxctl policy sync {name} --profile {profile_name}"
+        if gateway_key:
+            sync_command += f" --gateway {gateway_key}"
         return (
             f"automatic cleanup failed ({exc}); sandbox '{name}' still exists. "
-            "Repair the association store, then associate it with "
-            f"'sandboxctl policy sync {name} --profile {profile_name}', "
+            f"Repair the association store, then restore its profile and gateway associations with "
+            f"'{sync_command}', "
             f"or delete and re-create it with 'sandboxctl create --profile {profile_name} --name {name}'"
         )
-    # Best-effort removal of a gateway association written before the failure.
-    try:
-        from sandboxctl.gateways import remove_gateway_association
+    # Only touch the gateway association when this create actually wrote one.
+    # A create on the active gateway has no gateway key, and a failed gateway
+    # write left the store untouched; deleting the association in either case
+    # would corrupt a same-name sandbox on another gateway.
+    if gateway_recorded:
+        try:
+            if previous_gateway_key and previous_gateway_key != gateway_key:
+                from sandboxctl.gateways import record_gateway_association
 
-        remove_gateway_association(config, name)
-    except Exception:  # noqa: BLE001, S110 — stale entry cleanup is best-effort
-        pass
+                record_gateway_association(config, name, previous_gateway_key)
+            else:
+                from sandboxctl.gateways import remove_gateway_association
+
+                remove_gateway_association(config, name)
+        except Exception:  # noqa: BLE001, S110 — stale entry cleanup is best-effort
+            pass
     return (
         f"sandbox '{name}' was deleted to avoid leaving it unassociated; "
         f"re-create it with 'sandboxctl create --profile {profile_name} --name {name}' "
@@ -2544,6 +2565,12 @@ def create_sandbox(
     # otherwise let create provision a sandbox it can never associate, leaving
     # a partially created, unassociated sandbox behind.
     associations.load(config)
+
+    from sandboxctl import gateways
+
+    # Remember any existing gateway association for this name so a failed
+    # create can restore it instead of deleting another sandbox's routing.
+    previous_gateway_key = gateways.lookup_gateway_association(config, name)
 
     # Validate the effective provider scope before any provisioning side
     # effects (#240): a profile whose allowlist is disjoint from the host's
@@ -2615,9 +2642,11 @@ def create_sandbox(
         # unknown keys, FR-008) and verify reachability before any
         # provisioning starts (research R-4) — never a partial create on the
         # wrong or dead gateway.
-        from sandboxctl import gateways
-
         gateway_name = gateways.resolve_openshell_name(config, profile.gateway) if profile.gateway else None
+        # Capture the gateway this create actually targets. Cleanup must use
+        # this value explicitly instead of re-resolving the sandbox name: an
+        # existing same-name association may point at a different gateway.
+        creation_gateway = gateway_name if gateway_name is not None else gateways.active_gateway_name()
         if gateway_name is not None:
             typer.echo(f"  Gateway: {gateway_name}")
             osh.gateway_status(gateway_name)  # loud SandboxError on failure
@@ -2667,7 +2696,9 @@ def create_sandbox(
                     name,
                     config,
                     profile_name=profile.name,
-                    gateway=gateway_name,
+                    gateway=creation_gateway,
+                    gateway_key=profile.gateway,
+                    previous_gateway_key=previous_gateway_key,
                 )
                 raise SandboxError(
                     f"could not record the gateway association for sandbox '{name}': {exc}; {recovery}"
@@ -2690,7 +2721,10 @@ def create_sandbox(
             name,
             config,
             profile_name=profile.name,
-            gateway=gateway_name,
+            gateway=creation_gateway,
+            gateway_key=profile.gateway,
+            gateway_recorded=bool(profile.gateway),
+            previous_gateway_key=previous_gateway_key,
         )
         raise SandboxError(f"could not record the profile association for sandbox '{name}': {exc}; {recovery}") from exc
 

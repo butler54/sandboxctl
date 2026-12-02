@@ -2,11 +2,50 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 from urllib.parse import urlparse
 
 import yaml
 
 from sandboxctl.policy import OPENCODE_POLICY_BINARIES, PI_POLICY_BINARIES
+
+# Bump when the generated gateway provider identity changes in a way that is
+# not reusable in place (for example a provider *profile type* change). It is
+# part of every agent-scoped gateway name, so a pinned provider created by an
+# older naming scheme can coexist with the new one instead of being mistaken
+# for a same-name provider whose type/credentials must be replaced.
+PROVIDER_GATEWAY_ID_VERSION = 2
+
+# Length of the collision digest appended when a configured provider id cannot
+# be used verbatim as an OpenShell id. Twelve hex digits keep accidental
+# collisions negligible without making the provider name unwieldy.
+_PROVIDER_ID_DIGEST_LENGTH = 12
+
+# OpenShell requires lowercase kebab-case provider profile ids (a-z, 0-9 and
+# single hyphens). Config ids are more permissive (they allow '.' and '_'), so
+# normalize them before they reach a profile file, gateway provider, or policy
+# rule.
+_PROVIDER_ID_NON_KEBAB_RE = re.compile(r"[^a-z0-9]+")
+
+
+def kebab_provider_id(provider_id: str) -> str:
+    """Return an OpenShell-safe kebab-case id for a configured provider id.
+
+    A canonical id is returned verbatim so existing ``my-llm`` providers keep
+    their name. Any id that needs rewriting (for example ``my_llm`` or
+    ``my.llm``) gets a digest of its exact spelling. That keeps the rewrite
+    collision-safe: ``my_llm`` and ``my-llm`` normalize to different gateway
+    ids, and two different ids can never collapse onto the same generated id.
+    """
+    normalized = _PROVIDER_ID_NON_KEBAB_RE.sub("-", provider_id.lower()).strip("-")
+    if not normalized:
+        normalized = "provider"
+    if normalized == provider_id:
+        return provider_id
+    digest = hashlib.sha256(provider_id.encode("utf-8")).hexdigest()[:_PROVIDER_ID_DIGEST_LENGTH]
+    return f"{normalized}-{digest}"
+
 
 # OpenShell 0.1 no longer ships the Vertex profile with the local gateway. Keep
 # this profile in sync with OpenShell's documented google-vertex-ai profile so
@@ -117,13 +156,17 @@ def custom_provider_profile(provider_id: str, display_name: str, base_url: str, 
     The endpoint host and port are parsed from the (config-validated, HTTPS-only)
     base URL rather than interpolated as text, so only the bare hostname — never
     the URL path or any untrusted characters — lands in the profile.
+
+    ``provider_id`` is normalized to OpenShell's kebab-case profile-id grammar
+    as a final safety net. Callers normally pass the already-derived gateway id
+    so the profile id, provider name, and policy rule are identical.
     """
     parsed = urlparse(base_url)
     if parsed.scheme != "https" or not parsed.hostname:
         msg = f"custom provider base_url must be an HTTPS URL with a host, got: {base_url!r}"
         raise ValueError(msg)
     profile = {
-        "id": provider_id,
+        "id": kebab_provider_id(provider_id),
         "display_name": display_name,
         "description": "Custom OpenAI-compatible provider (sandboxctl-managed)",
         "category": "inference",

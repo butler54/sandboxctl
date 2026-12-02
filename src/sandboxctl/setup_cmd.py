@@ -22,7 +22,12 @@ from sandboxctl.openshell import (
     verify_provider_reuse,
 )
 from sandboxctl.profile import list_profiles, load_profile
-from sandboxctl.provider_profiles import GITHUB_PROFILE, GOOGLE_VERTEX_AI_PROFILE, custom_provider_profile
+from sandboxctl.provider_profiles import (
+    GITHUB_PROFILE,
+    GOOGLE_VERTEX_AI_PROFILE,
+    custom_provider_profile,
+    kebab_provider_id,
+)
 
 
 def _check_prerequisites() -> None:
@@ -351,21 +356,25 @@ def _setup_providers(config: SandboxctlConfig, github_token: str | None) -> None
             if not credential:
                 typer.echo(f"  {provider_id}: no keychain entry ({provider.keychain_service}), skipped")
                 continue
+            # Setup registers the canonical (OpenCode) identity. Use the same
+            # kebab-case rewrite as create so an id such as ``my_llm`` does not
+            # produce an OpenShell-rejected profile id.
+            gateway_id = kebab_provider_id(provider_id)
             content = custom_provider_profile(
-                provider_id, provider.display_name, provider.base_url, provider.api_key_env
+                gateway_id, provider.display_name, provider.base_url, provider.api_key_env
             )
-            custom_identity = provider_identity_from_profile(provider_id, (provider.api_key_env,), content)
-            verify_provider_reuse(provider_id, custom_identity)
-            yaml_path = _write_custom_provider_yaml(config.config_dir, provider_id, content)
-            provider_profile_import(yaml_path, provider_id)
-            provider_delete(provider_id)
+            custom_identity = provider_identity_from_profile(gateway_id, (provider.api_key_env,), content)
+            verify_provider_reuse(gateway_id, custom_identity)
+            yaml_path = _write_custom_provider_yaml(config.config_dir, gateway_id, content)
+            provider_profile_import(yaml_path, gateway_id)
+            provider_delete(gateway_id)
             provider_create(
-                provider_id,
-                provider_id,
+                gateway_id,
+                gateway_id,
                 f"{provider.api_key_env}={credential}",
                 identity=custom_identity,
             )
-            typer.echo(f"  {provider_id}: configured")
+            typer.echo(f"  {provider_id}: configured (provider: {gateway_id})")
 
 
 def _setup_mlflow(config: SandboxctlConfig) -> None:

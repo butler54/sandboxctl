@@ -54,7 +54,13 @@ from sandboxctl.policy import (
     prepare_policy_for_apply,
     record_policy_association,
 )
-from sandboxctl.provider_profiles import GITHUB_PROFILE, GOOGLE_VERTEX_AI_PROFILE, custom_provider_profile
+from sandboxctl.provider_profiles import (
+    GITHUB_PROFILE,
+    GOOGLE_VERTEX_AI_PROFILE,
+    PROVIDER_GATEWAY_ID_VERSION,
+    custom_provider_profile,
+    kebab_provider_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -545,15 +551,45 @@ def provider_gateway_name(provider: ResolvedCustomProvider, agent: str | None, e
     a different reference is requested. The same value is used as the provider
     profile id, so one agent's profile import cannot rewrite the other's
     credential declaration or endpoint policy.
+
+    The canonical name is also passed through :func:`kebab_provider_id`:
+    OpenShell only accepts lowercase kebab-case profile ids, while sandboxctl's
+    config ids may contain ``_`` or ``.``. Agent-scoped names additionally
+    carry the naming-scheme version, so a provider pinned by an older
+    sandboxctl (which used a different profile *type* under the same name) does
+    not block a new sandbox from registering the current identity.
     """
+    gateway_id = kebab_provider_id(provider.id)
     if env_var == provider.api_key_env:
-        return provider.id
+        return gateway_id
     agent_token = re.sub(r"[^a-z0-9]+", "-", (agent or "agent").lower()).strip("-") or "agent"
-    # A non-cryptographic checksum is enough to keep names short and stable.
-    # The credential reference is not secret material, but the gateway name is
-    # derived from it so two references can never share a provider object.
-    digest = f"{zlib.crc32(f'{agent}\0{provider.id}\0{env_var}'.encode()):08x}"
-    return f"{provider.id}-{agent_token}-{digest}"
+    # Include the configured id's exact spelling and the naming-scheme version
+    # in the digest. The credential reference is not secret material, but the
+    # gateway name is derived from it so two references can never share a
+    # provider object. Use a non-cryptographic checksum: this is a naming
+    # digest, not password/key derivation (and SHA256 over a credential
+    # *reference* trips CodeQL's weak-password-hashing heuristic).
+    digest_payload = f"{PROVIDER_GATEWAY_ID_VERSION}\0{agent}\0{provider.id}\0{env_var}".encode()
+    digest = f"{zlib.crc32(digest_payload):08x}{zlib.crc32(digest_payload[::-1]):08x}"
+    return f"{gateway_id}-{agent_token}-v{PROVIDER_GATEWAY_ID_VERSION}-{digest}"
+
+
+def custom_provider_gateway_names(
+    config: SandboxctlConfig,
+    profile: Profile | None,
+) -> dict[str, str]:
+    """Map each configured provider id to the gateway name create will use.
+
+    The gateway name can differ from the configured id (kebab-case rewriting
+    and agent/version scoping), while attachment records and profile-scope
+    checks remain keyed by the configured id. Keeping the mapping in one place
+    prevents the two identities from drifting apart.
+    """
+    agent = profile.agent if profile is not None else None
+    return {
+        provider_id: provider_gateway_name(provider, agent, _provider_api_key_env(provider, agent))
+        for provider_id, provider in resolved_custom_providers(config.opencode).items()
+    }
 
 
 def _validate_repo_ref(value: str) -> str:
@@ -5286,11 +5322,16 @@ def create_sandbox(
     # attachment or egress rule to go with it.
     # Never report success without it: clean up the just-created sandbox, or
     # name it and the recovery command when cleanup is not possible.
+    # Attachment records stay keyed by configured provider id even when the
+    # gateway provider name differs (kebab-case rewrite or agent/version
+    # scoping). Map through the same naming helper setup_providers used so an
+    # attachment is not silently lost for a valid-but-non-kebab config id.
+    gateway_names = custom_provider_gateway_names(config, profile)
     attached_providers = (
         {
             provider_id: identity
             for provider_id, identity in _planned_opencode_attachment_identity(config, profile).items()
-            if provider_id in providers
+            if gateway_names.get(provider_id) in providers
         }
         if profile.agent == "opencode"
         else None

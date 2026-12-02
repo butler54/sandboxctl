@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import re
+import zlib
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import ANY, MagicMock, patch
@@ -23,6 +25,7 @@ from sandboxctl.create import (
     _provider_plan_identity,
     composed_provider_rules_from_plans,
     create_sandbox,
+    custom_provider_gateway_names,
     pi_versioned_api_key_env,
     plan_providers,
     post_launch_setup,
@@ -32,7 +35,11 @@ from sandboxctl.create import (
 from sandboxctl.doctor import CustomProvidersCheck
 from sandboxctl.models import OpencodeProfileConfig, Profile
 from sandboxctl.openshell import _PROVIDER_IDENTITY_LABEL, ProviderIdentity, SandboxError
-from sandboxctl.provider_profiles import custom_provider_profile
+from sandboxctl.provider_profiles import (
+    PROVIDER_GATEWAY_ID_VERSION,
+    custom_provider_profile,
+    kebab_provider_id,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -301,6 +308,15 @@ class TestCustomProviderProfile:
         profile = yaml.safe_load(custom_provider_profile("my-llm", "My LLM", "https://host.example.com:8443/v1", "K"))
         assert profile["endpoints"][0]["port"] == 8443
 
+    def test_profile_normalizes_non_kebab_provider_id(self) -> None:
+        """The profile builder never emits an id OpenShell rejects."""
+        profile = yaml.safe_load(
+            custom_provider_profile("my_llm", "My LLM", "https://host.example.com/api/v1", "MY_LLM_KEY")
+        )
+        assert profile["id"] == kebab_provider_id("my_llm")
+        assert re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", profile["id"])
+        assert profile["id"] != "my_llm"
+
     def test_profile_rejects_http(self) -> None:
         with pytest.raises(ValueError, match="HTTPS"):
             custom_provider_profile("my-llm", "My LLM", "http://host.example.com/v1", "K")
@@ -558,6 +574,121 @@ network_policies:
         assert pi_profile_yaml["id"] == pi_plan.name
         assert pi_profile_yaml["credentials"][0]["env_vars"] == [pi_identity.credential_keys[0]]
         assert opencode_profile_yaml["endpoints"] == pi_profile_yaml["endpoints"]
+
+    def test_non_kebab_ids_use_collision_safe_gateway_and_profile_ids(self, tmp_path: Path) -> None:
+        """Configured ids with '_' or '.' still produce OpenShell-safe ids.
+
+        Distinct configured ids must not converge on the same gateway provider
+        even when their kebab-case forms match: ``my_llm`` and ``my-llm`` are
+        separate providers and must stay separate everywhere (profile file,
+        provider name, composed policy, credential).
+        """
+        config = _config_with_custom_providers(tmp_path)
+        config.opencode = OpencodeConfig(
+            custom_providers={
+                "my_llm": CustomProviderConfig(base_url="https://underscore.example.com/v1", api_key_env="MY_LLM_KEY"),
+                "my-llm": CustomProviderConfig(base_url="https://dashed.example.com/v1", api_key_env="MY_DASHED_KEY"),
+                "my.llm": CustomProviderConfig(base_url="https://dotted.example.com/v1", api_key_env="MY_DOTTED_KEY"),
+            }
+        )
+        profile = Profile(name="oc", agent="opencode")
+        plans = plan_providers(config, profile=profile)
+        custom_plans = [plan for plan in plans if plan.create_type is not None]
+        expected_names = {
+            kebab_provider_id("my_llm"),
+            kebab_provider_id("my-llm"),
+            kebab_provider_id("my.llm"),
+        }
+        assert {plan.name for plan in custom_plans} == expected_names
+        assert len(expected_names) == 3
+        assert kebab_provider_id("my_llm") != "my-llm"
+        assert kebab_provider_id("my_llm") != kebab_provider_id("my.llm")
+
+        for plan in custom_plans:
+            # OpenShell profile ids and ids derived from them are strict
+            # lowercase kebab-case (no '_' or '.').
+            assert re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", plan.name)
+            assert plan.profile_id == plan.create_type == plan.name
+            assert plan.yaml_path == tmp_path / "providers" / f"{plan.name}.yaml"
+
+        # A rewritten gateway name still maps back to its configured provider
+        # id, so attachment records and policy scope stay keyed by the id the
+        # user (and OpenCode) knows.
+        assert custom_provider_gateway_names(config, profile) == {
+            "my_llm": kebab_provider_id("my_llm"),
+            "my-llm": "my-llm",
+            "my.llm": kebab_provider_id("my.llm"),
+        }
+        assert set(_planned_opencode_attachment_identity(config, profile)) == {"my_llm", "my-llm", "my.llm"}
+        assert set(composed_provider_rules_from_plans(custom_plans)) == {f"_provider_{name}" for name in expected_names}
+
+        def credential_for(service: str, account: str) -> str | None:
+            return None if service == config.keychain_github else "sk-custom"
+
+        with (
+            patch("sandboxctl.create.get_credential", side_effect=credential_for),
+            patch("sandboxctl.create.osh.verify_provider_reuse", return_value=False),
+            patch("sandboxctl.create.osh.provider_profile_import") as mock_import,
+            patch("sandboxctl.create.osh.provider_create") as mock_create,
+        ):
+            providers = setup_providers(config, profile=profile)
+
+        assert set(providers) == expected_names
+        assert {call.args[1] for call in mock_import.call_args_list} == expected_names
+        assert {call.args[0] for call in mock_create.call_args_list} == expected_names
+        for name in expected_names:
+            profile_yaml = yaml.safe_load((tmp_path / "providers" / f"{name}.yaml").read_text())
+            assert profile_yaml["id"] == name
+
+    def test_versioned_pi_gateway_coexists_with_legacy_pinned_provider(self, tmp_path: Path) -> None:
+        """An old-version pi provider stays pinned while the new identity is created.
+
+        Older sandboxctl versions registered the agent-scoped gateway under
+        the same name but with the canonical provider id as its *profile type*.
+        Reusing that name would make identity verification attempt to replace a
+        pinned provider. The versioned name must avoid the collision entirely.
+        """
+        config = _config_with_custom_providers(tmp_path)
+        profile = Profile(name="pi", agent="pi")
+        resolved = resolved_custom_providers(config.opencode)["my-llm"]
+        env_var = pi_versioned_api_key_env(resolved.api_key_env, resolved.base_url, resolved.id)
+        legacy_name = f"{resolved.id}-pi-{zlib.crc32(f'pi\\0{resolved.id}\\0{env_var}'.encode()):08x}"
+        plan = next(
+            plan
+            for plan in plan_providers(config, profile=profile)
+            if plan.create_type is not None and plan.name != "my-llm"
+        )
+        assert plan.name != legacy_name
+        assert f"-v{PROVIDER_GATEWAY_ID_VERSION}-" in plan.name
+        assert plan.profile_id == plan.create_type == plan.name
+
+        legacy_entry = {
+            "name": legacy_name,
+            "type": resolved.id,
+            "credential_keys": [env_var],
+            "config_keys": [],
+            "labels": {},
+        }
+
+        def fake_list(_gateway: str | None = None) -> list[dict]:
+            return [dict(legacy_entry)]
+
+        def credential_for(service: str, account: str) -> str | None:
+            return "sk-custom" if service == resolved.keychain_service else None
+
+        with (
+            patch("sandboxctl.create.get_credential", side_effect=credential_for),
+            patch("sandboxctl.openshell._provider_list_entries", side_effect=fake_list),
+            patch("sandboxctl.create.osh.provider_profile_import"),
+            patch("sandboxctl.create.osh.provider_create") as mock_create,
+        ):
+            assert setup_providers(config, profile=profile) == [plan.name]
+
+        mock_create.assert_called_once_with(plan.name, plan.name, f"{env_var}=sk-custom", gateway=None, identity=ANY)
+        # The legacy provider is untouched: it remains pinned by the old
+        # sandbox and is not deleted or mistaken for the requested identity.
+        assert legacy_entry["name"] == legacy_name
+        assert legacy_entry["type"] != plan.create_type
 
     def test_rejected_endpoint_change_has_no_profile_side_effects(self, tmp_path: Path) -> None:
         """A pinned provider mismatch fails before the global profile is written/imported."""

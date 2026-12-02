@@ -155,6 +155,16 @@ provider — see *Single source for model lists* in the
 [configuration reference](index.md#custom-openai-compatible-providers);
 `config.toml` only supplies a fallback model list.
 
+OpenShell profile ids are lowercase kebab-case (`a-z`, `0-9`, `-`), while a
+configured id may contain `_` or `.`. sandboxctl derives the gateway provider
+name and profile id from the configured id, rewriting it to kebab-case and
+appending a short digest when the exact spelling changes. `my_llm` therefore
+becomes a valid id such as `my-llm-<digest>` and remains distinct from a
+provider literally named `my-llm`; the original id is still used for
+credentials, attachment records, and profile scope. Agent-scoped (pi) provider
+names also carry a naming-scheme version so a provider pinned by an older
+sandboxctl can coexist with the current identity.
+
 > **Migration note:** the `matilda = true` shorthand was removed (the service
 > is no longer free). Declare any OpenAI-compatible provider under
 > `[opencode.custom_providers.<id>]` instead.

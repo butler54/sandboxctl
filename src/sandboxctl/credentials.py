@@ -275,8 +275,10 @@ def upsert_bashrc_export(sandbox_name: str, variable: str, value: str) -> None:
 
     The registry records the hash of the exact line written, not merely the
     variable name. Removal can therefore delete precisely sandboxctl's line
-    while leaving a later user edit of the same variable untouched. Registry
-    and profile writes are checked and verified; failure raises
+    while leaving a later user edit of the same variable untouched. Profile
+    and registry updates are staged in private (0600) temporary files and
+    committed with rollback; the profile keeps its original mode, so a
+    permissive process umask cannot expose other credentials. Failure raises
     :class:`BashrcExportError` instead of silently leaving an unrecorded
     secret.
     """
@@ -293,31 +295,80 @@ def upsert_bashrc_export(sandbox_name: str, variable: str, value: str) -> None:
         '|| { echo "sha256sum unavailable; cannot record managed export ownership" >&2; exit 1; }; '
         "bashrc=/sandbox/.bashrc; "
         f"registry={_MANAGED_EXPORTS_PATH}; "
-        'if [ -e "$bashrc" ]; then '
-        f"sed -i '/^[[:space:]]*export[[:space:]]\\+{variable}=/d' \"$bashrc\" "
-        '|| { echo "failed to replace export line" >&2; exit 1; }; fi; '
-        f"printf '%s\\n' '{line}' >> \"$bashrc\" "
-        '|| { echo "failed to write export line" >&2; exit 1; }; '
-        f"grep -qxF -- '{line}' \"$bashrc\" "
-        '|| { echo "failed to verify export line" >&2; exit 1; }; '
-        # Hash the exact line without sending the secret through Python.
-        f"fingerprint=$(printf '%s' '{line}' | sha256sum | awk '{{print $1}}') "
-        '|| { echo "failed to fingerprint export line" >&2; exit 1; }; '
-        '[ -n "$fingerprint" ] '
-        '|| { echo "failed to fingerprint export line" >&2; exit 1; }; '
-        # Replace only this variable's registry entries, preserving others.
+        # Every temporary artifact is private. The profile may still contain
+        # other live credentials, so a rename must never publish it with the
+        # caller's umask (for example 022).
+        "umask 077; "
+        'btmp="${bashrc}.tmp.$$"; '
         'rtmp="${registry}.tmp.$$"; '
-        '{ if [ -f "$registry" ]; then '
-        f"grep -vE '^{variable}([[:space:]]|$)' \"$registry\" "
-        '|| { status=$?; if [ "$status" -gt 1 ]; then rm -f "$rtmp"; '
-        'echo "failed to read managed-exports registry" >&2; exit 1; fi; }; fi; '
-        f"printf '%s %s\\n' '{variable}' \"$fingerprint\"; "
-        '} > "$rtmp" || { rm -f "$rtmp"; '
-        'echo "failed to write managed-exports registry" >&2; exit 1; }; '
-        'mv "$rtmp" "$registry" || { rm -f "$rtmp"; '
-        'echo "failed to replace managed-exports registry" >&2; exit 1; }; '
+        'bbak="${bashrc}.bak.$$"; '
+        'rbak="${registry}.bak.$$"; '
+        'cleanup() { rm -f "$btmp" "$rtmp" "$bbak" "$rbak"; }; '
+        "trap cleanup EXIT HUP INT TERM; "
+        'fail() { echo "$1" >&2; exit 1; }; '
+        # Both files are staged first. If the registry cannot be committed
+        # after the profile rename, restore both snapshots so a freshly
+        # injected secret can never remain untracked.
+        "rollback() { "
+        'if [ -e "$bbak" ]; then '
+        'mv "$bbak" "$bashrc" || { echo "rollback failed: could not restore .bashrc" >&2; exit 1; }; '
+        'chmod "$bmode" "$bashrc" || true; '
+        'else rm -f "$bashrc" || { echo "rollback failed: could not remove .bashrc" >&2; exit 1; }; fi; '
+        'if [ -e "$rbak" ]; then '
+        'mv "$rbak" "$registry" '
+        '|| { echo "rollback failed: could not restore managed-exports registry" >&2; exit 1; }; '
+        'chmod 600 "$registry" || true; '
+        'else rm -f "$registry" || true; fi; '
+        'echo "$1" >&2; exit 1; }; '
+        # Stage the profile privately, preserving its original mode for the
+        # final rename (0600 for a brand-new profile).
+        'if [ -e "$bashrc" ]; then '
+        '[ -f "$bashrc" ] || fail ".bashrc is not a regular file"; '
+        '[ -r "$bashrc" ] || fail ".bashrc is not readable"; '
+        'bmode=$(stat -c "%a" "$bashrc") || fail "failed to read .bashrc mode"; '
+        '(umask 077; cat "$bashrc" > "$bbak") || fail "failed to back up .bashrc"; '
+        'chmod 600 "$bbak" || fail "failed to secure .bashrc backup"; '
+        f'sed \'/^[[:space:]]*export[[:space:]]\\+{variable}=/d\' "$bashrc" > "$btmp" '
+        '|| fail "failed to replace export line"; '
+        "else "
+        "bmode=600; "
+        '(umask 077; : > "$btmp") || fail "failed to create .bashrc temporary file"; '
+        "fi; "
+        'chmod 600 "$btmp" || fail "failed to secure .bashrc temporary file"; '
+        f"printf '%s\\n' '{line}' >> \"$btmp\" "
+        '|| fail "failed to write export line"; '
+        f"grep -qxF -- '{line}' \"$btmp\" "
+        '|| fail "failed to verify export line"; '
+        # Stage the ownership registry separately, before either file moves.
+        '(umask 077; : > "$rtmp") || fail "failed to create managed-exports registry temporary file"; '
+        'chmod 600 "$rtmp" || fail "failed to secure managed-exports registry"; '
+        'if [ -f "$registry" ]; then '
+        '[ -r "$registry" ] || fail "managed-exports registry is not readable"; '
+        '(umask 077; cat "$registry" > "$rbak") || fail "failed to back up managed-exports registry"; '
+        'chmod 600 "$rbak" || fail "failed to secure managed-exports registry backup"; '
+        f'grep -vE \'^{variable}([[:space:]]|$)\' "$registry" > "$rtmp" '
+        '|| { status=$?; if [ "$status" -gt 1 ]; then fail "failed to read managed-exports registry"; fi; }; '
+        'elif [ -e "$registry" ]; then '
+        'fail "managed-exports registry is not a regular file"; '
+        "fi; "
+        f"fingerprint=$(printf '%s' '{line}' | sha256sum | awk '{{print $1}}') "
+        '|| fail "failed to fingerprint export line"; '
+        '[ -n "$fingerprint" ] || fail "failed to fingerprint export line"; '
+        f"printf '%s %s\\n' '{variable}' \"$fingerprint\" >> \"$rtmp\" "
+        '|| fail "failed to write managed-exports registry"; '
+        f'grep -qxF -- \'{variable} \'"$fingerprint" "$rtmp" '
+        '|| fail "failed to verify managed-exports registry"; '
+        # Commit. The profile keeps its original mode, applied to the
+        # already-private temp file so the rename is the only publication.
+        'chmod "$bmode" "$btmp" || fail "failed to preserve .bashrc mode"; '
+        'mv "$btmp" "$bashrc" || fail "failed to replace .bashrc"; '
+        'mv "$rtmp" "$registry" || rollback "failed to replace managed-exports registry"; '
+        'chmod 600 "$registry" || rollback "failed to secure managed-exports registry"; '
+        f"grep -qxF -- '{line}' \"$bashrc\" "
+        '|| rollback "failed to verify export line"; '
         f'grep -qxF -- \'{variable} \'"$fingerprint" "$registry" '
-        '|| { echo "failed to verify managed-exports registry" >&2; exit 1; }; '
+        '|| rollback "failed to verify managed-exports registry"; '
+        'rm -f "$bbak" "$rbak"; '
         'echo "bashrc export: configured"'
     )
     _checked_sandbox_exec(sandbox_name, script, action=f"updating managed export {variable}")
@@ -338,7 +389,10 @@ def remove_bashrc_export(sandbox_name: str, variable: str) -> ExportRemovalResul
       fingerprint (ownership unknown);
     * verifies the removal before returning ``removed``, and raises
       :class:`BashrcExportError` if the profile or registry cannot be read,
-      written, or verified.
+      written, or verified;
+    * rewrites the profile through a private staging file carrying the
+      original mode, so revocation under a permissive umask cannot widen
+      access to credentials that remain.
 
     Idempotent: an absent managed line returns ``absent`` and still cleans a
     stale registry entry.
@@ -354,6 +408,10 @@ def remove_bashrc_export(sandbox_name: str, variable: str) -> ExportRemovalResul
         '|| { echo "sha256sum unavailable; cannot verify managed export ownership" >&2; exit 1; }; '
         "bashrc=/sandbox/.bashrc; "
         f"registry={_MANAGED_EXPORTS_PATH}; "
+        'btmp="${bashrc}.tmp.$$"; '
+        'rtmp="${registry}.tmp.$$"; '
+        'cleanup() { rm -f "$btmp" "$rtmp"; }; '
+        "trap cleanup EXIT HUP INT TERM; "
         'if [ -e "$bashrc" ] && [ ! -r "$bashrc" ]; then '
         'echo ".bashrc is not readable" >&2; exit 1; fi; '
         'has_line() { [ -f "$bashrc" ] && grep -qE ' + f"'{_export_pattern(variable)}'" + ' "$bashrc"; }; '
@@ -380,10 +438,16 @@ def remove_bashrc_export(sandbox_name: str, variable: str) -> ExportRemovalResul
         f"hashes=$(awk -v v='{variable}' '$1 == v && NF >= 2 {{print $2}}' \"$registry\") "
         '|| { echo "failed to read managed-exports registry" >&2; exit 1; }; '
         "removed_count=0; "
-        # Rewrite .bashrc, dropping only exact line-hash matches.
+        # Rewrite .bashrc, dropping only exact line-hash matches. The
+        # replacement is staged in a private file carrying the original
+        # mode, so a rename under umask 022 cannot expose remaining secrets.
         'if [ -f "$bashrc" ]; then '
-        'btmp="${bashrc}.tmp.$$"; : > "$btmp" '
+        'bmode=$(stat -c "%a" "$bashrc") '
+        '|| { echo "failed to read .bashrc mode" >&2; exit 1; }; '
+        '(umask 077; : > "$btmp") '
         '|| { echo "failed to create .bashrc temporary file" >&2; exit 1; }; '
+        'chmod 600 "$btmp" '
+        '|| { rm -f "$btmp"; echo "failed to secure .bashrc temporary file" >&2; exit 1; }; '
         'while IFS= read -r line || [ -n "$line" ]; do '
         "digest=$(printf '%s' \"$line\" | sha256sum | awk '{print $1}') "
         '|| { rm -f "$btmp"; echo "failed to fingerprint .bashrc line" >&2; exit 1; }; '
@@ -392,6 +456,8 @@ def remove_bashrc_export(sandbox_name: str, variable: str) -> ExportRemovalResul
         'else printf \'%s\\n\' "$line" >> "$btmp" '
         '|| { rm -f "$btmp"; echo "failed to rewrite .bashrc" >&2; exit 1; }; fi; '
         'done < "$bashrc"; '
+        'chmod "$bmode" "$btmp" || { rm -f "$btmp"; '
+        'echo "failed to preserve .bashrc mode" >&2; exit 1; }; '
         'mv "$btmp" "$bashrc" || { rm -f "$btmp"; '
         'echo "failed to replace .bashrc" >&2; exit 1; }; fi; '
         # Verify no recorded managed line remains before claiming success.
@@ -403,7 +469,6 @@ def remove_bashrc_export(sandbox_name: str, variable: str) -> ExportRemovalResul
         'echo "failed to verify removal of managed export" >&2; exit 1; fi; '
         'done < "$bashrc"; fi; '
         # Drop this variable's registry entries atomically.
-        'rtmp="${registry}.tmp.$$"; '
         f"awk -v v='{variable}' '$1 != v' \"$registry\" > \"$rtmp\" "
         '|| { rm -f "$rtmp"; echo "failed to update managed-exports registry" >&2; exit 1; }; '
         'mv "$rtmp" "$registry" || { rm -f "$rtmp"; '

@@ -253,7 +253,7 @@ class TestGitLabPATCheck:
         script = mock_exec.call_args.args[1]
         # Upsert semantics: an existing export is replaced, not skipped, so
         # rotated tokens propagate to running sandboxes.
-        assert r"sed -i '/^[[:space:]]*export[[:space:]]\+GITLAB_TOKEN=/d'" in script
+        assert r"sed '/^[[:space:]]*export[[:space:]]\+GITLAB_TOKEN=/d'" in script
         assert base64.b64encode(b"glpat-test").decode() in script
         # The plaintext token never appears in the transport script.
         assert "glpat-test" not in script
@@ -279,7 +279,7 @@ class TestGitLabPATCheck:
         assert base64.b64encode(b"glpat-new").decode() in scripts[1]
         # Both scripts replace rather than skip an existing export.
         for script in scripts:
-            assert r"sed -i '/^[[:space:]]*export[[:space:]]\+GITLAB_TOKEN=/d'" in script
+            assert r"sed '/^[[:space:]]*export[[:space:]]\+GITLAB_TOKEN=/d'" in script
 
 
 # =========================================================================

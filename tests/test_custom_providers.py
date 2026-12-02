@@ -11,7 +11,6 @@ import pytest
 import yaml
 
 from sandboxctl.config import (
-    MATILDA_PROVIDER,
     CustomProviderConfig,
     OpencodeConfig,
     SandboxctlConfig,
@@ -202,18 +201,16 @@ class TestCustomProviderConfig:
 
     def test_model_dump_round_trip(self) -> None:
         oc = OpencodeConfig(
-            matilda=True,
             custom_providers={"my-llm": MY_LLM},
         )
         data = json.loads(oc.model_dump_json())
         restored = OpencodeConfig(**data)
         assert restored.custom_providers["my-llm"].base_url == "https://host.example.com/api/v1"
         assert restored.custom_providers["my-llm"].models == ["llm-1", "llm-2"]
-        assert restored.matilda is True
 
 
 # ---------------------------------------------------------------------------
-# Resolution (including the matilda alias)
+# Resolution
 # ---------------------------------------------------------------------------
 
 
@@ -225,19 +222,13 @@ class TestResolvedCustomProviders:
         assert provider.api_key_env == "MY_LLM_API_KEY"
         assert provider.keychain_service == "sandboxctl-my-llm-api-key"
 
-    def test_matilda_flag_materializes_builtin(self) -> None:
-        resolved = resolved_custom_providers(OpencodeConfig(matilda=True))
-        matilda = resolved["matilda"]
-        assert matilda == MATILDA_PROVIDER
-        assert matilda.display_name == "Matilda"
-        assert matilda.base_url == "https://matilda.maincode.com/api/v1/code"
-        assert matilda.models == ("matilda-code-1.0",)
-        assert matilda.api_key_env == "MATILDA_API_KEY"
-        assert matilda.keychain_service == "sandboxctl-matilda-api-key"
+    def test_matilda_flag_no_longer_materializes_builtin(self) -> None:
+        """The legacy `matilda = true` shorthand was removed; it resolves nothing."""
+        assert resolved_custom_providers(OpencodeConfig(matilda=True)) == {}
 
-    def test_explicit_matilda_declaration_overrides_alias(self) -> None:
+    def test_explicit_matilda_declaration_still_works(self) -> None:
+        """An explicit generic declaration under the matilda id is an ordinary provider."""
         oc = OpencodeConfig(
-            matilda=True,
             custom_providers={
                 "matilda": CustomProviderConfig(
                     base_url="https://matilda.example.com/api/v1",
@@ -253,13 +244,6 @@ class TestResolvedCustomProviders:
         assert matilda.models == ("my-matilda",)
         assert matilda.api_key_env == "MY_MATILDA_KEY"
         assert matilda.display_name == "matilda"
-
-    def test_declared_matilda_works_without_flag(self) -> None:
-        oc = OpencodeConfig(
-            matilda=False,
-            custom_providers={"matilda": CustomProviderConfig(base_url="https://matilda.example.com/v1")},
-        )
-        assert resolved_custom_providers(oc)["matilda"].base_url == "https://matilda.example.com/v1"
 
     def test_no_providers(self) -> None:
         assert resolved_custom_providers(OpencodeConfig()) == {}
@@ -460,36 +444,6 @@ class TestPostLaunchSetup:
         assert block["options"]["baseURL"] == "https://host.example.com/api/v1"
         assert block["options"]["apiKey"] == "{env:MY_LLM_API_KEY}"
         assert list(block["models"]) == ["llm-1", "llm-2"]
-
-    def test_matilda_flag_injects_and_registers(self, tmp_path: Path) -> None:
-        config = _post_launch_config(tmp_path, OpencodeConfig(matilda=True))
-        profile = Profile(name="test", mlflow=False)
-
-        def credential_for(service: str, account: str) -> str | None:
-            return "matilda-secret" if service == "sandboxctl-matilda-api-key" else None
-
-        with (
-            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
-            patch(
-                "sandboxctl.openshell.sandbox_exec_pipe_result",
-                return_value=MagicMock(exit_code=0, stdout="configured\n", stderr=""),
-            ) as mock_result,
-            patch("sandboxctl.create.get_credential", side_effect=credential_for),
-            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
-            patch("sandboxctl.context.restore_claude_context", return_value=False),
-        ):
-            post_launch_setup("mybox", profile, config)
-
-        scripts = [call.args[1] for call in mock_pipe.call_args_list]
-        matilda_scripts = [s for s in scripts if "MATILDA_API_KEY" in s]
-        assert len(matilda_scripts) == 1
-        assert "matilda-secret" not in matilda_scripts[0]
-
-        cfg_script = next(call.args[1] for call in mock_result.call_args_list if "OPENCODE_CONFIG_CONTENT" in str(call))
-        encoded = next(tok for tok in cfg_script.split() if tok.startswith("eyJ"))
-        block = json.loads(base64.b64decode(encoded))["provider"]["matilda"]
-        assert block["options"]["baseURL"] == "https://matilda.maincode.com/api/v1/code"
-        assert "matilda-code-1.0" in block["models"]
 
     def test_missing_credential_fails_closed(self, tmp_path: Path) -> None:
         config = _post_launch_config(tmp_path, OpencodeConfig(custom_providers={"my-llm": MY_LLM}))

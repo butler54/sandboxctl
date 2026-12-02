@@ -295,7 +295,7 @@ to pi: a policy allowlisting `/usr/local/bin/pi` or `/usr/bin/pi` also gets
 pi's package-tree paths (`/usr/lib/node_modules/@earendil-works/**` and
 `/sandbox/.pi/agent/npm/node_modules/**`).
 
-To update every local policy for OpenCode scoped npm packages, Matilda, and
+To update every local policy for OpenCode scoped npm packages and
 Copilot executable attribution, preview then apply the included migration:
 
 ```bash

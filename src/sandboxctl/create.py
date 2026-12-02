@@ -1020,8 +1020,7 @@ def _inject_custom_provider_secrets(name: str, config: SandboxctlConfig) -> dict
     models.json (``"apiKey": "${ENMAAS_KEY}"``). Returns the opencode provider
     blocks keyed by provider id for the patch (empty when none are configured).
     Missing credentials fail closed — a configured-but-unprovisioned provider
-    must not silently degrade (#205). The legacy ``matilda = true`` flag
-    resolves to the built-in matilda declaration (config.resolved_custom_providers).
+    must not silently degrade (#205).
     """
     account_user = os.environ.get("USER", "sandboxctl")
     opencode_providers: dict[str, dict] = {}

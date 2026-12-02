@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from sandboxctl.config import load_config
+from sandboxctl.config import load_config, resolved_custom_providers
 
 
 def test_load_config_defaults(tmp_path: Path) -> None:
@@ -114,7 +114,9 @@ def test_opencode_config_from_toml(tmp_path: Path) -> None:
     assert cfg.opencode.model == "vertex/claude-sonnet"
     assert cfg.opencode.build_model == "openai-work/gpt-5.6"
     assert cfg.opencode.plan_model == "vertex/claude-opus"
-    assert cfg.opencode.matilda is True
+    # The legacy `matilda = true` shorthand was removed; the unknown field is
+    # ignored and no built-in matilda provider is materialized.
+    assert resolved_custom_providers(cfg.opencode) == {}
     assert cfg.opencode.openai_models == {"work": ["gpt-6.1-sol", "gpt-6-luna"]}
 
 

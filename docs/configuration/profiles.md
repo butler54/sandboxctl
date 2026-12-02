@@ -153,6 +153,9 @@ stage only the named entries — useful for narrowly-scoped profiles that don't
 need your whole skill/agent library. An empty list (the default) stages
 everything.
 
+> **Deprecated:** Claude Code staging is legacy; pi and OpenCode are the
+> supported agents. Existing Claude staging continues to work unchanged.
+
 ```toml
 # Stage only these skills/agents (by directory or file name); empty = stage all
 skills = ["general-purpose", "container-hardening"]
@@ -316,7 +319,7 @@ to pi: a policy allowlisting `/usr/local/bin/pi` or `/usr/bin/pi` also gets
 pi's package-tree paths (`/usr/lib/node_modules/@earendil-works/**` and
 `/sandbox/.pi/agent/npm/node_modules/**`).
 
-To update every local policy for OpenCode scoped npm packages, Matilda, and
+To update every local policy for OpenCode scoped npm packages and
 Copilot executable attribution, preview then apply the included migration:
 
 ```bash

@@ -135,21 +135,15 @@ work = ["gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6-astra"]
 Accounts without a stored key are skipped. A configured default model for an
 `openai-<account>` provider must be present in that account's explicit list.
 
-### Matilda Key (opencode)
+### Custom Provider Keys (opencode)
 
-Set `matilda = true` and store the Matilda API key under the
-`sandboxctl-matilda-api-key` service. sandboxctl stages it as
-`MATILDA_API_KEY`; the custom Matilda provider block remains in your OpenCode
-configuration.
+Each `[opencode.custom_providers.<id>]` entry reads its API key from the
+credential store (default service `sandboxctl-<id>-api-key`) and stages it as
+the provider's `api_key_env` (default `<ID>_API_KEY`).
 
-```toml
-[opencode]
-matilda = true
-```
-
-```bash
-security add-generic-password -U -s sandboxctl-matilda-api-key -a "$USER" -w
-```
+> **Migration note:** the `matilda = true` shorthand was removed (the service
+> is no longer free). Declare any OpenAI-compatible provider under
+> `[opencode.custom_providers.<id>]` instead.
 
 ### OpenCode Providers and Models
 
@@ -196,6 +190,9 @@ export SANDBOXCTL_OPENCODE_GO="your-opencode-go-api-key"
 A profile can stage OAuth credentials for MCP servers from the host's
 `Claude Code-credentials` keychain entry into the sandbox. List the MCP server
 names under `credentials.mcp.servers` in the profile:
+
+> **Deprecated:** Claude Code support is legacy; pi and OpenCode are the
+> supported agents. This staging path still works for existing setups.
 
 ```toml
 [credentials.mcp]

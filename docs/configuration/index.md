@@ -175,11 +175,11 @@ endpoints as first-class providers. Each entry is registered with OpenShell
 (profile imported, provider created, endpoint enforced) and becomes a
 selectable provider in OpenCode's model picker.
 
-```toml
-[opencode]
-# `matilda = true` is a shorthand for the built-in matilda declaration below.
-matilda = true
+> **Migration note:** the `matilda = true` shorthand was removed (the service
+> is no longer free). Declare any OpenAI-compatible provider under
+> `[opencode.custom_providers.<id>]` instead.
 
+```toml
 [opencode.custom_providers.my-llm]
 base_url = "https://host.example.com/api/v1"   # required, HTTPS only
 display_name = "My LLM"                        # optional, defaults to the id

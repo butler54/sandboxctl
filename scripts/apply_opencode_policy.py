@@ -26,8 +26,6 @@ OPENCODE_COMPILED_BINARIES = (
     "/usr/lib/node_modules/opencode-ai/**",
     "/usr/lib/node_modules/@opencode/**",
 )
-OPENCODE_BINARIES = OPENCODE_LAUNCHERS + OPENCODE_COMPILED_BINARIES
-MATILDA_ENDPOINT = {"host": "matilda.maincode.com", "port": 443}
 
 
 def _binary_path(entry: object) -> str | None:
@@ -87,22 +85,6 @@ def apply_policy(data: dict[str, Any]) -> list[str]:
         ):
             changes.append(f"{name}: allow OpenCode's compiled executables")
 
-    matilda = policies.get("matilda")
-    if matilda is None:
-        matilda = {"name": "matilda", "endpoints": [MATILDA_ENDPOINT.copy()]}
-        policies["matilda"] = matilda
-        changes.append("matilda: add endpoint")
-    if not isinstance(matilda, dict):
-        raise ValueError("matilda policy must be a mapping")
-
-    endpoints = _endpoints(matilda)
-    if not any(
-        endpoint.get("host") == MATILDA_ENDPOINT["host"] and endpoint.get("port") == 443 for endpoint in endpoints
-    ):
-        matilda.setdefault("endpoints", []).append(MATILDA_ENDPOINT.copy())
-        changes.append("matilda: add endpoint")
-    if _ensure_binaries(matilda, OPENCODE_BINARIES):
-        changes.append("matilda: allow OpenCode's compiled executable")
     return changes
 
 

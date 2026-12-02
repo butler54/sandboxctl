@@ -31,10 +31,6 @@ def test_apply_policy_adds_required_opencode_rules() -> None:
 
     npm_endpoint = policy["network_policies"]["npm"]["endpoints"][0]
     assert npm_endpoint["allow_encoded_slash"] is True
-    assert policy["network_policies"]["matilda"]["endpoints"] == [script.MATILDA_ENDPOINT]
-    assert {entry["path"] for entry in policy["network_policies"]["matilda"]["binaries"]} == set(
-        script.OPENCODE_BINARIES
-    )
     # A rule that authorizes an OpenCode launcher gains the compiled-binary
     # globs for both supported image layouts (#142, #204).
     assert {entry["path"] for entry in policy["network_policies"]["opencode"]["binaries"]} == {
@@ -44,6 +40,8 @@ def test_apply_policy_adds_required_opencode_rules() -> None:
     # Rules that do not authorize an OpenCode launcher are left alone — adding
     # launchers would invent intent the profile never stated.
     assert "binaries" not in policy["network_policies"]["copilot"]
+    # No built-in matilda policy is injected anymore.
+    assert "matilda" not in policy["network_policies"]
     assert changes
 
 

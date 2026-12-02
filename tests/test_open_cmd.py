@@ -61,6 +61,23 @@ class TestOpenClaudeMode:
 
         mock_exec.assert_called_once_with("mybox", "cd /sandbox && claude --continue")
 
+    def test_claude_mode_prints_deprecation_warning(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Claude mode emits a deprecation notice before launching (legacy path)."""
+        report = MagicMock(healthy=True)
+        config = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.profile.load_profile", side_effect=FileNotFoundError),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_interactive", return_value=0) as mock_exec,
+        ):
+            open_sandbox("mybox", config, mode="claude")
+
+        mock_exec.assert_called_once_with("mybox", "cd /sandbox && claude --continue")
+        out = capsys.readouterr().out
+        assert "deprecated" in out.lower()
+        assert "legacy" in out.lower()
+
     def test_falls_back_to_fresh_session_when_continue_fails(self) -> None:
         """When claude --continue returns non-zero, falls back to a fresh claude session."""
         report = MagicMock(healthy=True)

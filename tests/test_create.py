@@ -15,6 +15,7 @@ import yaml
 
 from sandboxctl.config import CustomProviderConfig, GatewayEntry
 from sandboxctl.create import (
+    ProviderPlan,
     _inject_opencode_auth_content,
     _inject_opencode_config_content,
     _refresh_opencode_configuration,
@@ -2946,9 +2947,34 @@ class TestProviderOverlapRejection:
         )
         return profile, config
 
+    def _plans(self, config: MagicMock, providers: list[str]) -> list[ProviderPlan]:
+        """Build the provider plan the real planner would have rendered."""
+        plans: list[ProviderPlan] = []
+        for name in providers:
+            if name == "anthropic-direct":
+                plans.append(ProviderPlan(name=name, create_type="anthropic"))
+                continue
+            profile_id = "google-vertex-ai" if name == "vertex-claude" else name
+            candidates = [
+                config.config_dir / "providers" / f"{name}.yaml",
+                config.config_dir / "providers" / f"{profile_id}.yaml",
+            ]
+            path = next(candidate for candidate in candidates if candidate.exists())
+            plans.append(
+                ProviderPlan(
+                    name=name,
+                    create_type=profile_id,
+                    profile_id=profile_id,
+                    yaml_path=path,
+                    rendered=path.read_text(),
+                )
+            )
+        return plans
+
     def _run_create(self, profile: Profile, config: MagicMock, providers: list[str]) -> MagicMock:
         with (
             patch("sandboxctl.create.Path.home", return_value=config.config_dir / "nohome"),
+            patch("sandboxctl.create.plan_providers", return_value=self._plans(config, providers)),
             patch("sandboxctl.create.setup_providers", return_value=providers),
             patch("sandboxctl.create.osh.sandbox_create") as mock_create,
             patch("sandboxctl.create.osh.policy_set"),
@@ -2983,6 +3009,7 @@ class TestProviderOverlapRejection:
         )
         with (
             patch("sandboxctl.create.Path.home", return_value=config.config_dir / "nohome"),
+            patch("sandboxctl.create.plan_providers", return_value=self._plans(config, ["matilda"])),
             patch("sandboxctl.create.setup_providers", return_value=["matilda"]),
             patch("sandboxctl.create.osh.sandbox_create") as mock_create,
         ):
@@ -3031,8 +3058,63 @@ class TestProviderOverlapRejection:
         mock_create = self._run_create(profile, config, ["matilda"])
         mock_create.assert_called_once()
 
+    def test_wildcard_provider_host_overlap_rejected(self, tmp_path: Path) -> None:
+        """A composed provider glob host covers a literal hand-authored endpoint.
+
+        The Vertex profile's ``*-aiplatform.googleapis.com`` endpoint is a
+        pattern, so exact (host, port) set intersection would miss a
+        hand-authored regional endpoint and let the create proceed.
+        """
+        profile, config = self._environment(
+            tmp_path,
+            "network_policies:\n  vertex: {host: us-central1-aiplatform.googleapis.com, port: 443}\n",
+            provider_id="vertex-claude",
+            provider_host="*-aiplatform.googleapis.com",
+        )
+        with pytest.raises(SandboxError, match=r"us-central1-aiplatform\.googleapis\.com:443") as excinfo:
+            self._run_create(profile, config, ["vertex-claude"])
+        assert "_provider_vertex-claude" in str(excinfo.value)
+
+    def test_invalid_overlap_has_zero_provider_side_effects(self, tmp_path: Path) -> None:
+        """H7: a rejected create must not import/update global provider state.
+
+        Uses the real planner (no mocked setup_providers): the overlap guard
+        must run against the in-memory plan before any profile import,
+        provider create, or gateway settings write.
+        """
+        profile = Profile(name="test", sandbox=SandboxConfig(image="ghcr.io/org/img:v1"))
+        policy_dir = tmp_path / "profiles" / "test"
+        policy_dir.mkdir(parents=True)
+        (policy_dir / "policy.yaml").write_text("network_policies:\n  api: {host: api.github.com, port: 443}\n")
+        config = MagicMock(
+            default_model="claude-sonnet-4-20250514",
+            default_theme="dark",
+            ssh_key=MagicMock(exists=MagicMock(return_value=False)),
+            vertex_project_id="",
+            vertex_region="global",
+            profiles_dir=tmp_path / "profiles",
+            config_dir=tmp_path,
+            keychain_github="sandboxctl-github-token",
+        )
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.create.get_credential", return_value="token"),
+            patch("sandboxctl.create.osh.provider_profile_import") as mock_import,
+            patch("sandboxctl.create.osh.provider_create") as mock_provider_create,
+            patch("sandboxctl.create.osh.settings_set") as mock_settings,
+            patch("sandboxctl.create.osh.sandbox_create") as mock_sandbox_create,
+            pytest.raises(SandboxError, match=r"api\.github\.com:443"),
+        ):
+            create_sandbox(profile, config, open_editor=False)
+
+        mock_import.assert_not_called()
+        mock_provider_create.assert_not_called()
+        mock_settings.assert_not_called()
+        mock_sandbox_create.assert_not_called()
+        assert not (tmp_path / "providers" / "github.yaml").exists()
+
     def test_endpoint_list_shape_also_detected(self, tmp_path: Path) -> None:
-        """Hand-authored rule using an endpoints list (not inline host/port) is caught."""
         profile, config = self._environment(
             tmp_path,
             "network_policies:\n"

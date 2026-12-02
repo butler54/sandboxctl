@@ -764,8 +764,16 @@ def open_sandbox(
                     check=False,
                 )
             else:
+                # Launch VS Code with the alias sandboxctl already validated.
+                # Do NOT use `openshell sandbox connect --editor vscode` here:
+                # OpenShell rewrites the managed ssh_config block without the
+                # `# sandboxctl-managed-sandbox:` marker, leaving a dotted alias
+                # ambiguous and blocking every subsequent `open` (#R6).
                 typer.echo(f"Opening VS Code: {name} (no workspace file)")
-                osh.sandbox_connect(name, editor="vscode")
+                subprocess.run(
+                    [str(vscode_bin), "--remote", f"ssh-remote+{ssh_host}", "/sandbox"],
+                    check=False,
+                )
 
     # ── OpenCode (interactive) ────────────────────────────────────────────────
     # "both" (--code): after VS Code, launch the profile's coding agent —

@@ -1631,7 +1631,13 @@ class TestInboundSsh:
         config_dir.mkdir(parents=True)
         config_path = config_dir / "ssh_config"
         config_path.write_text(
-            "Host openshell-mybox.default\n  HostName 127.0.0.1\n  Port 1111\n\nHost unrelated\n  HostName 10.0.0.9\n"
+            "Host openshell-mybox.default\n"
+            "  # sandboxctl-managed-sandbox: mybox\n"
+            "  HostName 127.0.0.1\n"
+            "  Port 1111\n"
+            "\n"
+            "Host unrelated\n"
+            "  HostName 10.0.0.9\n"
         )
 
         with (

@@ -679,6 +679,48 @@ def _gateway_uuids(sandbox_name: str, env: dict[str, str] | None = None) -> list
     return uuids
 
 
+def _verified_sandbox_identity(
+    sandbox_name: str,
+    env: dict[str, str] | None = None,
+) -> tuple[str | None, list[str]]:
+    """Return ``(sandbox_uuid, containers)`` only when identity is verified.
+
+    A local name match alone is never enough: the target gateway must report
+    the sandbox ID, and exactly one local container must carry that UUID
+    suffix. The sole exception is a legacy (UUID-less) name, which is accepted
+    only when it is the one local candidate *and* the gateway reports exactly
+    one ID. Everything else returns ``(None, [])`` so callers refuse rather
+    than start/stop a possibly unrelated container (#R3).
+    """
+    candidates = _container_candidates(sandbox_name)
+    if not candidates:
+        return None, []
+
+    by_uuid: dict[str, list[str]] = {}
+    unscoped: list[str] = []
+    for candidate in candidates:
+        candidate_uuid = _container_uuid(candidate, sandbox_name)
+        if candidate_uuid is None:
+            unscoped.append(candidate)
+        else:
+            by_uuid.setdefault(candidate_uuid, []).append(candidate)
+
+    gateway_uuids = _gateway_uuids(sandbox_name, env=env)
+    if not gateway_uuids:
+        # Unknown/foreign/unreachable gateway: no verified identity.
+        return None, []
+
+    matched = [candidate_uuid for candidate_uuid in gateway_uuids if candidate_uuid in by_uuid]
+    if len(matched) == 1 and len(by_uuid[matched[0]]) == 1:
+        return matched[0], list(by_uuid[matched[0]])
+    if not matched and len(unscoped) == 1 and not by_uuid and len(gateway_uuids) == 1:
+        # Legacy container name has no UUID; a single verified gateway ID plus
+        # one locally unique legacy name is the strongest identity available.
+        return gateway_uuids[0], list(unscoped)
+    # Anything else is ambiguous or a UUID mismatch: refuse to guess.
+    return None, []
+
+
 def resolve_wedge_containers(
     sandbox_name: str,
     env: dict[str, str] | None = None,
@@ -692,42 +734,18 @@ def resolve_wedge_containers(
     When the target cannot be uniquely identified, return an empty list so the
     caller reports the candidates and refuses to guess.
 
+    Identity is mandatory (#R3): a *sole* local name match is not proof of
+    ownership. If the gateway cannot report the sandbox ID (unreachable,
+    unknown/foreign gateway, or sandbox absent), the local container may
+    belong to another gateway and is never selected. This deliberately gives
+    up the "one candidate must be it" shortcut: recovery refuses and prints
+    manual guidance instead of stopping a possibly unrelated container.
+
     The sandbox container (legacy or workspace-scoped naming) plus the
     supervisor sidecar (``openshell-supervisor-<uuid>``). Volumes are never
     touched.
     """
-    candidates = _container_candidates(sandbox_name)
-    if not candidates:
-        return []
-
-    by_uuid: dict[str, list[str]] = {}
-    unscoped: list[str] = []
-    for candidate in candidates:
-        candidate_uuid = _container_uuid(candidate, sandbox_name)
-        if candidate_uuid is None:
-            unscoped.append(candidate)
-        else:
-            by_uuid.setdefault(candidate_uuid, []).append(candidate)
-
-    gateway_uuids = _gateway_uuids(sandbox_name, env=env)
-    uuid: str | None = None
-    sandbox_containers: list[str] = []
-
-    if gateway_uuids:
-        matched = [candidate_uuid for candidate_uuid in gateway_uuids if candidate_uuid in by_uuid]
-        if len(matched) == 1 and len(by_uuid[matched[0]]) == 1:
-            uuid = matched[0]
-            sandbox_containers = list(by_uuid[uuid])
-        elif not matched and len(unscoped) == 1 and not by_uuid and len(gateway_uuids) == 1:
-            # Legacy container name has no UUID; a single gateway ID is exact.
-            uuid = gateway_uuids[0]
-            sandbox_containers = list(unscoped)
-        # Anything else is ambiguous or a UUID mismatch: refuse to guess.
-    elif len(candidates) == 1:
-        # No gateway ID available, but a single candidate is unambiguous.
-        uuid = next(iter(by_uuid), None)
-        sandbox_containers = list(candidates)
-
+    uuid, sandbox_containers = _verified_sandbox_identity(sandbox_name, env=env)
     if not sandbox_containers:
         return []
 
@@ -782,12 +800,18 @@ def _report_unresolvable_wedge(
         f"ERROR: sandbox '{sandbox_name}' is wedged in the Starting phase (supervisor not connected) "
         "but its stale podman containers could not be resolved or stopped automatically.",
     ]
-    if candidates and len(candidates) > 1:
-        lines.append("Multiple podman containers match this sandbox name — refusing to guess:")
+    if candidates:
+        if len(candidates) > 1:
+            lines.append("Multiple podman containers match this sandbox name — refusing to guess:")
+        else:
+            lines.append(
+                "One podman container matches this sandbox name, but its ownership could not be "
+                "verified against the sandbox's gateway identity — refusing to act on a name match alone:"
+            )
         lines.extend(f"  {candidate}" for candidate in candidates)
         lines.append(
-            "Match the sandbox UUID from `openshell sandbox get` to the container's UUID suffix, "
-            "then stop the matching container explicitly."
+            "Match the sandbox UUID from `openshell sandbox get` (on the sandbox's associated gateway) "
+            "to the container's UUID suffix, then stop the matching container explicitly."
         )
     lines.extend(
         [
@@ -799,6 +823,33 @@ def _report_unresolvable_wedge(
     if containers:
         lines.append(f"  podman stop {' '.join(containers)}")
     lines.append(f"  openshell sandbox stop {sandbox_name} && openshell sandbox start {sandbox_name}")
+    print("\n".join(lines), file=sys.stderr)
+
+
+def _report_unverified_container_action(
+    sandbox_name: str,
+    action: str,
+    candidates: list[str] | None = None,
+) -> None:
+    """Refuse a container action whose ownership the gateway did not verify (#R3)."""
+    lines = [
+        f"ERROR: refusing to {action} a podman container for sandbox '{sandbox_name}': "
+        "the sandbox's gateway did not verify the container's identity.",
+        "A local name match alone may belong to the same-named sandbox on another gateway.",
+    ]
+    if candidates:
+        lines.append("Local candidate(s) — do not act until the UUID is confirmed:")
+        lines.extend(f"  {candidate}" for candidate in candidates)
+    lines.extend(
+        [
+            "Manual recovery (volumes are preserved — never delete them):",
+            f"  openshell sandbox get {sandbox_name}    # on its associated gateway; note the sandbox UUID",
+            "  podman ps -a --format '{{.Names}}' | grep openshell-",
+            "Match the sandbox UUID to the container's UUID suffix, then act explicitly, e.g.:",
+            "  podman start <verified-container>",
+            f"  openshell sandbox start {sandbox_name}",
+        ]
+    )
     print("\n".join(lines), file=sys.stderr)
 
 
@@ -849,7 +900,10 @@ def recover_container(sandbox_name: str, env: dict[str, str] | None = None) -> b
     first and retry. Sandboxes wedged in the Starting phase with stale
     running containers (#236) are unwedged by stopping those containers
     before the stop → start retry. Raw ``podman start`` remains as a fallback
-    for older gateways or when the gateway is unreachable.
+    for older gateways, but only when the gateway verifies the exact container
+    identity (UUID suffix). If the gateway is unreachable or reports no ID,
+    recovery refuses: a sole local name match may belong to another gateway
+    (#R3), so the caller gets manual guidance instead of a guessed start.
     """
     if env is None:
         env = _target_gateway_env(sandbox_name)
@@ -876,17 +930,27 @@ def recover_container(sandbox_name: str, env: dict[str, str] | None = None) -> b
     # generation). Stop the stale containers, wait (bounded) for the phase
     # to move, then stop → start through the gateway.
     if result is not None and result.returncode != 0 and _is_starting_wedge(sandbox_name, result, env=env):
-        # Never fall through to the raw start: it picks the first name match
-        # and can "succeed" against an unrelated same-named workspace
-        # container after wedge resolution deliberately refused to guess.
+        # Wedge recovery owns the decision: it stops only UUID-verified
+        # containers and refuses (with manual guidance) when the gateway
+        # cannot verify the target.
         return _recover_starting_wedge(sandbox_name, env=env)
 
-    # Fallback: raw container start (pre-0.1.7 gateways, gateway unreachable).
-    container_name = resolve_container_name(sandbox_name)
-    if container_name is None:
+    # Fallback: raw container start (older gateways) — only with verified identity.
+    _uuid, containers = _verified_sandbox_identity(sandbox_name, env=env)
+    if not containers:
+        _report_unverified_container_action(
+            sandbox_name,
+            "start",
+            candidates=_container_candidates(sandbox_name),
+        )
+        return False
+    if len(containers) != 1:
+        # Defensive: the identity resolver only returns one sandbox container,
+        # but never guess between candidates if that ever changes.
+        _report_unverified_container_action(sandbox_name, "start", candidates=containers)
         return False
     try:
-        started = _run(["podman", "start", container_name], timeout=30, env=_podman_env())
+        started = _run(["podman", "start", containers[0]], timeout=30, env=_podman_env())
         return started.returncode == 0
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return False

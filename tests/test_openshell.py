@@ -299,7 +299,13 @@ class TestUpdateLocalSshConfig:
         config_dir.mkdir(parents=True)
         config_path = config_dir / "ssh_config"
         config_path.write_text(
-            "Host openshell-test.default\n  HostName 127.0.0.1\n  Port 1111\n\nHost keepme\n  HostName 10.0.0.1\n"
+            "Host openshell-test.default\n"
+            "  # sandboxctl-managed-sandbox: test\n"
+            "  HostName 127.0.0.1\n"
+            "  Port 1111\n"
+            "\n"
+            "Host keepme\n"
+            "  HostName 10.0.0.1\n"
         )
         new_block = "Host openshell-test.default\n  HostName 127.0.0.1\n  Port 2222\n"
 
@@ -407,6 +413,96 @@ class TestUpdateLocalSshConfig:
         assert "Host openshell-foo\n" in content
         assert "Port 1111" in content
 
+    def test_workspace_alias_of_dotted_sandbox_is_not_replaced(self, tmp_path: Path) -> None:
+        """``openshell-foo.default`` may be the bare alias of sandbox ``foo.default``.
+
+        Updating ``foo`` must not assume the canonical workspace alias belongs
+        to it (#R3, canonical-alias collision).
+        """
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        dotted_block = "Host openshell-foo.default\n  HostName 10.0.0.9\n  Port 9999\n"
+        config_path.write_text(dotted_block + "\nHost keepme\n  HostName 10.0.0.1\n")
+
+        with (
+            # Older gateway: the snippet only names foo's bare alias.
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-foo\n  HostName 127.0.0.1\n  Port 1111\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+        ):
+            update_local_ssh_config("foo")
+
+        content = config_path.read_text()
+        assert dotted_block in content
+        assert "Port 9999" in content
+        assert "Host openshell-foo\n" in content
+        assert "Port 1111" in content
+
+    def test_unmarked_workspace_alias_is_refused_as_ambiguous(self, tmp_path: Path) -> None:
+        """An unmarked canonical-shaped alias could belong to a dotted sandbox name."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        original = "Host openshell-test.default\n  HostName 127.0.0.1\n  Port 1111\n"
+        config_path.write_text(original)
+
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-test.default\n  HostName 127.0.0.1\n  Port 2222\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            pytest.warns(UserWarning, match="ambiguous"),
+        ):
+            update_local_ssh_config("test")
+
+        assert config_path.read_text() == original
+
+    def test_block_owned_by_dotted_sandbox_is_not_replaced(self, tmp_path: Path) -> None:
+        """Explicit ownership wins even when ``foo``'s snippet reuses the alias."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        original = (
+            "Host openshell-foo.default\n"
+            "  # sandboxctl-managed-sandbox: foo.default\n"
+            "  HostName 10.0.0.9\n"
+            "  Port 9999\n"
+        )
+        config_path.write_text(original)
+
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-foo.default\n  HostName 127.0.0.1\n  Port 1111\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            pytest.warns(UserWarning, match="already owned by sandbox 'foo.default'"),
+        ):
+            update_local_ssh_config("foo")
+
+        assert config_path.read_text() == original
+
+    def test_written_block_records_ownership_marker(self, tmp_path: Path) -> None:
+        """Newly written blocks carry the marker that makes future ownership explicit."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-test\n  HostName 127.0.0.1\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+        ):
+            update_local_ssh_config("test")
+
+        assert "# sandboxctl-managed-sandbox: test" in config_path.read_text()
+
     @pytest.mark.parametrize("host_line", ["Host=openshell-test", "Host = openshell-test", "Host  openshell-test"])
     def test_recognizes_host_equals_syntax(self, tmp_path: Path, host_line: str) -> None:
         """``Host=value`` (and spaced ``Host = value``) is parsed, not rejected."""
@@ -454,6 +550,7 @@ class TestUpdateLocalSshConfig:
         config_path = config_dir / "ssh_config"
         config_path.write_text(
             "Host openshell-test openshell-test.default\n"
+            "  # sandboxctl-managed-sandbox: test\n"
             "  HostName 127.0.0.1\n"
             "  Port 1111\n"
             "\n"

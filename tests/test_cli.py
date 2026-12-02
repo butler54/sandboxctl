@@ -392,10 +392,10 @@ class TestDoctorCommand:
             CheckResult(passed=True, name="MCP OAuth", details="No servers configured"),
         ]
 
-    def test_doctor_healthy(self) -> None:
+    def test_doctor_healthy(self, tmp_path: Path) -> None:
         report = MagicMock(healthy=True, details=["Gateway: running", "Container: running"], recovery_action="none")
         with (
-            patch("sandboxctl.cli.load_config", return_value=MagicMock()),
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
             patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
             patch("sandboxctl.health.diagnose", return_value=report),
@@ -405,14 +405,14 @@ class TestDoctorCommand:
             assert result.exit_code == 0
             assert "all checks passed" in result.output
 
-    def test_doctor_unhealthy(self) -> None:
+    def test_doctor_unhealthy(self, tmp_path: Path) -> None:
         report = MagicMock(
             healthy=False,
             details=["Gateway: running", "Container: stopped"],
             recovery_action="container_missing_needs_recreate",
         )
         with (
-            patch("sandboxctl.cli.load_config", return_value=MagicMock()),
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
             patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
             patch("sandboxctl.health.diagnose", return_value=report),
@@ -422,7 +422,7 @@ class TestDoctorCommand:
             assert result.exit_code == 0
             assert "container_missing_needs_recreate" in result.output
 
-    def test_doctor_missing_sandbox_prints_unknown_vs_deleted_guidance(self) -> None:
+    def test_doctor_missing_sandbox_prints_unknown_vs_deleted_guidance(self, tmp_path: Path) -> None:
         """#236: doctor classifies a missing container as unknown or deleted."""
         report = MagicMock(
             healthy=False,
@@ -435,7 +435,7 @@ class TestDoctorCommand:
             "  Create a new one:          sandboxctl create ghost",
         ]
         with (
-            patch("sandboxctl.cli.load_config", return_value=MagicMock()),
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
             patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
             patch("sandboxctl.health.diagnose", return_value=report),
@@ -448,10 +448,10 @@ class TestDoctorCommand:
             assert "sandboxctl list" in result.output
             mock_guidance.assert_called_once()
 
-    def test_doctor_no_recover(self) -> None:
+    def test_doctor_no_recover(self, tmp_path: Path) -> None:
         report = MagicMock(healthy=False, details=["Gateway: stopped"], recovery_action="gateway_not_running")
         with (
-            patch("sandboxctl.cli.load_config", return_value=MagicMock()),
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
             patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
             patch("sandboxctl.health.diagnose", return_value=report) as mock_diag,

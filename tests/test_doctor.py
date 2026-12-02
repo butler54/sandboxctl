@@ -1285,14 +1285,14 @@ class TestDoctorCLI:
         assert result.exit_code == 0
         assert "--fix" in _strip_ansi(result.output)
 
-    def test_doctor_shows_host_checks(self) -> None:
+    def test_doctor_shows_host_checks(self, tmp_path: Path) -> None:
         health_report = MagicMock(
             healthy=True,
             details=["Gateway: running", "Container: running"],
             recovery_action="none",
         )
         with (
-            patch("sandboxctl.cli.load_config", return_value=MagicMock()),
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
             patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
             patch("sandboxctl.health.diagnose", return_value=health_report),
@@ -1304,7 +1304,7 @@ class TestDoctorCLI:
         assert "GitHub PAT" in result.output
         assert "GitLab PAT" in result.output
 
-    def test_doctor_fix_flag(self) -> None:
+    def test_doctor_fix_flag(self, tmp_path: Path) -> None:
         health_report = MagicMock(
             healthy=True,
             details=["Gateway: running", "Container: running"],
@@ -1315,7 +1315,7 @@ class TestDoctorCLI:
             FixResult(success=False, name="GitLab PAT", details="No token"),
         ]
         with (
-            patch("sandboxctl.cli.load_config", return_value=MagicMock()),
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
             patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
             patch("sandboxctl.health.diagnose", return_value=health_report),
@@ -1329,10 +1329,10 @@ class TestDoctorCLI:
         assert "Fix: Credential Injection" in result.output
         assert "Injected" in result.output
 
-    def test_doctor_no_sandbox_name(self) -> None:
+    def test_doctor_no_sandbox_name(self, tmp_path: Path) -> None:
         """Running doctor without a name or --all shows host checks only."""
         with (
-            patch("sandboxctl.cli.load_config", return_value=MagicMock()),
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
             patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
         ):
@@ -1340,7 +1340,7 @@ class TestDoctorCLI:
         assert result.exit_code == 0
         assert "Host Credentials" in result.output
 
-    def test_doctor_all_flag(self) -> None:
+    def test_doctor_all_flag(self, tmp_path: Path) -> None:
         """Running doctor --all scans all running sandboxes."""
         health_report = MagicMock(
             healthy=True,
@@ -1349,7 +1349,7 @@ class TestDoctorCLI:
         )
         sandboxes = [{"name": "box1", "created": "now", "phase": "Ready"}]
         with (
-            patch("sandboxctl.cli.load_config", return_value=MagicMock()),
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
             patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
             patch("sandboxctl.openshell.sandbox_list", return_value=sandboxes),
@@ -1360,10 +1360,10 @@ class TestDoctorCLI:
         assert result.exit_code == 0
         assert "box1" in result.output
 
-    def test_doctor_profile_readiness(self) -> None:
+    def test_doctor_profile_readiness(self, tmp_path: Path) -> None:
         readiness = {"dev": [], "prod": ["GitHub PAT", "SSH key"]}
         with (
-            patch("sandboxctl.cli.load_config", return_value=MagicMock()),
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
             patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
             patch("sandboxctl.doctor.check_profile_readiness", return_value=readiness),
             patch("sandboxctl.openshell.sandbox_list", return_value=[]),
@@ -1652,14 +1652,14 @@ class TestInboundSsh:
         assert "Host unrelated" in content
         assert "Host openshell-* openshell-*.*" in content
 
-    def test_doctor_cli_shows_inbound_ssh_section(self) -> None:
+    def test_doctor_cli_shows_inbound_ssh_section(self, tmp_path: Path) -> None:
         health_report = MagicMock(
             healthy=True,
             details=["Gateway: running", "Container: running"],
             recovery_action="none",
         )
         with (
-            patch("sandboxctl.cli.load_config", return_value=MagicMock()),
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
             patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
             patch("sandboxctl.health.diagnose", return_value=health_report),
@@ -1670,10 +1670,10 @@ class TestInboundSsh:
         assert "Inbound SSH" in result.output
         assert "openshell-mybox.default" in result.output
 
-    def test_doctor_cli_fix_runs_inbound_ssh_fix(self) -> None:
+    def test_doctor_cli_fix_runs_inbound_ssh_fix(self, tmp_path: Path) -> None:
         health_report = MagicMock(healthy=True, details=[], recovery_action="none")
         with (
-            patch("sandboxctl.cli.load_config", return_value=MagicMock()),
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
             patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
             patch("sandboxctl.health.diagnose", return_value=health_report),

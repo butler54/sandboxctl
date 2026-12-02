@@ -204,7 +204,8 @@ class TestExtraction:
                 "authorization: Basic U0VDUkVUQkFTSVZD",
                 "Bearer SECRETSTANDALONE",
                 "ACCESS_TOKEN=SECRETENV",
-                "https://127.0.0.1/callback?code=SECRETCODE&state=ok",
+                "OPENAI_API_KEY=sk-SECRETAPIKEY",
+                "https://127.0.0.1/callback?code=SECRETCODE&api_key=SECRETQUERY&state=ok",
             ]
         )
         tail = "\n".join(sanitize_log_tail(log))

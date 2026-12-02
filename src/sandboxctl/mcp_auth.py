@@ -64,10 +64,11 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _LIST_SEPARATOR_RE = re.compile(r"[\s|│┃]+")
 _LIST_DECORATION_CHARS = "`*•·●○◐◑✓✗✔✘,[](){}<>:"
 # Keys whose values must never be printed.
-_SENSITIVE_KEY_RE = re.compile(r"token|code|secret|password|credential", re.IGNORECASE)
+_SENSITIVE_KEY_NAMES = r"token|code|secret|password|credential|api[_-]?key|private[_-]?key|access[_-]?key"
+_SENSITIVE_KEY_RE = re.compile(_SENSITIVE_KEY_NAMES, re.IGNORECASE)
 _QUERY_PARAM_RE = re.compile(r"([?&]([A-Za-z0-9_.\-]+)=)([^&\s'\"]*)")
 _BARE_ASSIGN_RE = re.compile(
-    r"(\b[A-Za-z0-9_.\-]*(?:token|code|secret|password|credential)[A-Za-z0-9_.\-]*=)(\S+)",
+    rf"(\b[A-Za-z0-9_.\-]*(?:{_SENSITIVE_KEY_NAMES})[A-Za-z0-9_.\-]*=)(\S+)",
     re.IGNORECASE,
 )
 # Authorization headers (Bearer/Basic/Token) and standalone credentials (H9).

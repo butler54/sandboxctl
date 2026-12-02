@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.8 (2026-12-02)
+
+### Bug Fixes
+
+- **agent**: Extend recreate-on-change to opencode and classify commit states
+  ([`e4bf95c`](https://github.com/butler54/sandboxctl/commit/e4bf95c8713ea44375f81608e159e22cc899eca7))
+
+
 ## v2.8.7 (2026-12-02)
 
 ### Bug Fixes

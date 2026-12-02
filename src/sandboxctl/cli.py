@@ -333,7 +333,11 @@ def open_cmd(
     name: str = typer.Argument(help="Sandbox name.", callback=_validate_name),
     shell: bool = typer.Option(False, "--shell", help="Open interactive shell."),
     code_only: bool = typer.Option(False, "--code-only", help="Open VS Code only."),
-    claude_only: bool = typer.Option(False, "--claude-only", help="Open Claude Code (legacy)."),
+    claude_only: bool = typer.Option(
+        False,
+        "--claude-only",
+        help="Open Claude Code (legacy, deprecated — prefer pi/OpenCode).",
+    ),
     pi_only: bool = typer.Option(False, "--pi-only", help="Open the pi coding agent."),
     code: bool = typer.Option(
         False, "--code", help="Open VS Code and the profile's coding agent (OpenCode by default)."

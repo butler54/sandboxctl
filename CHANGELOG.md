@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v1.37.0 (2026-12-02)
+
+### Continuous Integration
+
+- **release**: Skip stale release runs when main has advanced
+  ([`389f128`](https://github.com/butler54/sandboxctl/commit/389f1280badbba0ecaa8f72ef6bab600d3940b8a))
+
+### Features
+
+- **cli**: Deprecate the Claude Code launch path
+  ([`602cae4`](https://github.com/butler54/sandboxctl/commit/602cae4a328927d089cc403c83922519b6644777))
+
+
 ## v1.36.0 (2026-12-01)
 
 ### Bug Fixes

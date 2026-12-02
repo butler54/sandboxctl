@@ -755,19 +755,49 @@ def _assert_provider_identity(name: str, existing: dict, expected: ProviderIdent
         raise _provider_reuse_failure(name, "; ".join(problems))
 
 
+def _delete_provider_verified(name: str, *, gateway: str | None = None) -> None:
+    """Delete a provider and prove it is gone.
+
+    An unpinned provider can be replaced, but only if the deletion actually
+    happened. A gateway that refuses the delete (for example because a running
+    sandbox pins the provider) must fail closed rather than let callers create a
+    sandbox against an object whose identity they could not change.
+    """
+    env = _cli_env(gateway)
+    result = _run(["openshell", "provider", "delete", name], check=False, capture=True, env=env)
+    try:
+        remaining = _lookup_existing_provider(name, gateway)
+    except SandboxError as exc:
+        raise _provider_reuse_failure(name, f"replacement deletion could not be verified ({exc})") from exc
+    if remaining is not None:
+        details = (result.stderr or result.stdout).strip()
+        reason = "the existing provider is pinned or the gateway refused to delete it"
+        if details:
+            reason = f"{reason}: {details}"
+        raise _provider_reuse_failure(name, reason)
+
+
 def verify_provider_reuse(
     name: str,
     identity: ProviderIdentity | None,
     *,
     gateway: str | None = None,
+    replace_unpinned: bool = True,
 ) -> bool:
-    """Verify a pinned provider matches ``identity`` before shared state changes.
+    """Verify a provider matches ``identity`` before shared state changes.
 
-    Returns ``False`` when no provider exists, ``True`` when an existing
-    provider's type, credential/config references, endpoints, and identity
-    label all match. Raises :class:`SandboxError` when a provider exists but
-    cannot be verified. Callers must run this before writing or importing the
-    provider profile: a rejected endpoint change must leave the running
+    Returns ``False`` when no provider exists (or an unpinned, mismatched
+    provider was verified deleted so the caller can recreate it), and ``True``
+    when an existing provider's type, credential/config references, endpoints,
+    and identity label all match.
+
+    When ``replace_unpinned`` is true (the default), a mismatched provider is
+    deleted first and its absence is verified. That makes a normal endpoint edit
+    or an upgrade of a provider created before identity labels existed work
+    without manual ``openshell provider delete``. If the provider cannot be
+    deleted and verified gone — typically because a running sandbox pins it —
+    :class:`SandboxError` is raised. Callers must run this before writing or
+    importing the provider profile: a failed replacement must leave the running
     sandbox's profile untouched.
     """
     if identity is None:
@@ -778,7 +808,13 @@ def verify_provider_reuse(
         raise _provider_reuse_failure(name, f"the existing provider could not be inspected ({exc})") from exc
     if existing is None:
         return False
-    _assert_provider_identity(name, existing, identity)
+    try:
+        _assert_provider_identity(name, existing, identity)
+    except SandboxError:
+        if not replace_unpinned:
+            raise
+        _delete_provider_verified(name, gateway=gateway)
+        return False
     return True
 
 
@@ -813,6 +849,139 @@ def provider_update_credential(
         f"with 'openshell provider delete {name}', then retry."
     )
     raise SandboxError(message)
+
+
+# Names of the local indirection variables; values are assigned only in the
+# child process environment so they never transit argv or logs.
+_GCLOUD_ADC_CLIENT_SECRET_ENV = "_SANDBOXCTL_GCLOUD_ADC_CLIENT_SECRET"  # noqa: S105
+_GCLOUD_ADC_REFRESH_TOKEN_ENV = "_SANDBOXCTL_GCLOUD_ADC_REFRESH_TOKEN"  # noqa: S105
+
+
+def _gcloud_adc_path() -> Path:
+    """Locate gcloud ADC exactly where OpenShell's ``--from-gcloud-adc`` does."""
+    env_path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "")
+    if env_path:
+        return Path(env_path)
+    config_dir = os.environ.get("CLOUDSDK_CONFIG", "")
+    if config_dir:
+        return Path(config_dir) / "application_default_credentials.json"
+    home = os.environ.get("HOME", "")
+    if not home:
+        raise SandboxError("HOME is not set; cannot locate gcloud Application Default Credentials")
+    return Path(home) / ".config" / "gcloud" / "application_default_credentials.json"
+
+
+def _read_gcloud_adc() -> tuple[str, str, str]:
+    """Read current authorized-user ADC refresh material.
+
+    Returns ``(client_id, client_secret, refresh_token)``. Values are never
+    logged or placed on a command line: the refresh helper passes the secrets
+    through the CLI's ``--secret-material-env`` indirection.
+    """
+    path = _gcloud_adc_path()
+    try:
+        content = path.read_text()
+    except OSError as exc:
+        raise SandboxError(
+            f"cannot read gcloud Application Default Credentials at {path}: {exc}. "
+            "Run 'gcloud auth application-default login', then retry."
+        ) from exc
+    try:
+        payload = json.loads(content)
+    except ValueError as exc:
+        raise SandboxError(
+            f"cannot parse gcloud Application Default Credentials at {path}: {exc}. "
+            "Run 'gcloud auth application-default login', then retry."
+        ) from exc
+    if not isinstance(payload, dict):
+        raise SandboxError(
+            f"gcloud Application Default Credentials at {path} are not a JSON object. "
+            "Run 'gcloud auth application-default login', then retry."
+        )
+    credential_type = payload.get("type")
+    if credential_type == "service_account":
+        raise SandboxError(
+            "gcloud Application Default Credentials are a service account key, not user credentials; "
+            "sandboxctl cannot rotate the pinned Vertex provider from them. Reauthorize user ADC with "
+            "'gcloud auth application-default login', or remove the sandbox pinning the provider and "
+            "recreate it with a service-account credential."
+        )
+    if credential_type != "authorized_user":
+        raise SandboxError(
+            f"gcloud Application Default Credentials have unsupported type {credential_type!r} "
+            "(expected 'authorized_user'). Run 'gcloud auth application-default login', then retry."
+        )
+    material: list[str] = []
+    for key in ("client_id", "client_secret", "refresh_token"):
+        value = payload.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise SandboxError(
+                f"gcloud Application Default Credentials at {path} are missing {key}. "
+                "Run 'gcloud auth application-default login', then retry."
+            )
+        material.append(value)
+    return material[0], material[1], material[2]
+
+
+def provider_refresh_adc(
+    name: str,
+    credential_key: str,
+    *,
+    gateway: str | None = None,
+) -> None:
+    """Rotate a pinned ADC provider to the current gcloud refresh material.
+
+    A pinned provider cannot be deleted/recreated, so reusing it after
+    ``gcloud auth application-default login`` would keep the old account (and
+    a possibly revoked refresh token). Reconfigure the OAuth refresh material
+    from the current ADC, then mint a fresh access token. Any failure is fatal:
+    the caller must never reuse unverified ADC.
+    """
+    client_id, client_secret, refresh_token = _read_gcloud_adc()
+    base_env = _cli_env(gateway)
+    secret_env = dict(base_env) if base_env is not None else dict(os.environ)
+    secret_env[_GCLOUD_ADC_CLIENT_SECRET_ENV] = client_secret
+    secret_env[_GCLOUD_ADC_REFRESH_TOKEN_ENV] = refresh_token
+    configure_cmd = [
+        "openshell",
+        "provider",
+        "refresh",
+        "configure",
+        name,
+        "--credential-key",
+        credential_key,
+        "--strategy",
+        "oauth2_refresh_token",
+        "--material",
+        f"client_id={client_id}",
+        "--secret-material-env",
+        f"client_secret={_GCLOUD_ADC_CLIENT_SECRET_ENV}",
+        "--secret-material-env",
+        f"refresh_token={_GCLOUD_ADC_REFRESH_TOKEN_ENV}",
+    ]
+    configured = _run(configure_cmd, check=False, capture=True, env=secret_env)
+    if configured.returncode != 0:
+        raise SandboxError(
+            f"provider '{name}' is pinned and its gcloud ADC refresh material could not be updated "
+            "after reauthorization; refusing to reuse a possibly revoked refresh token. "
+            "Run 'gcloud auth application-default login', then retry. If the gateway still cannot "
+            f"update it, remove the sandbox pinning it, delete it with 'openshell provider delete {name}', "
+            "and retry."
+        )
+    rotated = _run(
+        ["openshell", "provider", "refresh", "rotate", name, "--credential-key", credential_key],
+        check=False,
+        capture=True,
+        env=base_env,
+    )
+    if rotated.returncode != 0:
+        raise SandboxError(
+            f"provider '{name}' is pinned and its ADC access token could not be re-minted "
+            "after reauthorization; refusing to reuse the previous token. "
+            "Run 'gcloud auth application-default login', then retry. If the gateway still cannot "
+            f"update it, remove the sandbox pinning it, delete it with 'openshell provider delete {name}', "
+            "and retry."
+        )
 
 
 def provider_create(
@@ -851,7 +1020,19 @@ def provider_create(
             # same-reference rotation would otherwise silently stay pinned to
             # the revoked value. Push the current value while the same
             # reference is still valid; never reuse an unverified credential.
-            if credential and not from_gcloud_adc:
+            if from_gcloud_adc:
+                # Reusing a pinned ADC provider without rotating its refresh
+                # material keeps the old account after a gcloud reauthorization.
+                # Fail closed rather than reuse an access/refresh token we
+                # cannot prove is current.
+                if len(expected.credential_keys) != 1:
+                    raise _provider_reuse_failure(
+                        name,
+                        "the ADC credential reference could not be determined, so the current "
+                        "gcloud refresh material cannot be rotated",
+                    )
+                provider_refresh_adc(name, expected.credential_keys[0], gateway=gateway)
+            elif credential:
                 provider_update_credential(name, credential, gateway=gateway)
             return
         details = combined.strip()

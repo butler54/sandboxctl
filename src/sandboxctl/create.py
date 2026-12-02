@@ -541,8 +541,10 @@ def provider_gateway_name(provider: ResolvedCustomProvider, agent: str | None, e
     credential *references* are part of that identity: reusing one name for two
     different references forces the second sandbox to either fail verification
     or attach the wrong credential. Keep the configured provider id for the
-    canonical reference (OpenCode and the provider profile id) and derive a
-    stable, agent-scoped name when a different reference is requested.
+    canonical reference (OpenCode) and derive a stable, agent-scoped name when
+    a different reference is requested. The same value is used as the provider
+    profile id, so one agent's profile import cannot rewrite the other's
+    credential declaration or endpoint policy.
     """
     if env_var == provider.api_key_env:
         return provider.id
@@ -3039,18 +3041,26 @@ def plan_providers(
         # gateway provider profile and the created provider must agree with
         # the generated models.json reference or pi cannot authenticate.
         env_var = _provider_api_key_env(provider, agent)
+        # A gateway provider is created from a provider *profile*; the profile
+        # id (and therefore its credential declaration and endpoints) must be
+        # part of the agent-scoped identity. Sharing the canonical OpenCode
+        # profile id with pi let either agent's create rewrite the other's
+        # credential reference and live egress declaration. Keep the canonical
+        # id when the reference is canonical (OpenCode) and reuse the
+        # agent-scoped gateway name otherwise.
         gateway_name = provider_gateway_name(provider, agent, env_var)
+        profile_id = gateway_name
         yaml_path, rendered = _render_provider_yaml(
             config.config_dir,
-            provider_id,
-            custom_provider_profile(provider_id, provider.display_name, provider.base_url, env_var),
+            profile_id,
+            custom_provider_profile(profile_id, provider.display_name, provider.base_url, env_var),
             policy_path,
         )
         plans.append(
             ProviderPlan(
                 name=gateway_name,
-                create_type=provider_id,
-                profile_id=provider_id,
+                create_type=profile_id,
+                profile_id=profile_id,
                 yaml_path=yaml_path,
                 rendered=rendered,
                 credential_service=provider.keychain_service,

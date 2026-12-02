@@ -2,6 +2,17 @@
 
 <!-- version list -->
 
+## v2.6.3 (2026-12-02)
+
+### Bug Fixes
+
+- **policy**: Validate before mutating and fail closed on policy reads
+  ([`4837f33`](https://github.com/butler54/sandboxctl/commit/4837f33bef563dd7dbab70313c1225cdd58b30eb))
+
+- **ssh**: Resync before failing and replace stale managed ssh config
+  ([`984b810`](https://github.com/butler54/sandboxctl/commit/984b8108b0d5961ed93e0bbb8c4df7a9646d3cb9))
+
+
 ## v2.6.2 (2026-12-02)
 
 ### Bug Fixes

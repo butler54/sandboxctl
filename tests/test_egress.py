@@ -320,6 +320,7 @@ class TestDoctorEgressCLI:
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
             patch("sandboxctl.health.diagnose", return_value=self._mock_health()),
             patch("sandboxctl.egress.egress_report", return_value=findings),
+            patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox.default"),
         ):
             return runner.invoke(app, ["doctor", "mybox"])
 

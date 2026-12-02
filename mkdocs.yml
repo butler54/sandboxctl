@@ -54,4 +54,5 @@ nav:
     - Profiles: configuration/profiles.md
     - Credentials: configuration/credentials.md
   - Troubleshooting Egress: troubleshooting-egress.md
+  - Troubleshooting SSH: troubleshooting-ssh.md
   - Contributing: contributing.md

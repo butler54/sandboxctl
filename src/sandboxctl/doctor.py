@@ -961,6 +961,69 @@ ALL_CHECKS: list[CredentialCheck] = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# Inbound SSH (alias resolution + keepalive)
+# ---------------------------------------------------------------------------
+
+
+def check_inbound_ssh(sandbox_name: str) -> CheckResult:
+    """Check that the sandbox's inbound SSH alias resolves from this host.
+
+    Probes both alias shapes OpenShell has used (``openshell-<name>`` and the
+    workspace-scoped ``openshell-<name>.<workspace>``) via
+    ``health.resolve_ssh_host`` and reports which alias is live.
+    """
+    from sandboxctl.health import resolve_ssh_host
+
+    alias = resolve_ssh_host(sandbox_name)
+    if alias is not None:
+        return CheckResult(
+            passed=True,
+            name="Inbound SSH",
+            details=f"SSH alias resolved: {alias}",
+        )
+    return CheckResult(
+        passed=False,
+        name="Inbound SSH",
+        details=(
+            f"No SSH alias for sandbox '{sandbox_name}' resolved "
+            "(neither openshell-<name> nor openshell-<name>.<workspace> is reachable)"
+        ),
+        fix_hint=f"Run: sandboxctl doctor {sandbox_name} --fix (re-syncs ~/.config/openshell/ssh_config)",
+    )
+
+
+def fix_inbound_ssh(sandbox_name: str) -> FixResult:
+    """Re-sync the local SSH config and keepalive block for a sandbox."""
+    try:
+        osh.update_local_ssh_config(sandbox_name)
+        osh.ensure_ssh_keepalive()
+    except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix
+        return FixResult(
+            success=False,
+            name="Inbound SSH",
+            details=f"SSH config re-sync failed: {exc}",
+        )
+
+    from sandboxctl.health import resolve_ssh_host
+
+    alias = resolve_ssh_host(sandbox_name)
+    if alias is not None:
+        return FixResult(
+            success=True,
+            name="Inbound SSH",
+            details=f"SSH config re-synced (keepalive ensured); alias resolved: {alias}",
+        )
+    return FixResult(
+        success=False,
+        name="Inbound SSH",
+        details=(
+            "SSH config re-synced and keepalive ensured, but no alias resolved — "
+            "the sandbox may be unreachable over SSH; see docs/troubleshooting-ssh.md"
+        ),
+    )
+
+
 def check_host_credentials(config: SandboxctlConfig) -> list[CheckResult]:
     """Run all credential checks on the host.
 

@@ -418,3 +418,44 @@ class TestProviderProfileImport:
             mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="invalid profile")
             with pytest.raises(SandboxError, match="invalid profile"):
                 provider_profile_import(profile, "google-vertex-ai")
+
+
+class TestEnsureSshKeepaliveAliasShapes:
+    """Keepalive Host pattern must cover both alias shapes, idempotently."""
+
+    def test_keepalive_covers_both_alias_shapes(self, tmp_path: Path) -> None:
+        """The keepalive Host line covers openshell-* and openshell-*.*."""
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            ensure_ssh_keepalive()
+
+        content = (tmp_path / ".config" / "openshell" / "ssh_config").read_text()
+        # Both patterns on a single Host line (no duplicated block)
+        assert "Host openshell-* openshell-*.*" in content
+        assert content.count("Host openshell-") == 1
+        assert content.count("ServerAliveInterval 60") == 1
+
+    def test_idempotent_across_repeated_calls(self, tmp_path: Path) -> None:
+        """Repeated calls never duplicate the keepalive block."""
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            ensure_ssh_keepalive()
+            ensure_ssh_keepalive()
+            ensure_ssh_keepalive()
+
+        content = (tmp_path / ".config" / "openshell" / "ssh_config").read_text()
+        assert content.count("Host openshell-* openshell-*.*") == 1
+        assert content.count("ServerAliveInterval 60") == 1
+
+    def test_legacy_single_pattern_block_still_guarded(self, tmp_path: Path) -> None:
+        """An existing older single-pattern keepalive block is not appended to."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        (config_dir / "ssh_config").write_text(
+            "Host openshell-*\n  ServerAliveInterval 60\n  ServerAliveCountMax 3\n"
+            "  TCPKeepAlive yes\n  ConnectTimeout 10\n"
+        )
+
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            ensure_ssh_keepalive()
+
+        content = (config_dir / "ssh_config").read_text()
+        assert content.count("ServerAliveInterval 60") == 1

@@ -561,8 +561,12 @@ def update_local_ssh_config(name: str, *, gateway: str | None = None) -> None:
 def ensure_ssh_keepalive() -> None:
     """Write SSH keepalive directives for VS Code Remote-SSH resilience.
 
-    Creates an idempotent 'Host openshell-*' block in ~/.config/openshell/ssh_config
-    with keepalive settings to survive network blips (VSCODE-04 layer 1).
+    Creates an idempotent 'Host openshell-* openshell-*.*' block in
+    ~/.config/openshell/ssh_config with keepalive settings to survive network
+    blips (VSCODE-04 layer 1). The Host line lists both alias shapes OpenShell
+    has used — bare (openshell-<name>) and workspace-scoped
+    (openshell-<name>.<workspace>) — so keepalives apply to either without a
+    duplicated block.
 
     Settings:
     - ServerAliveInterval 60: Send keepalive every 60s to prevent NAT timeout
@@ -576,7 +580,7 @@ def ensure_ssh_keepalive() -> None:
     ssh_config_dir.mkdir(parents=True, exist_ok=True)
     ssh_config_path = ssh_config_dir / "ssh_config"
 
-    keepalive_block = """Host openshell-*
+    keepalive_block = """Host openshell-* openshell-*.*
   ServerAliveInterval 60
   ServerAliveCountMax 3
   TCPKeepAlive yes
@@ -585,7 +589,8 @@ def ensure_ssh_keepalive() -> None:
 
     existing = ssh_config_path.read_text() if ssh_config_path.exists() else ""
 
-    # Idempotency guard: only append if marker not present
+    # Idempotency guard: only append if the keepalive Host line (either the
+    # current two-pattern form or the older single-pattern form) is present.
     if "Host openshell-*" in existing:
         return
 

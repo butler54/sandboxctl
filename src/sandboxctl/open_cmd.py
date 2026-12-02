@@ -99,6 +99,44 @@ def _resolve_default_mode(name: str, config: SandboxctlConfig) -> str:
     return profile.agent if profile is not None else "opencode"
 
 
+def _resolve_ssh_host_with_resync(name: str) -> str:
+    """Resolve the SSH alias for a sandbox, re-syncing local config once if needed.
+
+    ``resolve_ssh_host`` probes both alias shapes OpenShell has used
+    (``openshell-<name>`` and ``openshell-<name>.<workspace>``). When neither
+    resolves — a missing or stale entry in ``~/.config/openshell/ssh_config`` —
+    one idempotent re-sync (``openshell.update_local_ssh_config``) is attempted
+    and the probe retried before falling back to the historical
+    ``openshell-<name>`` alias. If the alias is still unresolved, an actionable
+    warning is printed so the user knows why VS Code / the port-forward may
+    fail to connect instead of failing silently.
+    """
+    ssh_host = resolve_ssh_host(name)
+    if ssh_host is not None:
+        return ssh_host
+
+    # One idempotent re-sync: the alias may be missing from (or stale in)
+    # ~/.config/openshell/ssh_config.
+    try:
+        osh.update_local_ssh_config(name)
+    except Exception as exc:  # noqa: BLE001 — resync is best-effort
+        typer.echo(f"WARNING: SSH config re-sync for sandbox '{name}' failed: {exc}")
+    else:
+        ssh_host = resolve_ssh_host(name)
+        if ssh_host is not None:
+            return ssh_host
+
+    typer.echo(
+        f"WARNING: no SSH alias for sandbox '{name}' resolved after re-sync; "
+        f"falling back to 'openshell-{name}'.\n"
+        f"  Fix: run 'openshell sandbox ssh-config {name}' and make sure your "
+        "~/.ssh/config includes '~/.config/openshell/ssh_config' "
+        "(Include directive).\n"
+        f"  Diagnose with: sandboxctl doctor {name}"
+    )
+    return f"openshell-{name}"
+
+
 def open_sandbox(
     name: str,
     config: SandboxctlConfig,
@@ -142,7 +180,7 @@ def open_sandbox(
         if not vscode_bin:
             typer.echo("WARNING: 'code' CLI not found. Skipping VS Code.")
         else:
-            ssh_host = resolve_ssh_host(name) or f"openshell-{name}"
+            ssh_host = _resolve_ssh_host_with_resync(name)
 
             # Install extensions before GUI launch (EXT-02, D-09, D-11)
             try:
@@ -239,7 +277,7 @@ def open_sandbox(
     # ── OpenCode server mode ──────────────────────────────────────────────────
     if mode == "opencode-server":
         port = 4096
-        ssh_host = resolve_ssh_host(name) or f"openshell-{name}"
+        ssh_host = _resolve_ssh_host_with_resync(name)
 
         osh.sandbox_exec_pipe(
             name,

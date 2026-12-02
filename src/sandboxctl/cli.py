@@ -853,6 +853,18 @@ def doctor(
             if not report.healthy:
                 typer.echo(f"      Recovery: {report.recovery_action}")
 
+    # Section 2c: Inbound SSH (alias resolution from this host)
+    if sandbox_names:
+        from sandboxctl.doctor import check_inbound_ssh
+
+        typer.echo("\n--- Inbound SSH ---")
+        for sname in sandbox_names:
+            ssh_result = check_inbound_ssh(sname)
+            symbol = "✓" if ssh_result.passed else "✗"
+            typer.echo(f"  {symbol} {sname}: {ssh_result.details}")
+            if not ssh_result.passed and ssh_result.fix_hint:
+                typer.echo(f"    Fix: {ssh_result.fix_hint}")
+
     # Section 3: Running policy state
     if sandbox_names:
         typer.echo("\n--- Policy State ---")
@@ -881,6 +893,15 @@ def doctor(
 
     # Section 5: --fix mode
     if fix:
+        if sandbox_names:
+            from sandboxctl.doctor import fix_inbound_ssh
+
+            typer.echo("\n--- Fix: Inbound SSH ---")
+            for sname in sandbox_names:
+                ssh_fix = fix_inbound_ssh(sname)
+                symbol = "✓" if ssh_fix.success else "✗"
+                typer.echo(f"  {symbol} {sname}: {ssh_fix.details}")
+
         typer.echo("\n--- Fix: Credential Injection ---")
         targets = sandbox_names if sandbox_names else []
         if not targets:

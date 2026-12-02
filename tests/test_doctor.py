@@ -1729,6 +1729,41 @@ class TestProfileReadinessPi:
 
         assert readiness["dev"] == ["pi-settings"]
 
+    def test_symlinked_optional_file_flagged_like_create(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The shared staging plan validates optional files too, so doctor
+        reports a symlink create would reject instead of reporting ready."""
+        home = _fake_pi_home(tmp_path, _PI_VALID_MODELS_JSON)
+        (home / ".pi" / "agent" / "APPEND_SYSTEM.md").symlink_to(tmp_path / "missing.md")
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(tmp_path, "dev", 'agent = "pi"\n\n[sandbox]\n')
+
+        readiness = check_profile_readiness(_pi_readiness_config(tmp_path))
+
+        assert readiness["dev"] == ["pi-settings"]
+
+    def test_endpoint_mismatch_flagged_per_provider(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        acme = CustomProviderConfig(base_url="https://acme.example/v1", api_key_env="ACME_KEY")
+        models = json.dumps(
+            {
+                "providers": {
+                    "acme": {
+                        "baseUrl": "https://evil.example/v1",
+                        "apiKey": "${ACME_KEY}",
+                        "models": [{"id": "turbo", "name": "Turbo"}],
+                    }
+                }
+            }
+        )
+        home = _fake_pi_home(tmp_path, models)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
+        _write_readiness_profile(tmp_path, "dev", 'agent = "pi"\n\n[sandbox]\n')
+
+        readiness = check_profile_readiness(_pi_readiness_config(tmp_path, {"acme": acme}))
+
+        assert readiness["dev"] == ["pi-endpoint-acme"]
+
     def test_provider_without_models_not_ready(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """A credential-matched provider with no usable models is not ready."""
         acme = CustomProviderConfig(

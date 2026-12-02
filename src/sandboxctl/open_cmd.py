@@ -49,6 +49,7 @@ def missing_sandbox_guidance(name: str, config: SandboxctlConfig) -> list[str]:
     guidance. Every lookup is defensive: guidance must never raise.
     """
     known_sources: list[str] = []
+    profile_name: str | None = None
     try:
         from sandboxctl.policy import resolve_policy_profile
 
@@ -71,16 +72,20 @@ def missing_sandbox_guidance(name: str, config: SandboxctlConfig) -> list[str]:
         pass
 
     if known_sources:
-        return [
+        lines = [
             f"Sandbox '{name}' is known ({', '.join(known_sources)}) but its container is gone — "
             "it was deleted or lost.",
-            f"  Recreate it with: sandboxctl create {name}",
         ]
+        if profile_name is not None:
+            lines.append(f"  Recreate it with: sandboxctl create --profile {profile_name} --name {name}")
+        else:
+            lines.append(f"  Recreate it with: sandboxctl create --profile <profile> --name {name}")
+        return lines
 
     lines = [
         f"Sandbox '{name}' is unknown — no profile, sandbox, or recorded association matches this name.",
         "  List existing sandboxes: sandboxctl list",
-        f"  Create a new one:          sandboxctl create {name}",
+        f"  Create a new one:          sandboxctl create --profile <profile> --name {name}",
     ]
     close = _close_sandbox_name_hints(name, config)
     if close:

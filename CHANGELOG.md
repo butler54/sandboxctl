@@ -2,6 +2,20 @@
 
 <!-- version list -->
 
+## v2.6.2 (2026-12-02)
+
+### Bug Fixes
+
+- **doctor**: Refuse unknown-profile injection and reconcile revoked credentials
+  ([`f4a95e2`](https://github.com/butler54/sandboxctl/commit/f4a95e26692b9f4bf341c7cc08c1b9fc9a081f21))
+
+- **open**: Authenticate server readiness probes and redact failures
+  ([`6253963`](https://github.com/butler54/sandboxctl/commit/6253963b40f4c8783baa86a3463abca589734a27))
+
+- **recover**: Route Starting wedges into recovery and clarify unknown-sandbox errors
+  ([`363d514`](https://github.com/butler54/sandboxctl/commit/363d5141b2f9fa1d507b1ab08e2454d986008597))
+
+
 ## v2.6.1 (2026-12-02)
 
 ### Bug Fixes

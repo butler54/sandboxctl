@@ -2754,10 +2754,19 @@ class TestOpenCodeProviderIdentityTransition:
         )
 
     @staticmethod
-    def _exec(providers: dict | None) -> Callable[..., MagicMock]:
+    def _exec(providers: dict | None, scope: dict | None = None) -> Callable[..., MagicMock]:
         def result(_name: str, script: str) -> MagicMock:
             if "sandboxctl-opencode-identity-probe" in script:
-                payload = {"status": "ok", "providers": providers} if providers is not None else {"status": "absent"}
+                if providers is None:
+                    payload = {"status": "absent"}
+                else:
+                    payload = {
+                        "status": "ok",
+                        "providers": providers,
+                        # Model a config created with no provider filters: every
+                        # declared provider was in scope (and attached).
+                        "scope": scope if scope is not None else {"enabled": None, "disabled": []},
+                    }
                 return MagicMock(exit_code=0, stdout=json.dumps(payload), stderr="")
             return MagicMock(exit_code=0, stdout="configured\n", stderr="")
 
@@ -2772,6 +2781,7 @@ class TestOpenCodeProviderIdentityTransition:
         checks: list | None = None,
         refresh: MagicMock | None = None,
         cfg: SandboxctlConfig | None = None,
+        live_scope: dict | None = None,
     ) -> tuple[list[FixResult], list[str], MagicMock, MagicMock]:
         if cfg is None:
             cfg = SandboxctlConfig(
@@ -2783,7 +2793,7 @@ class TestOpenCodeProviderIdentityTransition:
 
         def result(_name: str, script: str) -> MagicMock:
             scripts.append(script)
-            return self._exec(live)(_name, script)
+            return self._exec(live, live_scope)(_name, script)
 
         refresh = refresh or MagicMock()
         with (
@@ -3028,6 +3038,93 @@ class TestOpenCodeProviderIdentityTransition:
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
+
+    def test_pre_upgrade_enabling_provider_disabled_at_create_is_refused(self, tmp_path: Path) -> None:
+        """A declared live block is not attachment evidence without a record.
+
+        No attachment set was persisted, so the live patch's scope is the only
+        creation-time evidence. The second provider was declared in the patch
+        but excluded from the scope at create, so enabling it now must be a
+        recreate operation rather than a silent push without an attachment.
+        """
+        gateway = self._provider("https://api.example/v1")
+        second = self._provider("https://second.example/v1", env="SECOND_KEY")
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                custom_providers={"gateway": gateway, "second": second},
+                disabled_providers=["second"],
+            ),
+        )
+        live = {
+            "gateway": {"baseURL": gateway.base_url, "env": "GATEWAY_KEY"},
+            "second": {"baseURL": second.base_url, "env": "SECOND_KEY"},
+        }
+        # The live config was published with second disabled: its block exists
+        # but the gateway never attached it.
+        live_scope = {"enabled": None, "disabled": ["second"]}
+        cfg.opencode.disabled_providers = []
+
+        results, scripts, upsert, refresh = self._fix(
+            tmp_path,
+            second,
+            live,
+            cfg=cfg,
+            live_scope=live_scope,
+        )
+
+        assert len(results) == 1
+        assert results[0].name == "provider identity"
+        assert results[0].success is False
+        assert "added second" in results[0].details
+        assert "Recreate the sandbox" in results[0].details
+        upsert.assert_not_called()
+        refresh.assert_not_called()
+        assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
+
+    def test_pre_upgrade_scope_less_live_config_requires_recreation(self, tmp_path: Path) -> None:
+        """Without a persisted set or scope evidence, the state is unknown."""
+        from sandboxctl.create import _assert_opencode_live_transition_safe
+        from sandboxctl.openshell import SandboxError
+
+        provider = self._provider("https://api.example/v1")
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": provider}),
+        )
+        profile = Profile(name="mybox", agent="opencode")
+        identity = {"gateway": (provider.base_url, "GATEWAY_KEY")}
+
+        with (
+            patch(
+                "sandboxctl.create.lookup_opencode_provider_attachments",
+                return_value=None,
+            ),
+            patch(
+                "sandboxctl.create._read_opencode_provider_identity",
+                return_value=("ok", identity, None),
+            ),
+        ):
+            with pytest.raises(SandboxError, match="provider-scope recording"):
+                _assert_opencode_live_transition_safe("mybox", cfg, profile)
+
+    def test_pre_upgrade_provider_removal_is_refused(self, tmp_path: Path) -> None:
+        """A live provider missing from the desired set is still a change."""
+        gateway = self._provider("https://api.example/v1")
+        second = self._provider("https://second.example/v1", env="SECOND_KEY")
+        live = {
+            "gateway": {"baseURL": gateway.base_url, "env": "GATEWAY_KEY"},
+            "second": {"baseURL": second.base_url, "env": "SECOND_KEY"},
+        }
+
+        results, _, upsert, refresh = self._fix(tmp_path, gateway, live)
+
+        assert results[0].name == "provider identity"
+        assert results[0].success is False
+        assert "removed second" in results[0].details
+        assert "Recreate the sandbox" in results[0].details
+        upsert.assert_not_called()
+        refresh.assert_not_called()
 
 
 class TestOpenCodeProviderTransitionUnit:

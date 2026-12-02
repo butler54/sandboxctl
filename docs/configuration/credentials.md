@@ -195,9 +195,17 @@ provider add/remove is therefore a recreate operation, not a live push.
 Same-endpoint key rotation is still a live operation. Doctor compares live
 provider ownership before injecting a key and refuses reusing a variable that
 the live config assigns to a different provider or endpoint. For a sandbox
-with no persisted attachment record (pre-upgrade), an absent/unreadable live
-provider identity is unknown and fails closed rather than reporting a
-stale-egress success.
+with no persisted attachment record (pre-upgrade), the declared blocks are not
+treated as attachment evidence: doctor filters them through the provider scope
+published with the live config and refuses any provider change. An absent,
+unreadable, or scope-less live provider identity is unknown and fails closed
+rather than reporting a stale-egress success.
+
+A profile's `[opencode.config]` fragment is merged after the generated provider
+blocks, so its merged `baseURL` and `apiKey` are validated before injection. A
+provider may refine its own endpoint or rotate to a new credential reference,
+but a fragment that assigns another provider's endpoint or credential variable
+is rejected: it would send one provider's key to another provider's endpoint.
 
 ### OpenCode Providers and Models
 

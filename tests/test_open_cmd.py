@@ -29,7 +29,7 @@ from sandboxctl.open_cmd import (
     missing_sandbox_guidance,
     open_sandbox,
 )
-from sandboxctl.openshell import ExecOutcome
+from sandboxctl.openshell import ExecOutcome, SshAliasAmbiguityError
 
 # Assembled at runtime so secret scanners do not flag a literal test credential.
 _TEST_SERVER_PASSWORD = "unit-" + "test-" + "only"
@@ -1714,6 +1714,26 @@ class TestSshSelfHealAfterDiagnose:
         assert "SSH config re-sync for sandbox 'mybox' failed: readonly" in out
         assert "SSH alias is still unreachable after re-sync" in out
 
+    def test_resync_ambiguity_is_fatal_and_does_not_connect(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """A race where ambiguity appears after diagnose must still block connect."""
+        report = self._ssh_unreachable_report()
+        config = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch(
+                "sandboxctl.open_cmd.osh.update_local_ssh_config",
+                side_effect=SshAliasAmbiguityError("mybox", "alias(es) openshell-mybox.default are ambiguous"),
+            ),
+            patch("sandboxctl.open_cmd.osh.sandbox_connect") as mock_connect,
+            pytest.raises(typer.Exit),
+        ):
+            open_sandbox("mybox", config, mode="shell")
+
+        mock_connect.assert_not_called()
+        out = capsys.readouterr().out
+        assert "ambiguous" in out
+
 
 class TestSshHostResync:
     """Missing/stale SSH alias: one re-sync attempt, then an actionable warning."""
@@ -1815,6 +1835,98 @@ class TestSshHostResync:
         assert "sandboxctl doctor mybox" in out
         ssh_cmd = run_mock.call_args.args[0]
         assert ssh_cmd[-1] == "openshell-mybox"
+
+
+class TestAmbiguousSshAlias:
+    """An ambiguous managed alias must block launch, never use the old alias."""
+
+    def test_diagnose_ambiguity_is_fatal_and_skips_vscode(self, capsys: pytest.CaptureFixture[str]) -> None:
+        report = MagicMock(
+            healthy=False,
+            details=["SSH: ambiguous"],
+            recovery_action="none",
+            ssh_alias_ambiguity=(
+                "SSH alias for sandbox 'mybox' is ambiguous: alias(es) openshell-mybox.default are ambiguous."
+            ),
+        )
+        config = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.find_vscode_bin", return_value="/usr/bin/code"),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox.default"),
+            patch("sandboxctl.open_cmd.osh.sandbox_connect") as mock_connect,
+            patch("sandboxctl.open_cmd.osh.update_local_ssh_config") as mock_update,
+            patch("sandboxctl.open_cmd.subprocess.run") as mock_run,
+            pytest.raises(typer.Exit),
+        ):
+            open_sandbox("mybox", config, mode="code")
+
+        mock_run.assert_not_called()
+        mock_connect.assert_not_called()
+        mock_update.assert_not_called()
+        out = capsys.readouterr().out
+        assert "ambiguous" in out
+        assert "not healthy: ssh_alias_ambiguous" in out
+
+    def test_resolve_ambiguity_is_fatal_and_skips_vscode(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Even a healthy report cannot fall back to an alias that resolve rejects."""
+        report = MagicMock(healthy=True, details=[], recovery_action="none", ssh_alias_ambiguity=None)
+        config = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.osh.ensure_ssh_keepalive"),
+            patch(
+                "sandboxctl.open_cmd.resolve_ssh_host",
+                side_effect=SshAliasAmbiguityError("mybox", "alias(es) openshell-mybox.default are ambiguous"),
+            ),
+            patch("sandboxctl.open_cmd.find_vscode_bin", return_value="/usr/bin/code"),
+            patch("sandboxctl.open_cmd.subprocess.run") as mock_run,
+            pytest.raises(typer.Exit),
+        ):
+            open_sandbox("mybox", config, mode="code")
+
+        mock_run.assert_not_called()
+        out = capsys.readouterr().out
+        assert "ambiguous" in out
+
+    def test_resolve_ambiguity_skips_opencode_server_tunnel(self, capsys: pytest.CaptureFixture[str]) -> None:
+        report = MagicMock(healthy=True, details=[], recovery_action="none", ssh_alias_ambiguity=None)
+        config = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.osh.ensure_ssh_keepalive"),
+            patch(
+                "sandboxctl.open_cmd.resolve_ssh_host",
+                side_effect=SshAliasAmbiguityError("mybox", "alias(es) openshell-mybox.default are ambiguous"),
+            ),
+            patch("sandboxctl.open_cmd.subprocess.run") as mock_run,
+            pytest.raises(typer.Exit),
+        ):
+            open_sandbox("mybox", config, mode="opencode-server")
+
+        mock_run.assert_not_called()
+        assert "ambiguous" in capsys.readouterr().out
+
+    def test_non_ambiguous_alias_launches_normally(self, capsys: pytest.CaptureFixture[str]) -> None:
+        report = MagicMock(healthy=True, details=[], recovery_action="none", ssh_alias_ambiguity=None)
+        config = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.osh.ensure_ssh_keepalive"),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox.default"),
+            patch("sandboxctl.open_cmd.find_vscode_bin", return_value="/usr/bin/code"),
+            patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe", return_value="no"),
+            patch("sandboxctl.profile.load_profile", side_effect=FileNotFoundError),
+            patch("sandboxctl.open_cmd.osh.sandbox_connect") as mock_connect,
+        ):
+            open_sandbox("mybox", config, mode="code")
+
+        mock_connect.assert_called_once_with("mybox", editor="vscode")
+        assert "ambiguous" not in capsys.readouterr().out
 
 
 class TestMissingSandboxGuidance:

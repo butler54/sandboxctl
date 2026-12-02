@@ -119,6 +119,9 @@ class HealthReport:
     # A failed Starting-phase wedge recovery must stay unhealthy even when a
     # later SSH liveness probe succeeds: the supervisor is still disconnected.
     wedge_recovery_failed: bool = False
+    # Non-None when the managed SSH alias is ambiguous: the alias may resolve
+    # to a different sandbox, so open/health must not use it.
+    ssh_alias_ambiguity: str | None = None
 
     @property
     def healthy(self) -> bool:
@@ -129,6 +132,7 @@ class HealthReport:
             and self.container_state == ContainerState.RUNNING
             and self.ssh_reachable
             and not self.wedge_recovery_failed
+            and self.ssh_alias_ambiguity is None
         )
 
 
@@ -448,7 +452,18 @@ def resolve_ssh_host(sandbox_name: str, timeout: int = 5) -> str | None:
     OpenShell has used both a bare host alias (openshell-{name}) and a
     workspace-scoped one (openshell-{name}.{workspace}) across versions, so we
     probe both and return whichever one is live.
+
+    Raises ``SshAliasAmbiguityError`` when the managed alias cannot be
+    attributed to this sandbox: an ambiguous old block may point at a
+    different sandbox with a colliding name, so it must never be probed or
+    used (VS Code, tunnels, extension installs).
     """
+    from sandboxctl import openshell as osh
+
+    reason = osh.ssh_alias_ambiguity(sandbox_name)
+    if reason is not None:
+        raise osh.SshAliasAmbiguityError(sandbox_name, reason)
+
     for ssh_host in (f"openshell-{sandbox_name}.default", f"openshell-{sandbox_name}"):
         try:
             # Accepted risk: StrictHostKeyChecking=no — health probe only, not data channel
@@ -1170,11 +1185,21 @@ def diagnose(sandbox_name: str, auto_recover: bool = True) -> HealthReport:
         details.append("Container not found (no matching podman container)")
 
     ssh_ok = False
+    ssh_alias_ambiguity: str | None = None
     if container_state == ContainerState.RUNNING:
-        ssh_ok = check_ssh_connectivity(sandbox_name)
-        details.append(f"SSH: {'reachable' if ssh_ok else 'unreachable'}")
-        if not ssh_ok:
-            details.append("Container is running but SSH failed — may still be starting up")
+        from sandboxctl import openshell as osh
+
+        try:
+            ssh_ok = check_ssh_connectivity(sandbox_name)
+        except osh.SshAliasAmbiguityError as exc:
+            # Fatal: an ambiguous alias may resolve to a different sandbox.
+            # Do not probe or reuse it; surface the actionable guidance.
+            ssh_alias_ambiguity = str(exc)
+            details.append(f"SSH: {exc}")
+        else:
+            details.append(f"SSH: {'reachable' if ssh_ok else 'unreachable'}")
+            if not ssh_ok:
+                details.append("Container is running but SSH failed — may still be starting up")
 
     return HealthReport(
         sandbox_name=sandbox_name,
@@ -1186,4 +1211,5 @@ def diagnose(sandbox_name: str, auto_recover: bool = True) -> HealthReport:
         recovery_action=recovery_action,
         details=details,
         wedge_recovery_failed=wedge_recovery_failed,
+        ssh_alias_ambiguity=ssh_alias_ambiguity,
     )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -31,7 +32,7 @@ from sandboxctl.health import (
     resolve_ssh_host,
     resolve_wedge_containers,
 )
-from sandboxctl.openshell import SandboxError
+from sandboxctl.openshell import SandboxError, SshAliasAmbiguityError
 
 
 class TestGatewayState:
@@ -378,6 +379,25 @@ class TestDiagnose:
             assert report.healthy is True
             assert report.recovery_action == "none"
 
+    def test_ssh_alias_ambiguity_is_reported_and_fatal(self) -> None:
+        """diagnose records the ambiguity and never marks the sandbox healthy."""
+        with (
+            patch("sandboxctl.health.check_gateway_state", return_value=GatewayState.RUNNING),
+            patch("sandboxctl.health.check_compute_state", return_value=ComputeState.RUNNING),
+            patch("sandboxctl.health.check_gateway_api_state", return_value=GatewayApiState.RUNNING),
+            patch("sandboxctl.health.check_container_state", return_value=ContainerState.RUNNING),
+            patch(
+                "sandboxctl.health.check_ssh_connectivity",
+                side_effect=SshAliasAmbiguityError("test", "alias(es) openshell-test.default are ambiguous"),
+            ),
+        ):
+            report = diagnose("test")
+
+        assert report.healthy is False
+        assert report.ssh_alias_ambiguity is not None
+        assert "ambiguous" in report.ssh_alias_ambiguity
+        assert any("Refusing to use it" in detail for detail in report.details)
+
     def test_gateway_resolution_error_is_explicit_not_an_active_gateway_fallback(self) -> None:
         """A stale/unresolvable association must raise, never silently use the active gateway."""
         with patch(
@@ -591,6 +611,48 @@ class TestSshConnectivity:
         with patch("sandboxctl.health._run") as mock:
             mock.return_value = MagicMock(returncode=1, stdout="")
             assert resolve_ssh_host("test") is None
+
+    def test_resolve_ssh_host_raises_on_ambiguous_alias(self) -> None:
+        """An ambiguous alias is never probed: it may target another sandbox."""
+        with (
+            patch(
+                "sandboxctl.openshell.ssh_alias_ambiguity",
+                return_value="alias(es) openshell-test.default are ambiguous",
+            ),
+            patch("sandboxctl.health._run") as mock_run,
+            pytest.raises(SshAliasAmbiguityError, match="ambiguous"),
+        ):
+            resolve_ssh_host("test")
+
+        mock_run.assert_not_called()
+
+    def test_check_ssh_connectivity_propagates_ambiguity(self) -> None:
+        with (
+            patch(
+                "sandboxctl.openshell.ssh_alias_ambiguity",
+                return_value="alias(es) openshell-test.default are ambiguous",
+            ),
+            patch("sandboxctl.health._run") as mock_run,
+            pytest.raises(SshAliasAmbiguityError),
+        ):
+            check_ssh_connectivity("test")
+
+        mock_run.assert_not_called()
+
+    def test_resolve_ssh_host_blocks_unmarked_dotted_config_entry(self, tmp_path: Path) -> None:
+        """Filesystem-level: the real ssh_config ambiguity blocks the probe."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        (config_dir / "ssh_config").write_text("Host openshell-test.default\n  HostName 10.0.0.9\n")
+
+        with (
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            patch("sandboxctl.health._run") as mock_run,
+            pytest.raises(SshAliasAmbiguityError, match="ambiguous"),
+        ):
+            resolve_ssh_host("test")
+
+        mock_run.assert_not_called()
 
 
 class TestRecoveryFunctions:

@@ -9,6 +9,7 @@ import pytest
 
 from sandboxctl.openshell import (
     SandboxError,
+    SshAliasAmbiguityError,
     ensure_ssh_keepalive,
     gateway_status,
     provider_create,
@@ -22,6 +23,7 @@ from sandboxctl.openshell import (
     sandbox_list,
     sandbox_ssh_config,
     sandbox_wait_deleted,
+    ssh_alias_ambiguity,
     update_local_ssh_config,
 )
 
@@ -429,7 +431,7 @@ class TestUpdateLocalSshConfig:
             with (
                 patch("sandboxctl.openshell.sandbox_ssh_config", return_value=snippet),
                 patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
-                pytest.warns(UserWarning, match="ambiguous"),
+                pytest.raises(SshAliasAmbiguityError, match="ambiguous"),
             ):
                 update_local_ssh_config(name)
 
@@ -530,7 +532,7 @@ class TestUpdateLocalSshConfig:
                 return_value="Host openshell-test.default\n  HostName 127.0.0.1\n  Port 2222\n",
             ),
             patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
-            pytest.warns(UserWarning, match="ambiguous"),
+            pytest.raises(SshAliasAmbiguityError, match="ambiguous"),
         ):
             update_local_ssh_config("test")
 
@@ -555,7 +557,7 @@ class TestUpdateLocalSshConfig:
                 return_value="Host openshell-foo.default\n  HostName 127.0.0.1\n  Port 1111\n",
             ),
             patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
-            pytest.warns(UserWarning, match="already owned by sandbox 'foo.default'"),
+            pytest.raises(SshAliasAmbiguityError, match="already owned by sandbox 'foo.default'"),
         ):
             update_local_ssh_config("foo")
 
@@ -681,7 +683,7 @@ class TestUpdateLocalSshConfig:
                 return_value="Host openshell-test\n  HostName 127.0.0.3\n",
             ),
             patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
-            pytest.warns(UserWarning, match="multiple managed Host blocks"),
+            pytest.raises(SshAliasAmbiguityError, match="multiple managed Host blocks"),
         ):
             update_local_ssh_config("test")
 
@@ -720,7 +722,7 @@ class TestUpdateLocalSshConfig:
                 return_value="Host openshell-test\n  HostName 127.0.0.2\n",
             ),
             patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
-            pytest.warns(UserWarning, match="unparsable Host line"),
+            pytest.raises(SshAliasAmbiguityError, match="unparsable Host line"),
         ):
             update_local_ssh_config("test")
 
@@ -744,6 +746,57 @@ class TestUpdateLocalSshConfig:
             update_local_ssh_config("test")
 
         assert config_path.read_text() == original
+
+
+class TestSshAliasAmbiguityDetection:
+    """Read-only detection used by open/health before using an alias."""
+
+    def _write_config(self, tmp_path: Path, content: str) -> Path:
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        config_path.write_text(content)
+        return config_path
+
+    def test_missing_config_is_not_ambiguous(self, tmp_path: Path) -> None:
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            assert ssh_alias_ambiguity("test") is None
+
+    def test_unmarked_dotted_alias_is_ambiguous(self, tmp_path: Path) -> None:
+        original = "Host openshell-test.default\n  HostName 10.0.0.9\n  Port 9999\n"
+        config_path = self._write_config(tmp_path, original)
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            reason = ssh_alias_ambiguity("test")
+
+        assert reason is not None
+        assert "ambiguous" in reason
+        # Read-only: detection never rewrites the file.
+        assert config_path.read_text() == original
+
+    def test_marked_exact_alias_is_not_ambiguous(self, tmp_path: Path) -> None:
+        self._write_config(
+            tmp_path,
+            "Host openshell-test.default\n  # sandboxctl-managed-sandbox: test\n  HostName 10.0.0.9\n  Port 9999\n",
+        )
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            assert ssh_alias_ambiguity("test") is None
+
+    def test_legacy_unmarked_bare_alias_is_not_ambiguous(self, tmp_path: Path) -> None:
+        """The un-dotted bare alias uniquely names one sandbox."""
+        self._write_config(tmp_path, "Host openshell-test\n  HostName 10.0.0.9\n  Port 9999\n")
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            assert ssh_alias_ambiguity("test") is None
+
+    def test_alias_owned_by_dotted_sandbox_is_ambiguous(self, tmp_path: Path) -> None:
+        self._write_config(
+            tmp_path,
+            "Host openshell-test.default\n  # sandboxctl-managed-sandbox: test.default\n  HostName 10.0.0.9\n",
+        )
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            reason = ssh_alias_ambiguity("test")
+
+        assert reason is not None
+        assert "already owned by sandbox 'test.default'" in reason
 
 
 class TestEnsureSshKeepalive:

@@ -1292,7 +1292,18 @@ def check_inbound_ssh(sandbox_name: str) -> CheckResult:
     """
     from sandboxctl.health import resolve_ssh_host
 
-    alias = resolve_ssh_host(sandbox_name)
+    try:
+        alias = resolve_ssh_host(sandbox_name)
+    except osh.SshAliasAmbiguityError as exc:
+        return CheckResult(
+            passed=False,
+            name="Inbound SSH",
+            details=str(exc),
+            fix_hint=(
+                "Remove the ambiguous Host block or add a "
+                "'# sandboxctl-managed-sandbox: <name>' ownership marker in ~/.config/openshell/ssh_config"
+            ),
+        )
     if alias is not None:
         return CheckResult(
             passed=True,
@@ -1315,6 +1326,12 @@ def fix_inbound_ssh(sandbox_name: str) -> FixResult:
     try:
         osh.update_local_ssh_config(sandbox_name)
         osh.ensure_ssh_keepalive()
+    except osh.SshAliasAmbiguityError as exc:
+        return FixResult(
+            success=False,
+            name="Inbound SSH",
+            details=str(exc),
+        )
     except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix
         return FixResult(
             success=False,
@@ -1324,7 +1341,10 @@ def fix_inbound_ssh(sandbox_name: str) -> FixResult:
 
     from sandboxctl.health import resolve_ssh_host
 
-    alias = resolve_ssh_host(sandbox_name)
+    try:
+        alias = resolve_ssh_host(sandbox_name)
+    except osh.SshAliasAmbiguityError as exc:
+        return FixResult(success=False, name="Inbound SSH", details=str(exc))
     if alias is not None:
         return FixResult(
             success=True,

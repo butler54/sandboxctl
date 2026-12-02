@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.6.7 (2026-12-02)
+
+### Bug Fixes
+
+- **create**: Decode json before filtering mlflow plugin entries
+  ([`4eb118e`](https://github.com/butler54/sandboxctl/commit/4eb118eb4314eac1a98551a80fe86b967b73fa6a))
+
+
 ## v2.6.6 (2026-12-02)
 
 ### Bug Fixes

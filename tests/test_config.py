@@ -152,17 +152,25 @@ def test_opencode_allows_distinct_normalized_account_aliases() -> None:
     assert cfg.openai_accounts == ["work-us", "home_us"]
 
 
-def test_opencode_rejects_account_generated_custom_provider_id_collision() -> None:
-    """A custom id may not shadow an account's generated provider block."""
-    from sandboxctl.config import CustomProviderConfig, OpencodeConfig
+def test_opencode_config_load_allows_account_provider_id_for_pi(tmp_path: Path) -> None:
+    """The account/custom id collision is OpenCode-only, not a generic load rule.
 
-    provider = CustomProviderConfig(base_url="https://custom.example/v1", models=["m"])
-    with pytest.raises(ValueError, match="collides with the provider id generated"):
-        OpencodeConfig(openai_accounts=["work"], custom_providers={"openai-work": provider})
+    pi keeps the account's built-in ``openai`` entry and a custom provider in
+    distinct provider namespaces, so ``work`` + ``openai-work`` is a valid pi
+    configuration. OpenCode create/doctor staging enforces the collision.
+    """
+    (tmp_path / "config.toml").write_text(
+        '[opencode]\nopenai_accounts = ["work"]\n'
+        "[opencode.custom_providers.openai-work]\n"
+        'base_url = "https://custom.example/v1"\n'
+        'models = ["m"]\n'
+        'api_key_env = "CUSTOM_KEY"\n'
+    )
 
-    # The collision is checked on the normalized id, not the raw account name.
-    with pytest.raises(ValueError, match="collides with the provider id generated"):
-        OpencodeConfig(openai_accounts=["work.us"], custom_providers={"openai-work-us": provider})
+    cfg = load_config(config_dir=tmp_path)
+
+    assert cfg.opencode.openai_accounts == ["work"]
+    assert list(cfg.opencode.custom_providers) == ["openai-work"]
 
 
 def test_opencode_allows_account_and_unrelated_custom_provider() -> None:

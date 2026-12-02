@@ -324,6 +324,28 @@ def _stage_pi(
 
 
 class TestGeneratePiModels:
+    def test_account_and_custom_provider_with_same_alias_are_distinct(self, tmp_path: Path) -> None:
+        """pi stages account ``work`` and custom provider ``openai-work`` separately.
+
+        The two names share an OpenCode provider id, but pi represents the
+        account as its built-in ``openai`` entry and the custom provider as
+        its own id, so the config must load and stage without a collision.
+        """
+        custom = CustomProviderConfig(
+            base_url="https://custom.example/v1",
+            models=["m"],
+            api_key_env="CUSTOM_KEY",
+        )
+        config = _pi_config(tmp_path, {"openai-work": custom}, openai_accounts=["work"])
+        profile = Profile(name="pi", agent="pi")
+
+        staged, models, _settings, _stage_dir, _home = _stage_pi(tmp_path, config, profile)
+
+        assert staged >= 2
+        assert set(models["providers"]) == {"openai", "openai-work"}
+        assert models["providers"]["openai"]["apiKey"] == "${OPENAI_API_KEY}"
+        assert models["providers"]["openai-work"]["baseUrl"] == custom.base_url
+
     def test_generates_only_enabled_providers(self, tmp_path: Path) -> None:
         """Host providers are never copied; only the enabled provider is generated."""
         host_models = json.dumps(

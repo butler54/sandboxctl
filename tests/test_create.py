@@ -2888,20 +2888,20 @@ class TestAssociationPreflight:
         """A custom provider may not shadow an account's generated provider block."""
         from sandboxctl.config import OpencodeConfig, SandboxctlConfig
 
+        # Generic config load permits this pair (it is valid for pi); the
+        # OpenCode create path must still reject it before provisioning.
         config = SandboxctlConfig(
             config_dir=tmp_path,
             opencode=OpencodeConfig(
                 openai_accounts=["work"],
                 custom_providers={
+                    "openai-work": CustomProviderConfig(
+                        base_url="https://custom.example/v1",
+                        models=["m"],
+                    ),
                     "gateway": CustomProviderConfig(base_url="https://gateway.example/v1", models=["m"]),
                 },
             ),
-        )
-        # Simulate a config mutated after construction so the create-level
-        # guard (not only the model validator) is exercised.
-        config.opencode.custom_providers["openai-work"] = CustomProviderConfig(
-            base_url="https://custom.example/v1",
-            models=["m"],
         )
         profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))
 

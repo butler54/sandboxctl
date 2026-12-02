@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.7.0 (2026-12-02)
+
+### Features
+
+- **pi**: Support any enabled custom provider
+  ([`39b69b8`](https://github.com/butler54/sandboxctl/commit/39b69b809be7be19f3a614a1cf38408ed22fad1e))
+
+
 ## v2.6.21 (2026-12-02)
 
 ### Bug Fixes

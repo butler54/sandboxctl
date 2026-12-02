@@ -3128,6 +3128,162 @@ class TestOpenCodeProviderIdentityTransition:
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
 
+    def test_missing_record_disabling_last_provider_requires_recreation_before_any_write(self, tmp_path: Path) -> None:
+        """A scope disable of the last provider leaves its attachment behind.
+
+        The provider block stays declared in the generated patch, so comparing
+        removals against declarations misses it; the desired *attached* set no
+        longer contains it.
+        """
+        gateway = self._provider("https://api.example/v1")
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": gateway}),
+        )
+        profile = Profile(
+            name="mybox",
+            agent="opencode",
+            opencode=OpencodeProfileConfig(disabled_providers=["gateway"]),
+        )
+        live = {"gateway": {"baseURL": gateway.base_url, "env": "GATEWAY_KEY"}}
+
+        results, scripts, upsert, refresh = self._fix(
+            tmp_path,
+            gateway,
+            live,
+            checks=[],
+            cfg=cfg,
+            profile=profile,
+            live_scope={"enabled": None, "disabled": ["gateway"]},
+        )
+
+        assert len(results) == 1
+        assert results[0].name == "provider identity"
+        assert results[0].success is False
+        assert "would remove or disable" in results[0].details
+        assert "gateway" in results[0].details
+        assert "Recreate the sandbox" in results[0].details
+        upsert.assert_not_called()
+        refresh.assert_not_called()
+        assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
+
+    def test_untrusted_record_disabling_last_provider_requires_recreation_before_any_write(
+        self, tmp_path: Path
+    ) -> None:
+        """A legacy record cannot prove a scope disable of the last provider safe."""
+        gateway = self._provider("https://api.example/v1")
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": gateway}),
+        )
+        store = tmp_path / "sandboxes.json"
+        store.write_text(
+            json.dumps(
+                {
+                    "sandboxes": {
+                        "mybox": {
+                            "profile": "mybox",
+                            "agent": "opencode",
+                            "opencode_provider_attachments": json.dumps(
+                                {"gateway": {"baseURL": gateway.base_url, "env": "GATEWAY_KEY"}}
+                            ),
+                        }
+                    }
+                }
+            )
+        )
+        profile = Profile(
+            name="mybox",
+            agent="opencode",
+            opencode=OpencodeProfileConfig(disabled_providers=["gateway"]),
+        )
+        live = {"gateway": {"baseURL": gateway.base_url, "env": "GATEWAY_KEY"}}
+
+        results, scripts, upsert, refresh = self._fix(
+            tmp_path,
+            gateway,
+            live,
+            checks=[],
+            cfg=cfg,
+            profile=profile,
+            live_scope={"enabled": None, "disabled": ["gateway"]},
+        )
+
+        assert len(results) == 1
+        assert results[0].name == "provider identity"
+        assert results[0].success is False
+        assert "attachment state is unknown" in results[0].details
+        assert "would remove or disable" in results[0].details
+        assert "Recreate the sandbox" in results[0].details
+        upsert.assert_not_called()
+        refresh.assert_not_called()
+        assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
+
+    def test_trusted_record_disabling_attached_provider_requires_recreation(self, tmp_path: Path) -> None:
+        """Trusted transitions keep the existing rule: an attached provider cannot vanish."""
+        gateway = self._provider("https://api.example/v1")
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": gateway}),
+        )
+        self._record(cfg, {"gateway": (gateway.base_url, "GATEWAY_KEY")})
+        profile = Profile(
+            name="mybox",
+            agent="opencode",
+            opencode=OpencodeProfileConfig(disabled_providers=["gateway"]),
+        )
+        live = {"gateway": {"baseURL": gateway.base_url, "env": "GATEWAY_KEY"}}
+
+        results, _, upsert, refresh = self._fix(
+            tmp_path,
+            gateway,
+            live,
+            checks=[],
+            cfg=cfg,
+            profile=profile,
+            live_scope={"enabled": None, "disabled": ["gateway"]},
+        )
+
+        assert results[0].name == "provider identity"
+        assert results[0].success is False
+        assert "removed gateway" in results[0].details
+        upsert.assert_not_called()
+        refresh.assert_not_called()
+
+    def test_trusted_record_safe_disable_of_unattached_provider_is_allowed(self, tmp_path: Path) -> None:
+        """Disabling a provider the record proves was never attached stays live-safe."""
+        gateway = self._provider("https://api.example/v1")
+        second = self._provider("https://second.example/v1", env="SECOND_KEY")
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": gateway, "second": second}),
+        )
+        self._record(cfg, {"gateway": (gateway.base_url, "GATEWAY_KEY")})
+        profile = Profile(
+            name="mybox",
+            agent="opencode",
+            opencode=OpencodeProfileConfig(disabled_providers=["second"]),
+        )
+        live = {
+            "gateway": {"baseURL": gateway.base_url, "env": "GATEWAY_KEY"},
+            "second": {"baseURL": second.base_url, "env": "SECOND_KEY"},
+        }
+        refresh = MagicMock()
+
+        results, _, _, refresh = self._fix(
+            tmp_path,
+            gateway,
+            live,
+            checks=[],
+            refresh=refresh,
+            cfg=cfg,
+            profile=profile,
+            live_scope={"enabled": None, "disabled": ["second"]},
+        )
+
+        assert all(result.success for result in results)
+        refresh.assert_called_once_with("mybox", ANY, ANY, check_live_transition=True)
+
     def test_no_trusted_record_rejects_provider_declared_in_live_patch(self, tmp_path: Path) -> None:
         """Without an attachment record, a declared live block is not evidence.
 

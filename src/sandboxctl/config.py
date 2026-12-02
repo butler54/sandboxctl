@@ -296,7 +296,12 @@ class OpencodeConfig(_SubConfig):
         invalid_ids = [pid for pid in self.custom_providers if not id_pattern.fullmatch(pid)]
         if invalid_ids:
             raise ValueError(f"Invalid custom provider id(s): {', '.join(invalid_ids)}")
-        validate_openai_provider_id_collisions(self.openai_accounts, self.custom_providers)
+        # An account alias and a custom provider id are only ambiguous on the
+        # OpenCode path (generated ``openai-<account>`` blocks share its
+        # provider namespace). pi treats the account as a built-in ``openai``
+        # entry and each custom provider as a distinct provider, so the
+        # collision is enforced at OpenCode create/doctor staging rather than
+        # here, where it would reject an otherwise valid pi-only config.
         for pid, provider in self.custom_providers.items():
             parsed = urlparse(provider.base_url)
             if parsed.scheme != "https" or not parsed.hostname:

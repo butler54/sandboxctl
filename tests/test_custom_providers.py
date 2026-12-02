@@ -428,7 +428,7 @@ network_policies:
         config = _config_with_custom_providers(tmp_path)
         profile = Profile(name="pi", agent="pi")
         resolved = resolved_custom_providers(config.opencode)["my-llm"]
-        expected = pi_versioned_api_key_env(resolved.api_key_env, resolved.base_url)
+        expected = pi_versioned_api_key_env(resolved.api_key_env, resolved.base_url, resolved.id)
 
         def credential_for(service: str, account: str) -> str | None:
             return "sk-custom" if service == "sandboxctl-my-llm-api-key" else None
@@ -988,7 +988,7 @@ class TestCustomProvidersCheck:
         )
         profile = Profile(name="pi", agent="pi")
         resolved = resolved_custom_providers(config.opencode)["my-llm"]
-        expected = pi_versioned_api_key_env(resolved.api_key_env, resolved.base_url)
+        expected = pi_versioned_api_key_env(resolved.api_key_env, resolved.base_url, resolved.id)
 
         with (
             patch("sandboxctl.doctor.get_credential", return_value="sk-x"),

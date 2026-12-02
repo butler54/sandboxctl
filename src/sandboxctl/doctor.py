@@ -1850,7 +1850,9 @@ def fix_sandbox_credentials(
 
     try:
         from sandboxctl.create import (
+            PiConfigCommitError,
             _assert_pi_auth_store_safe,
+            _assert_pi_live_transition_safe,
             _detect_pi_version,
             _effective_custom_providers,
             _inject_pi_openai_account_secrets,
@@ -1919,7 +1921,7 @@ def fix_sandbox_credentials(
     if agent == "pi" and profile is not None:
         pi_version = _detect_pi_version(sandbox_name)
         try:
-            _plan_pi_staging(
+            plan = _plan_pi_staging(
                 Path.home() / ".pi" / "agent",
                 config,
                 profile,
@@ -1928,6 +1930,12 @@ def fix_sandbox_credentials(
                 # image's release against the pinned catalog.
                 pi_version=pi_version if pi_version is not None else "",
             )
+            # The gateway attached this sandbox's providers and egress rules
+            # at creation time. An endpoint or provider-identity change cannot
+            # be applied live: pushing the new config would report success
+            # while the gateway still uses the old credential name/endpoint.
+            # Refuse before any credential is injected or config published.
+            _assert_pi_live_transition_safe(sandbox_name, plan.models)
             _require_pi_openai_account_credential(config, profile)
             # pi's own credential store owns a provider id before the
             # generated ${ENV} reference. Refuse before any credential check
@@ -2077,19 +2085,44 @@ def fix_sandbox_credentials(
                         pi_version if pi_version is not None else "",
                     )
                     _inject_pi_openai_account_secrets(sandbox_name, config, profile)
-                except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix
+                except PiConfigCommitError as exc:
+                    if exc.outcome == "rolled-back":
+                        outcome_text = (
+                            "The commit script verified rollback: models.json/settings.json are "
+                            "their previous contents and still use the previous credential references."
+                        )
+                    elif exc.outcome == "committed":
+                        outcome_text = (
+                            "models.json/settings.json were already committed, so the live pair now "
+                            "uses the new config; the failure happened afterwards."
+                        )
+                    else:
+                        outcome_text = (
+                            "Rollback was not verified. Inspect /sandbox/.pi/agent before relying on "
+                            "the previous credential references."
+                        )
                     results.append(
                         FixResult(
                             success=False,
                             name="pi config",
                             details=(
                                 f"pi agent config re-stage failed: {exc}. Provider credentials were "
-                                "already refreshed, but models.json/settings.json are committed "
-                                "atomically, so the live pair was rolled back unchanged and still uses "
-                                "its previous credential references. Re-run "
-                                "`sandboxctl doctor --fix` after fixing the error, or recreate the "
-                                "sandbox. If the endpoint changed, restart or re-source running pi "
-                                "sessions so they see the new versioned credential variable."
+                                f"already refreshed. {outcome_text} Re-run `sandboxctl doctor --fix` "
+                                "after fixing the error, or recreate the sandbox."
+                            ),
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix
+                    results.append(
+                        FixResult(
+                            success=False,
+                            name="pi config",
+                            details=(
+                                f"pi agent config re-stage failed before commit: {exc}. Provider "
+                                "credentials were already refreshed, but no config was committed, so "
+                                "the live pair was not replaced and still uses its previous "
+                                "credential references. Re-run `sandboxctl doctor --fix` after fixing "
+                                "the error, or recreate the sandbox."
                             ),
                         )
                     )

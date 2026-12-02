@@ -153,27 +153,37 @@ provider — see *Single source for model lists* in the
 ### pi Provider Credentials (endpoint-versioned)
 
 For `agent = "pi"` sandboxes, the generated `~/.pi/agent/models.json` does not
-reference the configured `api_key_env` verbatim. sandboxctl derives an
-endpoint-specific name instead:
+reference the configured `api_key_env` verbatim. sandboxctl derives a
+provider- and endpoint-specific name instead:
 
 ```
-PI_<PROVIDER>_<first8hex(sha256(normalized base_url))>_API_KEY
+PI_<PROVIDER_ID>_<API_KEY_ENV>_<provider-hash>_<endpoint-hash>_API_KEY
 ```
 
-`<PROVIDER>` comes from `api_key_env` (default `<ID>_API_KEY`) with a trailing
-`_API_KEY` or `_KEY` removed. Normalization lowercases the scheme and host,
-drops a redundant `:443`, and strips a trailing path slash; the path and query
-remain part of the identity. The same endpoint always yields the same name, and
-changing the endpoint always yields a different one.
+`<PROVIDER_ID>` is the canonical id from
+`[opencode.custom_providers.<id>]`; its exact spelling is also digested so two
+ids that sanitize to the same token still cannot share a variable.
+`<API_KEY_ENV>` is the full configured `api_key_env`, so `SHARED_KEY` and
+`SHARED_API_KEY` remain distinct identities. Endpoint normalization lowercases
+the scheme and host, drops a redundant `:443`, and strips a trailing path
+slash; the path and query remain part of the identity. The same provider and
+endpoint always yield the same name, and changing either always yields a
+different one.
 
-This makes credential transitions safe: after an endpoint change the new config
-references a variable the old shell does not have, so a stale session fails
-closed instead of sending the previous provider's key to the new endpoint.
-Restart or re-source running sessions to pick up the new export. A safe
-transition is allowed; the one unsafe legacy shape — the same credential
-reference used for a different endpoint — is refused with guidance to recreate
-the sandbox. opencode credentials are unchanged and keep `api_key_env`
-verbatim.
+Derived-name uniqueness is enforced across **all configured** providers,
+including ones disabled for the current profile, because a later profile switch
+can bring a disabled provider into scope.
+
+**Running sandboxes require recreation for endpoint or provider-identity
+changes.** OpenShell attaches a sandbox's providers and derives their egress
+rules at creation time. A live `doctor --fix` / re-push can update the files
+and rotate the secret behind an existing variable, but it cannot rename the
+attached provider's credential or retarget its egress rule. sandboxctl
+therefore refuses an endpoint change, a credential-reference change, or a
+provider add/remove on a running sandbox with explicit "recreate the sandbox"
+guidance, before publishing any config. Same-endpoint key rotation keeps the
+provider id, endpoint, and variable name, so it still applies live. opencode
+credentials are unchanged and keep `api_key_env` verbatim.
 
 ### OpenCode Providers and Models
 

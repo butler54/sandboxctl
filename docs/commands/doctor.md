@@ -90,19 +90,29 @@ injection fails, doctor aborts before the push and revocation, so the live
 config still matches its old credentials.
 
 The pi config push is atomic: models.json and settings.json are uploaded to a
-private staging directory and committed together with rollback, so a failed
-settings write never leaves a half-updated agent directory. If the push fails
-after credentials were refreshed, both files are rolled back unchanged and
-doctor reports that the live pair still uses its previous references. Re-run
-after fixing the error, or recreate the sandbox.
+private staging directory and committed together with rollback. The rollback
+journal records each file **before** it is moved. Doctor reports the actual
+outcome:
 
-pi custom-provider credentials are named by endpoint (see
-[pi provider credentials](../configuration/credentials.md#pi-provider-credentials-endpoint-versioned)),
-so a changed endpoint always produces a new variable. Already-running shells
-keep their old environment (`.bashrc` is read only at shell start): restart or
-re-source them (`exec bash`). A session that started before the change cannot
-see the new variable and fails closed — it never falls back to the previous
-endpoint's key.
+- **rolled back** — the commit script verified every touched file was restored;
+  the live pair is its previous contents.
+- **committed** — the files were committed and a later step failed; the live
+  pair already uses the new config.
+- **unknown** — rollback could not be verified; inspect
+  `/sandbox/.pi/agent` before relying on the previous credential references.
+
+Re-run after fixing the error, or recreate the sandbox.
+
+pi custom-provider credentials are named by provider and endpoint (see
+[pi provider credentials](../configuration/credentials.md#pi-provider-credentials-endpoint-versioned)).
+OpenShell attaches a sandbox's providers and egress rules at creation time, so
+`doctor --fix` refuses an endpoint change, a credential-reference change, or a
+provider add/remove on a running sandbox and tells you to recreate it. This
+happens before credentials are injected or config is published, so a reported
+success can never leave a stale egress rule behind. Same-endpoint key rotation
+keeps the same variable name and still applies live. For a rotated key,
+already-running shells keep their old environment (`.bashrc` is read only at
+shell start): restart or re-source them (`exec bash`).
 
 Agent identity comes from the agent persisted in the sandbox association at
 creation. Only an explicit `policy sync --profile <profile> --repair-agent`

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
 import zlib
@@ -16,6 +17,7 @@ import yaml
 from sandboxctl.config import (
     CustomProviderConfig,
     OpencodeConfig,
+    ResolvedCustomProvider,
     SandboxctlConfig,
     load_config,
     resolved_custom_providers,
@@ -36,7 +38,9 @@ from sandboxctl.doctor import CustomProvidersCheck
 from sandboxctl.models import OpencodeProfileConfig, Profile
 from sandboxctl.openshell import _PROVIDER_IDENTITY_LABEL, ProviderIdentity, SandboxError
 from sandboxctl.provider_profiles import (
+    OPEN_SHELL_PROVIDER_ID_MAX_LENGTH,
     PROVIDER_GATEWAY_ID_VERSION,
+    bounded_provider_id,
     custom_provider_profile,
     kebab_provider_id,
 )
@@ -335,6 +339,118 @@ def _config_with_custom_providers(tmp_path: Path) -> MagicMock:
     )
     config.opencode = OpencodeConfig(custom_providers={"my-llm": MY_LLM})
     return config
+
+
+def _resolved_provider(provider_id: str) -> ResolvedCustomProvider:
+    """A provider object for ids that config validation would not accept."""
+    return ResolvedCustomProvider(
+        id=provider_id,
+        display_name="Long Provider",
+        base_url="https://example.openai.azure.com/v1",
+        models=(),
+        api_key_env="LONG_PROVIDER_API_KEY",
+        keychain_service="sandboxctl-long-api-key",
+    )
+
+
+class TestBoundedProviderIds:
+    """Generated ids must fit OpenShell 0.1.7's 64-char provider-type limit."""
+
+    def test_reported_azure_pi_name_is_bounded(self) -> None:
+        """``azure_openai_enterprise_proxy`` previously generated 65 chars."""
+        provider = _resolved_provider("azure_openai_enterprise_proxy")
+        env_var = pi_versioned_api_key_env(provider.api_key_env, provider.base_url, provider.id)
+        name = provider_gateway_name(provider, "pi", env_var)
+
+        assert len(name) == OPEN_SHELL_PROVIDER_ID_MAX_LENGTH
+        assert name.startswith("azure-openai-enterprise-proxy")
+        # The identity-bearing suffix survives, so two identities cannot
+        # collapse just because their readable prefixes were truncated.
+        payload = f"{PROVIDER_GATEWAY_ID_VERSION}\0pi\0{provider.id}\0{env_var}".encode()
+        digest = f"{zlib.crc32(payload):08x}{zlib.crc32(payload[::-1]):08x}"
+        assert name.endswith(f"-pi-v{PROVIDER_GATEWAY_ID_VERSION}-{digest}")
+        assert name == provider_gateway_name(provider, "pi", env_var)
+
+    def test_exact_boundary_is_untouched_and_over_boundary_is_bounded(self) -> None:
+        at_limit = "a" * OPEN_SHELL_PROVIDER_ID_MAX_LENGTH
+        over_limit = "a" * (OPEN_SHELL_PROVIDER_ID_MAX_LENGTH + 1)
+        assert bounded_provider_id(at_limit) == at_limit
+        assert len(bounded_provider_id(over_limit)) == OPEN_SHELL_PROVIDER_ID_MAX_LENGTH
+        assert bounded_provider_id(over_limit) != at_limit
+        assert bounded_provider_id(over_limit) == bounded_provider_id(over_limit)
+
+        at_limit_provider = _resolved_provider(at_limit)
+        assert provider_gateway_name(at_limit_provider, "opencode", at_limit_provider.api_key_env) == at_limit
+        over_provider = _resolved_provider(over_limit)
+        bounded = provider_gateway_name(over_provider, "opencode", over_provider.api_key_env)
+        assert len(bounded) == OPEN_SHELL_PROVIDER_ID_MAX_LENGTH
+
+    def test_over_limit_ids_stay_unique_and_stable(self) -> None:
+        prefix = "a" * (OPEN_SHELL_PROVIDER_ID_MAX_LENGTH - 1)
+        first = _resolved_provider(f"{prefix}b")
+        second = _resolved_provider(f"{prefix}c")
+        first_name = provider_gateway_name(first, "opencode", first.api_key_env)
+        second_name = provider_gateway_name(second, "opencode", second.api_key_env)
+        assert len(first_name) <= OPEN_SHELL_PROVIDER_ID_MAX_LENGTH
+        assert len(second_name) <= OPEN_SHELL_PROVIDER_ID_MAX_LENGTH
+        assert first_name != second_name
+        assert first_name == provider_gateway_name(first, "opencode", first.api_key_env)
+        assert second_name == provider_gateway_name(second, "opencode", second.api_key_env)
+
+    def test_kebab_rewrite_keeps_spelling_digest_when_bounded(self) -> None:
+        provider_id = "azure_openai_enterprise_proxy_" + "x" * 40
+        bounded = kebab_provider_id(provider_id)
+        spelling_digest = hashlib.sha256(provider_id.encode("utf-8")).hexdigest()[:12]
+        assert len(bounded) == OPEN_SHELL_PROVIDER_ID_MAX_LENGTH
+        assert bounded.endswith(spelling_digest)
+        assert re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", bounded)
+
+    def test_long_pi_plan_is_bounded_everywhere(self, tmp_path: Path) -> None:
+        """Name, type, profile id, policy rule, and attachment map all agree."""
+        provider_id = "azure_openai_enterprise_proxy"
+        config = _config_with_custom_providers(tmp_path)
+        config.opencode = OpencodeConfig(
+            custom_providers={
+                provider_id: CustomProviderConfig(
+                    base_url="https://example.openai.azure.com/v1",
+                    api_key_env="AZURE_OPENAI_API_KEY",
+                )
+            }
+        )
+        profile = Profile(name="pi", agent="pi")
+        resolved = resolved_custom_providers(config.opencode)[provider_id]
+        env_var = pi_versioned_api_key_env(resolved.api_key_env, resolved.base_url, resolved.id)
+        expected = provider_gateway_name(resolved, "pi", env_var)
+        assert len(expected) == OPEN_SHELL_PROVIDER_ID_MAX_LENGTH
+
+        plans = [plan for plan in plan_providers(config, profile=profile) if plan.create_type is not None]
+        assert [plan.name for plan in plans] == [expected]
+        plan = plans[0]
+        assert plan.name == plan.create_type == plan.profile_id == expected
+        assert plan.yaml_path == tmp_path / "providers" / f"{expected}.yaml"
+        assert yaml.safe_load(plan.rendered)["id"] == expected
+        assert composed_provider_rules_from_plans(plans) == {
+            f"_provider_{expected}": {("example.openai.azure.com", 443)}
+        }
+        # Attachment records and profile scope stay keyed by the configured id.
+        assert custom_provider_gateway_names(config, profile) == {provider_id: expected}
+        assert set(_planned_opencode_attachment_identity(config, profile)) == {provider_id}
+
+        def credential_for(service: str, account: str) -> str | None:
+            return "sk-custom" if service == resolved.keychain_service else None
+
+        with (
+            patch("sandboxctl.create.get_credential", side_effect=credential_for),
+            patch("sandboxctl.create.osh.verify_provider_reuse", return_value=False),
+            patch("sandboxctl.create.osh.provider_profile_import") as mock_import,
+            patch("sandboxctl.create.osh.provider_create") as mock_create,
+        ):
+            providers = setup_providers(config, profile=profile)
+
+        assert providers == [expected]
+        mock_import.assert_called_once()
+        assert mock_import.call_args.args[1] == expected
+        mock_create.assert_called_once_with(expected, expected, f"{env_var}=sk-custom", gateway=None, identity=ANY)
 
 
 class TestSetupProviders:

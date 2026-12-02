@@ -58,6 +58,7 @@ from sandboxctl.provider_profiles import (
     GITHUB_PROFILE,
     GOOGLE_VERTEX_AI_PROFILE,
     PROVIDER_GATEWAY_ID_VERSION,
+    bounded_provider_id,
     custom_provider_profile,
     kebab_provider_id,
 )
@@ -558,6 +559,11 @@ def provider_gateway_name(provider: ResolvedCustomProvider, agent: str | None, e
     carry the naming-scheme version, so a provider pinned by an older
     sandboxctl (which used a different profile *type* under the same name) does
     not block a new sandbox from registering the current identity.
+
+    The result is bounded to OpenShell's 64-character provider-type limit.
+    Only the readable prefix is truncated; the agent token, naming-scheme
+    version, and identity digest suffix are preserved so distinct providers
+    and agents cannot collapse onto one name.
     """
     gateway_id = kebab_provider_id(provider.id)
     if env_var == provider.api_key_env:
@@ -571,7 +577,7 @@ def provider_gateway_name(provider: ResolvedCustomProvider, agent: str | None, e
     # *reference* trips CodeQL's weak-password-hashing heuristic).
     digest_payload = f"{PROVIDER_GATEWAY_ID_VERSION}\0{agent}\0{provider.id}\0{env_var}".encode()
     digest = f"{zlib.crc32(digest_payload):08x}{zlib.crc32(digest_payload[::-1]):08x}"
-    return f"{gateway_id}-{agent_token}-v{PROVIDER_GATEWAY_ID_VERSION}-{digest}"
+    return bounded_provider_id(gateway_id, suffix=f"-{agent_token}-v{PROVIDER_GATEWAY_ID_VERSION}-{digest}")
 
 
 def custom_provider_gateway_names(

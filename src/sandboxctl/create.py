@@ -2065,8 +2065,11 @@ def stage_pi_ponytail_config(stage_dir: Path) -> bool:
     if not src.exists():
         return False
     try:
-        data = json.loads(src.read_text())
-    except (OSError, json.JSONDecodeError):
+        # The upstream extension strips a leading UTF-8 BOM before parsing, so
+        # validate the same way: utf-8-sig tolerates the BOM, and the staged
+        # copy stays verbatim (raw bytes) because upstream copes with it.
+        data = json.loads(src.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         typer.echo(
             f"  Warning: could not parse host ponytail config {src}; pi sandbox keeps the image-default ponytail mode"
         )

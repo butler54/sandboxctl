@@ -1040,7 +1040,7 @@ class TestProviderCreate:
         calls = [call[0][0] for call in mock_run.call_args_list]
         assert calls[-2][:4] == ["openshell", "provider", "refresh", "configure"]
         assert calls[-2][calls[-2].index("--credential-key") + 1] == "GOOGLE_VERTEX_AI_TOKEN"
-        assert calls[-2][calls[-2].index("--strategy") + 1] == "oauth2_refresh_token"
+        assert calls[-2][calls[-2].index("--strategy") + 1] == "oauth2-refresh-token"
         assert "client_id=test-client-id.apps.googleusercontent.com" in calls[-2]
         assert calls[-1] == [
             "openshell",

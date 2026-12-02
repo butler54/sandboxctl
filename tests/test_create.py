@@ -2506,6 +2506,60 @@ class TestCreateSandbox:
             "example": ("https://api.example.com/v1", "EXAMPLE_KEY")
         }
 
+    def test_create_persists_attachment_for_rewritten_provider_name(self, tmp_path: Path) -> None:
+        """A rewritten gateway name still records the configured provider id.
+
+        ``my_llm`` is a valid config id but not a valid OpenShell profile id.
+        The gateway provider is registered as its kebab-case identity; the
+        attachment record (and later live-push checks) must remain keyed by
+        ``my_llm`` or the attachment would be silently forgotten.
+        """
+        from sandboxctl.config import OpencodeConfig, SandboxctlConfig
+        from sandboxctl.policy import lookup_opencode_provider_attachments
+        from sandboxctl.provider_profiles import kebab_provider_id
+
+        gateway_name = kebab_provider_id("my_llm")
+        assert gateway_name != "my_llm"
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                custom_providers={
+                    "my_llm": CustomProviderConfig(
+                        base_url="https://api.example.com/v1",
+                        api_key_env="MY_LLM_KEY",
+                    )
+                },
+            ),
+        )
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.create.stage_skills", return_value=0),
+            patch("sandboxctl.create.stage_agents", return_value=0),
+            patch("sandboxctl.create.stage_claude_settings"),
+            patch("sandboxctl.create.stage_claude_state"),
+            patch("sandboxctl.create.stage_opencode_config", return_value=False),
+            patch("sandboxctl.create.stage_opencode_plugins", return_value=0),
+            patch("sandboxctl.create.stage_opencode_agents", return_value=0),
+            patch("sandboxctl.create.stage_opencode_commands", return_value=0),
+            patch("sandboxctl.create.stage_credentials", return_value=[]),
+            patch("sandboxctl.create.prepare_policy_for_apply", return_value=tmp_path / "policy.yaml"),
+            patch("sandboxctl.create.plan_providers", return_value=[]),
+            patch("sandboxctl.create.setup_providers", return_value=[gateway_name]),
+            patch("sandboxctl.create.osh.sandbox_create"),
+            patch("sandboxctl.create.osh.policy_set"),
+            patch("sandboxctl.create.osh.update_local_ssh_config"),
+            patch("sandboxctl.create.post_launch_setup"),
+            patch("sandboxctl.create.clone_repos", return_value=[]),
+            patch("sandboxctl.create.generate_workspace"),
+        ):
+            create_sandbox(profile, config, open_editor=False)
+
+        assert lookup_opencode_provider_attachments(config, "test") == {
+            "my_llm": ("https://api.example.com/v1", "MY_LLM_KEY")
+        }
+
     def test_unverified_provider_reuse_fails_before_association_or_publish(self, tmp_path: Path) -> None:
         """A pinned provider with unverifiable identity aborts before any sandbox publish."""
         from sandboxctl.config import OpencodeConfig, SandboxctlConfig

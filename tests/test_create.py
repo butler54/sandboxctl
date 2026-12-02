@@ -2862,6 +2862,28 @@ class TestAssociationPreflight:
         mock_create.assert_not_called()
         assert store.read_bytes() == before
 
+    def test_account_alias_collision_fails_before_provisioning(self, tmp_path: Path) -> None:
+        """Distinct names normalizing to one provider/env are rejected first."""
+        from sandboxctl.config import OpencodeConfig, SandboxctlConfig
+
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(openai_accounts=["work-us"]),
+        )
+        # Simulate a config mutated after construction so the create-level
+        # guard (not only the model validator) is exercised.
+        config.opencode.openai_accounts = ["work-us", "work_us"]
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))
+
+        with self._patched_create(tmp_path) as (mock_create, mock_delete, mock_ssh, mock_post):
+            with pytest.raises(SandboxError, match="same provider id"):
+                create_sandbox(profile, config, open_editor=False)
+
+        mock_create.assert_not_called()
+        mock_delete.assert_not_called()
+        mock_ssh.assert_not_called()
+        mock_post.assert_not_called()
+
     def test_ambiguous_ssh_alias_fails_before_provisioning(self, tmp_path: Path) -> None:
         """R6: a legacy unmarked alias must not leave a partially configured sandbox."""
         config = self._config(tmp_path)
@@ -3160,14 +3182,14 @@ class TestAssociationPreflight:
         mock_delete.assert_not_called()
         sandboxes = json.loads(store.read_text())["sandboxes"]
         assert sandboxes["existing"] == {"profile": "dev"}
-        assert sandboxes["test"] == {
-            "profile": "test",
-            "agent": "opencode",
-            # No custom providers were configured, but the empty set is still
-            # recorded: it proves no provider was attached at create, so a
-            # later provider addition must be refused as a live transition.
-            "opencode_provider_attachments": "{}",
-        }
+        assert sandboxes["test"]["profile"] == "test"
+        assert sandboxes["test"]["agent"] == "opencode"
+        # No custom providers were configured, but the empty set is still
+        # recorded: it proves no provider was attached at create, so a later
+        # provider addition must be refused as a live transition. The record
+        # is versioned so older, unverified records are never trusted.
+        attachments = json.loads(sandboxes["test"]["opencode_provider_attachments"])
+        assert attachments == {"version": 2, "providers": {}}
 
 
 def test_create_injects_mlflow_uri() -> None:

@@ -50,7 +50,10 @@ credential. Recreate the sandbox if the identity must change.
 ## Preflight checks
 
 Before provisioning anything, create validates the association store and the
-local SSH alias. If an existing unmarked `Host` block makes the sandbox's
+local SSH alias. It also rejects OpenAI account names that normalize to the
+same provider id or `OPENAI_API_KEY_<NAME>` variable (for example `work-us`
+and `work_us`), so one account can never silently overwrite another. If an
+existing unmarked `Host` block makes the sandbox's
 alias ambiguous (for example a legacy `openshell-<name>.<workspace>` block
 that could belong to another sandbox), create stops **before** creating the
 sandbox and tells you to remove the block or add a

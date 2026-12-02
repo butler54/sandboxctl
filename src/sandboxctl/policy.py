@@ -442,7 +442,14 @@ class PolicyDriftState:
 # ...}``. It is written once at create and never updated by a live re-push:
 # OpenShell attachments and their egress rules are immutable for a sandbox's
 # lifetime.
+#
+# The record is versioned because older writers could persist a
+# profile-overridden endpoint instead of the endpoint the gateway actually
+# registered. Only records written by the current schema are trustworthy
+# attachment evidence; everything older is treated as unknown and requires
+# recreation before a provider identity may change.
 _OPENCODE_ATTACHMENTS_FIELD = "opencode_provider_attachments"
+_OPENCODE_ATTACHMENTS_VERSION = 2
 
 
 class ProviderAttachmentStateError(RuntimeError):
@@ -451,7 +458,11 @@ class ProviderAttachmentStateError(RuntimeError):
 
 def _encode_opencode_attachments(attachments: dict[str, tuple[str | None, str | None]]) -> str:
     payload = {
-        provider_id: {"baseURL": base_url, "env": env_var} for provider_id, (base_url, env_var) in attachments.items()
+        "version": _OPENCODE_ATTACHMENTS_VERSION,
+        "providers": {
+            provider_id: {"baseURL": base_url, "env": env_var}
+            for provider_id, (base_url, env_var) in attachments.items()
+        },
     }
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
@@ -532,9 +543,11 @@ def lookup_opencode_provider_attachments(
     ``None`` means no attachment set was persisted (a sandbox created before
     attachments were recorded, or one whose create never completed the
     association write). Callers must treat that as *unknown*, not as an empty
-    set. A record that exists but cannot be decoded raises
-    :class:`ProviderAttachmentStateError`: a damaged record can never prove a
-    live transition safe.
+    set. A record that exists but cannot be decoded, or that was written by an
+    older schema, raises :class:`ProviderAttachmentStateError`: a damaged or
+    legacy record can never prove a live transition safe. Only a current
+    versioned record (written with the verified creation-time identities) is
+    trusted.
 
     An unreadable/corrupt association store raises like
     :func:`lookup_policy_association`.
@@ -562,8 +575,21 @@ def lookup_opencode_provider_attachments(
             f"sandbox '{sandbox_name}': persisted OpenCode provider attachments are not an object; "
             "the attachment state is unknown — recreate the sandbox"
         )
+    version = payload.get("version")
+    if version != _OPENCODE_ATTACHMENTS_VERSION:
+        raise ProviderAttachmentStateError(
+            f"sandbox '{sandbox_name}': persisted OpenCode provider attachments use an untrusted "
+            f"schema (version {version!r}, expected {_OPENCODE_ATTACHMENTS_VERSION}); the attachment "
+            "state is unknown — recreate the sandbox"
+        )
+    providers = payload.get("providers")
+    if not isinstance(providers, dict):
+        raise ProviderAttachmentStateError(
+            f"sandbox '{sandbox_name}': persisted OpenCode provider attachments do not contain a "
+            "provider map; the attachment state is unknown — recreate the sandbox"
+        )
     attachments: dict[str, tuple[str | None, str | None]] = {}
-    for provider_id, value in payload.items():
+    for provider_id, value in providers.items():
         if not isinstance(value, dict):
             raise ProviderAttachmentStateError(
                 f"sandbox '{sandbox_name}': persisted attachment for provider {provider_id!r} is "

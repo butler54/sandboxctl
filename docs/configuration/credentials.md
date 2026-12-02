@@ -118,11 +118,16 @@ export SANDBOXCTL_OPENAI_PERSONAL="sk-..."
 
 At sandbox creation each account is injected as an `OPENAI_API_KEY_<NAME>` env
 var (the first account also sets `OPENAI_API_KEY`) and generated as a selectable
-OpenCode provider `openai-<name>`. Without an explicit model list, it retains the
-legacy GPT-5.6 curated list. To expose models available to a specific account,
-maintain the account's list in `[opencode.openai_models]`; sandboxctl does not
-call the OpenAI API or assume account entitlements. The OpenCode model catalog
-supplies metadata for the listed IDs.
+OpenCode provider `openai-<name>`. Account names must remain distinct after
+normalization: the provider id lowercases the name and maps non-alphanumerics
+to `-`, while the env suffix uppercases it and maps non-alphanumerics to `_`.
+Names such as `work-us` and `work_us` therefore collide and are rejected
+before provisioning instead of silently overwriting each other. Without an
+explicit model list, it retains the legacy GPT-5.6 curated list. To expose
+models available to a specific account, maintain the account's list in
+`[opencode.openai_models]`; sandboxctl does not call the OpenAI API or assume
+account entitlements. The OpenCode model catalog supplies metadata for the
+listed IDs.
 
 ```toml
 [opencode]
@@ -190,19 +195,20 @@ the same recreation rule: changing a provider's id, `base_url`, or
 attached the old provider and egress rule. Create persists the attached
 provider identities in the sandbox association; doctor compares the desired
 set against that record, so enabling a provider that was disabled at create is
-refused even though its block was already declared in the live config. A
-provider add/remove is therefore a recreate operation, not a live push.
-Same-endpoint key rotation is still a live operation. Doctor compares live
-provider ownership before injecting a key and refuses reusing a variable that
-the live config assigns to a different provider or endpoint. For a sandbox
-with no persisted attachment record (pre-upgrade), the live provider scope is
-not creation-time evidence: an older `doctor --fix` may have changed it
-without the gateway attaching anything. Doctor ignores that scope and compares
-the live declared identities with the desired declared identities; an add,
-removal, endpoint change, or credential-reference change requires recreation.
-An identical set is same-endpoint key rotation and remains live. An absent or
-unreadable live provider identity is unknown and fails closed rather than
-reporting a stale-egress success.
+refused even though its block was already declared in the live config. The
+record is versioned: only a current-version record written at create with
+identities verified against the registered providers is trusted. A missing,
+older-schema, or damaged record is unknown. Declared provider blocks, the live
+provider scope, and the live config are mutable and never accepted as
+attachment evidence. With an unknown record, any re-push that declares a
+gateway-attached custom provider requires recreation; a push with no custom
+providers has no attachment transition to prove. With a trusted record, a
+provider add/remove is a recreate operation, same-endpoint key rotation
+remains live, and endpoint/credential-reference changes are refused. Doctor
+also compares live provider ownership before injecting a key and refuses
+reusing a variable that the live config assigns to a different provider or
+endpoint. Unknown attachment state fails closed rather than reporting a
+stale-egress success.
 
 A profile's `[opencode.config]` fragment is merged after the generated provider
 blocks, but a managed provider's `baseURL` and `apiKey` are sandboxctl-owned.

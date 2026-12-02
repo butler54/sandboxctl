@@ -40,6 +40,7 @@ from sandboxctl.create import (
     post_launch_setup,
     push_pi_configuration,
     stage_pi_config,
+    stage_pi_ponytail_config,
 )
 from sandboxctl.models import OpencodeProfileConfig, Profile
 from sandboxctl.open_cmd import _get_default_repo, _resolve_default_mode, open_sandbox
@@ -1325,6 +1326,188 @@ class TestPiOptionalFiles:
             stage_pi_config(stage_dir, _pi_config(tmp_path))
 
         assert not (stage_dir / ".pi" / "agent" / "advisor.json").exists()
+
+
+class TestPiPonytailConfig:
+    """The shared ponytail config staged into pi sandboxes only.
+
+    The sandbox image bakes the pi ponytail extension (default mode full);
+    without the host's off-config it injects a second ladder on top of the
+    staged APPEND_SYSTEM.md. opencode sandboxes must NOT get the file —
+    their plugin resolves mode via ~/.config/opencode/.ponytail-active and
+    default-full is the desired fallback there.
+    """
+
+    def _write_ponytail_host(self, tmp_path: Path, content: str | None) -> Path:
+        home = _write_pi_host(tmp_path, models=None)
+        if content is not None:
+            ponytail_dir = home / ".config" / "ponytail"
+            ponytail_dir.mkdir(parents=True)
+            (ponytail_dir / "config.json").write_text(content)
+        return home
+
+    def test_stages_host_config_verbatim(self, tmp_path: Path) -> None:
+        home = self._write_ponytail_host(tmp_path, '{"defaultMode": "off"}\n')
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with patch("sandboxctl.create.Path.home", return_value=home):
+            assert stage_pi_ponytail_config(stage_dir) is True
+
+        staged = stage_dir / ".config" / "ponytail" / "config.json"
+        assert staged.read_text() == '{"defaultMode": "off"}\n'
+
+    def test_missing_host_config_is_fine(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        home = self._write_ponytail_host(tmp_path, None)
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with patch("sandboxctl.create.Path.home", return_value=home):
+            assert stage_pi_ponytail_config(stage_dir) is False
+
+        assert not (stage_dir / ".config" / "ponytail").exists()
+        assert "Warning" not in capsys.readouterr().out
+
+    def test_symlinked_host_config_is_rejected(self, tmp_path: Path) -> None:
+        home = self._write_ponytail_host(tmp_path, None)
+        target = tmp_path / "outside-ponytail.json"
+        target.write_text('{"defaultMode": "off"}')
+        ponytail_dir = home / ".config" / "ponytail"
+        ponytail_dir.mkdir(parents=True)
+        (ponytail_dir / "config.json").symlink_to(target)
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            pytest.raises(PiSettingsError, match="symlink"),
+        ):
+            stage_pi_ponytail_config(stage_dir)
+
+        assert not (stage_dir / ".config" / "ponytail").exists()
+
+    def test_dangling_symlink_fails_loud_not_missing(self, tmp_path: Path) -> None:
+        home = self._write_ponytail_host(tmp_path, None)
+        ponytail_dir = home / ".config" / "ponytail"
+        ponytail_dir.mkdir(parents=True)
+        (ponytail_dir / "config.json").symlink_to(tmp_path / "does-not-exist.json")
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            pytest.raises(PiSettingsError, match="symlink"),
+        ):
+            stage_pi_ponytail_config(stage_dir)
+
+    def test_unparseable_host_config_warns_and_skips(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        home = self._write_ponytail_host(tmp_path, "not json {")
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with patch("sandboxctl.create.Path.home", return_value=home):
+            assert stage_pi_ponytail_config(stage_dir) is False
+
+        assert not (stage_dir / ".config" / "ponytail").exists()
+        assert "could not parse host ponytail config" in capsys.readouterr().out
+
+    def test_non_off_default_mode_stages_with_warning(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        home = self._write_ponytail_host(tmp_path, '{"defaultMode": "full"}\n')
+        stage_dir = tmp_path / "stage"
+        stage_dir.mkdir()
+
+        with patch("sandboxctl.create.Path.home", return_value=home):
+            assert stage_pi_ponytail_config(stage_dir) is True
+
+        staged = stage_dir / ".config" / "ponytail" / "config.json"
+        assert staged.read_text() == '{"defaultMode": "full"}\n'
+        assert 'does not set defaultMode to "off"' in capsys.readouterr().out
+
+    def test_doctor_readiness_flags_symlinked_ponytail_config(self, tmp_path: Path) -> None:
+        """Doctor uses the same validation: a symlinked config must not read as ready."""
+        from sandboxctl.doctor import _pi_readiness_markers
+
+        home = self._write_ponytail_host(tmp_path, None)
+        target = tmp_path / "outside-ponytail.json"
+        target.write_text('{"defaultMode": "off"}')
+        ponytail_dir = home / ".config" / "ponytail"
+        ponytail_dir.mkdir(parents=True)
+        (ponytail_dir / "config.json").symlink_to(target)
+
+        with patch("sandboxctl.create.Path.home", return_value=home):
+            markers = _pi_readiness_markers(_pi_config(tmp_path), None)
+
+        assert markers == ["pi-settings"]
+
+    def _create_and_capture_ponytail(self, profile: Profile, config: object, home: Path) -> str | None:
+        """Run create_sandbox with osh mocked; return staged ponytail content (or None)."""
+        from sandboxctl.create import create_sandbox
+
+        captured: dict[str, str | None] = {}
+
+        def fake_create(**kwargs: object) -> None:
+            upload = kwargs["upload"]  # type: ignore[arg-type]
+            ponytail = upload / ".config" / "ponytail" / "config.json"
+            captured["content"] = ponytail.read_text() if ponytail.is_file() else None
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            patch("sandboxctl.create.stage_pi_config", return_value=2),
+            patch("sandboxctl.create.setup_providers", return_value=[]),
+            patch("sandboxctl.create.osh.ssh_alias_ambiguity", return_value=None),
+            patch("sandboxctl.create.osh.sandbox_create", side_effect=fake_create),
+            patch("sandboxctl.create.osh.update_local_ssh_config"),
+            patch("sandboxctl.create.osh.policy_set"),
+            patch("sandboxctl.create.post_launch_setup"),
+            patch("sandboxctl.create.clone_repos", return_value=[]),
+            patch("sandboxctl.create.generate_workspace"),
+        ):
+            create_sandbox(profile, config, open_editor=False)  # type: ignore[arg-type]
+        return captured["content"]
+
+    def test_create_stages_ponytail_config_for_pi_agent(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from sandboxctl.models import SandboxConfig
+
+        home = self._write_ponytail_host(tmp_path, '{"defaultMode": "off"}\n')
+        profile = Profile(name="test", agent="pi", sandbox=SandboxConfig(image="ghcr.io/org/img:v1"))
+        policy_dir = tmp_path / "profiles" / "test"
+        policy_dir.mkdir(parents=True)
+        (policy_dir / "policy.yaml").write_text("network: {}")
+        config = MagicMock(
+            default_model="m",
+            default_theme="d",
+            ssh_key=MagicMock(exists=MagicMock(return_value=False)),
+            vertex_project_id="",
+            profiles_dir=tmp_path / "profiles",
+            config_dir=tmp_path,
+        )
+
+        content = self._create_and_capture_ponytail(profile, config, home)
+
+        assert content == '{"defaultMode": "off"}\n'
+        assert "pi ponytail config: staged" in capsys.readouterr().out
+
+    def test_create_does_not_stage_ponytail_config_for_opencode_agent(self, tmp_path: Path) -> None:
+        from sandboxctl.models import SandboxConfig
+
+        home = self._write_ponytail_host(tmp_path, '{"defaultMode": "off"}\n')
+        profile = Profile(name="test", sandbox=SandboxConfig(image="ghcr.io/org/img:v1"))
+        policy_dir = tmp_path / "profiles" / "test"
+        policy_dir.mkdir(parents=True)
+        (policy_dir / "policy.yaml").write_text("network: {}")
+        config = MagicMock(
+            default_model="m",
+            default_theme="d",
+            ssh_key=MagicMock(exists=MagicMock(return_value=False)),
+            vertex_project_id="proj",
+            vertex_region="us-central1",
+            profiles_dir=tmp_path / "profiles",
+            config_dir=tmp_path,
+        )
+
+        assert self._create_and_capture_ponytail(profile, config, home) is None
 
 
 class TestPiDoctorParity:

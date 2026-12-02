@@ -1899,6 +1899,11 @@ def _pi_generate_settings(
     return settings
 
 
+def _ponytail_config_path() -> Path:
+    """Host location of the shared ponytail mode config (pi + opencode)."""
+    return Path.home() / ".config" / "ponytail" / "config.json"
+
+
 def _check_pi_optional_file(path: Path) -> None:
     """Validate an optional pi config file before staging.
 
@@ -1963,6 +1968,12 @@ def _plan_pi_staging(
         if optional_path.exists():
             optional_files.append(optional_path)
 
+    # The shared ponytail config is validated here (not staged — it lands
+    # under .config/ponytail, not .pi/agent) so doctor's readiness probe
+    # reports a symlinked/unreadable file instead of reporting ready while
+    # create later fails in stage_pi_ponytail_config.
+    _check_pi_optional_file(_ponytail_config_path())
+
     host_settings = _load_pi_settings(pi_src / "settings.json")
     effective_version = _pi_effective_pi_version(profile, pi_version)
     settings = _pi_generate_settings(
@@ -2011,6 +2022,47 @@ def stage_pi_config(
         shutil.copy2(optional_src, dest / optional_src.name)
         staged += 1
     return staged
+
+
+def stage_pi_ponytail_config(stage_dir: Path) -> bool:
+    """Stage the host's shared ponytail config into a pi sandbox.
+
+    The sandbox image bakes the pi ponytail extension, whose default mode is
+    ``full``: without this file a pi sandbox injects that ladder on top of
+    the staged ``APPEND_SYSTEM.md`` ladder (~800 wasted tokens per session).
+    The host's ``~/.config/ponytail/config.json`` is the shared mode source,
+    so it is staged verbatim after the same symlink/readability validation
+    the other pi config files get (missing file = fine, like the optional
+    files; an unparseable one warns and skips, like the host models.json
+    parse fallback).
+
+    pi-only by design: opencode sandboxes drive ponytail through the
+    ``~/.config/opencode/.ponytail-active`` state file instead, where the
+    plugin's default-full fallback is the desired behavior — staging the
+    off-config there would disable ponytail in opencode sandboxes.
+
+    Returns True when the file was staged.
+    """
+    src = _ponytail_config_path()
+    _check_pi_optional_file(src)
+    if not src.exists():
+        return False
+    try:
+        data = json.loads(src.read_text())
+    except (OSError, json.JSONDecodeError):
+        typer.echo(
+            f"  Warning: could not parse host ponytail config {src}; pi sandbox keeps the image-default ponytail mode"
+        )
+        return False
+    if not (isinstance(data, dict) and data.get("defaultMode") == "off"):
+        typer.echo(
+            f'  Warning: host ponytail config {src} does not set defaultMode to "off"; '
+            "the sandboxed ponytail extension may stack a second ladder on APPEND_SYSTEM.md"
+        )
+    dest = stage_dir / ".config" / "ponytail" / "config.json"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dest)
+    return True
 
 
 def _inject_opencode_config_content(name: str, patch: dict) -> None:
@@ -4653,6 +4705,10 @@ def create_sandbox(
             # owns the pi binary, npm packages, and extensions.
             n_pi_files = stage_pi_config(stage_dir, config, profile)
             typer.echo(f"  pi agent config: {n_pi_files} staged")
+            # The baked pi ponytail extension must not double up on the
+            # staged APPEND_SYSTEM.md ladder (see stage_pi_ponytail_config).
+            if stage_pi_ponytail_config(stage_dir):
+                typer.echo("  pi ponytail config: staged")
         else:
             if stage_opencode_config(stage_dir, config):
                 typer.echo("  OpenCode config: staged")

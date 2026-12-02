@@ -112,3 +112,45 @@ If both probes fail but `sandboxctl status <name>` shows the sandbox healthy,
 the gateway is likely unreachable from the host (see the Gateways section of
 `sandboxctl doctor`) — fix that first; the aliases point at the gateway's
 forwarded port.
+
+## OpenCode server tunnel
+
+`sandboxctl open NAME --opencode-server` relies on the same inbound SSH
+alias chain as VS Code (including the one-shot re-sync and the keepalive
+block). The tunnel itself is an `ssh -fNL` forward from a host port to
+`localhost:4096` inside the sandbox:
+
+- **Readiness**: the command only reports success after the server answers
+  `/api/info` inside the sandbox (polled with backoff, ~30s cap). If it
+  never comes up, the tail of `/sandbox/.opencode-server.log` is printed —
+  read it for the actual `opencode serve` error (bad port, missing binary,
+  crashed startup).
+- **Idempotency**: re-running `open --opencode-server` against a sandbox
+  whose server is already healthy does **not** start a second server; it
+  just re-establishes the tunnel. "Port already in use" errors from the
+  tunnel usually mean a stale forward from an earlier run.
+- **Port fallback**: if host port 4096 is busy (a stale tunnel, another
+  service), the next free host port is chosen automatically and the printed
+  URL reflects it. The sandbox-side port stays 4096.
+- **Tunnel errors**: ssh runs with `ExitOnForwardFailure=yes` and captured
+  stderr, so a failed forward exits non-zero with the ssh error message and
+  the failing command, instead of printing a success banner.
+- **Auth**: set `OPENCODE_SERVER_PASSWORD` in the host environment before
+  running `open --opencode-server` to enable basic auth on the server. The
+  password is staged into the sandbox's `.bashrc` (base64-encoded) and is
+  never printed or logged. It is off by default.
+
+### Stopping the server
+
+There is no `sandboxctl stop` subcommand for the server; stop it manually:
+
+```bash
+# 1. Kill the SSH tunnel (use the host port from the open output, e.g. 4096)
+pkill -f 'localhost:4096:localhost:4096'
+
+# 2. Stop the sandbox itself (preserves the workspace)
+openshell sandbox stop <name>
+```
+
+If your OpenShell version ships `openshell forward`, prefer it for
+long-lived port-forwards; `open --opencode-server` does not depend on it.

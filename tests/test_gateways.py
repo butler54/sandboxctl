@@ -444,6 +444,7 @@ class TestAssociationCleanup:
         with (
             patch("sandboxctl.cli.load_config", return_value=config),
             patch("sandboxctl.profile.load_profile", return_value=prof),
+            patch("sandboxctl.create.osh.ssh_alias_ambiguity", return_value=None),
             patch("sandboxctl.openshell.sandbox_delete"),
             patch("sandboxctl.openshell.sandbox_wait_deleted"),
             patch("sandboxctl.create.create_sandbox") as mock_create,

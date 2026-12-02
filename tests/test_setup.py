@@ -247,6 +247,7 @@ class TestRestartCommand:
         with (
             patch("sandboxctl.cli.load_config", return_value=cfg),
             patch("sandboxctl.profile.load_profile", return_value=prof),
+            patch("sandboxctl.create.osh.ssh_alias_ambiguity", return_value=None),
             patch("sandboxctl.openshell.sandbox_delete") as mock_delete,
         ):
             result = runner.invoke(app, ["restart", "mybox"], input="n\n")
@@ -260,6 +261,7 @@ class TestRestartCommand:
         with (
             patch("sandboxctl.cli.load_config", return_value=cfg),
             patch("sandboxctl.profile.load_profile", return_value=prof),
+            patch("sandboxctl.create.osh.ssh_alias_ambiguity", return_value=None),
             patch("sandboxctl.openshell.sandbox_delete") as mock_delete,
             patch("sandboxctl.openshell.sandbox_wait_deleted"),
             patch("sandboxctl.create.create_sandbox") as mock_create,
@@ -269,6 +271,33 @@ class TestRestartCommand:
             mock_delete.assert_called_once_with("mybox")
             mock_create.assert_called_once()
 
+    def test_restart_ambiguous_alias_fails_before_delete(self) -> None:
+        """R7: an unusable legacy alias must not leave the sandbox deleted."""
+        cfg = MagicMock()
+        prof = MagicMock()
+        prof.name = "mybox"
+
+        with (
+            patch("sandboxctl.cli.load_config", return_value=cfg),
+            patch("sandboxctl.profile.load_profile", return_value=prof),
+            patch(
+                "sandboxctl.create.osh.ssh_alias_ambiguity",
+                return_value="Host block uses alias(es) openshell-mybox (ambiguous)",
+            ),
+            patch("sandboxctl.openshell.sandbox_delete") as mock_delete,
+            patch("sandboxctl.openshell.sandbox_wait_deleted") as mock_wait,
+            patch("sandboxctl.create.create_sandbox") as mock_create,
+        ):
+            result = runner.invoke(app, ["restart", "mybox", "--yes"])
+
+        assert result.exit_code == 1
+        assert "SSH alias for sandbox 'mybox' is ambiguous" in result.output
+        assert "sandboxctl restart mybox" in result.output
+        assert "was not deleted; it still exists" in result.output
+        mock_delete.assert_not_called()
+        mock_wait.assert_not_called()
+        mock_create.assert_not_called()
+
     def test_restart_failed_delete_does_not_recreate(self) -> None:
         cfg = MagicMock()
         prof = MagicMock()
@@ -276,6 +305,7 @@ class TestRestartCommand:
         with (
             patch("sandboxctl.cli.load_config", return_value=cfg),
             patch("sandboxctl.profile.load_profile", return_value=prof),
+            patch("sandboxctl.create.osh.ssh_alias_ambiguity", return_value=None),
             patch(
                 "sandboxctl.openshell.sandbox_delete",
                 side_effect=SandboxError("sandbox delete failed (exit 1): gateway unavailable"),

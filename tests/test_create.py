@@ -2638,8 +2638,16 @@ class TestAssociationPreflight:
 
         message = str(excinfo.value)
         assert "sandboxctl policy sync test --profile test'" in message
-        assert "reset its gateway association to the active gateway 'gw-active'" in message
+        assert "remove any stale 'gateway' entry for 'test' from" in message
+        assert "follows the active gateway 'gw-active'" in message
         assert str(store) in message
+        # R7: the stale gateway must be reset before sync, otherwise sync
+        # resolves it and reloads that gateway's same-named sandbox policy.
+        reset_index = message.index("remove any stale 'gateway' entry")
+        sync_index = message.index("sandboxctl policy sync test --profile test")
+        assert reset_index < sync_index
+        assert "and only then restore its profile association" in message
+        assert "Reset the gateway first" in message
         # Never suggest recording a raw active name that is not a key.
         assert "--gateway gw-active" not in message
 

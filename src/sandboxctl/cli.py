@@ -1057,6 +1057,7 @@ def extensions_install(
     name: str = typer.Argument(help="Sandbox name.", callback=_validate_name),
 ) -> None:
     """Install VS Code extensions into a sandbox from its profile."""
+    from sandboxctl import openshell as osh
     from sandboxctl.config import find_vscode_bin
     from sandboxctl.extensions import classify_remote_extensions, install_extensions
     from sandboxctl.health import resolve_ssh_host
@@ -1086,7 +1087,11 @@ def extensions_install(
 
     # Resolve the live SSH alias (bare openshell-<name> vs workspace-scoped
     # openshell-<name>.<workspace> across OpenShell versions)
-    ssh_host = resolve_ssh_host(name)
+    try:
+        ssh_host = resolve_ssh_host(name)
+    except osh.SshAliasAmbiguityError as exc:
+        typer.echo(f"ERROR: {exc}")
+        raise typer.Exit(1) from None
     if ssh_host is None:
         typer.echo(f"Sandbox '{name}' is not reachable over SSH.")
         raise typer.Exit(1)

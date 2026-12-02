@@ -185,6 +185,17 @@ def _resolve_default_mode(name: str, config: SandboxctlConfig) -> str:
     return profile.agent if profile is not None else "opencode"
 
 
+def _ssh_alias_ambiguity_detail(report: HealthReport) -> str | None:
+    """Return the ambiguity guidance recorded by ``diagnose``, if any.
+
+    ``isinstance`` keeps the check safe for the many tests (and alternate
+    report-like objects) that use a ``MagicMock`` report: a dynamically
+    generated attribute is truthy but is not a real guidance string.
+    """
+    detail = getattr(report, "ssh_alias_ambiguity", None)
+    return detail if isinstance(detail, str) and detail else None
+
+
 def _ssh_only_unreachable(report: HealthReport) -> bool:
     """Return True when SSH is the only failing health dimension.
 
@@ -192,16 +203,25 @@ def _ssh_only_unreachable(report: HealthReport) -> bool:
     running sandbox whose alias probe failed is eligible for a local
     ``ssh_config`` refresh. A failed Starting-phase wedge recovery is never
     SSH-only: the container and SSH may answer while the supervisor is still
-    disconnected, so an alias re-sync must not turn that into success.
+    disconnected, so an alias re-sync must not turn that into success. An
+    ambiguous alias is never eligible either: re-syncing cannot make it safe
+    to use, and the old alias may point at another sandbox.
     """
     return (
-        not report.wedge_recovery_failed
+        _ssh_alias_ambiguity_detail(report) is None
+        and not report.wedge_recovery_failed
         and report.container_state == ContainerState.RUNNING
         and report.compute_state == ComputeState.RUNNING
         and report.gateway_state == GatewayState.RUNNING
         and report.gateway_api_state == GatewayApiState.RUNNING
         and not report.ssh_reachable
     )
+
+
+def _abort_ambiguous_ssh_alias(exc: osh.SshAliasAmbiguityError) -> None:
+    """Fail ``open`` instead of using an alias that may target another sandbox."""
+    typer.echo(f"ERROR: {exc}")
+    raise typer.Exit(1)
 
 
 def _resync_ssh_alias(name: str) -> bool:
@@ -211,6 +231,8 @@ def _resync_ssh_alias(name: str) -> bool:
     """
     try:
         osh.update_local_ssh_config(name)
+    except osh.SshAliasAmbiguityError as exc:
+        _abort_ambiguous_ssh_alias(exc)
     except Exception as exc:  # noqa: BLE001 — resync is best-effort
         typer.echo(f"WARNING: SSH config re-sync for sandbox '{name}' failed: {exc}")
         return False
@@ -218,7 +240,10 @@ def _resync_ssh_alias(name: str) -> bool:
         osh.ensure_ssh_keepalive()
     except Exception as exc:  # noqa: BLE001 — keepalive is best-effort
         typer.echo(f"WARNING: SSH keepalive update failed: {exc}")
-    return resolve_ssh_host(name) is not None
+    try:
+        return resolve_ssh_host(name) is not None
+    except osh.SshAliasAmbiguityError as exc:
+        _abort_ambiguous_ssh_alias(exc)
 
 
 def _resolve_ssh_host_with_resync(name: str) -> str:
@@ -232,8 +257,14 @@ def _resolve_ssh_host_with_resync(name: str) -> str:
     ``openshell-<name>`` alias. If the alias is still unresolved, an actionable
     warning is printed so the user knows why VS Code / the port-forward may
     fail to connect instead of failing silently.
+
+    An ambiguous managed alias is fatal: it may resolve to a different sandbox,
+    so neither the old alias nor the ``openshell-<name>`` fallback may be used.
     """
-    ssh_host = resolve_ssh_host(name)
+    try:
+        ssh_host = resolve_ssh_host(name)
+    except osh.SshAliasAmbiguityError as exc:
+        _abort_ambiguous_ssh_alias(exc)
     if ssh_host is not None:
         return ssh_host
 
@@ -241,10 +272,15 @@ def _resolve_ssh_host_with_resync(name: str) -> str:
     # ~/.config/openshell/ssh_config.
     try:
         osh.update_local_ssh_config(name)
+    except osh.SshAliasAmbiguityError as exc:
+        _abort_ambiguous_ssh_alias(exc)
     except Exception as exc:  # noqa: BLE001 — resync is best-effort
         typer.echo(f"WARNING: SSH config re-sync for sandbox '{name}' failed: {exc}")
     else:
-        ssh_host = resolve_ssh_host(name)
+        try:
+            ssh_host = resolve_ssh_host(name)
+        except osh.SshAliasAmbiguityError as exc:
+            _abort_ambiguous_ssh_alias(exc)
         if ssh_host is not None:
             return ssh_host
 
@@ -639,6 +675,13 @@ def open_sandbox(
 ) -> None:
     # VSCODE-04 Layer 2: Container-death recovery
     report = diagnose(name, auto_recover=True)
+    ambiguity = _ssh_alias_ambiguity_detail(report)
+    if ambiguity is not None:
+        # FATAL: the managed alias may point at another sandbox. Do not
+        # re-sync, launch VS Code, or start a tunnel with it.
+        typer.echo(f"ERROR: {ambiguity}")
+        typer.echo(f"Sandbox '{name}' is not healthy: ssh_alias_ambiguous")
+        raise typer.Exit(1)
     if not report.healthy and _ssh_only_unreachable(report):
         # The alias health probe runs inside diagnose(), before the later
         # _resolve_ssh_host_with_resync() path. Repair a missing or stale

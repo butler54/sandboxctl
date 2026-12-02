@@ -40,6 +40,7 @@ from sandboxctl.doctor import (
     remote_mcp_servers_from_fragment,
 )
 from sandboxctl.models import CredentialConfig
+from sandboxctl.openshell import SshAliasAmbiguityError
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -1739,6 +1740,32 @@ class TestInboundSsh:
         assert "No SSH alias" in result.details
         assert result.fix_hint is not None
         assert "--fix" in result.fix_hint
+
+    def test_check_reports_ambiguous_alias_failure(self) -> None:
+        with patch(
+            "sandboxctl.health.resolve_ssh_host",
+            side_effect=SshAliasAmbiguityError("mybox", "alias(es) openshell-mybox.default are ambiguous"),
+        ):
+            result = check_inbound_ssh("mybox")
+
+        assert not result.passed
+        assert "ambiguous" in result.details
+        assert result.fix_hint is not None
+        assert "ownership marker" in result.fix_hint
+
+    def test_fix_reports_ambiguous_alias_failure(self) -> None:
+        with (
+            patch(
+                "sandboxctl.openshell.update_local_ssh_config",
+                side_effect=SshAliasAmbiguityError("mybox", "alias(es) openshell-mybox.default are ambiguous"),
+            ),
+            patch("sandboxctl.openshell.ensure_ssh_keepalive") as mock_keepalive,
+        ):
+            result = fix_inbound_ssh("mybox")
+
+        assert not result.success
+        assert "ambiguous" in result.details
+        mock_keepalive.assert_not_called()
 
     def test_fix_calls_resync_and_keepalive(self) -> None:
         with (

@@ -1460,6 +1460,33 @@ class TestInboundSsh:
         assert not result.success
         assert "boom" in result.details
 
+    def test_fix_uses_stale_block_replacement_path(self, tmp_path: Path) -> None:
+        """doctor --fix refreshes the managed block via the same update path."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        config_path.write_text(
+            "Host openshell-mybox.default\n  HostName 127.0.0.1\n  Port 1111\n\nHost unrelated\n  HostName 10.0.0.9\n"
+        )
+
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-mybox.default\n  HostName 127.0.0.1\n  Port 2222\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox.default"),
+        ):
+            result = fix_inbound_ssh("mybox")
+
+        assert result.success
+        content = config_path.read_text()
+        assert "Port 1111" not in content
+        assert "Port 2222" in content
+        assert content.count("Host openshell-mybox.default") == 1
+        assert "Host unrelated" in content
+        assert "Host openshell-* openshell-*.*" in content
+
     def test_doctor_cli_shows_inbound_ssh_section(self) -> None:
         health_report = MagicMock(
             healthy=True,

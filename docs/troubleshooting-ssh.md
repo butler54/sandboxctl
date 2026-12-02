@@ -13,9 +13,11 @@ Connecting to a sandbox over SSH relies on three pieces, in order:
 1. **`openshell sandbox ssh-config <name>`** — asks the OpenShell gateway for
    the sandbox's SSH entry (host, port, key material) as an `ssh_config`
    snippet.
-2. **`~/.config/openshell/ssh_config`** — sandboxctl appends those snippets
-   here (`openshell.update_local_ssh_config`). Your `~/.ssh/config` must
-   `Include` this file:
+2. **`~/.config/openshell/ssh_config`** — sandboxctl keeps those snippets
+   here (`openshell.update_local_ssh_config`). An existing managed block for
+   the sandbox is refreshed in place (stale host/port entries are replaced,
+   unrelated entries are preserved); a missing block is appended. Your
+   `~/.ssh/config` must `Include` this file:
    ```
    Include ~/.config/openshell/ssh_config
    ```

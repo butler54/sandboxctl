@@ -8,6 +8,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 import typer
 
+from sandboxctl.health import (
+    ComputeState,
+    ContainerState,
+    GatewayApiState,
+    GatewayState,
+)
 from sandboxctl.open_cmd import (
     _OPENCODE_SERVER_BACKOFF,
     _opencode_server_healthy,
@@ -1126,6 +1132,127 @@ class TestOpenCodeServerReadiness:
         # The failed forward is cleaned up too.
         assert any("pkill" in c.args[0] for c in run_mock.call_args_list)
         assert "SSH port-forward failed" in capsys.readouterr().out
+
+
+class TestSshSelfHealAfterDiagnose:
+    """An SSH-only health failure is repaired before being treated as fatal."""
+
+    @staticmethod
+    def _ssh_unreachable_report() -> MagicMock:
+        return MagicMock(
+            healthy=False,
+            details=["SSH: unreachable"],
+            recovery_action="none",
+            container_state=ContainerState.RUNNING,
+            compute_state=ComputeState.RUNNING,
+            gateway_state=GatewayState.RUNNING,
+            gateway_api_state=GatewayApiState.RUNNING,
+            ssh_reachable=False,
+        )
+
+    def test_resync_repairs_alias_before_launch(self, capsys: pytest.CaptureFixture[str]) -> None:
+        report = self._ssh_unreachable_report()
+        config = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.osh.update_local_ssh_config") as mock_update,
+            patch("sandboxctl.open_cmd.osh.ensure_ssh_keepalive") as mock_keepalive,
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch("sandboxctl.open_cmd.osh.sandbox_connect") as mock_connect,
+        ):
+            open_sandbox("mybox", config, mode="shell")
+
+        mock_update.assert_called_once_with("mybox")
+        assert mock_keepalive.called
+        mock_connect.assert_called_once_with("mybox")
+        out = capsys.readouterr().out
+        assert "re-syncing local SSH config" in out
+        assert "SSH alias repaired after re-sync" in out
+        assert "not healthy" not in out
+
+    def test_unreachable_after_resync_still_fails(self, capsys: pytest.CaptureFixture[str]) -> None:
+        report = self._ssh_unreachable_report()
+        config = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.osh.update_local_ssh_config") as mock_update,
+            patch("sandboxctl.open_cmd.osh.ensure_ssh_keepalive") as mock_keepalive,
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value=None),
+            pytest.raises(typer.Exit),
+        ):
+            open_sandbox("mybox", config, mode="shell")
+
+        mock_update.assert_called_once_with("mybox")
+        mock_keepalive.assert_called_once()
+        out = capsys.readouterr().out
+        assert "SSH alias is still unreachable after re-sync" in out
+        assert "not healthy: none" in out
+
+    def test_non_ssh_failure_does_not_resync(self) -> None:
+        report = MagicMock(
+            healthy=False,
+            details=["Container: stopped"],
+            recovery_action="container_recovery_failed",
+            container_state=ContainerState.STOPPED,
+            compute_state=ComputeState.RUNNING,
+            gateway_state=GatewayState.RUNNING,
+            gateway_api_state=GatewayApiState.RUNNING,
+            ssh_reachable=False,
+        )
+        config = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.osh.update_local_ssh_config") as mock_update,
+            patch("sandboxctl.open_cmd.osh.ensure_ssh_keepalive") as mock_keepalive,
+            pytest.raises(typer.Exit),
+        ):
+            open_sandbox("mybox", config, mode="shell")
+
+        mock_update.assert_not_called()
+        mock_keepalive.assert_not_called()
+
+    def test_resync_keepalive_failure_does_not_block_repair(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Keepalive is best-effort once the alias itself resolves."""
+        report = self._ssh_unreachable_report()
+        config = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.osh.update_local_ssh_config"),
+            patch(
+                "sandboxctl.open_cmd.osh.ensure_ssh_keepalive",
+                side_effect=[OSError("readonly"), None],
+            ),
+            patch("sandboxctl.open_cmd.resolve_ssh_host", return_value="openshell-mybox"),
+            patch("sandboxctl.open_cmd.osh.sandbox_connect") as mock_connect,
+        ):
+            open_sandbox("mybox", config, mode="shell")
+
+        mock_connect.assert_called_once_with("mybox")
+        out = capsys.readouterr().out
+        assert "SSH keepalive update failed" in out
+        assert "SSH alias repaired after re-sync" in out
+
+    def test_resync_failure_still_fails(self, capsys: pytest.CaptureFixture[str]) -> None:
+        report = self._ssh_unreachable_report()
+        config = MagicMock()
+
+        with (
+            patch("sandboxctl.open_cmd.diagnose", return_value=report),
+            patch("sandboxctl.open_cmd.osh.update_local_ssh_config", side_effect=OSError("readonly")),
+            patch("sandboxctl.open_cmd.osh.ensure_ssh_keepalive") as mock_keepalive,
+            patch("sandboxctl.open_cmd.resolve_ssh_host"),
+            pytest.raises(typer.Exit),
+        ):
+            open_sandbox("mybox", config, mode="shell")
+
+        mock_keepalive.assert_not_called()
+        out = capsys.readouterr().out
+        assert "SSH config re-sync for sandbox 'mybox' failed: readonly" in out
+        assert "SSH alias is still unreachable after re-sync" in out
 
 
 class TestSshHostResync:

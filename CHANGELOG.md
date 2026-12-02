@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.16 (2026-12-02)
+
+### Bug Fixes
+
+- **provider**: Verify gateway provider identity before reuse
+  ([`89b7c78`](https://github.com/butler54/sandboxctl/commit/89b7c7883b02547c46eeb350b5fa69877f48391f))
+
+
 ## v2.8.15 (2026-12-02)
 
 ### Bug Fixes

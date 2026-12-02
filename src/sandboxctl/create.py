@@ -52,9 +52,9 @@ logger = logging.getLogger(__name__)
 _REPO_RE = re.compile(r"^[a-zA-Z0-9._/-]+$")
 
 # pi's models.json apiKey form that keeps secrets out of the generated file: a
-# endpoint-versioned env-var reference such as
-# ${PI_ENMAAS_280c5542_API_KEY}. Pi resolves it from the sandbox environment;
-# staging never writes a literal key or a !command value.
+# provider- and endpoint-versioned env-var reference such as
+# ${PI_ENMAAS_ENMAAS_KEY_1a2b3c4d_280c5542_API_KEY}. Pi resolves it from the
+# sandbox environment; staging never writes a literal key or a !command value.
 _PI_ENV_API_KEY_RE = re.compile(r"^\$(?:\{([^}]+)\}|([A-Za-z_][A-Za-z0-9_]*))$")
 
 # sandboxctl custom providers are OpenAI-compatible gateways. This is the
@@ -460,27 +460,27 @@ def _normalize_pi_endpoint(base_url: str) -> str:
     return urlunparse((scheme, netloc, parsed.path.rstrip("/"), "", parsed.query, ""))
 
 
-def pi_versioned_api_key_env(base_env: str, base_url: str) -> str:
-    """Derive an endpoint-specific pi credential variable from a base name.
+def pi_versioned_api_key_env(base_env: str, base_url: str, provider_id: str) -> str:
+    """Derive an endpoint- and provider-specific pi credential variable.
 
-    ``PI_<PROVIDER>_<first8hex(sha256(normalized base_url))>_API_KEY`` ties the
-    env var to both the configured provider name and the exact endpoint. When
-    an endpoint changes, the generated config references a *new* variable, so
-    a stale export (or a stale shell) can never hand the old key to the new
-    endpoint — the old variable is simply no longer referenced.
+    ``PI_<PROVIDER>_<BASE_ENV>_<provider-hash>_<endpoint-hash>_API_KEY`` ties
+    the env var to the canonical provider id, the configured credential name,
+    and the exact endpoint. Including the provider id (plus a digest of its
+    exact spelling) keeps two distinct providers from converging on one
+    variable even when their ``api_key_env`` values normalize to the same
+    token. The full ``base_env`` is preserved rather than stripping a
+    ``_KEY``/``_API_KEY`` suffix, so ``SHARED_KEY`` and ``SHARED_API_KEY``
+    remain distinct identities.
 
-    ``base_env`` is the configured ``api_key_env`` (for example
-    ``ENMAAS_KEY`` or ``MY_LLM_API_KEY``); the ``_API_KEY``/``_KEY`` suffix is
-    replaced by the versioned form.
+    When an endpoint changes, the generated config references a *new*
+    variable, so a stale export (or a stale shell) can never hand the old key
+    to the new endpoint — the old variable is simply no longer referenced.
     """
-    base = base_env
-    for suffix in ("_API_KEY", "_KEY"):
-        if base.endswith(suffix):
-            base = base[: -len(suffix)]
-            break
-    token = re.sub(r"[^A-Z0-9]+", "_", base.upper()).strip("_") or "PROVIDER"
-    digest = hashlib.sha256(_normalize_pi_endpoint(base_url).encode("utf-8")).hexdigest()[:8]
-    return f"PI_{token}_{digest}_API_KEY"
+    provider_token = re.sub(r"[^A-Z0-9]+", "_", provider_id.upper()).strip("_") or "PROVIDER"
+    provider_digest = hashlib.sha256(provider_id.encode("utf-8")).hexdigest()[:8]
+    base_token = re.sub(r"[^A-Z0-9]+", "_", base_env.upper()).strip("_") or "PROVIDER"
+    endpoint_digest = hashlib.sha256(_normalize_pi_endpoint(base_url).encode("utf-8")).hexdigest()[:8]
+    return f"PI_{provider_token}_{base_token}_{provider_digest}_{endpoint_digest}_API_KEY"
 
 
 def _provider_api_key_env(provider: ResolvedCustomProvider, agent: str | None) -> str:
@@ -492,7 +492,7 @@ def _provider_api_key_env(provider: ResolvedCustomProvider, agent: str | None) -
     credentials.
     """
     if agent == "pi":
-        return pi_versioned_api_key_env(provider.api_key_env, provider.base_url)
+        return pi_versioned_api_key_env(provider.api_key_env, provider.base_url, provider.id)
     return provider.api_key_env
 
 
@@ -912,6 +912,24 @@ class PiSettingsError(ValueError):
     readiness_marker = "pi-settings"
 
 
+class PiConfigCommitError(SandboxError):
+    """A pi config push failed; ``outcome`` records what is actually live.
+
+    ``outcome`` is one of:
+
+    * ``"rolled-back"`` — the commit script restored every file it touched and
+      reported success; the live pair is verified to be its previous contents.
+    * ``"committed"`` — the files were committed, then a later step failed; the
+      live pair now contains the new config.
+    * ``"unknown"`` — the commit script failed without a verified rollback;
+      callers must not claim the live config is unchanged.
+    """
+
+    def __init__(self, message: str, *, outcome: str) -> None:
+        super().__init__(message)
+        self.outcome = outcome
+
+
 @dataclasses.dataclass(frozen=True)
 class PiStagingPlan:
     """The exact pi files create writes, computed without touching disk.
@@ -1202,9 +1220,10 @@ def _pi_validate_credential_isolation(
 
     * a provider variable may not collide with a sandboxctl-managed credential
       or configuration variable (GITLAB_TOKEN, GITHUB_TOKEN, ...);
-    * two enabled providers may not share an ``api_key_env``;
-    * two endpoint-versioned names may not collide (including with another
-      provider's configured base name);
+    * two configured providers may not share an ``api_key_env``;
+    * two endpoint-versioned names may not collide across all configured
+      providers, enabled or disabled (including with another provider's
+      configured base name);
     * a variable also owned by an in-scope OpenAI account may only be used by
       that account's generated provider id;
     * a built-in pi provider variable may only be used by that built-in
@@ -1213,19 +1232,23 @@ def _pi_validate_credential_isolation(
     _validate_provider_env_collisions(config, enabled)
 
     # The generated file references derived names, not the configured base
-    # names. Validate those exact names too: a configured api_key_env that
-    # already looks versioned (or two providers whose derived names collide)
-    # must not let one provider's export satisfy another provider's entry.
+    # names. Validate those exact names across *all configured* providers,
+    # including ones disabled for this profile: a profile switch can bring a
+    # disabled provider into scope while another provider's derived variable
+    # is still the only one exported. A collision that is harmless today must
+    # not become an endpoint-crossing alias after the switch.
     configured = resolved_custom_providers(config.opencode)
-    managed = _managed_env_owners(config, {**configured, **enabled})
+    validation_providers = {**configured, **enabled}
+    managed = _managed_env_owners(config, validation_providers)
     derived_owner: dict[str, str] = {}
-    for provider_id, provider in sorted(enabled.items()):
-        variable = pi_versioned_api_key_env(provider.api_key_env, provider.base_url)
+    for provider_id, provider in sorted(validation_providers.items()):
+        variable = pi_versioned_api_key_env(provider.api_key_env, provider.base_url, provider_id)
         previous = derived_owner.get(variable)
         if previous is not None:
             msg = (
-                f"pi endpoint-versioned credential variable {variable} is shared by providers "
-                f"{previous} and {provider_id}; give each provider a unique base api_key_env"
+                f"pi endpoint-versioned credential variable {variable} is shared by configured "
+                f"providers {previous} and {provider_id}; give each provider a unique "
+                "api_key_env (providers disabled for this profile still count)"
             )
             raise PiProviderError(msg, [f"pi-env-{previous}", f"pi-env-{provider_id}"])
         derived_owner[variable] = provider_id
@@ -1412,7 +1435,7 @@ def _pi_generate_models(
             "api": _PI_CUSTOM_PROVIDER_API,
             # Endpoint-versioned reference: a changed endpoint can never reuse
             # a still-exported (or stale-shell) key from the previous endpoint.
-            "apiKey": f"${{{pi_versioned_api_key_env(provider.api_key_env, provider.base_url)}}}",
+            "apiKey": f"${{{pi_versioned_api_key_env(provider.api_key_env, provider.base_url, provider.id)}}}",
             "models": [_pi_model_entry(provider, model_id, host_entries.get(model_id)) for model_id in ids],
         }
         provider_compat = _pi_host_provider_compat(host_models, provider_id)
@@ -1478,7 +1501,7 @@ def _pi_validate_generated_models(
         if entry.get("api") != _PI_CUSTOM_PROVIDER_API:
             msg = f"generated pi models.json providers.{provider_id}.api must be {_PI_CUSTOM_PROVIDER_API!r}"
             raise PiProviderError(msg, marker)
-        expected_key = f"${{{pi_versioned_api_key_env(provider.api_key_env, provider.base_url)}}}"
+        expected_key = f"${{{pi_versioned_api_key_env(provider.api_key_env, provider.base_url, provider.id)}}}"
         if entry.get("apiKey") != expected_key:
             msg = (
                 f"generated pi models.json providers.{provider_id}.apiKey must reference the "
@@ -2939,7 +2962,8 @@ def _inject_custom_provider_secrets(
 
     Agent-agnostic (#247): opencode consumes the keys through the provider
     blocks in the OPENCODE_CONFIG_CONTENT patch, pi through its staged
-    models.json (``"apiKey": "${PI_<PROVIDER>_<endpoint-hash>_API_KEY}"``).
+    models.json (``"apiKey":
+    "${PI_<PROVIDER>_<BASE_ENV>_<provider-hash>_<endpoint-hash>_API_KEY}"``).
     Returns the opencode provider blocks keyed by provider id for the patch
     (empty when none are configured). Missing credentials fail closed — a
     configured-but-unprovisioned provider must not silently degrade (#205).
@@ -3403,51 +3427,79 @@ def _assert_pi_credential_transition_safe(
     live_models: object,
     staged_models: object,
 ) -> None:
-    """Refuse a live->staged mapping that reuses one ref for a new endpoint.
+    """Refuse endpoint/provider-identity changes on a running sandbox.
 
-    Endpoint-versioned names make the normal transition safe: the staged
-    config references a variable the live config never referenced. The one
-    genuinely unsafe shape is an endpoint change that keeps the *same* apiKey
-    reference — a running session (or a stale export) could then send the old
-    endpoint's key to the new endpoint. That state can only come from a
-    pre-versioning/manual config, so fail closed and tell the user to recreate.
+    OpenShell attaches a provider (and its credential variable name) when a
+    sandbox is created, and its egress rule is derived from the provider's
+    endpoint at the same time. Neither is live-updatable: re-pushing config
+    alone would leave the attached provider pointing at the old credential
+    name (so injection disappears) or the old endpoint (so the gateway denies
+    the new destination). Endpoint and provider-identity changes therefore
+    require recreation, not a live rewrite.
 
-    A safe transition still has a usability consequence the operator must
-    know about: a shell started before the push does not have the new versioned
-    variable. pi fails closed (no key) rather than falling back, so running
-    sessions must be restarted/re-sourced. Emit that as a warning.
+    Same-endpoint key *rotation* remains safe: the provider id, endpoint, and
+    credential reference are unchanged; only the secret value behind the
+    existing variable changes. Anything else fails closed before any config
+    is published.
     """
     live = _pi_provider_credential_refs(live_models)
     desired = _pi_provider_credential_refs(staged_models)
-    warnings: list[str] = []
-    for provider_id in sorted(set(live) & set(desired)):
+
+    removed = sorted(set(live) - set(desired))
+    added = sorted(set(desired) - set(live))
+    if removed or added:
+        changes: list[str] = []
+        if removed:
+            changes.append(f"removed {', '.join(removed)}")
+        if added:
+            changes.append(f"added {', '.join(added)}")
+        msg = (
+            f"sandbox '{name}': pi provider identity changed on a running sandbox "
+            f"({'; '.join(changes)}). The gateway's attached providers and egress rules "
+            "were created with the sandbox and cannot be changed live. No config was written. "
+            "Recreate the sandbox so the new provider set is registered and attached, then "
+            "re-run."
+        )
+        raise PiProviderError(msg, [f"pi-transition-{provider_id}" for provider_id in sorted({*removed, *added})])
+
+    for provider_id in sorted(live):
         live_url, live_ref = live[provider_id]
         new_url, new_ref = desired[provider_id]
-        if live_url != new_url and live_ref == new_ref:
+        if live_url != new_url:
             msg = (
                 f"sandbox '{name}': pi provider '{provider_id}' changes endpoint "
-                f"({live_url!r} -> {new_url!r}) but keeps the same credential reference "
-                f"{live_ref!r}. A running session "
-                "could send the previous endpoint's key to the new endpoint. No config was "
-                "written. Recreate the sandbox so the old credential is discarded, then "
-                "re-run; the generated config will reference an endpoint-versioned variable."
+                f"({live_url!r} -> {new_url!r}) on a running sandbox. The gateway provider's "
+                "egress rule still targets the old endpoint and its credential variable name "
+                "belongs to the old identity, so a live push would leave requests denied while "
+                "reporting success. No config was written. Recreate the sandbox so the "
+                "provider, egress rule, and endpoint-versioned credential are created together."
             )
             raise PiProviderError(msg, [f"pi-transition-{provider_id}"])
-        if live_url != new_url:
-            warnings.append(
-                f"pi provider '{provider_id}' endpoint changed and its credential reference "
-                f"moved from {live_ref!r} to {new_ref!r}. Sessions started before this push "
-                "cannot see the new versioned variable and will fail closed; restart or "
-                "re-source running pi sessions."
+        if live_ref != new_ref:
+            msg = (
+                f"sandbox '{name}': pi provider '{provider_id}' changes credential reference "
+                f"({live_ref!r} -> {new_ref!r}) on a running sandbox. The gateway provider was "
+                "attached with the previous credential name, so a live push would stop "
+                "injecting the key. Same-endpoint key rotation keeps the reference and is "
+                "still supported; changing the provider identity requires recreation. No "
+                "config was written. Recreate the sandbox, then re-run."
             )
-        elif live_ref != new_ref:
-            warnings.append(
-                f"pi provider '{provider_id}' credential reference changed from {live_ref!r} "
-                f"to {new_ref!r}. Sessions started before this push cannot see the new "
-                "variable and will fail closed; restart or re-source running pi sessions."
-            )
-    for warning in warnings:
-        typer.echo(f"  WARNING: {warning}")
+            raise PiProviderError(msg, [f"pi-transition-{provider_id}"])
+
+
+def _assert_pi_live_transition_safe(name: str, staged_models: object) -> None:
+    """Compare a running sandbox's live pi config with the staged replacement.
+
+    A live file that cannot be read is not evidence of safety: an exec
+    failure means the transition cannot be verified, so fail closed instead
+    of publishing an endpoint/provider identity change.
+    """
+    live_status, live_models = _read_pi_settings_file(name, "/sandbox/.pi/agent/models.json")
+    if live_status == "exec-failed":
+        msg = f"could not read /sandbox/.pi/agent/models.json (sandbox exec failed: {live_models})"
+        raise SandboxError(msg)
+    if live_status == "ok":
+        _assert_pi_credential_transition_safe(name, live_models, staged_models)
 
 
 def _pi_atomic_commit_script(base: str, stage: str, filenames: list[str]) -> str:
@@ -3463,24 +3515,26 @@ def _pi_atomic_commit_script(base: str, stage: str, filenames: list[str]) -> str
 base={shlex.quote(base)}
 stage={shlex.quote(stage)}
 backup="$stage/.backup"
-committed="$stage/.committed"
+journal="$stage/.journal"
 mkdir -p "$backup" || {{ echo "could not create backup dir" >&2; exit 1; }}
-: > "$committed" || {{ echo "could not record commit set" >&2; exit 1; }}
 rollback() {{
   failed=0
-  if [ -f "$committed" ]; then
+  if [ -f "$journal" ]; then
     while IFS= read -r f; do
       [ -n "$f" ] || continue
       if [ -e "$backup/$f" ]; then
-        mv -f "$backup/$f" "$base/$f" || failed=1
+        cp -p "$backup/$f" "$base/$f" || {{ failed=1; continue; }}
+        cmp -s "$backup/$f" "$base/$f" || failed=1
+        rm -f "$backup/$f" || failed=1
       else
         rm -f "$base/$f" || failed=1
+        [ ! -e "$base/$f" ] || failed=1
       fi
-    done < "$committed"
+    done < "$journal"
   fi
   rm -rf "$stage" || failed=1
   if [ "$failed" -ne 0 ]; then
-    echo "rolled back with errors: $1" >&2
+    echo "rollback failed: $1" >&2
     exit 2
   fi
   echo "rolled back: $1" >&2
@@ -3492,9 +3546,12 @@ commit_file() {{
   if [ -e "$base/$f" ]; then
     cp -p "$base/$f" "$backup/$f" || rollback "backup $f"
   fi
+  # Journal the intent before the move. If the move or the journal write
+  # fails, rollback already knows this file may have been touched.
+  printf '%s\\n' "$f" >> "$journal" || rollback "record $f"
   mv -f "$stage/$f" "$base/$f" || rollback "commit $f"
-  printf '%s\\n' "$f" >> "$committed" || rollback "record $f"
 }}
+: > "$journal" || rollback "record commit journal"
 for f in {file_args}; do commit_file "$f"; done
 rm -rf "$stage" || true
 echo committed
@@ -3513,19 +3570,29 @@ def _commit_pi_staged_config(name: str, remote_stage: str, filenames: list[str])
     """
     script = _pi_atomic_commit_script("/sandbox/.pi/agent", remote_stage, filenames)
     outcome = osh.sandbox_exec_pipe_result(name, script)
-    if outcome.exit_code != 0 or "committed" not in outcome.stdout:
-        details = outcome.stderr.strip() or outcome.stdout.strip()
-        if "rolled back:" in outcome.stderr:
-            outcome_text = "the live agent config was rolled back unchanged"
-        else:
-            outcome_text = (
-                "rollback was not verified; inspect /sandbox/.pi/agent before relying on the "
-                "previous credential references"
-            )
-        msg = f"pi config commit failed (rc={outcome.exit_code}); {outcome_text}"
-        if details:
-            msg = f"{msg}: {details[:200]}"
-        raise SandboxError(msg)
+    if outcome.exit_code == 0 and "committed" in outcome.stdout:
+        return
+    details = outcome.stderr.strip() or outcome.stdout.strip()
+    if "rolled back:" in outcome.stderr:
+        outcome_text = (
+            "the commit script verified that every touched file was restored; the live agent "
+            "config is its previous contents"
+        )
+        result = PiConfigCommitError(
+            f"pi config commit failed (rc={outcome.exit_code}); {outcome_text}"
+            + (f": {details[:200]}" if details else ""),
+            outcome="rolled-back",
+        )
+    else:
+        outcome_text = (
+            "rollback was not verified; inspect /sandbox/.pi/agent before relying on the previous credential references"
+        )
+        result = PiConfigCommitError(
+            f"pi config commit failed (rc={outcome.exit_code}); {outcome_text}"
+            + (f": {details[:200]}" if details else ""),
+            outcome="unknown",
+        )
+    raise result
 
 
 def push_pi_configuration(
@@ -3546,10 +3613,10 @@ def push_pi_configuration(
 
     Uploads are staged in a private directory and models.json/settings.json
     (plus optional files) are committed atomically with rollback, so a
-    mid-push failure never leaves the live agent directory half-updated. The
-    generated config references endpoint-versioned credential variables, so a
-    live->staged endpoint change is checked for the one unsafe legacy shape
-    (same reference, different endpoint) before anything is written.
+    mid-push failure never leaves the live agent directory half-updated. Any
+    live->staged endpoint or provider-identity change is refused before an
+    upload starts: the gateway attached that provider and its egress rule at
+    creation time, so only same-endpoint key rotation is a live operation.
 
     ``profile`` scopes the staged providers. Doctor refuses to call this at
     all when the profile cannot be resolved; the optional argument keeps the
@@ -3563,13 +3630,7 @@ def push_pi_configuration(
         staged_dir = stage_dir / ".pi" / "agent"
         staged_models = json.loads((staged_dir / "models.json").read_text())
         _assert_pi_auth_store_safe(name, set(staged_models.get("providers", {})))
-
-        live_status, live_models = _read_pi_settings_file(name, "/sandbox/.pi/agent/models.json")
-        if live_status == "exec-failed":
-            msg = f"could not read /sandbox/.pi/agent/models.json (sandbox exec failed: {live_models})"
-            raise SandboxError(msg)
-        if live_status == "ok":
-            _assert_pi_credential_transition_safe(name, live_models, staged_models)
+        _assert_pi_live_transition_safe(name, staged_models)
 
         osh.sandbox_exec_pipe(name, "mkdir -p /sandbox/.pi/agent")
         remote_stage = f"/sandbox/.pi/agent/.sandboxctl-stage-{uuid.uuid4().hex[:12]}"
@@ -3591,12 +3652,18 @@ def push_pi_configuration(
             except Exception as cleanup_exc:  # noqa: BLE001 — preserve the original failure
                 logger.warning("could not remove pi staging directory after a failed push: %s", cleanup_exc)
             raise
-    _export_pi_offline(name)
-    # doctor --fix parity with the opencode path (#123): re-register the
-    # agent-agnostic /sandbox/.mcp.json so pi sandboxes get the codebase-
-    # memory MCP re-push too. No opencode config is passed — the opencode
-    # mcp patch entry only applies to opencode sandboxes.
-    _register_codebase_memory_mcp(name)
+    try:
+        _export_pi_offline(name)
+        # doctor --fix parity with the opencode path (#123): re-register the
+        # agent-agnostic /sandbox/.mcp.json so pi sandboxes get the codebase-
+        # memory MCP re-push too. No opencode config is passed — the opencode
+        # mcp patch entry only applies to opencode sandboxes.
+        _register_codebase_memory_mcp(name)
+    except Exception as exc:  # noqa: BLE001 — the config files are already live
+        msg = (
+            f"pi config was committed, but a post-commit step failed ({exc}); the live pair already uses the new config"
+        )
+        raise PiConfigCommitError(msg, outcome="committed") from exc
 
 
 def post_launch_setup(

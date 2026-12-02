@@ -20,14 +20,20 @@ from sandboxctl.config import (
     SandboxctlConfig,
     load_config,
 )
+from sandboxctl.config import (
+    resolved_custom_providers as _resolved_custom_providers,
+)
 from sandboxctl.create import (
     _PI_ABSENT_SENTINEL,
+    PiConfigCommitError,
     PiModelsJsonError,
     PiProviderError,
     PiSettingsError,
     _assert_pi_auth_store_safe,
     _assert_pi_credential_transition_safe,
+    _commit_pi_staged_config,
     _pi_atomic_commit_script,
+    _pi_validate_credential_isolation,
     _provider_api_key_env,
     pi_versioned_api_key_env,
     post_launch_setup,
@@ -80,9 +86,9 @@ ACME = CustomProviderConfig(
 )
 
 
-def _pi_env(provider: CustomProviderConfig) -> str:
+def _pi_env(provider: CustomProviderConfig, provider_id: str = "enmaas") -> str:
     """The endpoint-versioned credential var pi config must reference."""
-    return pi_versioned_api_key_env(provider.api_key_env, provider.base_url)
+    return pi_versioned_api_key_env(provider.api_key_env, provider.base_url, provider_id)
 
 
 ACME_MODELS_JSON = json.dumps(
@@ -183,12 +189,15 @@ def _pi_exec_result_fake(
     image: ExecOutcome | Exception,
     staged: ExecOutcome | Exception,
     write: ExecOutcome | Exception | None = None,
+    models: ExecOutcome | Exception | None = None,
 ) -> Callable[[str, str], ExecOutcome]:
     """sandbox_exec_pipe_result side_effect for the pi settings machinery.
 
     Dispatches on script content: the image-settings.json read, the merge
-    write (base64 -d > settings.json), and the staged settings.json read.
-    Exception values raise, simulating exec-infrastructure failures.
+    write (base64 -d > settings.json), the staged settings.json read, and the
+    live models.json transition read. Exception values raise, simulating
+    exec-infrastructure failures. ``models=None`` means the live config is
+    absent (a first push has no transition to check).
     """
 
     def fake(name: str, script: str) -> ExecOutcome:
@@ -208,8 +217,11 @@ def _pi_exec_result_fake(
             # can override the generated ${ENV} reference.
             return _outcome(stdout=f"{_PI_ABSENT_SENTINEL}\n")
         if "/sandbox/.pi/agent/models.json" in script:
-            # The live config is absent: a re-push has no transition to check.
-            return _read_absent()
+            if models is None:
+                return _read_absent()
+            if isinstance(models, Exception):
+                raise models
+            return models
         if "settings.json" in script:
             if isinstance(staged, Exception):
                 raise staged
@@ -343,7 +355,7 @@ class TestGeneratePiModels:
         assert entry["baseUrl"] == provider.base_url
         assert entry["name"] == "Acme Gateway"
         assert entry["api"] == "openai-completions"
-        assert entry["apiKey"] == f"${{{_pi_env(provider)}}}"
+        assert entry["apiKey"] == f"${{{_pi_env(provider, 'acme')}}}"
 
     def test_merges_matching_host_model_metadata_only(self, tmp_path: Path) -> None:
         model_id = ENMAAS_MODELS[0]
@@ -575,7 +587,7 @@ class TestPiCredentialIsolation:
 
         _, models, settings, _, _ = _stage_pi(tmp_path, _pi_config(tmp_path, {"anthropic": override}), models=None)
 
-        assert models["providers"]["anthropic"]["apiKey"] == f"${{{_pi_env(override)}}}"
+        assert models["providers"]["anthropic"]["apiKey"] == f"${{{_pi_env(override, 'anthropic')}}}"
         assert settings["defaultProvider"] == "anthropic"
 
     def test_openai_account_alias_is_not_borrowable(self, tmp_path: Path) -> None:
@@ -737,7 +749,7 @@ class TestPiCredentialIsolation:
             settings={"defaultProvider": "openai", "defaultModel": "custom-model"},
         )
 
-        assert models["providers"]["openai"]["apiKey"] == f"${{{_pi_env(override)}}}"
+        assert models["providers"]["openai"]["apiKey"] == f"${{{_pi_env(override, 'openai')}}}"
         assert models["providers"]["openai"]["baseUrl"] == "https://custom-openai.example/v1"
         assert settings["defaultModel"] == "custom-model"
 
@@ -761,26 +773,66 @@ class TestPiCredentialIsolation:
 
 
 class TestPiEndpointVersionedCredentials:
-    """Credentials are versioned by endpoint so a change can never cross-pair."""
+    """Credentials are versioned by provider and endpoint so they never cross-pair."""
 
     def test_name_is_deterministic_and_endpoint_specific(self) -> None:
-        first = pi_versioned_api_key_env("ENMAAS_KEY", "https://api.example/v1")
-        again = pi_versioned_api_key_env("ENMAAS_KEY", "https://api.example/v1")
-        other = pi_versioned_api_key_env("ENMAAS_KEY", "https://other.example/v1")
+        first = pi_versioned_api_key_env("ENMAAS_KEY", "https://api.example/v1", "enmaas")
+        again = pi_versioned_api_key_env("ENMAAS_KEY", "https://api.example/v1", "enmaas")
+        other = pi_versioned_api_key_env("ENMAAS_KEY", "https://other.example/v1", "enmaas")
 
         assert first == again
         assert first != other
-        assert re.fullmatch(r"PI_ENMAAS_[0-9a-f]{8}_API_KEY", first)
-        # The base suffix is normalised, so _KEY and _API_KEY converge.
-        assert pi_versioned_api_key_env("ENMAAS_API_KEY", "https://api.example/v1") == first
+        assert re.fullmatch(r"PI_ENMAAS_ENMAAS_KEY_[0-9a-f]{8}_[0-9a-f]{8}_API_KEY", first)
+
+    def test_provider_id_is_part_of_the_name(self) -> None:
+        first = pi_versioned_api_key_env("SHARED_KEY", "https://api.example/v1", "first")
+        second = pi_versioned_api_key_env("SHARED_KEY", "https://api.example/v1", "second")
+
+        assert "FIRST" in first
+        assert "SECOND" in second
+        assert first != second
+        # Provider ids that sanitize to the same token still cannot collide:
+        # the exact id is also digested.
+        assert pi_versioned_api_key_env("SHARED_KEY", "https://api.example/v1", "a-b") != (
+            pi_versioned_api_key_env("SHARED_KEY", "https://api.example/v1", "a_b")
+        )
+
+    def test_key_and_api_key_base_names_do_not_collide(self) -> None:
+        assert pi_versioned_api_key_env("SHARED_KEY", "https://api.example/v1", "shared") != (
+            pi_versioned_api_key_env("SHARED_API_KEY", "https://api.example/v1", "shared")
+        )
+
+    def test_derived_collision_between_enabled_and_disabled_providers_is_rejected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Disabled providers are validated too: a profile switch must not alias them."""
+        config = _pi_config(
+            tmp_path,
+            {
+                "enabled": CustomProviderConfig(
+                    base_url="https://enabled.example/v1", models=["m"], api_key_env="ENABLED_KEY"
+                ),
+                "disabled": CustomProviderConfig(
+                    base_url="https://disabled.example/v1", models=["m"], api_key_env="DISABLED_KEY"
+                ),
+            },
+        )
+        configured = _resolved_custom_providers(config.opencode)
+        enabled = {"enabled": configured["enabled"]}
+        monkeypatch.setattr("sandboxctl.create.pi_versioned_api_key_env", lambda *args: "PI_COLLIDE_API_KEY")
+
+        with pytest.raises(PiProviderError, match="shared by configured providers") as excinfo:
+            _pi_validate_credential_isolation(config, None, enabled)
+
+        assert excinfo.value.markers == ["pi-env-disabled", "pi-env-enabled"]
 
     def test_endpoint_normalization_is_stable_not_weakened(self) -> None:
-        canonical = pi_versioned_api_key_env("ENMAAS_KEY", "https://api.example/v1")
-        assert pi_versioned_api_key_env("ENMAAS_KEY", "HTTPS://API.EXAMPLE/v1/") == canonical
-        assert pi_versioned_api_key_env("ENMAAS_KEY", "https://api.example:443/v1") == canonical
+        canonical = pi_versioned_api_key_env("ENMAAS_KEY", "https://api.example/v1", "enmaas")
+        assert pi_versioned_api_key_env("ENMAAS_KEY", "HTTPS://API.EXAMPLE/v1/", "enmaas") == canonical
+        assert pi_versioned_api_key_env("ENMAAS_KEY", "https://api.example:443/v1", "enmaas") == canonical
         # Path and query are part of the endpoint identity.
-        assert pi_versioned_api_key_env("ENMAAS_KEY", "https://api.example/v2") != canonical
-        assert pi_versioned_api_key_env("ENMAAS_KEY", "https://api.example/v1?region=eu") != canonical
+        assert pi_versioned_api_key_env("ENMAAS_KEY", "https://api.example/v2", "enmaas") != canonical
+        assert pi_versioned_api_key_env("ENMAAS_KEY", "https://api.example/v1?region=eu", "enmaas") != canonical
 
     def test_changed_endpoint_references_a_new_var_and_never_the_old_one(self, tmp_path: Path) -> None:
         old_endpoint = "https://old.example/v1"
@@ -822,34 +874,80 @@ class TestPiEndpointVersionedCredentials:
         assert second_ref != "${ENMAAS_KEY}"
         # opencode keeps using the configured name verbatim.
         assert _provider_api_key_env(ENMAAS, "opencode") == "ENMAAS_KEY"
-        assert _provider_api_key_env(ENMAAS, "pi").startswith("PI_ENMAAS_")
+        assert pi_versioned_api_key_env("ENMAAS_KEY", ENMAAS.base_url, "enmaas").startswith("PI_ENMAAS_")
 
-    def test_live_transition_with_same_ref_and_new_endpoint_is_refused(self) -> None:
-        live = {"providers": {"enmaas": {"baseUrl": "https://old.example/v1", "apiKey": "${ENMAAS_KEY}"}}}
-        staged = {"providers": {"enmaas": {"baseUrl": "https://new.example/v1", "apiKey": "${ENMAAS_KEY}"}}}
-
-        with pytest.raises(PiProviderError, match="keeps the same credential reference") as excinfo:
-            _assert_pi_credential_transition_safe("box", live, staged)
-
-        assert excinfo.value.markers == ["pi-transition-enmaas"]
-
-    def test_safe_live_transition_warns_about_restart(self, capsys: pytest.CaptureFixture) -> None:
+    def test_live_endpoint_change_is_refused_even_with_a_new_credential_ref(self) -> None:
         live = {"providers": {"enmaas": {"baseUrl": "https://old.example/v1", "apiKey": "${ENMAAS_KEY}"}}}
         staged = {
             "providers": {
                 "enmaas": {
                     "baseUrl": "https://new.example/v1",
-                    "apiKey": "${" + pi_versioned_api_key_env("ENMAAS_KEY", "https://new.example/v1") + "}",
+                    "apiKey": "${" + pi_versioned_api_key_env("ENMAAS_KEY", "https://new.example/v1", "enmaas") + "}",
                 }
             }
         }
 
+        with pytest.raises(PiProviderError, match="changes endpoint") as excinfo:
+            _assert_pi_credential_transition_safe("box", live, staged)
+
+        message = str(excinfo.value)
+        assert "Recreate the sandbox" in message
+        assert "egress rule" in message
+        assert excinfo.value.markers == ["pi-transition-enmaas"]
+
+    def test_live_credential_name_change_is_refused(self) -> None:
+        """Changing api_key_env at the same endpoint breaks the attached provider."""
+        live = {
+            "providers": {
+                "enmaas": {
+                    "baseUrl": "https://api.example/v1",
+                    "apiKey": "${" + pi_versioned_api_key_env("OLD_KEY", "https://api.example/v1", "enmaas") + "}",
+                }
+            }
+        }
+        staged = {
+            "providers": {
+                "enmaas": {
+                    "baseUrl": "https://api.example/v1",
+                    "apiKey": "${" + pi_versioned_api_key_env("NEW_KEY", "https://api.example/v1", "enmaas") + "}",
+                }
+            }
+        }
+
+        with pytest.raises(PiProviderError, match="changes credential reference") as excinfo:
+            _assert_pi_credential_transition_safe("box", live, staged)
+
+        message = str(excinfo.value)
+        assert "Recreate the sandbox" in message
+        assert "attached with the previous credential name" in message
+
+    def test_live_provider_identity_change_is_refused(self) -> None:
+        live_ref = "${" + pi_versioned_api_key_env("ENMAAS_KEY", "https://api.example/v1", "enmaas") + "}"
+        live = {"providers": {"enmaas": {"baseUrl": "https://api.example/v1", "apiKey": live_ref}}}
+        staged = {
+            "providers": {
+                "other": {
+                    "baseUrl": "https://api.example/v1",
+                    "apiKey": "${" + pi_versioned_api_key_env("OTHER_KEY", "https://api.example/v1", "other") + "}",
+                }
+            }
+        }
+
+        with pytest.raises(PiProviderError, match="provider identity changed") as excinfo:
+            _assert_pi_credential_transition_safe("box", live, staged)
+
+        assert "Recreate the sandbox" in str(excinfo.value)
+
+    def test_same_endpoint_key_rotation_is_allowed(self, capsys: pytest.CaptureFixture) -> None:
+        ref = "${" + pi_versioned_api_key_env("ENMAAS_KEY", "https://api.example/v1", "enmaas") + "}"
+        live = {"providers": {"enmaas": {"baseUrl": "https://api.example/v1", "apiKey": ref}}}
+        staged = {"providers": {"enmaas": {"baseUrl": "https://api.example/v1", "apiKey": ref}}}
+
         _assert_pi_credential_transition_safe("box", live, staged)
 
-        out = capsys.readouterr().out
-        assert "endpoint changed" in out
-        assert "fail closed" in out
-        assert "restart or re-source" in out
+        # Only the secret behind the unchanged variable is rotated; no
+        # recreate warning is emitted.
+        assert capsys.readouterr().out == ""
 
 
 class TestPiAtomicConfigCommit:
@@ -946,6 +1044,55 @@ class TestPiAtomicConfigCommit:
         assert result.returncode != 0
         assert (base / "models.json").read_text() == '{"old": "models"}\n'
         assert not (base / "settings.json").exists()
+
+    def test_move_is_journaled_before_it_runs(self, tmp_path: Path) -> None:
+        """The rollback journal names the file before mv touches the live dir."""
+        base, stage = self._layout(tmp_path)
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        real_mv = shutil.which("mv")
+        assert real_mv is not None
+        shim = bin_dir / "mv"
+        shim.write_text(
+            "#!/bin/sh\n"
+            'src="$1"\n'
+            "for last; do :; done\n"
+            'case "$src" in\n'
+            "  */.stage/*)\n"
+            '    f=$(basename "$last")\n'
+            '    grep -qx "$f" "$(dirname "$src")/.journal" || {\n'
+            '      echo "move before journal: $f" >&2; exit 77; }\n'
+            "    ;;\n"
+            "esac\n"
+            f'exec {real_mv} "$@"\n'
+        )
+        shim.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}:{env['PATH']}"
+        script = _pi_atomic_commit_script(str(base), str(stage), ["models.json", "settings.json"])
+
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False, env=env)
+
+        assert result.returncode == 0, result.stderr
+        assert "move before journal" not in result.stderr
+
+    def test_commit_reports_verified_rollback(self) -> None:
+        outcome = _outcome(exit_code=1, stderr="rolled back: commit settings.json\n")
+        with patch("sandboxctl.create.osh.sandbox_exec_pipe_result", return_value=outcome):
+            with pytest.raises(PiConfigCommitError) as excinfo:
+                _commit_pi_staged_config("mybox", "/stage", ["models.json"])
+
+        assert excinfo.value.outcome == "rolled-back"
+        assert "previous contents" in str(excinfo.value)
+
+    def test_commit_reports_unknown_when_rollback_is_unverified(self) -> None:
+        outcome = _outcome(exit_code=2, stderr="rollback failed: commit settings.json\n")
+        with patch("sandboxctl.create.osh.sandbox_exec_pipe_result", return_value=outcome):
+            with pytest.raises(PiConfigCommitError) as excinfo:
+                _commit_pi_staged_config("mybox", "/stage", ["models.json"])
+
+        assert excinfo.value.outcome == "unknown"
+        assert "rollback was not verified" in str(excinfo.value)
 
 
 class TestPiAuthStorePrecedence:
@@ -1830,6 +1977,85 @@ class TestPushPiConfiguration:
         # staging path is committed atomically afterwards.
         assert all("/.sandboxctl-stage-" in path for path in uploaded)
 
+    def test_endpoint_change_is_refused_before_any_publish(self, tmp_path: Path) -> None:
+        """A running sandbox keeps its gateway egress rule; never publish a new endpoint."""
+        home = _write_pi_host(tmp_path)
+        config = _pi_config(tmp_path)
+        live = {
+            "providers": {
+                "enmaas": {
+                    "baseUrl": "https://old.example/v1",
+                    "apiKey": "${" + pi_versioned_api_key_env("ENMAAS_KEY", "https://old.example/v1", "enmaas") + "}",
+                }
+            }
+        }
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.openshell.sandbox_upload") as mock_upload,
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                side_effect=_pi_exec_result_fake(
+                    _read_absent(), _read_ok({"defaultProvider": "enmaas"}), models=_read_ok(live)
+                ),
+            ),
+            pytest.raises(PiProviderError, match="changes endpoint") as excinfo,
+        ):
+            push_pi_configuration("mybox", config)
+
+        assert "Recreate the sandbox" in str(excinfo.value)
+        mock_upload.assert_not_called()
+        # No staging dir, merge, or commit script was run either.
+        assert not any("sandboxctl-stage" in call.args[1] for call in mock_pipe.call_args_list)
+
+    def test_same_endpoint_key_rotation_publishes(self, tmp_path: Path) -> None:
+        """Rotation keeps the provider identity, so the live re-push still runs."""
+        home = _write_pi_host(tmp_path)
+        config = _pi_config(tmp_path)
+        ref = "${" + pi_versioned_api_key_env("ENMAAS_KEY", ENMAAS.base_url, "enmaas") + "}"
+        live = {"providers": {"enmaas": {"baseUrl": ENMAAS.base_url, "apiKey": ref}}}
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.openshell.sandbox_upload") as mock_upload,
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                side_effect=_pi_exec_result_fake(
+                    _read_absent(),
+                    _read_ok({"defaultProvider": "enmaas"}),
+                    models=_read_ok(live),
+                ),
+            ),
+        ):
+            push_pi_configuration("mybox", config)
+
+        assert {call.args[2].rsplit("/", 1)[-1] for call in mock_upload.call_args_list} >= {
+            "models.json",
+            "settings.json",
+        }
+
+    def test_post_commit_failure_reports_committed_not_rolled_back(self, tmp_path: Path) -> None:
+        home = _write_pi_host(tmp_path)
+        config = _pi_config(tmp_path)
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=home),
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.openshell.sandbox_upload"),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                side_effect=_pi_exec_result_fake(_read_absent(), _read_ok({"defaultProvider": "enmaas"})),
+            ),
+            patch("sandboxctl.create._export_pi_offline", side_effect=SandboxError("offline export failed")),
+            pytest.raises(PiConfigCommitError) as excinfo,
+        ):
+            push_pi_configuration("mybox", config)
+
+        assert excinfo.value.outcome == "committed"
+        assert "already uses the new config" in str(excinfo.value)
+
     def test_missing_enabled_provider_fails_loud(self, tmp_path: Path) -> None:
         home = _write_pi_host(tmp_path)
         config = SandboxctlConfig(config_dir=tmp_path)
@@ -2369,7 +2595,14 @@ class TestDoctorAgentAwarePush:
     """The association/profile is persisted identity; the filesystem probe is
     supporting evidence and ambiguity fails closed."""
 
-    def _run_fix(self, cfg: MagicMock, *, probe: str | Exception, profile: MagicMock | None) -> tuple:
+    def _run_fix(
+        self,
+        cfg: MagicMock,
+        *,
+        probe: str | Exception,
+        profile: MagicMock | None,
+        push_side_effect: Exception | None = None,
+    ) -> tuple:
         from sandboxctl.doctor import fix_sandbox_credentials
 
         health_report = MagicMock(healthy=True)
@@ -2377,12 +2610,14 @@ class TestDoctorAgentAwarePush:
         profile_kwargs: dict = (
             {"side_effect": FileNotFoundError("no profile")} if profile is None else {"return_value": profile}
         )
+        push_kwargs: dict = {"side_effect": push_side_effect} if push_side_effect else {}
         with (
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.openshell.sandbox_exec_pipe", **probe_kwargs),
             patch("sandboxctl.create._plan_pi_staging", return_value=MagicMock()),
+            patch("sandboxctl.create._assert_pi_live_transition_safe"),
             patch("sandboxctl.create._require_pi_openai_account_credential"),
-            patch("sandboxctl.create.push_pi_configuration") as mock_push,
+            patch("sandboxctl.create.push_pi_configuration", **push_kwargs) as mock_push,
             patch("sandboxctl.create._inject_pi_openai_account_secrets") as mock_inject,
             patch("sandboxctl.create._refresh_opencode_configuration") as mock_refresh,
             patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
@@ -2486,6 +2721,7 @@ class TestDoctorAgentAwarePush:
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
             patch("sandboxctl.create._detect_pi_version", return_value="1.8.4"),
             patch("sandboxctl.create._plan_pi_staging", return_value=MagicMock()),
+            patch("sandboxctl.create._assert_pi_live_transition_safe"),
             patch("sandboxctl.create._require_pi_openai_account_credential"),
             patch("sandboxctl.create.push_pi_configuration") as mock_push,
             patch("sandboxctl.create._inject_pi_openai_account_secrets"),
@@ -2554,6 +2790,7 @@ class TestDoctorAgentAwarePush:
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
             patch("sandboxctl.create._detect_pi_version", return_value=None),
             patch("sandboxctl.create._plan_pi_staging", return_value=MagicMock()),
+            patch("sandboxctl.create._assert_pi_live_transition_safe"),
             patch("sandboxctl.create._require_pi_openai_account_credential"),
             patch("sandboxctl.create._read_pi_settings_file", return_value=("ok", stored)),
             patch("sandboxctl.create.push_pi_configuration") as mock_push,
@@ -2732,6 +2969,7 @@ class TestDoctorAgentAwarePush:
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
             patch("sandboxctl.create._plan_pi_staging", return_value=MagicMock()),
+            patch("sandboxctl.create._assert_pi_live_transition_safe"),
             patch("sandboxctl.create._require_pi_openai_account_credential"),
             patch("sandboxctl.create.push_pi_configuration", side_effect=RuntimeError("upload failed")),
             patch("sandboxctl.create._inject_pi_openai_account_secrets"),
@@ -2743,7 +2981,38 @@ class TestDoctorAgentAwarePush:
         assert results[-1].success is False
         assert results[-1].name == "pi config"
         assert "upload failed" in results[-1].details
-        assert "rolled back unchanged" in results[-1].details
+        assert "failed before commit" in results[-1].details
+        assert "not replaced" in results[-1].details
+        assert "rolled back" not in results[-1].details
+
+    @pytest.mark.parametrize(
+        ("outcome", "expected"),
+        [
+            ("rolled-back", "verified rollback"),
+            ("committed", "already committed"),
+            ("unknown", "Rollback was not verified"),
+        ],
+    )
+    def test_pi_push_commit_outcome_is_reported_truthfully(self, outcome: str, expected: str) -> None:
+        cfg = MagicMock()
+        profile = MagicMock()
+        profile.agent = "pi"
+        error = PiConfigCommitError(f"commit failed ({outcome})", outcome=outcome)
+
+        results, _, _, _ = self._run_fix(
+            cfg,
+            probe="pi",
+            profile=profile,
+            push_side_effect=error,
+        )
+
+        details = results[-1].details
+        assert results[-1].name == "pi config"
+        assert results[-1].success is False
+        assert expected in details
+        # Only a verified rollback may claim the live pair is unchanged.
+        if outcome != "rolled-back":
+            assert "rolled back unchanged" not in details
 
     def test_pi_fix_reinjects_rotated_openai_account_key(self) -> None:
         """doctor --fix must refresh the scoped OpenAI alias, not just the files."""
@@ -2758,6 +3027,7 @@ class TestDoctorAgentAwarePush:
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
             patch("sandboxctl.create._plan_pi_staging", return_value=MagicMock()),
+            patch("sandboxctl.create._assert_pi_live_transition_safe"),
             patch("sandboxctl.create._require_pi_openai_account_credential"),
             patch("sandboxctl.create.push_pi_configuration") as mock_push,
             patch("sandboxctl.create._inject_pi_openai_account_secrets") as mock_inject,
@@ -2783,6 +3053,7 @@ class TestDoctorAgentAwarePush:
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
             patch("sandboxctl.create._plan_pi_staging", return_value=MagicMock()),
+            patch("sandboxctl.create._assert_pi_live_transition_safe"),
             patch("sandboxctl.create._require_pi_openai_account_credential"),
             patch("sandboxctl.create.push_pi_configuration"),
             patch(
@@ -2815,6 +3086,7 @@ class TestDoctorAgentAwarePush:
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
             patch("sandboxctl.create._plan_pi_staging", return_value=MagicMock()),
+            patch("sandboxctl.create._assert_pi_live_transition_safe"),
             patch("sandboxctl.create._require_pi_openai_account_credential"),
             patch("sandboxctl.create.push_pi_configuration"),
             patch("sandboxctl.create._inject_pi_openai_account_secrets"),
@@ -2883,6 +3155,7 @@ class TestDoctorAgentAwarePush:
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
             patch("sandboxctl.create._plan_pi_staging", return_value=MagicMock()),
+            patch("sandboxctl.create._assert_pi_live_transition_safe"),
             patch(
                 "sandboxctl.create._require_pi_openai_account_credential",
                 side_effect=PiProviderError("OpenAI account 'work' ... credential not found", ["pi-credential-openai"]),

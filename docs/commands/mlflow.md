@@ -62,10 +62,12 @@ sandboxctl therefore does not stage the plugin or set `MLFLOW_EXPERIMENT_ID`
 
 The upstream requirement is a port of the plugin to the v2 plugin API
 (`Plugin.define` / `setup` entry points). When that ships, sandboxctl will
-wire plugin staging and `MLFLOW_EXPERIMENT_ID` injection. Until then, host
-`@mlflow/*` plugin entries are stripped from staged opencode configs for
-profiles with `mlflow = false`, and kept (with a warning) for `mlflow = true`
-in case a custom opencode 1.x image uses them.
+wire plugin staging and `MLFLOW_EXPERIMENT_ID` injection. Until then,
+`@mlflow/*` plugin entries and plugin directories are **always** stripped
+from the staged opencode config, regardless of the profile's `mlflow`
+toggle: the supported sandbox image is opencode v2, where the v1 plugin
+cannot run. If you run a custom opencode v1 image, install the plugin
+yourself; sandboxctl will not stage it for you.
 
 ## Status
 

@@ -47,6 +47,14 @@ _PI_LAUNCHERS = {"/usr/local/bin/pi", "/usr/bin/pi"}
 _PI_COMPILED_BINARIES = (
     "/usr/lib/node_modules/@earendil-works/**",
     "/sandbox/.pi/agent/npm/node_modules/**",
+    # The pi launcher is a node-shebang script, so connections it opens
+    # directly resolve to the interpreter, not the launcher path: fresh
+    # sandboxes failed provider egress with "binary '/usr/bin/node' not
+    # allowed in policy '_provider_enmaas'". Allowing the interpreter does
+    # not widen the boundary: npm/node_modules above is user-writable, so
+    # arbitrary node code could already execute under an allowlisted path
+    # (residual risk documented in docs/configuration/profiles.md).
+    "/usr/bin/node",
 )
 # Public superset of pi's launcher and package paths, for use by
 # sandboxctl-managed OpenShell resources (see provider_profiles.py).

@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.6.8 (2026-12-02)
+
+### Bug Fixes
+
+- **recover**: Fail closed on wedge ambiguity and gateway errors
+  ([`694e023`](https://github.com/butler54/sandboxctl/commit/694e0236850495e298a40d863aa84f6fc06bfa38))
+
+
 ## v2.6.7 (2026-12-02)
 
 ### Bug Fixes

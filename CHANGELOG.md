@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.21 (2026-12-02)
+
+### Bug Fixes
+
+- **provider**: Bound generated gateway names to the openshell limit
+  ([`fc7ee1b`](https://github.com/butler54/sandboxctl/commit/fc7ee1bde1dcc40f34feb53aa6bec0a297e058c5))
+
+
 ## v2.8.20 (2026-12-02)
 
 ### Bug Fixes

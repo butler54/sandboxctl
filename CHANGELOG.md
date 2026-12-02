@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.6.15 (2026-12-02)
+
+### Bug Fixes
+
+- **credentials**: Never apply symlink modes to managed rc files
+  ([`61933fc`](https://github.com/butler54/sandboxctl/commit/61933fcfb72e169ea6c249c5433171cb6a83f40d))
+
+
 ## v2.6.14 (2026-12-02)
 
 ### Bug Fixes

@@ -1860,6 +1860,7 @@ class FakeMcpExec:
         *,
         env_servers: list[str] | None = None,
         list_output: str = "",
+        list_exit_code: int = 0,
         env_exit_code: int = 0,
         file_servers: list[str] | None = None,
         file_present: bool = False,
@@ -1868,6 +1869,7 @@ class FakeMcpExec:
     ) -> None:
         self.env_servers = env_servers if env_servers is not None else []
         self.list_output = list_output
+        self.list_exit_code = list_exit_code
         self.env_exit_code = env_exit_code
         self.file_servers = file_servers if file_servers is not None else []
         self.file_present = file_present
@@ -1894,7 +1896,7 @@ class FakeMcpExec:
             }
             return MagicMock(exit_code=0, stdout=json.dumps(payload), stderr="")
         if "opencode mcp list" in script:
-            return MagicMock(exit_code=0, stdout=self.list_output, stderr="")
+            return MagicMock(exit_code=self.list_exit_code, stdout=self.list_output, stderr="")
         raise AssertionError(f"unexpected exec script: {script}")
 
 
@@ -1929,6 +1931,7 @@ class TestCheckRemoteMcpAuth:
         profile_fragment: dict | None = None,
         env_servers: list[str] | None = None,
         list_output: str = "",
+        list_exit_code: int = 0,
         host_servers: list[str] | None = None,
         env_exit_code: int = 0,
         file_servers: list[str] | None = None,
@@ -1939,6 +1942,7 @@ class TestCheckRemoteMcpAuth:
         fake = FakeMcpExec(
             env_servers=env_servers,
             list_output=list_output,
+            list_exit_code=list_exit_code,
             env_exit_code=env_exit_code,
             file_servers=file_servers,
             file_present=file_present,
@@ -1962,6 +1966,21 @@ class TestCheckRemoteMcpAuth:
         assert status.declared == ["atlassian"]
         assert status.not_connected == ["atlassian"]
         assert status.error is None
+
+    def test_nonzero_mcp_list_is_unknown_not_not_connected(self) -> None:
+        # A failed listing must never be rendered as "disconnected"; even its
+        # error text mentioning "connected" is not a status.
+        status = self._run(
+            profile_fragment={"mcp": {"atlassian": {"type": "remote"}}},
+            env_servers=["atlassian"],
+            list_output="atlassian  connected  https://mcp.atlassian.com/v2/mcp\n",
+            list_exit_code=2,
+        )
+        assert status.declared == ["atlassian"]
+        assert status.not_connected == []
+        assert status.error is not None
+        assert "opencode mcp list" in status.error
+        assert "unknown" in status.error
 
     def test_connected_server_reports_no_warning(self) -> None:
         status = self._run(

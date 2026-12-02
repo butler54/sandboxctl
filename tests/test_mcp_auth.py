@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -13,6 +17,10 @@ from sandboxctl.cli import app
 from sandboxctl.mcp_auth import (
     MCP_STATE_PROBE_MARKER,
     ForwardError,
+    _auth_log_init_snippet,
+    _mcp_state_probe_body,
+    _state_from_payload,
+    _stop_auth_process,
     extract_authorize_url,
     extract_callback_port,
     host_mcp_servers,
@@ -91,6 +99,7 @@ class FakeExec:
         probe_fails: bool = False,
         log_lines: list[str] | None = None,
         list_outputs: list[str] | None = None,
+        list_exit_code: int = 0,
         auth_pid: int = 4242,
     ) -> None:
         self.reachable = reachable
@@ -99,6 +108,7 @@ class FakeExec:
         self.logs = log_lines if log_lines is not None else [AUTH_LOG]
         self._last_log = ""
         self.list_outputs = list_outputs if list_outputs is not None else [CONNECTED_LIST]
+        self.list_exit_code = list_exit_code
         self.auth_pid = auth_pid
         self.scripts: list[str] = []
 
@@ -121,7 +131,7 @@ class FakeExec:
         if "opencode mcp list" in script:
             if not self.list_outputs:
                 return _outcome(stdout=DISCONNECTED_LIST)
-            return _outcome(stdout=self.list_outputs.pop(0))
+            return _outcome(exit_code=self.list_exit_code, stdout=self.list_outputs.pop(0))
         return _outcome()
 
 
@@ -208,6 +218,35 @@ class TestExtraction:
         # precedes the URL; a bare value keeps its punctuation.
         bare = "https://auth.example.com/authorize?state=value)"
         assert extract_authorize_url(f"open {bare}\n") == bare
+
+    def test_unrelated_earlier_open_paren_keeps_valid_trailing_url_paren(self) -> None:
+        # Regression: any earlier ``(`` in the log line used to authorize
+        # stripping a URL's own trailing ``)``.
+        url = "https://auth.example.com/authorize?state=value)"
+        log = f"debug (request started) then visit {url}\n"
+        assert extract_authorize_url(log) == url
+
+    def test_only_immediately_adjacent_and_balanced_wrappers_are_stripped(self) -> None:
+        # The opener must be the character directly before the URL *and* the
+        # URL body must be balanced; otherwise ambiguous bytes are preserved.
+        url = "https://auth.example.com/authorize?state=value."
+        assert extract_authorize_url(f"({url})") == url
+        assert extract_authorize_url(f"[{url}]") == url
+
+        # Outer wrapper plus a balanced path parenthesis: strip only the
+        # wrapper closer.
+        balanced = "https://auth.example.com/authorize?next=/Foo_(bar)"
+        assert extract_authorize_url(f"({balanced})") == balanced
+
+        # The final ``)`` closes an opener inside the URL, so it belongs to
+        # the URL even though an unmatched wrapper opener precedes it.
+        internal = "https://auth.example.com/authorize?next=/Foo_(bar)"
+        assert extract_authorize_url(f"({internal}") == internal
+
+        # Extra closing bytes are ambiguous; preserve them rather than
+        # guessing which one is a wrapper.
+        extra = "https://auth.example.com/authorize?state=value))"
+        assert extract_authorize_url(f"({extra}") == extra
 
     def test_port_extracted_from_encoded_scope_url(self) -> None:
         assert extract_callback_port(ENCODED_SCOPE_LOG) == 53912
@@ -323,6 +362,130 @@ class TestExtraction:
         assert len(sanitize_log_tail(log)) == 15
 
 
+class TestMcpStateProbeScript:
+    """Run the real probe body against a temporary sandbox config layout."""
+
+    def _probe(self, config_dir: Path, *, env_content: str | None = None) -> dict:
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": str(config_dir.parent)}
+        if env_content is not None:
+            env["OPENCODE_CONFIG_CONTENT"] = env_content
+        proc = subprocess.run(
+            [sys.executable, "-c", _mcp_state_probe_body(str(config_dir))],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout.splitlines()[-1])
+
+    def test_all_effective_files_merge_with_later_file_winning(self, tmp_path: Path) -> None:
+        config_dir = tmp_path / "opencode"
+        config_dir.mkdir()
+        (config_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "mcp": {
+                        "config-only": {"type": "remote"},
+                        "shared": {"type": "remote"},
+                        "local-then-remote": {"type": "local"},
+                    }
+                }
+            )
+        )
+        (config_dir / "opencode.json").write_text(
+            json.dumps({"mcp": {"json-only": {"type": "remote"}, "shared": {"type": "local"}}})
+        )
+        (config_dir / "opencode.jsonc").write_text(
+            """{
+              // JSONC is supported, including a trailing comma.
+              "mcp": {
+                "jsonc-only": {"type": "remote"},
+                "local-then-remote": {"type": "remote"},
+              },
+            }
+            """
+        )
+
+        state = _state_from_payload(self._probe(config_dir))
+        assert state is not None
+        assert state.file_present is True
+        assert state.file_readable is True
+        assert state.complete is True
+        # Union of all files; later files override earlier entries.
+        assert state.servers == {
+            "config-only": True,
+            "json-only": True,
+            "jsonc-only": True,
+            "shared": False,  # opencode.json overrides config.json
+            "local-then-remote": True,  # opencode.jsonc overrides config.json
+        }
+
+    def test_live_env_content_overrides_file_types(self, tmp_path: Path) -> None:
+        config_dir = tmp_path / "opencode"
+        config_dir.mkdir()
+        (config_dir / "opencode.jsonc").write_text(
+            json.dumps({"mcp": {"shared": {"type": "remote"}, "file-only": {"type": "local"}}})
+        )
+        env_content = json.dumps({"mcp": {"shared": {"type": "local"}, "env-only": {"type": "remote"}}})
+        state = _state_from_payload(self._probe(config_dir, env_content=env_content))
+        assert state is not None
+        assert state.servers == {"shared": False, "file-only": False, "env-only": True}
+
+    def test_missing_type_preserves_the_earlier_declaration(self, tmp_path: Path) -> None:
+        config_dir = tmp_path / "opencode"
+        config_dir.mkdir()
+        (config_dir / "config.json").write_text(json.dumps({"mcp": {"atlassian": {"type": "remote"}}}))
+        (config_dir / "opencode.jsonc").write_text(json.dumps({"mcp": {"atlassian": {"timeout": 5}}}))
+        state = _state_from_payload(self._probe(config_dir))
+        assert state is not None
+        assert state.servers == {"atlassian": True}
+
+    def test_unreadable_later_file_is_partial_unknown_but_keeps_other_files(self, tmp_path: Path) -> None:
+        config_dir = tmp_path / "opencode"
+        config_dir.mkdir()
+        (config_dir / "config.json").write_text(json.dumps({"mcp": {"from-config": {"type": "remote"}}}))
+        (config_dir / "opencode.json").write_text("{ this is not json")
+        (config_dir / "opencode.jsonc").write_text(json.dumps({"mcp": {"from-jsonc": {"type": "remote"}}}))
+
+        state = _state_from_payload(self._probe(config_dir))
+        assert state is not None
+        assert state.file_present is True
+        assert state.file_readable is False
+        assert state.complete is False
+        assert state.unknown_sources == ("staged config",)
+        assert state.servers == {"from-config": True, "from-jsonc": True}
+
+    def test_no_effective_file_is_readable_empty(self, tmp_path: Path) -> None:
+        state = _state_from_payload(self._probe(tmp_path / "missing"))
+        assert state is not None
+        assert state.file_present is False
+        assert state.file_readable is True
+        assert state.complete is True
+        assert state.servers == {}
+
+
+class TestAuthLogSecurity:
+    def test_auth_log_is_created_0600_and_cleanup_removes_both_files(self, tmp_path: Path) -> None:
+        log_path = tmp_path / "auth.log"
+        snippet = _auth_log_init_snippet(str(log_path))
+        subprocess.run(["bash", "-c", snippet], check=True)
+        assert stat.S_IMODE(log_path.stat().st_mode) == 0o600
+
+        log_path.write_text("authorization code / token material")
+        pid_path = tmp_path / "auth.pid"
+        pid_path.write_text("")  # empty pid: cleanup must not kill anything
+
+        def run_locally(name: str, script: str, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+
+        with patch("sandboxctl.mcp_auth.osh.sandbox_exec_pipe_result", side_effect=run_locally):
+            _stop_auth_process("sbx", str(pid_path), None, str(log_path))
+
+        assert not log_path.exists()
+        assert not pid_path.exists()
+
+
 class TestHostConfigDeclarations:
     def test_host_mcp_servers_reads_host_opencode_config(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         # M9: exercise the real host-config loader, not just the seam patch.
@@ -350,6 +513,18 @@ class TestMcpAuthCommand:
         assert cmd == ["openshell", "forward", "service", "--target-port", "53912", "sbx"]
         result.forward_proc.terminate.assert_called_once()
         result.browser_open.assert_called_once()
+
+    def test_nonzero_mcp_list_never_counts_as_connected(self) -> None:
+        # A failing `opencode mcp list` may print an error containing the word
+        # "connected"; that is UNKNOWN, so the poll must not succeed.
+        exec_mock = FakeExec(
+            list_outputs=["atlassian  connected  https://mcp.atlassian.com/v2/mcp\n"] * 500,
+            list_exit_code=2,
+        )
+        result = _invoke(exec_mock)
+        assert result.exit_code == 1
+        assert "Timed out" in result.output
+        result.forward_proc.terminate.assert_called_once()
 
     def test_opens_raw_authorize_url_byte_identical(self) -> None:
         # H8: the browser gets the original encoded URL, not a decoded one.
@@ -389,6 +564,7 @@ class TestMcpAuthCommand:
         assert kills, "expected the sandbox-side auth process to be terminated"
         assert any("pid=4242" in script for script in kills)
         assert any("/tmp/opencode-mcp-auth-atlassian-test-run.pid" in script for script in kills)
+        assert any("/tmp/opencode-mcp-auth-atlassian-test-run.log" in script for script in kills)
 
     def test_concurrent_runs_use_distinct_paths_and_cleanup_only_own_process(self) -> None:
         # M3: same server, two runs -> distinct log/pid paths and each cleanup
@@ -432,6 +608,9 @@ class TestMcpAuthCommand:
         assert "Tail of /tmp/opencode-mcp-auth-atlassian-test-run.log" in result.output
         proc.terminate.assert_called_once()
         assert _kill_scripts(exec_mock), "auth process must be killed on timeout"
+        assert any("/tmp/opencode-mcp-auth-atlassian-test-run.log" in script for script in _kill_scripts(exec_mock)), (
+            "auth log must be removed on timeout"
+        )
 
     def test_missing_authorize_url_is_actionable(self) -> None:
         exec_mock = FakeExec(log_lines=["starting up...\n"])
@@ -444,6 +623,9 @@ class TestMcpAuthCommand:
         result.popen.assert_not_called()
         proc.terminate.assert_not_called()
         assert _kill_scripts(exec_mock), "auth process must be killed on error"
+        assert any("/tmp/opencode-mcp-auth-atlassian-test-run.log" in script for script in _kill_scripts(exec_mock)), (
+            "auth log must be removed on error"
+        )
 
     def test_port_parse_failure_does_not_start_forward(self) -> None:
         exec_mock = FakeExec(log_lines=["visit https://auth.example.com/authorize?foo=bar\n"])

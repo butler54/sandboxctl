@@ -83,26 +83,42 @@ class ForwardError(McpAuthError):
 _WRAPPER_OPENERS = {")": "(", "]": "[", "}": "{"}
 
 
-def _strip_url_wrappers(url: str, preceding_text: str = "") -> str:
-    """Strip only delimiters that wrap a URL, never valid URL punctuation.
+def _delimiters_balanced(text: str, opener: str, closer: str) -> bool:
+    """True when ``text`` has properly nested, fully paired delimiters."""
+    depth = 0
+    for char in text:
+        if char == opener:
+            depth += 1
+        elif char == closer:
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
 
-    A log line may surround the URL with ``()``/``[]``/``{}`` or quotes. A
-    closing delimiter is removed only when its opener appears before the URL
-    and the URL does not contain a matching opener of its own. That preserves
-    a balanced path such as ``/Foo_(bar)`` and a query value ending in
-    ``.``/``,``/``;`` byte-for-byte, while still unwrapping ``(url)`` (M1).
+
+def _strip_url_wrappers(url: str, preceding_char: str = "") -> str:
+    """Strip only delimiters that *immediately* wrap a URL.
+
+    A log line may surround the URL with ``()``/``[]``/``{}``. A trailing
+    closer is removed only when its opener is the single character directly
+    before the URL (never an unrelated ``(`` earlier in the line) and the URL
+    body itself has balanced delimiters. That preserves a valid trailing
+    ``)`` in an OAuth URL, a balanced path such as ``/Foo_(bar)``, and query
+    values ending in ``.``/``,``/``;`` byte-for-byte, while still unwrapping
+    ``(url)`` (M1). Ambiguous bytes are kept rather than guessed away.
     """
-    while url:
-        last = url[-1]
-        if last in "\"'<>":
-            url = url[:-1]
-            continue
-        opener = _WRAPPER_OPENERS.get(last)
-        if opener is not None and opener in preceding_text and url.count(last) > url.count(opener):
-            url = url[:-1]
-            continue
-        break
-    return url
+    if not url or not preceding_char:
+        return url
+    closer = url[-1]
+    opener = _WRAPPER_OPENERS.get(closer)
+    if opener is None or preceding_char != opener:
+        return url
+    body = url[:-1]
+    # If the body has an unmatched opener/closer the final delimiter may
+    # belong to the URL rather than a surrounding wrapper: preserve it.
+    if not _delimiters_balanced(body, opener, closer):
+        return url
+    return body
 
 
 def extract_authorize_url(log_text: str) -> str | None:
@@ -115,7 +131,10 @@ def extract_authorize_url(log_text: str) -> str | None:
     punctuation (``.``, ``,``, ``;``) is never trimmed (M1). Only the
     ``redirect_uri`` *value* is decoded, separately, for the port.
     """
-    candidates = [_strip_url_wrappers(m.group(0), log_text[: m.start()]) for m in _URL_RE.finditer(log_text)]
+    candidates = [
+        _strip_url_wrappers(m.group(0), log_text[m.start() - 1] if m.start() else "")
+        for m in _URL_RE.finditer(log_text)
+    ]
     # Prefer an https consent URL that mentions redirect_uri or authorize.
     for url in candidates:
         if url.startswith("https://") and ("redirect_uri" in url or "authorize" in url):
@@ -318,18 +337,19 @@ class SandboxMcpState:
 
 # The probe reads the sandbox's effective opencode config, not the host's:
 # the live OPENCODE_CONFIG_CONTENT patch (includes the profile fragment) and
-# the staged config file copied at create time. Only names/remote-ness are
-# printed, never values, so no credential material crosses the boundary.
-# Exits non-zero if Python itself fails; a per-source parse failure is reported
-# in the JSON so the caller can distinguish partial-unknown state.
+# every effective global config file, merged in OpenCode's precedence order:
+# config.json, then opencode.json, then opencode.jsonc (later wins).
+# Only names/remote-ness are printed, never values, so no credential material
+# crosses the boundary. Exits non-zero if Python itself fails; a per-source
+# parse failure is reported in the JSON so the caller can distinguish
+# partial-unknown state.
 MCP_STATE_PROBE_MARKER = "sandboxctl-mcp-state-probe"
-_MCP_STATE_PROBE_SCRIPT = (
-    f"# {MCP_STATE_PROBE_MARKER}\n"
-    "source /sandbox/.bashrc 2>/dev/null\n"
-    "python3 - <<'PYEOF'\n"
-    r"""
+_MCP_STATE_PROBE_BODY_TEMPLATE = r"""
 import json, os, re
 from pathlib import Path
+
+CONFIG_DIR = Path(__CONFIG_DIR__)
+CONFIG_FILES = ('config.json', 'opencode.json', 'opencode.jsonc')
 
 
 def strip_jsonc(text):
@@ -381,8 +401,19 @@ def mcp_entries(data):
     entries = {}
     for name, spec in mcp.items():
         if isinstance(spec, dict):
-            entries[str(name)] = spec.get('type') == 'remote'
+            kind = spec.get('type')
+            entries[str(name)] = True if kind == 'remote' else False if kind == 'local' else None
     return entries
+
+
+def merge_entries(target, source):
+    # OpenCode deep-merges config documents: a later explicit type replaces
+    # an earlier one, while a missing type keeps the earlier declaration.
+    for name, remote in source.items():
+        if remote is None:
+            target.setdefault(name, False)
+        else:
+            target[name] = bool(remote)
 
 
 state = {
@@ -395,19 +426,35 @@ if raw is not None and raw.strip():
         state['env']['servers'] = mcp_entries(json.loads(raw))
     except Exception:
         state['env']['readable'] = False
-for filename in ('config.json', 'opencode.jsonc', 'opencode.json'):
-    path = Path('/sandbox/.config/opencode') / filename
-    if path.exists():
-        state['file']['present'] = True
-        try:
-            state['file']['servers'] = mcp_entries(json.loads(strip_jsonc(path.read_text())))
-        except Exception:
-            state['file']['readable'] = False
-        break
+merged = {}
+for filename in CONFIG_FILES:
+    path = CONFIG_DIR / filename
+    if not path.exists():
+        continue
+    state['file']['present'] = True
+    try:
+        merge_entries(merged, mcp_entries(json.loads(strip_jsonc(path.read_text()))))
+    except Exception:
+        state['file']['readable'] = False
+state['file']['servers'] = merged
 print(json.dumps(state))
 """
-    "PYEOF\n"
-)
+
+
+def _mcp_state_probe_body(config_dir: str = "/sandbox/.config/opencode") -> str:
+    """Probe body with the config directory injected (test seam)."""
+    return _MCP_STATE_PROBE_BODY_TEMPLATE.replace("__CONFIG_DIR__", repr(config_dir))
+
+
+def _mcp_state_probe_script(config_dir: str = "/sandbox/.config/opencode") -> str:
+    return (
+        f"# {MCP_STATE_PROBE_MARKER}\n"
+        "source /sandbox/.bashrc 2>/dev/null\n"
+        "python3 - <<'PYEOF'\n" + _mcp_state_probe_body(config_dir) + "PYEOF\n"
+    )
+
+
+_MCP_STATE_PROBE_SCRIPT = _mcp_state_probe_script()
 
 
 def _state_from_payload(payload: object) -> SandboxMcpState | None:
@@ -418,14 +465,24 @@ def _state_from_payload(payload: object) -> SandboxMcpState | None:
     if not isinstance(env, dict) or not isinstance(staged, dict):
         return None
     servers: dict[str, bool] = {}
-    for source in (env, staged):
+
+    def apply(source: dict) -> None:
         entries = source.get("servers")
         if not isinstance(entries, dict):
-            continue
+            return
         for name, remote in entries.items():
-            # A server declared in either source is effective; remote-ness
-            # wins if the other source omits the type.
-            servers[str(name)] = bool(remote) or servers.get(str(name), False)
+            key = str(name)
+            # ``None`` means the entry omitted ``type``: OpenCode keeps the
+            # earlier declaration (deep merge) rather than resetting it.
+            if remote is None:
+                servers.setdefault(key, False)
+            else:
+                servers[key] = bool(remote)
+
+    # Files first (already merged in OpenCode's order by the probe), then the
+    # live OPENCODE_CONFIG_CONTENT overlay, which has the highest precedence.
+    for source in (staged, env):
+        apply(source)
     return SandboxMcpState(
         servers=servers,
         env_readable=bool(env.get("readable", False)),
@@ -503,6 +560,18 @@ def _server_declared(name: str, server: str) -> bool | None:
     return resolve_server_declaration(name, server).declared
 
 
+def _auth_log_init_snippet(log_path: str) -> str:
+    """Shell snippet that creates the per-run auth log with mode 0600.
+
+    The log accumulates OAuth material (authorize URLs, codes, tokens), so it
+    must never inherit the caller's umask (often 022, i.e. world-readable).
+    The redirect in :func:`_launch_detached_auth` appends to this pre-created
+    file, preserving the restrictive mode. Exposed for a direct mode test.
+    """
+    quoted = shlex.quote(log_path)
+    return f"umask 077\n: > {quoted}\nchmod 600 {quoted}\n"
+
+
 def _launch_detached_auth(name: str, server: str, log_path: str, pid_path: str) -> int | None:
     """Start ``opencode mcp auth`` detached inside the sandbox.
 
@@ -516,8 +585,9 @@ def _launch_detached_auth(name: str, server: str, log_path: str, pid_path: str) 
     script = (
         "source /sandbox/.bashrc 2>/dev/null\n"
         f"rm -f {shlex.quote(log_path)} {shlex.quote(pid_path)}\n"
-        f"setsid nohup bash -c {shlex.quote(inner)} "
-        f">{shlex.quote(log_path)} 2>&1 < /dev/null &\n"
+        + _auth_log_init_snippet(log_path)
+        + f"setsid nohup bash -c {shlex.quote(inner)} "
+        f">> {shlex.quote(log_path)} 2>&1 < /dev/null &\n"
         "pid=$!\n"
         'printf "%s\\n" "$pid"\n'
     )
@@ -538,14 +608,15 @@ def _launch_detached_auth(name: str, server: str, log_path: str, pid_path: str) 
     return None
 
 
-def _stop_auth_process(name: str, pid_path: str, pid: int | None) -> None:
+def _stop_auth_process(name: str, pid_path: str, pid: int | None, log_path: str | None = None) -> None:
     """Terminate only the detached process this run started (M3/M7).
 
-    ``pid_path`` is unique to this invocation, so concurrent auth runs for the
-    same server cannot read or remove each other's pid file. Best-effort and
-    never raises: cleanup runs in a ``finally`` and must not mask the original
-    success/failure. Kills the process group first (``setsid`` makes the pid
-    its leader), then the pid itself.
+    ``pid_path``/``log_path`` are unique to this invocation, so concurrent
+    auth runs for the same server cannot read or remove each other's files.
+    Best-effort and never raises: cleanup runs in a ``finally`` and must not
+    mask the original success/failure. Kills the process group first
+    (``setsid`` makes the pid its leader), then the pid itself, and always
+    removes both per-run files so OAuth material is not retained.
     """
     pid_line = f"pid=$(cat {shlex.quote(pid_path)} 2>/dev/null || true)\n"
     if pid is not None:
@@ -559,7 +630,9 @@ def _stop_auth_process(name: str, pid_path: str, pid: int | None) -> None:
         + '  kill -TERM "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true\n'
         + '  kill -KILL "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true\n'
         + "fi\n"
-        + f"rm -f {shlex.quote(pid_path)}\n"
+        + f"rm -f {shlex.quote(pid_path)}"
+        + (f" {shlex.quote(log_path)}" if log_path else "")
+        + "\n"
     )
     try:
         osh.sandbox_exec_pipe_result(name, script)
@@ -673,13 +746,18 @@ def _wait_for_connected(
     timeout: float,
     echo: Callable[[str], None],
 ) -> bool:
-    """Poll ``opencode mcp list`` in the sandbox until ``server`` connects."""
+    """Poll ``opencode mcp list`` in the sandbox until ``server`` connects.
+
+    A non-zero exit is UNKNOWN, not "connected" or "not connected": its output
+    may be an error message that happens to mention the server/status. Such a
+    poll is ignored and retried until the deadline.
+    """
     script = "source /sandbox/.bashrc 2>/dev/null\nopencode mcp list 2>&1"
     deadline = _monotonic() + timeout
     while True:
         try:
             outcome = osh.sandbox_exec_pipe_result(name, script)
-            output = outcome.stdout + "\n" + outcome.stderr
+            output = outcome.stdout + "\n" + outcome.stderr if outcome.exit_code == 0 else ""
         except osh.SandboxError:
             output = ""
         if mcp_server_connected(output, server):
@@ -781,4 +859,4 @@ def run_mcp_auth(
         return False
     finally:
         _stop_forward(forward)
-        _stop_auth_process(name, pid_path, auth_pid)
+        _stop_auth_process(name, pid_path, auth_pid, log_path)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -10,6 +11,7 @@ from typer.testing import CliRunner
 
 from sandboxctl.cli import app
 from sandboxctl.mcp_auth import (
+    MCP_STATE_PROBE_MARKER,
     ForwardError,
     extract_authorize_url,
     extract_callback_port,
@@ -57,6 +59,27 @@ def _outcome(exit_code: int = 0, stdout: str = "", stderr: str = "") -> ExecOutc
     return ExecOutcome(exit_code=exit_code, stdout=stdout, stderr=stderr)
 
 
+def _state(
+    *,
+    env_servers: dict[str, bool] | None = None,
+    env_readable: bool = True,
+    file_servers: dict[str, bool] | None = None,
+    file_readable: bool = True,
+    file_present: bool = False,
+) -> dict:
+    return {
+        "env": {"readable": env_readable, "servers": env_servers or {}},
+        "file": {
+            "readable": file_readable,
+            "present": file_present,
+            "servers": file_servers or {},
+        },
+    }
+
+
+DEFAULT_STATE = _state(env_servers={"atlassian": True})
+
+
 class FakeExec:
     """Dispatches sandbox exec calls by script content."""
 
@@ -64,13 +87,15 @@ class FakeExec:
         self,
         *,
         reachable: bool = True,
-        declared: str = "yes",
+        state: dict | None = None,
+        probe_fails: bool = False,
         log_lines: list[str] | None = None,
         list_outputs: list[str] | None = None,
         auth_pid: int = 4242,
     ) -> None:
         self.reachable = reachable
-        self.declared = declared
+        self.state = state if state is not None else DEFAULT_STATE
+        self.probe_fails = probe_fails
         self.logs = log_lines if log_lines is not None else [AUTH_LOG]
         self._last_log = ""
         self.list_outputs = list_outputs if list_outputs is not None else [CONNECTED_LIST]
@@ -83,8 +108,10 @@ class FakeExec:
             if not self.reachable:
                 raise SandboxError("sandbox not found")
             return _outcome()
-        if "OPENCODE_CONFIG_CONTENT" in script:
-            return _outcome(stdout=f"{self.declared}\n")
+        if MCP_STATE_PROBE_MARKER in script:
+            if self.probe_fails:
+                raise SandboxError("probe failed")
+            return _outcome(stdout=json.dumps(self.state) + "\n")
         if "setsid nohup" in script and "opencode mcp auth" in script:
             return _outcome(stdout=f"{self.auth_pid}\n")
         if script.startswith("cat "):
@@ -115,10 +142,16 @@ def _invoke(
     args: list[str] | None = None,
     host_servers: list[str] | None = None,
     gateway_env: dict[str, str] | None = None,
+    run_ids: list[str] | None = None,
 ) -> object:
     clock = FakeClock()
     if forward_proc is None:
         forward_proc = _forward_proc()
+    run_id_patch = (
+        patch("sandboxctl.mcp_auth._new_run_id", side_effect=run_ids)
+        if run_ids is not None
+        else patch("sandboxctl.mcp_auth._new_run_id", return_value="test-run")
+    )
     with (
         patch("sandboxctl.cli.load_config", return_value=MagicMock()),
         patch("sandboxctl.mcp_auth.osh.sandbox_exec_pipe_result", side_effect=exec_mock),
@@ -127,6 +160,7 @@ def _invoke(
         patch("sandboxctl.mcp_auth.subprocess.Popen", return_value=forward_proc) as popen,
         patch("sandboxctl.mcp_auth._sleep", side_effect=clock.sleep),
         patch("sandboxctl.mcp_auth._monotonic", side_effect=clock.monotonic),
+        run_id_patch,
         patch("webbrowser.open", return_value=True) as browser_open,
     ):
         result = runner.invoke(app, args or ["mcp-auth", "sbx", "atlassian"])
@@ -154,6 +188,26 @@ class TestExtraction:
         assert url == ENCODED_SCOPE_URL
         assert " " not in url
         assert "scope=read%3Ame%20write%2Bextra%26more" in url
+
+    def test_trailing_url_punctuation_in_query_is_preserved(self) -> None:
+        # M1: .rstrip(".,;") corrupted legitimate state values.
+        for suffix in (".", ",", ";"):
+            url = f"https://auth.example.com/authorize?state=value{suffix}"
+            assert extract_authorize_url(f"open {url}\n") == url
+
+    def test_wrapper_delimiters_are_stripped_but_balanced_punctuation_is_not(self) -> None:
+        url = "https://auth.example.com/authorize?state=value."
+        assert extract_authorize_url(f"({url})") == url
+        assert extract_authorize_url(f"[{url}]") == url
+        assert extract_authorize_url(f'"{url}"') == url
+        assert extract_authorize_url(f"<{url}>") == url
+        # Balanced parentheses are part of the URL, not wrappers.
+        balanced = "https://en.wikipedia.org/wiki/Foo_(bar)"
+        assert extract_authorize_url(f"see {balanced}\n") == balanced
+        # An unmatched closing parenthesis is only a wrapper when an opener
+        # precedes the URL; a bare value keeps its punctuation.
+        bare = "https://auth.example.com/authorize?state=value)"
+        assert extract_authorize_url(f"open {bare}\n") == bare
 
     def test_port_extracted_from_encoded_scope_url(self) -> None:
         assert extract_callback_port(ENCODED_SCOPE_LOG) == 53912
@@ -195,6 +249,17 @@ class TestExtraction:
         assert mcp_server_connected(line, "atlassian")
         assert not mcp_server_connected(line, "atlassian-other")
 
+    def test_server_named_connected_does_not_match_another_rows_status(self) -> None:
+        # M4: only the explicit NAME column may match. `connected` is a status
+        # token on another server's row, not a server name.
+        assert not mcp_server_connected("atlassian  connected  https://x\n", "connected")
+        assert mcp_server_connected("connected  connected  https://x\n", "connected")
+        assert not mcp_server_connected("atlassian  connected  https://connected.example\n", "connected")
+
+    def test_connection_status_ignores_url_that_contains_connected(self) -> None:
+        line = "atlassian  disconnected  https://connected.example/mcp\n"
+        assert not mcp_server_connected(line, "atlassian")
+
     def test_sanitize_log_tail_redacts_json_and_auth_credentials(self) -> None:
         # H9: structured JSON, Authorization headers, standalone Bearer/Basic,
         # env assignments, and URL params must all be redacted.
@@ -216,6 +281,31 @@ class TestExtraction:
         # Non-sensitive structure survives (no over-redaction of token_type).
         assert "token_type" in tail
         assert '"status_code":200' in tail
+
+    def test_sanitize_log_tail_redacts_structured_values_with_spaces_and_escapes(self) -> None:
+        # M2: the FULL structured value must go, including quoted spaces and
+        # escaped private-key newlines; no suffix may remain in the output.
+        log = "\n".join(
+            [
+                '{"private_key":"-----BEGIN PRIVATE KEY-----\\nSECRETKEYBODY\\n-----END PRIVATE KEY-----"}',
+                '{"password": "hunter two with spaces"}',
+                "password: 'single quoted secret value'",
+                'PASSWORD="env secret with spaces"',
+                '{"client_secret": "abc\\"def with space"}',
+            ]
+        )
+        tail = "\n".join(sanitize_log_tail(log))
+        for leaked in (
+            "SECRETKEYBODY",
+            "PRIVATE KEY-----",
+            "hunter",
+            "two with spaces",
+            "single quoted secret value",
+            "env secret with spaces",
+            'abc\\"def with space',
+        ):
+            assert leaked not in tail
+        assert "<redacted>" in tail
 
     def test_sanitize_log_tail_redacts_tokens(self) -> None:
         log = "\n".join(f"line{i}" for i in range(20)) + "\n"
@@ -298,6 +388,33 @@ class TestMcpAuthCommand:
         kills = _kill_scripts(exec_mock)
         assert kills, "expected the sandbox-side auth process to be terminated"
         assert any("pid=4242" in script for script in kills)
+        assert any("/tmp/opencode-mcp-auth-atlassian-test-run.pid" in script for script in kills)
+
+    def test_concurrent_runs_use_distinct_paths_and_cleanup_only_own_process(self) -> None:
+        # M3: same server, two runs -> distinct log/pid paths and each cleanup
+        # references only the pid/path this run started.
+        first = FakeExec(auth_pid=1111)
+        second = FakeExec(auth_pid=2222)
+        result_first = _invoke(first, run_ids=["run-a"])
+        result_second = _invoke(second, run_ids=["run-b"])
+        assert result_first.exit_code == 0, result_first.output
+        assert result_second.exit_code == 0, result_second.output
+
+        launch_first = [s for s in first.scripts if "setsid nohup" in s][0]
+        launch_second = [s for s in second.scripts if "setsid nohup" in s][0]
+        assert "/tmp/opencode-mcp-auth-atlassian-run-a.log" in launch_first
+        assert "/tmp/opencode-mcp-auth-atlassian-run-a.pid" in launch_first
+        assert "/tmp/opencode-mcp-auth-atlassian-run-b.log" in launch_second
+        assert "/tmp/opencode-mcp-auth-atlassian-run-b.pid" in launch_second
+        assert "run-b" not in launch_first
+        assert "run-a" not in launch_second
+
+        kill_first = _kill_scripts(first)[0]
+        kill_second = _kill_scripts(second)[0]
+        assert "pid=1111" in kill_first and "run-a.pid" in kill_first
+        assert "run-b" not in kill_first
+        assert "pid=2222" in kill_second and "run-b.pid" in kill_second
+        assert "run-a" not in kill_second
 
     def test_no_browser_suppresses_webbrowser(self) -> None:
         exec_mock = FakeExec()
@@ -312,7 +429,7 @@ class TestMcpAuthCommand:
         result = _invoke(exec_mock, proc)
         assert result.exit_code == 1
         assert "Timed out" in result.output
-        assert "Tail of /tmp/opencode-mcp-auth-atlassian.log" in result.output
+        assert "Tail of /tmp/opencode-mcp-auth-atlassian-test-run.log" in result.output
         proc.terminate.assert_called_once()
         assert _kill_scripts(exec_mock), "auth process must be killed on timeout"
 
@@ -361,7 +478,7 @@ class TestMcpAuthCommand:
         popen.assert_not_called()
 
     def test_undeclared_server_reports_declaration(self) -> None:
-        exec_mock = FakeExec(declared="no")
+        exec_mock = FakeExec(state=_state())
         with (
             patch("sandboxctl.cli.load_config", return_value=MagicMock()),
             patch("sandboxctl.mcp_auth.osh.sandbox_exec_pipe_result", side_effect=exec_mock),
@@ -373,11 +490,39 @@ class TestMcpAuthCommand:
         # auth was never launched
         assert not any("setsid nohup" in s for s in exec_mock.scripts)
 
-    def test_host_config_declared_server_recognized(self) -> None:
-        # M9: a server staged from the host opencode config is declared even
-        # when the sandbox env patch does not mention it.
-        exec_mock = FakeExec(declared="no")
+    def test_staged_config_file_declares_server(self) -> None:
+        # M5: the sandbox's staged config file is part of the effective config
+        # even when OPENCODE_CONFIG_CONTENT does not mention the server.
+        exec_mock = FakeExec(state=_state(env_servers={}, file_present=True, file_servers={"atlassian": True}))
+        result = _invoke(exec_mock)
+        assert result.exit_code == 0, result.output
+        assert "not declared" not in result.output
+        assert any("setsid nohup" in s for s in exec_mock.scripts)
+
+    def test_readable_sandbox_config_wins_over_host_config(self) -> None:
+        # M5: do not accept a host-only server when the sandbox's actual
+        # config is readable and omits it.
+        exec_mock = FakeExec(state=_state())
+        result = _invoke(exec_mock, host_servers=["atlassian"])
+        assert result.exit_code == 1
+        assert "not declared" in result.output
+        assert not any("setsid nohup" in s for s in exec_mock.scripts)
+
+    def test_host_config_is_marked_fallback_when_sandbox_state_unreadable(self) -> None:
+        # M5: host config is an explicit fallback only when the sandbox cannot
+        # be inspected; the output says so.
+        exec_mock = FakeExec(state=_state(env_readable=False))
         result = _invoke(exec_mock, host_servers=["atlassian"])
         assert result.exit_code == 0, result.output
+        assert "fallback" in result.output
+        assert "not declared" not in result.output
+        assert any("setsid nohup" in s for s in exec_mock.scripts)
+
+    def test_unreadable_sandbox_state_without_fallback_proceeds_as_unknown(self) -> None:
+        # M5: unreadable state is UNKNOWN, never a rejection.
+        exec_mock = FakeExec(probe_fails=True)
+        result = _invoke(exec_mock)
+        assert result.exit_code == 0, result.output
+        assert "could not read" in result.output
         assert "not declared" not in result.output
         assert any("setsid nohup" in s for s in exec_mock.scripts)

@@ -269,15 +269,8 @@ _OPENCODE_SERVER_BACKOFF = (0.5, 1.0, 1.0, 2.0, 3.0, 5.0, 8.0, 10.0)
 # caller can use it, so readiness requires a 2xx.
 _OPENCODE_SERVER_AUTH_STATUSES = frozenset({401, 403})
 
-# Credential material that must never reach the terminal from the server log.
-_REDACT_AUTH_HEADER = re.compile(r"(?i)\b(Authorization\s*:\s*(?:Bearer|Basic)\s+)\S+")
-_REDACT_SECRET_PAIR = re.compile(
-    r"(?i)(\b[\"']?[A-Za-z0-9_]*(?:access[_-]?token|refresh[_-]?token|password|passwd|api[_-]?key|secret|token)"
-    r"[\"']?\s*[:=]\s*[\"']?)([^\s\"',;}\]]+)"
-)
-# OpenCode 2.x prints an auto-generated credential as "server password <value>".
-_REDACT_SPACED_PASSWORD = re.compile(r"(?i)(\bserver\s+password\s+)(\S+)")
-_REDACT_CLI_SECRET = re.compile(r"(?i)(--(?:password|token|secret)[= ]+)\S+")
+# Credential material that must never reach the terminal from the server log is
+# removed by the shared, JSON-aware redactor (see sandboxctl.redaction).
 
 
 def _opencode_server_status(name: str, *, authenticated: bool = False) -> int | None:
@@ -379,13 +372,15 @@ def _raise_opencode_auth_failure(name: str, probe: _OpenCodeProbe) -> None:
 
 
 def _redact_server_log(text: str) -> str:
-    """Strip credentials from a server log tail before printing it."""
-    if not text:
-        return text
-    redacted = _REDACT_AUTH_HEADER.sub(r"\1[REDACTED]", text)
-    redacted = _REDACT_SECRET_PAIR.sub(r"\1[REDACTED]", redacted)
-    redacted = _REDACT_SPACED_PASSWORD.sub(r"\1[REDACTED]", redacted)
-    return _REDACT_CLI_SECRET.sub(r"\1[REDACTED]", redacted)
+    """Strip credentials from a server log tail before printing it (M2).
+
+    Uses the shared JSON-aware redactor so structured values (for example a
+    quoted ``private_key`` or a password containing spaces) are removed in
+    full rather than leaving the remainder of the value in the terminal.
+    """
+    from sandboxctl.redaction import redact_text
+
+    return redact_text(text, placeholder="[REDACTED]") if text else text
 
 
 def _launch_opencode_server(name: str, sandbox_port: int) -> int | None:

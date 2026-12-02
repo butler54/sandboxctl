@@ -936,6 +936,16 @@ def doctor(
                 typer.echo(f"  ! {sname}: remote MCP server(s) not connected: {', '.join(mcp_status.not_connected)}")
                 for server in mcp_status.not_connected:
                     typer.echo(f"    Fix: sandboxctl mcp-auth {sname} {server}")
+            if mcp_status.error is None and mcp_status.unknown_sources:
+                typer.echo(
+                    f"    ? {sname}: {', '.join(mcp_status.unknown_sources)} unknown "
+                    "(could not read); declared servers may be incomplete"
+                )
+            if mcp_status.error is None and mcp_status.fallback_sources:
+                typer.echo(
+                    f"    ? {sname}: using {', '.join(mcp_status.fallback_sources)} as a fallback "
+                    "(sandbox config unreadable)"
+                )
 
     # Section 3: Running policy state
     if sandbox_names:

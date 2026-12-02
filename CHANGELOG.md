@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.6.16 (2026-12-02)
+
+### Bug Fixes
+
+- **create**: Clean up on the creation gateway and restore both associations
+  ([`77b2368`](https://github.com/butler54/sandboxctl/commit/77b236825acf1fe2ddf113981b7caad5c713e03f))
+
+
 ## v2.6.15 (2026-12-02)
 
 ### Bug Fixes

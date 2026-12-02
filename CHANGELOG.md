@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.6.10 (2026-12-02)
+
+### Bug Fixes
+
+- **gateway**: Fail closed on corrupt association stores
+  ([`d0bb0c0`](https://github.com/butler54/sandboxctl/commit/d0bb0c059eaa83f04b9d74b801c32ef0ecce0acd))
+
+
 ## v2.6.9 (2026-12-02)
 
 ### Bug Fixes

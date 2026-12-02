@@ -104,6 +104,11 @@ class TestAdapterOperations:
         assert outcome.stdout == " out "
         assert outcome.stderr == "err"
 
+    def test_exec_pipe_result_forwards_explicit_stdin(self, fake_client: FakeClient) -> None:
+        outcome = osh.sandbox_exec_pipe_result("mybox", "read secret", stdin_data="hunter2\n")
+        assert outcome.exit_code == fake_client.exec_result.exit_code
+        assert fake_client.exec_calls[0]["stdin"] == b"hunter2\n"
+
     def test_one_shot_exec_passes_argv(self, fake_client: FakeClient) -> None:
         fake_client.exec_result = FakeExecResult(stdout="cloned")
         result = osh.sandbox_exec("mybox", ["gh", "repo", "clone", "o/r"])

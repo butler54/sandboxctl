@@ -126,15 +126,18 @@ block). The tunnel itself is an `ssh -fNL` forward from a host port to
   `/api/info` inside the sandbox with a **2xx** (polled with backoff, ~30s
   cap). OpenCode v2 protects `/api/info` and generates a password by
   default, so an HTTP 401/403 means "listening" but **not usable**. When
-  `OPENCODE_SERVER_PASSWORD` is configured the probe sends basic auth; a
-  rejected challenge fails the command. Without a configured password, a
+  `OPENCODE_SERVER_PASSWORD` is configured the probe sends basic auth using
+  the caller's host credential (delivered on stdin, never printed); a
+  rejected challenge fails the command, including when an existing server
+  was started with a different password. Without a configured password, a
   401/403 fails immediately with guidance to set `OPENCODE_SERVER_PASSWORD`
   and re-run. If the server never comes up, the command stops the
   `opencode serve` process it started and prints a **redacted** tail of
   `/sandbox/.opencode-server.log` — read it for the actual startup error
   (bad port, missing binary, crashed startup). Credentials are never
   printed. Any exception during readiness or tunnel setup also stops the
-  server/tunnel this launch created.
+  server/tunnel this launch created; a per-launch PID file makes that
+  cleanup survive a lost launch acknowledgement.
 - **Idempotency**: re-running `open --opencode-server` against a sandbox
   whose server is already healthy does **not** start a second server; it
   just re-establishes the tunnel. "Port already in use" errors from the

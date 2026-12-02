@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.2.0 (2026-12-02)
+
+### Features
+
+- **open**: Harden --opencode-server readiness and tunnel
+  ([`5294087`](https://github.com/butler54/sandboxctl/commit/5294087b7fe6a9af1a8fe869c2381d34d2d99896))
+
+
 ## v2.1.2 (2026-12-02)
 
 ### Bug Fixes

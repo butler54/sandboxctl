@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import os
+import re
 import shlex
+import socket
 import subprocess
+import time
 from typing import TYPE_CHECKING
 
 import typer
 
 from sandboxctl import openshell as osh
 from sandboxctl.config import SandboxctlConfig, find_vscode_bin
+from sandboxctl.credentials import upsert_bashrc_export
 from sandboxctl.extensions import classify_remote_extensions, install_extensions
 from sandboxctl.health import diagnose, resolve_ssh_host
 
@@ -135,6 +140,135 @@ def _resolve_ssh_host_with_resync(name: str) -> str:
         f"  Diagnose with: sandboxctl doctor {name}"
     )
     return f"openshell-{name}"
+
+
+# ── OpenCode server mode helpers ─────────────────────────────────────────────
+# The sandbox-side port is fixed; only the host-side forwarded port moves when
+# 4096 is already taken on the host.
+OPENCODE_SERVER_SANDBOX_PORT = 4096
+OPENCODE_SERVER_LOG = "/sandbox/.opencode-server.log"
+
+# Backoff schedule for the readiness poll: ~30s total cap.
+_OPENCODE_SERVER_BACKOFF = (0.5, 1.0, 1.0, 2.0, 3.0, 5.0, 8.0, 10.0)
+
+
+def _opencode_server_healthy(name: str) -> bool:
+    """Return True when the sandbox's OpenCode server answers /api/info."""
+    outcome = osh.sandbox_exec_pipe_result(
+        name,
+        f"curl -sf http://localhost:{OPENCODE_SERVER_SANDBOX_PORT}/api/info -o /dev/null",
+    )
+    return outcome.exit_code == 0
+
+
+def _wait_for_opencode_server(name: str) -> bool:
+    """Poll /api/info inside the sandbox with backoff (capped ~30s)."""
+    for delay in _OPENCODE_SERVER_BACKOFF:
+        if _opencode_server_healthy(name):
+            return True
+        time.sleep(delay)
+    return _opencode_server_healthy(name)
+
+
+def _opencode_major_version(name: str) -> int | None:
+    """Detect the sandbox's opencode major version, or None if detection fails.
+
+    v1 connects with ``opencode attach <url>``; v2+ uses
+    ``opencode --server <url>``.
+    """
+    out = osh.sandbox_exec_pipe(name, "opencode --version 2>/dev/null")
+    match = re.search(r"(\d+)\.", out or "")
+    return int(match.group(1)) if match else None
+
+
+def _connect_hint(name: str, url: str) -> list[str]:
+    """Version-aware connect hints for the OpenCode server."""
+    major = _opencode_major_version(name)
+    if major == 1:
+        return [f"opencode attach {url}"]
+    if major is not None and major >= 2:
+        return [f"opencode --server {url}"]
+    # Version detection failed — do not assume; offer both.
+    return [f"opencode attach {url}  (opencode v1)", f"opencode --server {url}  (opencode v2+)"]
+
+
+def _host_port_free(port: int) -> bool:
+    """Return True when nothing is listening on 127.0.0.1:<port>."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.3)
+        return sock.connect_ex(("127.0.0.1", port)) != 0
+
+
+def _pick_host_port(preferred: int = OPENCODE_SERVER_SANDBOX_PORT) -> int:
+    """Return <preferred> if free, else the next free port (bounded search)."""
+    for port in range(preferred, preferred + 10):
+        if _host_port_free(port):
+            return port
+    typer.echo(f"ERROR: no free host port in range {preferred}-{preferred + 9} for the OpenCode server tunnel")
+    raise typer.Exit(1)
+
+
+def _establish_tunnel(ssh_host: str, host_port: int, sandbox_port: int) -> None:
+    """Start ``ssh -fNL`` with ExitOnForwardFailure; surface errors on failure."""
+    cmd = [
+        "ssh",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-fNL",
+        f"localhost:{host_port}:localhost:{sandbox_port}",
+        ssh_host,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603, S607
+    if result.returncode != 0:
+        typer.echo(f"ERROR: SSH port-forward failed (exit {result.returncode}): {' '.join(cmd)}")
+        stderr = result.stderr.strip()
+        if stderr:
+            typer.echo(f"  {stderr}")
+        raise typer.Exit(1)
+
+
+def _open_opencode_server(name: str) -> None:
+    """Harden the --opencode-server flow: readiness, idempotency, tunnel."""
+    sandbox_port = OPENCODE_SERVER_SANDBOX_PORT
+    ssh_host = _resolve_ssh_host_with_resync(name)
+
+    # Idempotency: if a server already answers /api/info, do not start a
+    # second one — just (re-)establish the tunnel below.
+    if _opencode_server_healthy(name):
+        typer.echo(f"OpenCode server already running (sandbox port {sandbox_port}); ensuring tunnel")
+    else:
+        # Optional basic auth: stage OPENCODE_SERVER_PASSWORD into the sandbox
+        # .bashrc (base64 transport, never echoed) so `opencode serve` picks
+        # it up when the launch script sources .bashrc below.
+        password = os.environ.get("OPENCODE_SERVER_PASSWORD")
+        if password:
+            upsert_bashrc_export(name, "OPENCODE_SERVER_PASSWORD", password)
+            typer.echo("OpenCode server auth: enabled (OPENCODE_SERVER_PASSWORD staged in sandbox)")
+
+        osh.sandbox_exec_pipe(
+            name,
+            ". /sandbox/.bashrc >/dev/null 2>&1 || true; "
+            f"nohup opencode serve --port {sandbox_port} --hostname 0.0.0.0 "
+            f"> {OPENCODE_SERVER_LOG} 2>&1 & echo $!",
+        )
+        typer.echo("Waiting for OpenCode server to become ready...")
+        if not _wait_for_opencode_server(name):
+            typer.echo("ERROR: OpenCode server did not become ready within 30s.")
+            typer.echo(f"--- tail of {OPENCODE_SERVER_LOG} ---")
+            log_tail = osh.sandbox_exec_pipe(name, f"tail -n 40 {OPENCODE_SERVER_LOG} 2>/dev/null")
+            typer.echo(log_tail or "(no log output)")
+            raise typer.Exit(1)
+
+    # Tunnel: keep the sandbox-side port fixed; fall back to the next free
+    # host port when 4096 is already in use on the host.
+    host_port = _pick_host_port()
+    _establish_tunnel(ssh_host, host_port, sandbox_port)
+
+    typer.echo(f"OpenCode server ready at http://localhost:{host_port} (sandbox port {sandbox_port})")
+    typer.echo(f"  Log: {OPENCODE_SERVER_LOG}")
+    for hint in _connect_hint(name, f"http://localhost:{host_port}"):
+        typer.echo(f"  Connect with: {hint}")
+    typer.echo(f"  Stop: pkill -f 'localhost:{host_port}:localhost:{sandbox_port}' && openshell sandbox stop {name}")
 
 
 def open_sandbox(
@@ -276,23 +410,7 @@ def open_sandbox(
 
     # ── OpenCode server mode ──────────────────────────────────────────────────
     if mode == "opencode-server":
-        port = 4096
-        ssh_host = _resolve_ssh_host_with_resync(name)
-
-        osh.sandbox_exec_pipe(
-            name,
-            f"nohup opencode serve --port {port} --hostname 0.0.0.0 > /sandbox/.opencode-server.log 2>&1 & echo $!",
-        )
-
-        subprocess.Popen(  # noqa: S603
-            ["ssh", "-fNL", f"{port}:localhost:{port}", ssh_host],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-
-        typer.echo(f"OpenCode server started (port {port})")
-        typer.echo("  Log: /sandbox/.opencode-server.log")
-        typer.echo(f"  Connect with: opencode attach http://localhost:{port}")
+        _open_opencode_server(name)
         return
 
     # ── Claude Code (legacy / explicit --claude-only) ─────────────────────────

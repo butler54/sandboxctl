@@ -27,7 +27,7 @@ sandboxctl open NAME [--new] [--shell | --code-only | --claude-only | --pi-only 
 | `--claude-only` | Open Claude Code (legacy, deprecated — prefer pi/OpenCode) |
 | `--pi-only` | Open the pi coding agent |
 | `--code` | Open VS Code and the profile's coding agent (OpenCode by default; pi for `agent = "pi"` profiles) |
-| `--opencode-server` | Start the OpenCode server and set up an SSH port-forward |
+| `--opencode-server` | Start the OpenCode server (waits for readiness) and set up an SSH port-forward; optional basic auth via `OPENCODE_SERVER_PASSWORD` |
 
 ## Session behavior
 
@@ -51,6 +51,40 @@ sandboxctl open NAME [--new] [--shell | --code-only | --claude-only | --pi-only 
 - **Failure fallback**: if OpenCode (or Claude Code, or pi) cannot start, the
   command falls back to an interactive shell and prints the command to run
   manually inside the sandbox.
+
+## OpenCode server mode (`--opencode-server`)
+
+`sandboxctl open NAME --opencode-server` starts `opencode serve` inside the
+sandbox (port 4096, bound to 0.0.0.0) and forwards it to the host with
+`ssh -fNL`. The lifecycle is hardened so a successful command means a
+usable server:
+
+- **Readiness**: after starting `opencode serve`, the command polls
+  `curl -sf http://localhost:4096/api/info` inside the sandbox with backoff
+  (up to ~30s). Success is reported only once the server answers. On
+  timeout, the tail of `/sandbox/.opencode-server.log` is printed and the
+  command exits non-zero.
+- **Idempotency**: if a server already answers `/api/info`, no second
+  `opencode serve` is started — the tunnel is simply (re-)established.
+- **Tunnel**: the forward uses `ExitOnForwardFailure=yes` and captures ssh
+  stderr, so a failed forward is surfaced (with the failing command)
+  instead of silently succeeding. If host port 4096 is already in use, the
+  next free host port is selected automatically (the sandbox-side port
+  stays 4096); the printed URL always matches the forwarded port.
+- **Version-aware connect hint**: the command detects the sandbox's
+  `opencode --version` and prints `opencode attach http://localhost:<port>`
+  for v1 or `opencode --server http://localhost:<port>` for v2+. If version
+  detection fails, both are printed.
+- **Optional basic auth**: if `OPENCODE_SERVER_PASSWORD` is set in the host
+  environment, it is staged into the sandbox's `.bashrc` (base64-encoded,
+  never echoed or logged) so `opencode serve` enables basic auth. By
+  default auth stays off.
+- **Stopping**: kill the tunnel (`pkill -f 'localhost:<port>:localhost:4096'`)
+  and stop the sandbox (`openshell sandbox stop <name>`). See
+  [SSH troubleshooting](../troubleshooting-ssh.md#opencode-server-tunnel).
+
+If your OpenShell version provides `openshell forward`, that may be a
+preferable way to expose the port; sandboxctl does not depend on it.
 
 ## Examples
 

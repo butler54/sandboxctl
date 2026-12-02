@@ -39,21 +39,26 @@ the host pi configuration that `create` needs at staging time: a readable,
 valid-JSON `~/.pi/agent/models.json` declaring, for at least one *enabled*
 custom provider, a `providers.<id>` entry whose `apiKey` is exactly the
 expected env-var reference (e.g. `${ENMAAS_KEY}`), an effective endpoint
-matching the configured `base_url` (provider-level and model-level URLs), and
-which has usable model definitions. Any enabled provider missing from the
-file, carrying a mismatched `apiKey`, targeting another endpoint, or lacking
-usable models is a warning as long as another enabled provider is valid;
-malformed model definitions fail with a `pi-models-<id>` marker. A
-missing/broken file, no enabled custom provider at all, or no valid provider
-entry is reported with a `pi-*` marker instead of failing later during
-`sandboxctl create`. Readiness follows the same staging plan as `create`:
-borrowed/unowned credential references and out-of-scope providers are
-excluded, a host `settings.json` `defaultProvider` removed by provider scope
-(or a built-in name absent from `models.json`) is replaced by a validated
-in-scope provider, and symlinked optional files (`advisor.json`,
-`APPEND_SYSTEM.md`) are rejected — so doctor does not report ready when
-create would fail. A non-built-in `defaultProvider` that `models.json` never
-declares is reported as `pi-settings`. `doctor` also logs
+matching the configured `base_url` (provider-level and model-level URLs,
+including the path; trailing slashes are ignored), and which has usable model
+definitions with a valid effective `api` and positive `contextWindow`/
+`maxTokens`. Any enabled provider missing from the file, carrying a
+mismatched `apiKey`, targeting another endpoint, or lacking usable models is
+a warning as long as another enabled provider is valid; malformed model
+definitions fail with a `pi-models-<id>` marker. A missing/broken file, no
+enabled custom provider at all, or no valid provider entry is reported with a
+`pi-*` marker instead of failing later during `sandboxctl create`. A custom
+provider whose `api_key_env` collides with a built-in pi provider's variable
+is reported as `pi-builtin-<id>`. Readiness follows the same staging plan as
+`create`: borrowed/unowned credential references (including embedded
+references in provider/model headers), command-based credential values, and
+out-of-scope providers are excluded, a host `settings.json` `defaultProvider`
+removed by provider scope (or a built-in name absent from `models.json`) is
+replaced by a validated in-scope provider, a scoped OpenAI account keeps a
+built-in `openai` default, and symlinked or unreadable optional files
+(`advisor.json`, `APPEND_SYSTEM.md`) are rejected — so doctor does not report
+ready when create would fail. A non-built-in `defaultProvider` that
+`models.json` never declares is reported as `pi-settings`. `doctor` also logs
 a warning for a pi profile that sets `[opencode.config]` — pi reads its own
 staged `~/.pi/agent` configuration, so that fragment is silently ignored.
 

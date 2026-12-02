@@ -303,29 +303,47 @@ models definitions must agree), and malformed model definitions fail loudly
 instead of producing a readiness report with no usable model.
 
 Endpoint identity is validated too: the provider-level `baseUrl` and any
-model-level URL override must use the same scheme/host/port as the
-configured `[opencode.custom_providers.<id>].base_url`; a stale or
-model-specific override is dropped (or fails when no usable provider
-remains) so the injected key cannot travel to another endpoint.
+model-level URL override must use the same scheme/host/port/path as the
+configured `[opencode.custom_providers.<id>].base_url` (a trailing slash is
+normalized); a stale or model-specific override is dropped (or fails when no
+usable provider remains) so the injected key cannot travel to another
+endpoint.
 
 Every staged provider — including ones that are not configured as custom
-providers — must use a credential sandboxctl manages for it. An
-unconfigured provider's `${VAR}`/`$VAR` reference is kept only when that
-provider id owns the variable (for example an OpenAI account backing
-built-in `openai`); a reference borrowed from another provider, or a
-variable sandboxctl does not manage for it, is dropped with a warning. One
-provider's secret is therefore never attached to another provider's
-endpoint. Any remaining provider declaring a literal (non-env-reference)
+providers — must use a credential sandboxctl manages for it. pi resolves
+environment references in every string value it consumes, not just `apiKey`:
+provider/model/modelOverride `headers` and embedded references such as
+`"Authorization": "Bearer ${ACME_KEY}"` count too. An unconfigured
+provider's `${VAR}`/`$VAR` reference is kept only when that provider id owns
+the variable (for example an OpenAI account backing built-in `openai`); a
+reference borrowed from another provider, or a variable sandboxctl does not
+manage for it, is dropped with a warning. One provider's secret is therefore
+never attached to another provider's endpoint. Command-based credential
+values (a leading `!`) are also dropped because pi would execute them in the
+sandbox. Any remaining provider declaring a literal (non-env-reference)
 `apiKey` triggers a non-fatal warning naming the provider, since the value
 would be copied into the sandbox.
+
+pi has no per-provider environment allowlist or disable switch: an
+`OPENAI_API_KEY` in the sandbox authenticates built-in OpenAI regardless of
+which custom provider declared it. A custom provider whose `api_key_env`
+names a built-in provider's variable is therefore rejected with a clear
+error, unless the provider id is that built-in provider (an intentional
+override). The staged models are also checked against pi's effective model
+schema: a non-built-in custom provider needs an `api` at provider or model
+level (sandboxctl supplies `openai-completions` for a configured provider
+that omits it), and `contextWindow`/`maxTokens` must be positive numbers.
 
 If the host `settings.json` names a `defaultProvider` that provider scope
 removes (for example a profile enabling only Acme while the host default is
 EnMaaS), or a built-in pi provider name that `models.json` does not declare,
 `create` replaces it with a validated in-scope provider and rewrites
 `defaultModel`/`enabledModels` from that provider's own models. A
-non-built-in `defaultProvider` that `models.json` never declares still fails
-loudly.
+credentialed built-in `openai` default is kept even when `models.json` does
+not declare it: when the first OpenAI account backs built-in `openai` and is
+in scope, create injects `OPENAI_API_KEY` for pi (failing closed if that
+credential is missing). A non-built-in `defaultProvider` that `models.json`
+never declares still fails loudly.
 `sandboxctl create` stages the host's
 `~/.pi/agent/{models.json,settings.json,advisor.json,APPEND_SYSTEM.md}` into
 `/sandbox/.pi/agent/` — the sandbox image owns the pi binary, its npm

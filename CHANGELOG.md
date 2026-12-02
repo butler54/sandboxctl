@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.8.12 (2026-12-02)
+
+### Bug Fixes
+
+- **opencode**: Version attachment trust and reject normalized alias collisions
+  ([`034edf3`](https://github.com/butler54/sandboxctl/commit/034edf3bafd9e7104e2fcd657cd9691a035087a1))
+
+
 ## v2.8.11 (2026-12-02)
 
 ### Bug Fixes

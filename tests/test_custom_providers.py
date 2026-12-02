@@ -18,7 +18,7 @@ from sandboxctl.config import (
     load_config,
     resolved_custom_providers,
 )
-from sandboxctl.create import post_launch_setup, setup_providers
+from sandboxctl.create import create_sandbox, post_launch_setup, setup_providers
 from sandboxctl.doctor import CustomProvidersCheck
 from sandboxctl.models import OpencodeProfileConfig, Profile
 from sandboxctl.provider_profiles import custom_provider_profile
@@ -390,6 +390,87 @@ network_policies:
             setup_providers(config)
         mock_create.assert_not_called()
 
+    def test_out_of_scope_provider_without_credential_is_not_registered(self, tmp_path: Path) -> None:
+        """#240: an excluded provider cannot abort create by lacking a key."""
+        config = _config_with_custom_providers(tmp_path)
+        config.opencode = OpencodeConfig(custom_providers={"enmaas": ENMAAS, "my-llm": MY_LLM})
+        profile = Profile(
+            name="test",
+            opencode=OpencodeProfileConfig(enabled_providers=["enmaas"]),
+        )
+
+        def credential_for(service: str, account: str) -> str | None:
+            return "sk-enmaas" if service == "sandboxctl-enmaas-api-key" else None
+
+        with (
+            patch("sandboxctl.create.get_credential", side_effect=credential_for) as mock_get,
+            patch("sandboxctl.create.osh.provider_profile_import") as mock_import,
+            patch("sandboxctl.create.osh.provider_create") as mock_create,
+        ):
+            providers = setup_providers(config, profile=profile)
+
+        assert providers == ["enmaas"]
+        mock_create.assert_called_once_with("enmaas", "enmaas", "ENMAAS_KEY=sk-enmaas", gateway=None)
+        imported = [call.args[1] for call in mock_import.call_args_list]
+        assert imported == ["enmaas"]
+        # The out-of-scope provider is never read, imported, registered, or attached.
+        requested = [call.args[0] for call in mock_get.call_args_list]
+        assert "sandboxctl-my-llm-api-key" not in requested
+        assert not (tmp_path / "providers" / "my-llm.yaml").exists()
+
+    def test_enabled_provider_without_credential_still_fails_closed(self, tmp_path: Path) -> None:
+        """#205 remains: an in-scope provider with no key aborts before create."""
+        config = _config_with_custom_providers(tmp_path)
+        profile = Profile(
+            name="test",
+            opencode=OpencodeProfileConfig(enabled_providers=["my-llm"]),
+        )
+        with (
+            patch("sandboxctl.create.get_credential", return_value=None),
+            patch("sandboxctl.create.osh.provider_profile_import"),
+            patch("sandboxctl.create.osh.provider_create") as mock_create,
+            pytest.raises(RuntimeError, match="credential sandboxctl-my-llm-api-key was not found"),
+        ):
+            setup_providers(config, profile=profile)
+        mock_create.assert_not_called()
+
+    def test_create_does_not_abort_on_out_of_scope_missing_key(self, tmp_path: Path) -> None:
+        """#240 end-to-end: the excluded provider is neither registered nor attached."""
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"enmaas": ENMAAS, "my-llm": MY_LLM}),
+        )
+        profile = Profile(
+            name="test",
+            opencode=OpencodeProfileConfig(enabled_providers=["enmaas"]),
+        )
+
+        def credential_for(service: str, account: str) -> str | None:
+            return "sk-enmaas" if service == "sandboxctl-enmaas-api-key" else None
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.create.stage_skills", return_value=0),
+            patch("sandboxctl.create.stage_agents", return_value=0),
+            patch("sandboxctl.create.stage_opencode_config", return_value=False),
+            patch("sandboxctl.create.stage_opencode_plugins", return_value=0),
+            patch("sandboxctl.create.stage_opencode_agents", return_value=0),
+            patch("sandboxctl.create.stage_opencode_commands", return_value=0),
+            patch("sandboxctl.create.resolve_build_context", return_value=(tmp_path, None)),
+            patch("sandboxctl.create.get_credential", side_effect=credential_for),
+            patch("sandboxctl.create.osh.provider_profile_import"),
+            patch("sandboxctl.create.osh.provider_create"),
+            patch("sandboxctl.create.osh.sandbox_create") as mock_create,
+            patch("sandboxctl.create.osh.policy_set"),
+            patch("sandboxctl.create.osh.update_local_ssh_config"),
+            patch("sandboxctl.create.post_launch_setup"),
+            patch("sandboxctl.create.clone_repos", return_value=[]),
+            patch("sandboxctl.create.generate_workspace"),
+        ):
+            create_sandbox(profile, config, open_editor=False)
+
+        assert mock_create.call_args.kwargs["providers"] == ["enmaas"]
+
 
 # ---------------------------------------------------------------------------
 # post_launch_setup
@@ -577,6 +658,123 @@ class TestCredentialScoping:
         assert any("OPENAI_API_KEY_WORK=" in s for s in scripts)
         assert any("OPENAI_API_KEY_PERSONAL=" in s for s in scripts)
         assert any("OPENAI_API_KEY=" in s and "base64" in s for s in scripts)
+
+    def test_first_account_aliases_are_scoped_individually(self, tmp_path: Path) -> None:
+        """Enabling only built-in ``openai`` injects OPENAI_API_KEY, not the named alias."""
+        config = _scoped_config(tmp_path)
+        profile = Profile(
+            name="test",
+            mlflow=False,
+            opencode=OpencodeProfileConfig(enabled_providers=["openai"]),
+        )
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.create.get_credential", side_effect=_all_credentials_present),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        # The first account still backs the built-in provider.
+        assert any("OPENAI_API_KEY=" in s and "base64" in s for s in scripts)
+        # But its named alias is out of scope and never injected.
+        assert not any("OPENAI_API_KEY_WORK=" in s for s in scripts)
+        assert not any("OPENAI_API_KEY_PERSONAL=" in s for s in scripts)
+
+    def test_named_openai_alias_does_not_require_builtin_alias(self, tmp_path: Path) -> None:
+        """Enabling only ``openai-work`` injects its key without OPENAI_API_KEY."""
+        config = _scoped_config(tmp_path)
+        profile = Profile(
+            name="test",
+            mlflow=False,
+            opencode=OpencodeProfileConfig(enabled_providers=["openai-work"]),
+        )
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.create.get_credential", side_effect=_all_credentials_present),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        assert any("OPENAI_API_KEY_WORK=" in s for s in scripts)
+        assert not any("OPENAI_API_KEY=" in s for s in scripts)
+        assert not any("OPENAI_API_KEY_PERSONAL=" in s for s in scripts)
+
+    def test_disabling_one_alias_keeps_the_other_alias_key(self, tmp_path: Path) -> None:
+        """Disabling built-in ``openai`` must not suppress the named account (#240)."""
+        config = _scoped_config(tmp_path)
+        profile = Profile(
+            name="test",
+            mlflow=False,
+            opencode=OpencodeProfileConfig(
+                enabled_providers=["openai", "openai-work"],
+                disabled_providers=["openai"],
+            ),
+        )
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.create.get_credential", side_effect=_all_credentials_present),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        assert any("OPENAI_API_KEY_WORK=" in s for s in scripts)
+        assert not any("OPENAI_API_KEY=" in s for s in scripts)
+
+    def test_go_credentials_respect_scope(self, tmp_path: Path) -> None:
+        """go = true is scoped by the allowlist like every other credential (#240)."""
+        config = _post_launch_config(tmp_path, OpencodeConfig(go=True))
+        profile = Profile(
+            name="test",
+            mlflow=False,
+            opencode=OpencodeProfileConfig(enabled_providers=["enmaas"]),
+        )
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.create._inject_opencode_auth_content") as mock_auth,
+            patch("sandboxctl.create.get_credential", side_effect=_all_credentials_present) as mock_get,
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        mock_auth.assert_not_called()
+        assert not any("sandboxctl-opencode-go" == call.args[0] for call in mock_get.call_args_list)
+        scripts = [call.args[1] for call in mock_pipe.call_args_list]
+        assert not any("auth.json" in s for s in scripts)
+
+    def test_go_credentials_injected_when_enabled(self, tmp_path: Path) -> None:
+        config = _post_launch_config(tmp_path, OpencodeConfig(go=True))
+        profile = Profile(
+            name="test",
+            mlflow=False,
+            opencode=OpencodeProfileConfig(enabled_providers=["opencode-go"]),
+        )
+
+        def credentials_with_go(service: str, account: str) -> str | None:
+            if service == "sandboxctl-opencode-go":
+                return "sk-go"
+            return _all_credentials_present(service, account)
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.create._inject_opencode_auth_content") as mock_auth,
+            patch("sandboxctl.create.get_credential", side_effect=credentials_with_go),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        mock_auth.assert_called_once_with("mybox", {"opencode-go": {"type": "api", "key": "sk-go"}})
 
     def test_out_of_scope_missing_credential_does_not_fail(self, tmp_path: Path) -> None:
         """Fail-closed (#205) only applies to providers the profile enables."""

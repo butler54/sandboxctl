@@ -217,6 +217,9 @@ Raw OpenCode configuration can be declared as TOML tables under
 `OPENCODE_CONFIG_CONTENT` patch, merged over (after) the configuration it
 generates — so a profile can add agents, MCP servers, model variants, or refine
 a generated provider block without maintaining a separate `opencode.json`.
+`enabled_providers` and `disabled_providers` are reserved: sandboxctl re-applies
+the filters computed from the host and profile settings after merging the
+fragment, so a fragment cannot widen the credential scope.
 
 ```toml
 [opencode.config]

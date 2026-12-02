@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.1.2 (2026-12-02)
+
+### Bug Fixes
+
+- **ssh**: Harden inbound alias resolution and doctor
+  ([`3568630`](https://github.com/butler54/sandboxctl/commit/35686308872f0b0c2d509e9fb49dc26a88109d81))
+
+
 ## v2.1.1 (2026-12-02)
 
 ### Bug Fixes

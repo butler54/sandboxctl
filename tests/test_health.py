@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from unittest.mock import MagicMock, patch
@@ -973,18 +974,168 @@ class TestRecoverStartingWedge:
         assert all(call.kwargs.get("env") == gateway_env for call in mock_cli.call_args_list)
 
     def test_resolve_wedge_containers_includes_supervisor_for_legacy_name(self) -> None:
-        """Legacy container name has no uuid: the supervisor comes from `sandbox get`."""
+        """Legacy name is accepted only with labels linking it to gateway + sandbox."""
+        legacy = f"{_CONTAINER_PREFIX}mybox"
         get = MagicMock(returncode=0, stdout=f"Name: mybox\nID: {self.UUID}\n", stderr="")
+        inspect = MagicMock(
+            returncode=0,
+            stdout=json.dumps(
+                [
+                    {
+                        "Name": legacy,
+                        "Config": {
+                            "Labels": {
+                                "openshell.managed": "true",
+                                "openshell.ai/sandbox-id": self.UUID,
+                                "openshell.ai/sandbox-name": "mybox",
+                            }
+                        },
+                    }
+                ]
+            ),
+            stderr="",
+        )
+        supervisor_probe = MagicMock(returncode=0, stdout=self.SUPERVISOR_CONTAINER)
         with (
-            patch("sandboxctl.health._container_candidates", return_value=[f"{_CONTAINER_PREFIX}mybox"]),
+            patch("sandboxctl.health._container_candidates", return_value=[legacy]),
             patch("sandboxctl.health._openshell_cli", return_value=get),
-            patch("sandboxctl.health._run") as mock_run,
+            patch("sandboxctl.health._run", side_effect=[inspect, supervisor_probe]),
         ):
-            mock_run.return_value = MagicMock(returncode=0, stdout=self.SUPERVISOR_CONTAINER)
             assert resolve_wedge_containers("mybox") == [
-                f"{_CONTAINER_PREFIX}mybox",
+                legacy,
                 self.SUPERVISOR_CONTAINER,
             ]
+
+    def test_legacy_container_labels_must_match_the_target_gateway(self) -> None:
+        """A legacy container labeled for another gateway ID is never selected."""
+        legacy = f"{_CONTAINER_PREFIX}mybox"
+        get = MagicMock(returncode=0, stdout=f"Name: mybox\nID: {self.UUID_OTHER}\n", stderr="")
+        inspect = MagicMock(
+            returncode=0,
+            stdout=json.dumps(
+                [
+                    {
+                        "Name": legacy,
+                        "Config": {
+                            "Labels": {
+                                "openshell.managed": "true",
+                                "openshell.ai/sandbox-id": self.UUID,
+                                "openshell.ai/sandbox-name": "mybox",
+                            }
+                        },
+                    }
+                ]
+            ),
+            stderr="",
+        )
+        with (
+            patch("sandboxctl.health._container_candidates", return_value=[legacy]),
+            patch("sandboxctl.health._openshell_cli", return_value=get),
+            patch("sandboxctl.health._run", return_value=inspect),
+        ):
+            assert resolve_wedge_containers("mybox") == []
+
+    def test_legacy_container_labels_must_match_the_sandbox_name(self) -> None:
+        """A legacy container labeled for a same-ID different sandbox is never selected."""
+        legacy = f"{_CONTAINER_PREFIX}mybox"
+        get = MagicMock(returncode=0, stdout=f"Name: mybox\nID: {self.UUID}\n", stderr="")
+        inspect = MagicMock(
+            returncode=0,
+            stdout=json.dumps(
+                [
+                    {
+                        "Name": legacy,
+                        "Config": {
+                            "Labels": {
+                                "openshell.managed": "true",
+                                "openshell.ai/sandbox-id": self.UUID,
+                                "openshell.ai/sandbox-name": "otherbox",
+                            }
+                        },
+                    }
+                ]
+            ),
+            stderr="",
+        )
+        with (
+            patch("sandboxctl.health._container_candidates", return_value=[legacy]),
+            patch("sandboxctl.health._openshell_cli", return_value=get),
+            patch("sandboxctl.health._run", return_value=inspect),
+        ):
+            assert resolve_wedge_containers("mybox") == []
+
+    def test_foreign_gateway_uuid_with_legacy_name_refuses_and_never_acts(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Foreign gateway UUID + UUID-less legacy container: refuse, no podman stop/start."""
+        legacy = f"{_CONTAINER_PREFIX}mybox"
+        cli_results = [
+            MagicMock(returncode=1, stderr="Podman sandbox is already running generation 3", stdout=""),
+            # Gateway reports a different sandbox ID; the legacy container has no labels.
+            MagicMock(returncode=0, stdout=f"Name: mybox\nID: {self.UUID_OTHER}\n", stderr=""),
+        ]
+        inspect = MagicMock(returncode=0, stdout=json.dumps([{"Name": legacy, "Config": {"Labels": None}}]), stderr="")
+        with (
+            patch("sandboxctl.health._container_candidates", return_value=[legacy]),
+            patch("sandboxctl.health._openshell_cli", side_effect=cli_results),
+            patch("sandboxctl.health._run", return_value=inspect) as mock_run,
+        ):
+            assert recover_container("mybox", env={}) is False
+
+        for call in mock_run.call_args_list:
+            cmd = call.args[0]
+            assert cmd[:2] not in (["podman", "stop"], ["podman", "start"])
+        err = capsys.readouterr().err
+        assert "could not be resolved or stopped automatically" in err
+        assert legacy in err
+        assert "openshell.ai/sandbox-id" in err
+
+    def test_verified_legacy_labels_allow_wedge_recovery(self) -> None:
+        """Matching labels are independent evidence: stop the legacy + supervisor containers."""
+        legacy = f"{_CONTAINER_PREFIX}mybox"
+        cli_results = [
+            MagicMock(returncode=1, stderr="Podman sandbox is already running generation 3", stdout=""),
+            MagicMock(returncode=0, stdout=f"Name: mybox\nID: {self.UUID}\n", stderr=""),
+            MagicMock(returncode=0, stdout="Phase: Error", stderr=""),
+            MagicMock(returncode=0, stderr="", stdout=""),  # gateway stop
+            MagicMock(returncode=0, stderr="", stdout=""),  # gateway start retry
+        ]
+        inspect = MagicMock(
+            returncode=0,
+            stdout=json.dumps(
+                [
+                    {
+                        "Name": legacy,
+                        "Config": {
+                            "Labels": {
+                                "openshell.managed": "true",
+                                "openshell.ai/sandbox-id": self.UUID,
+                                "openshell.ai/sandbox-name": "mybox",
+                            }
+                        },
+                    }
+                ]
+            ),
+            stderr="",
+        )
+        run_results = [
+            inspect,
+            MagicMock(returncode=0, stdout=self.SUPERVISOR_CONTAINER),  # supervisor exists
+            MagicMock(returncode=0, stdout=""),  # podman stop legacy
+            MagicMock(returncode=0, stdout=""),  # podman stop supervisor
+        ]
+        with (
+            patch("sandboxctl.health._container_candidates", return_value=[legacy]),
+            patch("sandboxctl.health._openshell_cli", side_effect=cli_results),
+            patch("sandboxctl.health._run", side_effect=run_results) as mock_run,
+        ):
+            assert recover_container("mybox", env={}) is True
+
+        stop_cmds = [call.args[0] for call in mock_run.call_args_list if call.args[0][:2] == ["podman", "stop"]]
+        assert stop_cmds == [
+            ["podman", "stop", "--ignore", "-t", "10", legacy],
+            ["podman", "stop", "--ignore", "-t", "10", self.SUPERVISOR_CONTAINER],
+        ]
 
     def test_resolve_wedge_containers_targets_exact_gateway_uuid_among_duplicates(self) -> None:
         """Duplicate names across workspaces: only the container with the gateway UUID is selected."""

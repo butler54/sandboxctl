@@ -342,7 +342,7 @@ class TestUpdateLocalSshConfig:
         assert "Host openshell-test\n" in content
 
     def test_dotted_sibling_alias_is_not_treated_as_prefix(self, tmp_path: Path) -> None:
-        """Updating ``foo`` must not touch ``foo.bar``'s bare alias, and vice versa."""
+        """Updating ``foo`` must not touch an unmarked ``foo.bar`` alias."""
         config_dir = tmp_path / ".config" / "openshell"
         config_dir.mkdir(parents=True)
         config_path = config_dir / "ssh_config"
@@ -374,22 +374,62 @@ class TestUpdateLocalSshConfig:
         assert content.count("Host openshell-foo\n") == 1
         assert content.count("Host openshell-foo.bar") == 1
 
-        # Now update foo.bar: its own block is replaced, foo is untouched.
-        with (
-            patch(
-                "sandboxctl.openshell.sandbox_ssh_config",
-                return_value="Host openshell-foo.bar\n  HostName 127.0.0.2\n  Port 4444\n",
-            ),
-            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
-        ):
-            update_local_ssh_config("foo.bar")
+    def test_unmarked_dotted_alias_ambiguous_for_both_sandbox_names(self, tmp_path: Path) -> None:
+        """``openshell-foo.default`` is refused for ``foo`` and ``foo.default``.
 
-        content = config_path.read_text()
-        assert "Port 3333" in content
-        assert "Port 2222" not in content
-        assert "Port 4444" in content
-        assert content.count("Host openshell-foo\n") == 1
-        assert content.count("Host openshell-foo.bar") == 1
+        The same unmarked alias could be ``foo``'s workspace-scoped alias or
+        the bare alias of a sandbox literally named ``foo.default``. Neither
+        direction may claim it without an ownership marker (#R4).
+        """
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        original = "Host openshell-foo.default\n  HostName 10.0.0.9\n  Port 9999\n\nHost keepme\n  HostName 10.0.0.1\n"
+
+        for name, snippet in (
+            ("foo", "Host openshell-foo.default\n  HostName 127.0.0.1\n  Port 1111\n"),
+            ("foo.default", "Host openshell-foo.default\n  HostName 127.0.0.2\n  Port 2222\n"),
+        ):
+            config_path.write_text(original)
+            with (
+                patch("sandboxctl.openshell.sandbox_ssh_config", return_value=snippet),
+                patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+                pytest.warns(UserWarning, match="ambiguous"),
+            ):
+                update_local_ssh_config(name)
+
+            assert config_path.read_text() == original, name
+
+    def test_marked_dotted_alias_replaced_in_both_directions(self, tmp_path: Path) -> None:
+        """An ownership marker lets either sandbox refresh ``openshell-foo.default``."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+
+        for owner, hostname in (("foo", "127.0.0.1"), ("foo.default", "127.0.0.2")):
+            snippet = f"Host openshell-foo.default\n  HostName {hostname}\n  Port 1111\n"
+            config_path.write_text(
+                "Host openshell-foo.default\n"
+                f"  # sandboxctl-managed-sandbox: {owner}\n"
+                "  HostName 10.0.0.9\n"
+                "  Port 9999\n"
+                "\n"
+                "Host keepme\n"
+                "  HostName 10.0.0.1\n"
+            )
+            with (
+                patch("sandboxctl.openshell.sandbox_ssh_config", return_value=snippet),
+                patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            ):
+                update_local_ssh_config(owner)
+
+            content = config_path.read_text()
+            assert "Port 9999" not in content, owner
+            assert f"# sandboxctl-managed-sandbox: {owner}" in content
+            assert f"HostName {hostname}" in content
+            assert "Host keepme" in content
+            assert "HostName 10.0.0.1" in content
+            assert content.count("Host openshell-foo.default") == 1
 
     def test_appending_does_not_replace_dotted_sibling_alias(self, tmp_path: Path) -> None:
         """With only ``foo.bar`` present, adding ``foo`` must not clobber it."""

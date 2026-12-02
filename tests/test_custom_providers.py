@@ -6,7 +6,7 @@ import base64
 import json
 from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 import yaml
@@ -339,7 +339,7 @@ class TestSetupProviders:
         assert "my-llm" in providers
         # OpenShell 0.1 requires the profile to exist before provider creation (#181).
         assert order.index(("import", "my-llm")) < order.index(("create", "my-llm"))
-        mock_create.assert_any_call("my-llm", "my-llm", "MY_LLM_API_KEY=sk-custom", gateway=None)
+        mock_create.assert_any_call("my-llm", "my-llm", "MY_LLM_API_KEY=sk-custom", gateway=None, identity=ANY)
 
         yaml_path = tmp_path / "providers" / "my-llm.yaml"
         assert yaml_path.exists()
@@ -418,7 +418,7 @@ network_policies:
             providers = setup_providers(config, profile=profile)
 
         assert providers == ["enmaas"]
-        mock_create.assert_called_once_with("enmaas", "enmaas", "ENMAAS_KEY=sk-enmaas", gateway=None)
+        mock_create.assert_called_once_with("enmaas", "enmaas", "ENMAAS_KEY=sk-enmaas", gateway=None, identity=ANY)
         imported = [call.args[1] for call in mock_import.call_args_list]
         assert imported == ["enmaas"]
         # The out-of-scope provider is never read, imported, registered, or attached.
@@ -443,7 +443,7 @@ network_policies:
         ):
             setup_providers(config, profile=profile)
 
-        mock_create.assert_any_call("my-llm", "my-llm", f"{expected}=sk-custom", gateway=None)
+        mock_create.assert_any_call("my-llm", "my-llm", f"{expected}=sk-custom", gateway=None, identity=ANY)
         profile_yaml = yaml.safe_load((tmp_path / "providers" / "my-llm.yaml").read_text())
         assert profile_yaml["credentials"][0]["env_vars"] == [expected]
 
@@ -887,7 +887,7 @@ class TestSetupCmdProviders:
 
         assert order.index(("import", "my-llm")) < order.index(("create", "my-llm"))
         mock_delete.assert_called_once_with("my-llm")
-        mock_create.assert_called_once_with("my-llm", "my-llm", "MY_LLM_API_KEY=sk-custom")
+        mock_create.assert_called_once_with("my-llm", "my-llm", "MY_LLM_API_KEY=sk-custom", identity=ANY)
         assert (tmp_path / "providers" / "my-llm.yaml").exists()
         assert any("my-llm: configured" in str(call) for call in mock_echo.call_args_list)
 

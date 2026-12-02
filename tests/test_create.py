@@ -9,7 +9,7 @@ import subprocess
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 import yaml
@@ -316,7 +316,9 @@ class TestGenerateProviderYaml:
         mock_import.assert_called_once()
         yaml_path = mock_import.call_args[0][0]
         assert mock_import.call_args[0][1] == "google-vertex-ai"
-        mock_create.assert_called_once_with("vertex-claude", "google-vertex-ai", from_gcloud_adc=True, gateway=None)
+        mock_create.assert_called_once_with(
+            "vertex-claude", "google-vertex-ai", from_gcloud_adc=True, gateway=None, identity=ANY
+        )
 
         # The OpenShell 0.1 profile supplies the ADC credential schema before
         # sandboxctl creates the provider from it.
@@ -354,7 +356,9 @@ class TestGenerateProviderYaml:
         ):
             providers = setup_providers(config)
         assert "anthropic-direct" in providers
-        mock_create.assert_called_once_with("anthropic-direct", "anthropic", "ANTHROPIC_API_KEY=sk-test", gateway=None)
+        mock_create.assert_called_once_with(
+            "anthropic-direct", "anthropic", "ANTHROPIC_API_KEY=sk-test", gateway=None, identity=ANY
+        )
 
     def test_github_provider_rehydrated_from_keychain(self, tmp_path: Path) -> None:
         config = MagicMock(vertex_project_id="", keychain_github="sandboxctl-github-token", config_dir=tmp_path)
@@ -369,7 +373,7 @@ class TestGenerateProviderYaml:
         profile_path = mock_import.call_args[0][0]
         assert mock_import.call_args[0][1] == "github"
         assert "id: github" in profile_path.read_text()
-        mock_create.assert_any_call("github", "github", "GITHUB_TOKEN=token", gateway=None)
+        mock_create.assert_any_call("github", "github", "GITHUB_TOKEN=token", gateway=None, identity=ANY)
 
     def test_provider_profile_inherits_rendered_policy_enforcement(self, tmp_path: Path) -> None:
         policy = tmp_path / "policy.yaml"
@@ -2497,6 +2501,57 @@ class TestCreateSandbox:
         assert lookup_opencode_provider_attachments(config, "test") == {
             "example": ("https://api.example.com/v1", "EXAMPLE_KEY")
         }
+
+    def test_unverified_provider_reuse_fails_before_association_or_publish(self, tmp_path: Path) -> None:
+        """A pinned provider with unverifiable identity aborts before any sandbox publish."""
+        from sandboxctl.config import OpencodeConfig, SandboxctlConfig
+
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))
+        config = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(
+                custom_providers={
+                    "example": CustomProviderConfig(
+                        base_url="https://api.example.com/v1",
+                        api_key_env="EXAMPLE_KEY",
+                    )
+                },
+            ),
+        )
+
+        with (
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.create.stage_skills", return_value=0),
+            patch("sandboxctl.create.stage_agents", return_value=0),
+            patch("sandboxctl.create.stage_claude_settings"),
+            patch("sandboxctl.create.stage_claude_state"),
+            patch("sandboxctl.create.stage_opencode_config", return_value=False),
+            patch("sandboxctl.create.stage_opencode_plugins", return_value=0),
+            patch("sandboxctl.create.stage_opencode_agents", return_value=0),
+            patch("sandboxctl.create.stage_opencode_commands", return_value=0),
+            patch("sandboxctl.create.stage_credentials", return_value=[]),
+            patch("sandboxctl.create.prepare_policy_for_apply", return_value=tmp_path / "policy.yaml"),
+            patch("sandboxctl.create.get_credential", return_value="sk-test"),
+            patch("sandboxctl.create.osh.provider_profile_import"),
+            patch(
+                "sandboxctl.create.osh.provider_create",
+                side_effect=SandboxError(
+                    "gateway provider 'example' already exists but sandboxctl could not verify "
+                    "that it matches this request: no sandboxctl identity label is attached"
+                ),
+            ),
+            patch("sandboxctl.create.osh.sandbox_create") as mock_sandbox_create,
+            patch("sandboxctl.create._inject_custom_provider_secrets") as mock_inject,
+            patch("sandboxctl.create.record_policy_association") as mock_record,
+            patch("sandboxctl.create.post_launch_setup") as mock_post_launch,
+            pytest.raises(SandboxError, match="could not verify"),
+        ):
+            create_sandbox(profile, config, open_editor=False)
+
+        mock_sandbox_create.assert_not_called()
+        mock_inject.assert_not_called()
+        mock_record.assert_not_called()
+        mock_post_launch.assert_not_called()
 
     def test_create_rejects_identity_override_before_provisioning(self, tmp_path: Path) -> None:
         """An invalid fragment fails before provider registration/sandbox create."""

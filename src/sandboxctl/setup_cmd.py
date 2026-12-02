@@ -15,6 +15,7 @@ from sandboxctl.openshell import (
     gateway_status,
     provider_create,
     provider_delete,
+    provider_identity_from_profile,
     provider_profile_import,
     settings_set,
 )
@@ -319,7 +320,12 @@ def _setup_providers(config: SandboxctlConfig, github_token: str | None) -> None
         # *name*) is not a valid --type and made this call fail silently every time. Project
         # ID is exported directly into each sandbox's .bashrc (see create.py post_launch_setup)
         # rather than smuggled in here as a provider credential.
-        provider_create("vertex-claude", "google-vertex-ai", from_gcloud_adc=True)
+        vertex_identity = provider_identity_from_profile(
+            "google-vertex-ai",
+            ("GOOGLE_VERTEX_AI_SERVICE_ACCOUNT_TOKEN",),
+            GOOGLE_VERTEX_AI_PROFILE,
+        )
+        provider_create("vertex-claude", "google-vertex-ai", from_gcloud_adc=True, identity=vertex_identity)
         typer.echo(f"  vertex-claude: configured (project: {config.providers.vertex_project_id})")
         typer.echo("  google-vertex-ai: provider profile installed")
 
@@ -327,7 +333,8 @@ def _setup_providers(config: SandboxctlConfig, github_token: str | None) -> None
         yaml_path = _write_github_provider_yaml(config.config_dir)
         provider_profile_import(yaml_path, "github")
         provider_delete("github")
-        provider_create("github", "github", f"GITHUB_TOKEN={github_token}")
+        github_identity = provider_identity_from_profile("github", ("GITHUB_TOKEN",), GITHUB_PROFILE)
+        provider_create("github", "github", f"GITHUB_TOKEN={github_token}", identity=github_identity)
         typer.echo("  github: configured")
 
     # Custom OpenAI-compatible providers (#178, #205): register each resolved
@@ -340,14 +347,19 @@ def _setup_providers(config: SandboxctlConfig, github_token: str | None) -> None
             if not credential:
                 typer.echo(f"  {provider_id}: no keychain entry ({provider.keychain_service}), skipped")
                 continue
-            yaml_path = _write_custom_provider_yaml(
-                config.config_dir,
-                provider_id,
-                custom_provider_profile(provider_id, provider.display_name, provider.base_url, provider.api_key_env),
+            content = custom_provider_profile(
+                provider_id, provider.display_name, provider.base_url, provider.api_key_env
             )
+            yaml_path = _write_custom_provider_yaml(config.config_dir, provider_id, content)
             provider_profile_import(yaml_path, provider_id)
             provider_delete(provider_id)
-            provider_create(provider_id, provider_id, f"{provider.api_key_env}={credential}")
+            custom_identity = provider_identity_from_profile(provider_id, (provider.api_key_env,), content)
+            provider_create(
+                provider_id,
+                provider_id,
+                f"{provider.api_key_env}={credential}",
+                identity=custom_identity,
+            )
             typer.echo(f"  {provider_id}: configured")
 
 

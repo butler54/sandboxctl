@@ -2,6 +2,17 @@
 
 <!-- version list -->
 
+## v2.6.6 (2026-12-02)
+
+### Bug Fixes
+
+- **doctor**: Complete credential scope reconciliation and ownership
+  ([`da2039f`](https://github.com/butler54/sandboxctl/commit/da2039f220602b2326be827350fcf67e56065dd1))
+
+- **open**: Require usable server auth and clean up on every path
+  ([`6fdd627`](https://github.com/butler54/sandboxctl/commit/6fdd627a26df91a07500c21e9cd19457faa4c7e6))
+
+
 ## v2.6.5 (2026-12-02)
 
 ### Bug Fixes

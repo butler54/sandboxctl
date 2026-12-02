@@ -166,10 +166,6 @@ class OpencodeConfig(_SubConfig):
     openai_models: dict[str, list[str]] = Field(default_factory=dict)
     # Stage the OpenCode Go API key from the host credential store.
     go: bool = False
-    # Stage the Matilda API key from the host credential store. This is a
-    # backward-compatible shorthand for the built-in matilda entry in
-    # custom_providers (see resolved_custom_providers).
-    matilda: bool = False
     # Generic OpenAI-compatible inference providers keyed by provider id (#178, #205).
     custom_providers: dict[str, CustomProviderConfig] = Field(default_factory=dict)
     # Restrict auto-discovered providers. enabled_providers is an allowlist;
@@ -273,25 +269,11 @@ class ResolvedCustomProvider:
     context_windows: dict[str, int] = dataclasses.field(default_factory=dict)
 
 
-# The built-in declaration the legacy `matilda = true` flag expands to.
-MATILDA_PROVIDER = ResolvedCustomProvider(
-    id="matilda",
-    display_name="Matilda",
-    base_url="https://matilda.maincode.com/api/v1/code",
-    models=("matilda-code-1.0",),
-    api_key_env="MATILDA_API_KEY",
-    keychain_service="sandboxctl-matilda-api-key",
-)
-
-
 def resolved_custom_providers(opencode: OpencodeConfig) -> dict[str, ResolvedCustomProvider]:
     """Materialize custom OpenAI-compatible providers for an opencode config (#178, #205).
 
     An explicit ``[opencode.custom_providers.<id>]`` declaration is resolved with its
-    defaults filled in. The legacy ``matilda = true`` flag expands to the built-in
-    matilda declaration; an explicit matilda declaration wins wholesale, with the flag
-    then merely asserting that the provider exists. Declaring the matilda provider
-    works regardless of the flag's value.
+    defaults filled in.
     """
     custom_providers = getattr(opencode, "custom_providers", {})
     if not isinstance(custom_providers, dict):
@@ -308,8 +290,6 @@ def resolved_custom_providers(opencode: OpencodeConfig) -> dict[str, ResolvedCus
             keychain_service=provider.keychain_service or f"sandboxctl-{provider_id}-api-key",
             context_windows=dict(getattr(provider, "context_windows", {}) or {}),
         )
-    if getattr(opencode, "matilda", False) is True and "matilda" not in resolved:
-        resolved["matilda"] = MATILDA_PROVIDER
     return resolved
 
 
@@ -484,8 +464,6 @@ CONFIG_TEMPLATE = """\
 # [opencode.openai_models]
 # work = ["gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6-astra"]
 # go = false
-# matilda = false  # shorthand for the built-in [opencode.custom_providers.matilda]
-#                  # declaration (reads sandboxctl-matilda-api-key from the credential store)
 #
 # Custom OpenAI-compatible inference providers. Each entry is registered with
 # OpenShell and becomes a selectable OpenCode provider. The API key is read

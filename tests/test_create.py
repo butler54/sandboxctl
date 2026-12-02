@@ -407,10 +407,10 @@ network_policies:
         from sandboxctl.create import _ensure_provider_yaml
 
         provider_yaml = """\
-id: matilda
+id: example
 description: Custom OpenAI-compatible provider (sandboxctl-managed)
 endpoints:
-  - host: matilda.maincode.com
+  - host: api.example.com
     port: 443
     protocol: rest
     access: read-write
@@ -420,9 +420,9 @@ endpoints:
         tls_policy.write_text(
             """\
 network_policies:
-  matilda:
+  example:
     endpoints:
-      - host: matilda.maincode.com
+      - host: api.example.com
         port: 443
         enforcement: enforce
         tls: skip
@@ -435,13 +435,13 @@ network_policies:
         )
 
         # First create (network-like profile): syncs tls keys into the profile.
-        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, tls_policy)
+        path = _ensure_provider_yaml(tmp_path, "example", provider_yaml, tls_policy)
         synced = yaml.safe_load(path.read_text())["endpoints"][0]
         assert synced["tls"] == "skip"
         assert synced["allow_uninspected_credentials"] is True
 
         # Second create (osac-like profile): policy silent about the endpoint.
-        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, silent_policy)
+        path = _ensure_provider_yaml(tmp_path, "example", provider_yaml, silent_policy)
         carried = yaml.safe_load(path.read_text())["endpoints"][0]
         assert carried["tls"] == "skip", "silent policy must not strip synced tls"
         assert carried["allow_uninspected_credentials"] is True
@@ -459,10 +459,10 @@ network_policies:
         from sandboxctl.create import _ensure_provider_yaml
 
         provider_yaml = """\
-id: matilda
+id: example
 description: Custom OpenAI-compatible provider (sandboxctl-managed)
 endpoints:
-  - host: matilda.maincode.com
+  - host: api.example.com
     port: 443
     protocol: rest
     access: read-write
@@ -472,9 +472,9 @@ endpoints:
         tls_policy.write_text(
             """\
 network_policies:
-  matilda:
+  example:
     endpoints:
-      - host: matilda.maincode.com
+      - host: api.example.com
         port: 443
         enforcement: enforce
         tls: skip
@@ -485,22 +485,22 @@ network_policies:
         partial_policy.write_text(
             """\
 network_policies:
-  matilda:
+  example:
     endpoints:
-      - host: matilda.maincode.com
+      - host: api.example.com
         port: 443
         enforcement: audit
 """
         )
 
         # First create: syncs tls/allow_uninspected_credentials into the profile.
-        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, tls_policy)
+        path = _ensure_provider_yaml(tmp_path, "example", provider_yaml, tls_policy)
         synced = yaml.safe_load(path.read_text())["endpoints"][0]
         assert synced["tls"] == "skip"
         assert synced["allow_uninspected_credentials"] is True
 
         # Second create: policy declares the endpoint but only sets enforcement.
-        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, partial_policy)
+        path = _ensure_provider_yaml(tmp_path, "example", provider_yaml, partial_policy)
         merged = yaml.safe_load(path.read_text())["endpoints"][0]
         assert merged["enforcement"] == "audit", "declared key must win"
         assert merged["tls"] == "skip", "silent key must carry over"
@@ -519,10 +519,10 @@ network_policies:
         from sandboxctl.create import _ensure_provider_yaml
 
         provider_yaml = """\
-id: matilda
+id: example
 description: Custom OpenAI-compatible provider (sandboxctl-managed)
 endpoints:
-  - host: matilda.maincode.com
+  - host: api.example.com
     port: 443
     protocol: rest
     access: read-write
@@ -532,9 +532,9 @@ endpoints:
         audit_policy.write_text(
             """\
 network_policies:
-  matilda:
+  example:
     endpoints:
-      - host: matilda.maincode.com
+      - host: api.example.com
         port: 443
         enforcement: audit
 """
@@ -545,12 +545,12 @@ network_policies:
         )
 
         # First create: policy declares enforcement: audit for the endpoint.
-        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, audit_policy)
+        path = _ensure_provider_yaml(tmp_path, "example", provider_yaml, audit_policy)
         synced = yaml.safe_load(path.read_text())["endpoints"][0]
         assert synced["enforcement"] == "audit"
 
         # Second create: policy silent about the endpoint — carried audit persists.
-        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, silent_policy)
+        path = _ensure_provider_yaml(tmp_path, "example", provider_yaml, silent_policy)
         carried = yaml.safe_load(path.read_text())["endpoints"][0]
         assert carried["enforcement"] == "audit", "silent policy must keep carried audit"
 
@@ -564,10 +564,10 @@ network_policies:
         from sandboxctl.create import _ensure_provider_yaml
 
         provider_yaml = """\
-id: matilda
+id: example
 description: Custom OpenAI-compatible provider (sandboxctl-managed)
 endpoints:
-  - host: matilda.maincode.com
+  - host: api.example.com
     port: 443
     protocol: rest
     access: read-write
@@ -577,9 +577,9 @@ endpoints:
         audit_policy.write_text(
             """\
 network_policies:
-  matilda:
+  example:
     endpoints:
-      - host: matilda.maincode.com
+      - host: api.example.com
         port: 443
         enforcement: audit
 """
@@ -588,21 +588,21 @@ network_policies:
         enforce_policy.write_text(
             """\
 network_policies:
-  matilda:
+  example:
     endpoints:
-      - host: matilda.maincode.com
+      - host: api.example.com
         port: 443
         enforcement: enforce
 """
         )
 
         # First create: policy declares enforcement: audit.
-        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, audit_policy)
+        path = _ensure_provider_yaml(tmp_path, "example", provider_yaml, audit_policy)
         synced = yaml.safe_load(path.read_text())["endpoints"][0]
         assert synced["enforcement"] == "audit"
 
         # Second create: policy explicitly declares enforce — declared wins.
-        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, enforce_policy)
+        path = _ensure_provider_yaml(tmp_path, "example", provider_yaml, enforce_policy)
         merged = yaml.safe_load(path.read_text())["endpoints"][0]
         assert merged["enforcement"] == "enforce", "declared enforcement must override carried audit"
 
@@ -611,10 +611,10 @@ network_policies:
         from sandboxctl.create import _ensure_provider_yaml
 
         provider_yaml = """\
-id: matilda
+id: example
 description: Custom OpenAI-compatible provider (sandboxctl-managed)
 endpoints:
-  - host: matilda.maincode.com
+  - host: api.example.com
     port: 443
     protocol: rest
     access: read-write
@@ -624,9 +624,9 @@ endpoints:
         tls_policy.write_text(
             """\
 network_policies:
-  matilda:
+  example:
     endpoints:
-      - host: matilda.maincode.com
+      - host: api.example.com
         port: 443
         enforcement: enforce
         tls: skip
@@ -636,16 +636,16 @@ network_policies:
         tls_flip_policy.write_text(
             """\
 network_policies:
-  matilda:
+  example:
     endpoints:
-      - host: matilda.maincode.com
+      - host: api.example.com
         port: 443
         tls: strict
 """
         )
 
-        _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, tls_policy)
-        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, tls_flip_policy)
+        _ensure_provider_yaml(tmp_path, "example", provider_yaml, tls_policy)
+        path = _ensure_provider_yaml(tmp_path, "example", provider_yaml, tls_flip_policy)
         merged = yaml.safe_load(path.read_text())["endpoints"][0]
         assert merged["tls"] == "strict", "declared tls must override carried tls"
 
@@ -654,10 +654,10 @@ network_policies:
         from sandboxctl.create import _ensure_provider_yaml
 
         provider_yaml = """\
-id: matilda
+id: example
 description: Custom OpenAI-compatible provider (sandboxctl-managed)
 endpoints:
-  - host: matilda.maincode.com
+  - host: api.example.com
     port: 443
     protocol: rest
     access: read-write
@@ -667,15 +667,15 @@ endpoints:
         policy.write_text(
             """\
 network_policies:
-  matilda:
+  example:
     endpoints:
-      - host: matilda.maincode.com
+      - host: api.example.com
         port: 443
         enforcement: audit
 """
         )
 
-        path = _ensure_provider_yaml(tmp_path, "matilda", provider_yaml, policy)
+        path = _ensure_provider_yaml(tmp_path, "example", provider_yaml, policy)
         endpoint = yaml.safe_load(path.read_text())["endpoints"][0]
         assert endpoint["enforcement"] == "audit"
         assert "tls" not in endpoint
@@ -1078,7 +1078,7 @@ class TestPostLaunchSetup:
             ca_bundle=None,
             ca_paths=[],
             keychain_gitlab="sandboxctl-gitlab-token",
-            opencode=MagicMock(openai_accounts=[], go=False, matilda=False),
+            opencode=MagicMock(openai_accounts=[], go=False),
         )
         return config
 
@@ -1369,13 +1369,17 @@ class TestPostLaunchSetup:
         scripts = [c[0][1] for c in mock_pipe.call_args_list]
         assert not any("OPENAI_API_KEY_GHOST" in s for s in scripts)
 
-    def test_matilda_key_is_injected_from_keychain(self, tmp_path: Path) -> None:
+    def test_custom_provider_key_is_injected_from_keychain(self, tmp_path: Path) -> None:
+        from sandboxctl.config import CustomProviderConfig, OpencodeConfig
+
         config = self._make_config(tmp_path)
-        config.opencode = MagicMock(openai_accounts=[], go=False, matilda=True)
+        config.opencode = OpencodeConfig(
+            custom_providers={"example": CustomProviderConfig(base_url="https://api.example.com/v1")}
+        )
         profile = Profile(name="test", mlflow=False)
 
         def fake_get_credential(service: str, account: str) -> str | None:
-            return "matilda-secret" if service == "sandboxctl-matilda-api-key" else None
+            return "example-secret" if service == "sandboxctl-example-api-key" else None
 
         with (
             patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
@@ -1386,9 +1390,9 @@ class TestPostLaunchSetup:
             post_launch_setup("mybox", profile, config)
 
         scripts = [call.args[1] for call in mock_pipe.call_args_list]
-        matilda_scripts = [script for script in scripts if "MATILDA_API_KEY" in script]
-        assert len(matilda_scripts) == 1
-        assert "matilda-secret" not in matilda_scripts[0]
+        example_scripts = [script for script in scripts if "EXAMPLE_API_KEY" in script]
+        assert len(example_scripts) == 1
+        assert "example-secret" not in example_scripts[0]
 
     def test_codebase_memory_mcp_registered_when_present(self, tmp_path: Path) -> None:
         """When the binary exists, register codebase-memory MCP for opencode + Claude (#123)."""

@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v2.10.0 (2026-12-03)
+
+### Continuous Integration
+
+- Run PR-title lint via a local reusable workflow on pull_request
+  ([`dd9edb5`](https://github.com/butler54/sandboxctl/commit/dd9edb50fba464a31f40ceb7328247bf8083508b))
+
+### Features
+
+- **herdr**: Deterministic workspace identity and lifecycle
+  ([`3500c4a`](https://github.com/butler54/sandboxctl/commit/3500c4acf904688a86b8642dedb8a4e079f77052))
+
+
 ## v2.9.0 (2026-12-03)
 
 ### Features

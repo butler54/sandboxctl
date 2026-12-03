@@ -1,0 +1,25 @@
+{
+  "agents": [
+    {
+      "kind": "pi",
+      "version": "2026.10.01.1",
+      "source": "builtin"
+    },
+    {
+      "kind": "opencode",
+      "version": "2026.06.10.1",
+      "source": "builtin"
+    },
+    {
+      "kind": "claude",
+      "version": "2026.04.02.1",
+      "source": "builtin"
+    },
+    {
+      "kind": "gemini",
+      "version": "2026.03.11.2",
+      "source": "builtin"
+    }
+  ],
+  "hint": "extra fields are tolerated"
+}

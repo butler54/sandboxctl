@@ -1,0 +1,12 @@
+{
+  "id": "ag-1",
+  "pane": "pane-1",
+  "kind": "pi",
+  "state": "confirmed",
+  "manifest": {
+    "source": "builtin",
+    "version": "2026.10.01.1"
+  },
+  "detected_at": "2026-12-03T10:00:02Z",
+  "hint": "extra fields are tolerated"
+}

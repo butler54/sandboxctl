@@ -1,0 +1,11 @@
+{
+  "id": "ag-1",
+  "kind": "pi",
+  "conclusion": "confirmed: foreground process matched the pi manifest probe",
+  "steps": [
+    "pane process started (pid 4801)",
+    "manifest probe 'pi' matched the process argv",
+    "detection state machine reached 'confirmed'"
+  ],
+  "hint": "extra fields are tolerated"
+}

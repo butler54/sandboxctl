@@ -89,6 +89,15 @@ mapped in sandboxctl's association store, gateway-scoped. Two caveats:
   local mappings stay distinct, but the server-side stamp cannot tell the
   two apart.
 
+## Diagnostics
+
+`sandboxctl doctor` includes a host-level *Herdr* section (binary
+presence, version floor, server state, install channel) that is advisory
+and never changes the doctor exit status; `sandboxctl doctor --herdr`
+adds the per-pane agent detection summary and agent-manifest parity
+described in [doctor](doctor.md#herdr). Use them to check detection
+health before opening a cockpit.
+
 ## Configuration
 
 The `[herdr]` section (see the

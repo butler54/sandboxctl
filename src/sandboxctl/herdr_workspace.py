@@ -95,6 +95,7 @@ __all__ = [
     "release_herdr_workspace",
     "resolve_herdr_scope",
     "sanitize_herdr_token_part",
+    "sandboxes_with_herdr_workspaces",
 ]
 
 #: ``--source`` value sandboxctl stamps on every workspace it creates.
@@ -310,6 +311,25 @@ def lookup_herdr_workspace(
         entry[ready_field] = "true"
     associations.store(config, sandboxes)
     return HerdrWorkspaceMapping(workspace_id=legacy_id, token=token, cockpit_ready=cockpit_ready)
+
+
+def sandboxes_with_herdr_workspaces(config: SandboxctlConfig) -> list[str]:
+    """Every sandbox name with a recorded herdr workspace mapping (#316).
+
+    Scans both the scoped (``herdr_workspace:<gateway>``) and legacy
+    unscoped (``herdr_workspace``) store fields, so ``doctor --herdr``
+    without a target covers every cockpit sandboxctl ever opened — running
+    or not. Sorted for deterministic output; a damaged store raises
+    :class:`~sandboxctl.associations.AssociationStoreError` (fail closed,
+    like every other association consumer).
+    """
+    sandboxes = associations.load(config)
+    names = [
+        name
+        for name, entry in sandboxes.items()
+        if isinstance(entry, dict) and any(field.startswith(_WORKSPACE_FIELD) for field in entry)
+    ]
+    return sorted(names)
 
 
 def clear_herdr_workspace(

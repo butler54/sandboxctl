@@ -25,7 +25,16 @@ Contract notes (spiked 2026-12-02 against herdr 0.9.5, see issue #313):
   on success) and must never be fed through ``json.loads`` — hence the two
   explicit helpers instead of a boolean ``expect_json`` flag. ``attach``
   is additionally *interactive*: it inherits the caller's terminal (never
-  captured) and returns the TUI's exit status as data.
+  captured) and returns the TUI's exit status as data. Since #316 the
+  agent-detection verbs (``agent list`` / ``agent get`` /
+  ``agent explain`` / ``server agent-manifests``) are envelope verbs on
+  stdout, parsed with the same discipline and keyed by *pane* (the #314
+  docs render the listing as ``kind state <workspace>:<pane>`` and the
+  inspection verbs take ``agent get|explain <pane>``).
+- Agent payloads may echo pane process environments: unparsable-output
+  messages therefore never embed the raw payload or stdout (both are
+  debug-logged instead), so a secret inside a malformed payload cannot
+  leak through an error message.
 - Herdr's schema may grow: parsers tolerate unknown fields and only
   require the fields this module actually consumes.
 - A stale server binary (``server_binary_stale``) is tolerated — reported
@@ -39,6 +48,7 @@ fixtures under ``tests/data/herdr/`` are derived from the same shapes.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shlex
 import shutil
@@ -47,8 +57,16 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
+logger = logging.getLogger(__name__)
+
 __all__ = [
+    "AGENT_NOT_FOUND",
+    "HERDR_INSTALL_URL",
     "HERDR_MIN_VERSION",
+    "AgentDetection",
+    "AgentExplanation",
+    "AgentListEntry",
+    "AgentManifest",
     "CliHerdrClient",
     "HerdrBinaryMissingError",
     "HerdrClient",
@@ -68,6 +86,10 @@ __all__ = [
 #: client; this constant is the default and the lowest supported value.
 HERDR_MIN_VERSION = (0, 9, 5)
 
+#: The documented install/upgrade page, named by every actionable herdr
+#: message (see https://herdr.dev/tui/docs/install/).
+HERDR_INSTALL_URL = "https://herdr.dev/tui/docs/install/"
+
 #: Human-readable floor for error messages.
 MIN_VERSION_TEXT = ".".join(map(str, HERDR_MIN_VERSION))
 
@@ -82,6 +104,11 @@ HERDR_UNPARSABLE_OUTPUT = "herdr_unparsable_output"
 HERDR_SYNTAX_ERROR = "herdr_syntax_error"
 HERDR_UNEXPECTED_FAILURE = "herdr_unexpected_failure"
 HERDR_VERSION_BELOW_FLOOR = "herdr_version_below_floor"
+
+#: Herdr error code for a detected agent that no longer exists (doc-derived,
+#: #316). Like ``workspace_not_found``/``pane_not_found`` it is a *gone*
+#: signal, distinct from unknown states that must never read as gone.
+AGENT_NOT_FOUND = "agent_not_found"
 
 #: An injectable runner: full argv in, completed process out. Never raises
 #: for a non-zero exit (taxonomy is this module's job), but may raise
@@ -126,10 +153,19 @@ class HerdrSyntaxError(HerdrError):
 
 
 class HerdrVersionError(HerdrError):
-    """The installed herdr is older than the supported floor (0.9.5)."""
+    """The installed herdr is older than the supported floor.
 
-    def __init__(self, message: str) -> None:
+    Carries the parsed ``installed``/``floor`` version strings so callers
+    can tailor the upgrade guidance to the install channel (#316 review):
+    the default message names the install page only — brew/mise/nix
+    installs must update through their package manager, and only a direct
+    install may use ``herdr update``.
+    """
+
+    def __init__(self, message: str, *, installed: str = "", floor: str = "") -> None:
         super().__init__(HERDR_VERSION_BELOW_FLOOR, message)
+        self.installed = installed
+        self.floor = floor
 
 
 @dataclass(frozen=True)
@@ -159,6 +195,84 @@ class PaneProcessInfo:
     pane: str
     alive: bool
     pid: int | None = None
+
+
+@dataclass(frozen=True)
+class AgentListEntry:
+    """One detected agent from ``herdr agent list --json`` (#316).
+
+    Doc-derived keying is the *pane*: the #314 docs render the listing as
+    ``kind state <workspace>:<pane>`` and the inspection verbs address a
+    pane (``agent get <pane>`` / ``agent explain <pane>``, see
+    docs/commands/open.md). An ``id`` field is accepted alongside for
+    schema growth; an entry must carry at least one of the two keys, and
+    :attr:`key` prefers the pane — the field herdr's verbs actually key
+    on.
+    """
+
+    pane: str | None = None
+    agent_id: str | None = None
+    kind: str | None = None
+    state: str | None = None
+
+    @property
+    def key(self) -> str:
+        """The key the agent verbs address this agent by: the pane."""
+        if self.pane:
+            return self.pane
+        if self.agent_id:
+            return self.agent_id
+        raise ValueError("agent list entry has neither a pane nor an id key")
+
+
+@dataclass(frozen=True)
+class AgentDetection:
+    """Parsed ``herdr agent get <pane> --json`` payload (#316).
+
+    Manifest source/version and the detection state machine's final state
+    are the detection-health facts doctor reports per pane. At least one
+    key echo (``pane`` or ``id``) is required; every other field degrades
+    to ``None`` (printed as unknown, never guessed) when herdr omits it.
+    """
+
+    pane: str | None = None
+    agent_id: str | None = None
+    kind: str | None = None
+    state: str | None = None
+    manifest_source: str | None = None
+    manifest_version: str | None = None
+
+
+@dataclass(frozen=True)
+class AgentExplanation:
+    """Parsed ``herdr agent explain <pane> --json`` payload (#316).
+
+    ``conclusion`` is the human-readable summary of how detection ended;
+    ``steps`` are the ordered trail that led there. At least one key echo
+    (``pane`` or ``id``) is required. Both fields may echo pane process
+    argv/env, so callers render them through
+    :func:`sandboxctl.redaction.redact_text`.
+    """
+
+    pane: str | None = None
+    agent_id: str | None = None
+    conclusion: str | None = None
+    steps: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AgentManifest:
+    """One agent kind the herdr server can detect (#316).
+
+    ``server agent-manifests`` lists the server's detection manifests
+    (doc-derived: 23 kinds, with ``pi`` and ``opencode`` the kinds
+    sandboxctl cockpits launch). Only ``kind`` is required; ``version``
+    and ``source`` are reported when present.
+    """
+
+    kind: str
+    version: str | None = None
+    source: str | None = None
 
 
 def _subprocess_runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -302,6 +416,10 @@ def _herdr_json(args: Sequence[str], runner: Runner = _subprocess_runner) -> dic
     :func:`_herdr_run` (no boolean ``expect_json``).
 
     Requires a JSON object envelope; tolerates unknown fields inside it.
+    Unparsable output is reported without the raw payload: agent
+    payloads may echo pane process environments, so a secret inside a
+    malformed payload must never leak through the error message (the raw
+    output is debug-logged instead, #316 review).
     """
     result = _invoke(args, runner)
     if result.returncode != 0:
@@ -309,13 +427,13 @@ def _herdr_json(args: Sequence[str], runner: Runner = _subprocess_runner) -> dic
     try:
         payload = json.loads(result.stdout)
     except ValueError as exc:
+        logger.debug("herdr unparsable JSON payload for %s: %r", _describe(args), result.stdout)
         raise HerdrUnparsableOutputError(
-            f"herdr did not return parsable JSON for {_describe(args)}: {result.stdout.strip()!r}"
+            f"herdr did not return parsable JSON for {_describe(args)} (raw output withheld)"
         ) from exc
     if not isinstance(payload, dict):
-        raise HerdrUnparsableOutputError(
-            f"herdr returned a non-object JSON payload for {_describe(args)}: {result.stdout.strip()!r}"
-        )
+        logger.debug("herdr non-object JSON payload for %s: %r", _describe(args), result.stdout)
+        raise HerdrUnparsableOutputError(f"herdr returned a non-object JSON payload for {_describe(args)}")
     return payload
 
 
@@ -422,6 +540,22 @@ class HerdrClient(Protocol):
         """Liveness of a pane's process from ``pane process-info --json`` (data)."""
         ...
 
+    def agent_list(self) -> tuple[AgentListEntry, ...]:
+        """Detected agents from ``agent list --json`` (pane-keyed mapping)."""
+        ...
+
+    def agent_get(self, pane: str) -> AgentDetection:
+        """One pane's detection facts: manifest source/version, final state."""
+        ...
+
+    def agent_explain(self, pane: str) -> AgentExplanation:
+        """How a pane's agent detection concluded, from ``agent explain --json``."""
+        ...
+
+    def agent_manifests(self) -> tuple[AgentManifest, ...]:
+        """Agent kinds the server can detect (``server agent-manifests --json``)."""
+        ...
+
     def attach(self) -> int:
         """Attach the Herdr TUI to the session — interactive, payload-free.
 
@@ -473,6 +607,15 @@ class CliHerdrClient:
         argv.extend(str(part) for part in args)
         return argv
 
+    def resolve_binary(self) -> str | None:
+        """The resolved binary path, or ``None`` when not found (#316).
+
+        The same discovery :meth:`ensure_available` gates on (config-aware
+        via ``[herdr] binary``), exposed for install-channel detection:
+        doctor classifies the *resolved* path, never the configured name.
+        """
+        return self._finder(self._binary)
+
     def ensure_available(self) -> str:
         """Binary discovery (``shutil.which``) + the configured version floor."""
         path = self._finder(self._binary)
@@ -484,10 +627,16 @@ class CliHerdrClient:
         version_text = parse_herdr_version(result.stdout)
         if version_text < self._min_version:
             floor_text = ".".join(map(str, self._min_version))
+            installed_text = ".".join(map(str, version_text))
+            # Channel-neutral by design (#316 review): brew/mise/nix
+            # installs must update through their package manager while a
+            # direct install may use `herdr update`, so the caller tailors
+            # the upgrade guidance using the structured fields.
             raise HerdrVersionError(
-                f"herdr {'.'.join(map(str, version_text))} is older than the required floor "
-                f"{floor_text} — upgrade with `brew upgrade herdr` "
-                "(brew installs update via brew only — never `herdr update`)"
+                f"herdr {installed_text} is older than the required floor "
+                f"{floor_text} — upgrade herdr (see {HERDR_INSTALL_URL})",
+                installed=installed_text,
+                floor=floor_text,
             )
         return ".".join(map(str, version_text))
 
@@ -624,6 +773,145 @@ class CliHerdrClient:
         process = payload.get("process")
         pid = process.get("pid") if isinstance(process, dict) else None
         return PaneProcessInfo(pane=pane_id, alive=alive, pid=pid if isinstance(pid, int) else None)
+
+    def agent_list(self) -> tuple[AgentListEntry, ...]:
+        """Parse ``agent list --json``; the pane mapping is data, never exit codes.
+
+        Doc-derived argv (envelope verb), pane-keyed per the #314 docs
+        (``kind state <workspace>:<pane>``). Each entry must carry a
+        ``pane`` or an ``id`` key (both str) — ``pane`` is what doctor maps
+        panes onto, and :attr:`AgentListEntry.key` prefers it. Payload
+        contents never enter error messages: agent payloads may echo pane
+        process environments, so raw entries are debug-logged only.
+        """
+        payload = _herdr_json(self._argv(["agent", "list", "--json"]), runner=self._runner)
+        agents = payload.get("agents")
+        if not isinstance(agents, list):
+            logger.debug("herdr agent list payload: %r", payload)
+            raise HerdrUnparsableOutputError("herdr agent list payload lacks the required 'agents' (list) field")
+        entries: list[AgentListEntry] = []
+        for index, entry in enumerate(agents):
+            if not isinstance(entry, dict):
+                logger.debug("herdr agent list entry %d: %r", index, entry)
+                raise HerdrUnparsableOutputError(f"herdr agent list entry {index} is not an object")
+            pane = entry.get("pane")
+            agent_id = entry.get("id")
+            has_pane = isinstance(pane, str) and bool(pane)
+            has_id = isinstance(agent_id, str) and bool(agent_id)
+            if not has_pane and not has_id:
+                logger.debug("herdr agent list entry %d: %r", index, entry)
+                raise HerdrUnparsableOutputError(f"herdr agent list entry {index} lacks a 'pane' or 'id' (str) key")
+            kind = entry.get("kind")
+            state = entry.get("state")
+            entries.append(
+                AgentListEntry(
+                    pane=pane if has_pane else None,
+                    agent_id=agent_id if has_id else None,
+                    kind=kind if isinstance(kind, str) else None,
+                    state=state if isinstance(state, str) else None,
+                )
+            )
+        return tuple(entries)
+
+    def agent_get(self, pane: str) -> AgentDetection:
+        """Parse manifest source/version and the final state; never exit codes.
+
+        Doc-derived argv (envelope verb), pane-keyed (#314 docs):
+        ``agent get <pane> --json`` — callers pass the listing's key
+        (:attr:`AgentListEntry.key`). At least one key echo
+        (``pane``/``id``) is required; the manifest facts doctor reports
+        degrade to ``None`` rather than being guessed, and payload
+        contents never enter error messages.
+        """
+        payload = _herdr_json(self._argv(["agent", "get", pane, "--json"]), runner=self._runner)
+        pane_echo = payload.get("pane")
+        agent_id = payload.get("id")
+        has_pane = isinstance(pane_echo, str) and bool(pane_echo)
+        has_id = isinstance(agent_id, str) and bool(agent_id)
+        if not has_pane and not has_id:
+            logger.debug("herdr agent get payload: %r", payload)
+            raise HerdrUnparsableOutputError("herdr agent get payload lacks a 'pane' or 'id' (str) key echo")
+        kind = payload.get("kind")
+        state = payload.get("state")
+        manifest = payload.get("manifest")
+        manifest_source = manifest.get("source") if isinstance(manifest, dict) else None
+        manifest_version = manifest.get("version") if isinstance(manifest, dict) else None
+        return AgentDetection(
+            pane=pane_echo if has_pane else None,
+            agent_id=agent_id if has_id else None,
+            kind=kind if isinstance(kind, str) else None,
+            state=state if isinstance(state, str) else None,
+            manifest_source=manifest_source if isinstance(manifest_source, str) else None,
+            manifest_version=manifest_version if isinstance(manifest_version, str) else None,
+        )
+
+    def agent_explain(self, pane: str) -> AgentExplanation:
+        """Parse the detection trail; never exit codes.
+
+        Doc-derived argv (envelope verb), pane-keyed (#314 docs):
+        ``agent explain <pane> --json``. ``steps`` must be a list of
+        strings when present; a non-string step is unparsable output
+        rather than a silently dropped trail. The conclusion/steps may
+        echo pane process argv/env — callers render them through
+        :func:`sandboxctl.redaction.redact_text`.
+        """
+        payload = _herdr_json(self._argv(["agent", "explain", pane, "--json"]), runner=self._runner)
+        pane_echo = payload.get("pane")
+        agent_id = payload.get("id")
+        has_pane = isinstance(pane_echo, str) and bool(pane_echo)
+        has_id = isinstance(agent_id, str) and bool(agent_id)
+        if not has_pane and not has_id:
+            logger.debug("herdr agent explain payload: %r", payload)
+            raise HerdrUnparsableOutputError("herdr agent explain payload lacks a 'pane' or 'id' (str) key echo")
+        conclusion = payload.get("conclusion")
+        steps = payload.get("steps")
+        if steps is not None:
+            if not isinstance(steps, list) or not all(isinstance(step, str) for step in steps):
+                logger.debug("herdr agent explain steps: %r", steps)
+                raise HerdrUnparsableOutputError("herdr agent explain 'steps' is not a list of strings")
+        return AgentExplanation(
+            pane=pane_echo if has_pane else None,
+            agent_id=agent_id if has_id else None,
+            conclusion=conclusion if isinstance(conclusion, str) else None,
+            steps=tuple(steps) if isinstance(steps, list) else (),
+        )
+
+    def agent_manifests(self) -> tuple[AgentManifest, ...]:
+        """Parse the server's detection-manifest listing; never exit codes.
+
+        Doc-derived argv (envelope verb): ``server agent-manifests --json``.
+        Each entry must carry a ``kind`` (str); ``version``/``source`` are
+        reported when present. Payload contents never enter error
+        messages (raw entries are debug-logged only).
+        """
+        payload = _herdr_json(self._argv(["server", "agent-manifests", "--json"]), runner=self._runner)
+        agents = payload.get("agents")
+        if not isinstance(agents, list):
+            logger.debug("herdr agent-manifests payload: %r", payload)
+            raise HerdrUnparsableOutputError(
+                "herdr server agent-manifests payload lacks the required 'agents' (list) field"
+            )
+        manifests: list[AgentManifest] = []
+        for index, entry in enumerate(agents):
+            if not isinstance(entry, dict):
+                logger.debug("herdr agent manifest entry %d: %r", index, entry)
+                raise HerdrUnparsableOutputError(f"herdr agent manifest entry {index} is not an object")
+            kind = entry.get("kind")
+            if not isinstance(kind, str) or not kind:
+                logger.debug("herdr agent manifest entry %d: %r", index, entry)
+                raise HerdrUnparsableOutputError(
+                    f"herdr agent manifest entry {index} lacks the required 'kind' (str) field"
+                )
+            version = entry.get("version")
+            source = entry.get("source")
+            manifests.append(
+                AgentManifest(
+                    kind=kind,
+                    version=version if isinstance(version, str) else None,
+                    source=source if isinstance(source, str) else None,
+                )
+            )
+        return tuple(manifests)
 
     def attach(self) -> int:
         """Attach the TUI to the client's session — interactive, payload-free (#317).

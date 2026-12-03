@@ -1085,17 +1085,26 @@ def doctor(
     no_recover: bool = typer.Option(False, "--no-recover", help="Skip auto-recovery, diagnose only."),
     all_sandboxes: bool = typer.Option(False, "--all", help="Check/fix all running sandboxes."),
     storage: bool = typer.Option(False, "--storage", help="Show read-only Podman and sandbox volume usage."),
+    herdr: bool = typer.Option(
+        False,
+        "--herdr",
+        help="Add Herdr cockpit diagnostics: per-pane agent detection summary and agent-manifest parity.",
+    ),
 ) -> None:
     """Diagnose sandbox health, credentials, and profile readiness."""
     from sandboxctl import openshell as osh
     from sandboxctl.doctor import (
         RemoteMcpStatus,
+        check_herdr,
         check_host_credentials,
         check_policy_drift,
         check_profile_readiness,
         check_remote_mcp_auth,
         fix_policy_drift,
         fix_sandbox_credentials,
+        herdr_agent_summary,
+        herdr_manifests_parity,
+        render_herdr_doctor_lines,
     )
     from sandboxctl.health import check_disk_usage, check_storage_breakdown
     from sandboxctl.health import diagnose as health_diagnose
@@ -1123,6 +1132,12 @@ def doctor(
     else:
         symbol = "✓" if disk_usage.severity == "ok" else "!" if disk_usage.severity == "warn" else "✗"
         typer.echo(f"  {symbol} {disk_usage.details}")
+
+    # Section 2a: Herdr (#316) — host-level, advisory. Local binary and
+    # session socket only (no network calls), and the section never changes
+    # the doctor exit status: herdr is optional.
+    typer.echo("\n--- Herdr ---")
+    render_herdr_doctor_lines(check_herdr(cfg), typer.echo)
 
     # Section 2b: Gateways (005 multi-gateway) — per-gateway health for all
     # configured gateways; unreachable ones are reported, never omitted
@@ -1260,6 +1275,31 @@ def doctor(
                 typer.echo("  observed (upstream log tail):")
                 for line in observed:
                     typer.echo(f"      {line}")
+
+    # Section 4b: Herdr agent summary (#316) — opt-in via --herdr. Advisory
+    # like the host-level section: unavailability is reported, never fatal.
+    if herdr:
+        typer.echo("\n--- Herdr Agents ---")
+        # Manifest parity is host-level: it renders even on a fresh machine
+        # with no recorded workspaces, so a missing detection manifest is
+        # visible before the first cockpit is ever opened (#316 review).
+        render_herdr_doctor_lines(herdr_manifests_parity(cfg), typer.echo)
+        from sandboxctl.associations import AssociationStoreError
+        from sandboxctl.herdr_workspace import sandboxes_with_herdr_workspaces
+
+        if name:
+            agent_targets = [name]
+        else:
+            try:
+                agent_targets = sandboxes_with_herdr_workspaces(cfg)
+            except AssociationStoreError as exc:
+                typer.echo(f"  ✗ {exc}")
+                agent_targets = []
+        if not agent_targets:
+            typer.echo("  i No sandboxes with recorded herdr workspaces (open one with --herdr).")
+        else:
+            for sname in agent_targets:
+                render_herdr_doctor_lines(herdr_agent_summary(cfg, sname), typer.echo)
 
     # Section 5: --fix mode
     if fix:

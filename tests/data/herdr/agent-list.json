@@ -1,0 +1,15 @@
+{
+  "agents": [
+    {
+      "pane": "pane-1",
+      "kind": "pi",
+      "state": "confirmed"
+    },
+    {
+      "pane": "pane-2",
+      "kind": "opencode",
+      "state": "confirmed"
+    }
+  ],
+  "hint": "extra fields are tolerated"
+}

@@ -791,7 +791,7 @@ class TestHerdrCli:
         assert result.exit_code == 1
         assert "Could not verify the workspace" in result.output
         assert "1.0.0" in result.output
-        assert "brew upgrade" in result.output
+        assert "https://herdr.dev/tui/docs/install/" in result.output
         # Every recorded invocation drove the configured binary, and the
         # availability gate (a `--version` read) ran before anything else.
         raw = _invocations(tmp_path)
@@ -823,7 +823,7 @@ class TestHerdrCli:
 
         assert result.exit_code == 1
         assert "1.0.0" in result.output
-        assert "brew upgrade" in result.output
+        assert "https://herdr.dev/tui/docs/install/" in result.output
         # The mapping is kept so the close can be retried after an upgrade.
         assert lookup_herdr_workspace(config, "mybox", gateway="k8s-prod") is not None
 

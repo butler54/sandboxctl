@@ -212,8 +212,10 @@ its own panes).
   future upgrade path in herdr preview. The split ratio comes from
   `[herdr] right_ratio` (default 0.38).
 - **Manual verification**: `herdr --session sandboxctl agent list` shows
-  the detected agent on the agent pane; `herdr agent get <pane>` /
-  `herdr agent explain <pane>` inspect the detection state.
+  the detected agent on the agent pane (pane-keyed: `kind state
+  <workspace>:<pane>`); `herdr agent get <pane>` /
+  `herdr agent explain <pane>` inspect the detection state — the same
+  verbs `sandboxctl doctor --herdr` summarizes per pane.
 
 ### Known upstream interop (documented, not coded around)
 

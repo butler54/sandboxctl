@@ -21,6 +21,7 @@ sandboxctl doctor NAME [OPTIONS]
 | `--fix` | Re-inject credentials and hot-reload drifted network policy. Filesystem-policy drift requires `sandboxctl restart`. | `False` |
 | `--no-recover` | Skip auto-recovery, diagnose only. | `False` |
 | `--all` | Check or fix every running sandbox. | `False` |
+| `--herdr` | Add Herdr cockpit diagnostics: per-pane agent detection summary and agent-manifest parity for every sandbox with a recorded workspace (or `NAME` when given). | `False` |
 
 `doctor --fix` re-reads credentials from the host store and replaces existing
 exports in the sandbox profile, so rotated credentials are refreshed without
@@ -235,6 +236,72 @@ subcommand may not exist at all — in that case doctor reports an
 `upstream-limited` info note instead of fabricating deny entries, so the
 observed-deny surface never invents data. The **static** findings above are
 inference from policy correlation, not from observed traffic.
+
+## Herdr
+
+Every doctor run includes a *Herdr* section for the
+[Herdr TUI](herdr.md) (the optional cockpit host), and `--herdr` adds a
+per-sandbox agent summary. The section is **advisory**: herdr is optional,
+so no herdr state — absent binary, below-floor version, or a down server —
+changes the doctor exit status.
+
+The default section checks, in order:
+
+- **Binary presence and version floor.** `herdr --version` is parsed
+  against the configured `[herdr] min_version` (never a hardcoded
+  constant; see the
+  [configuration reference](../configuration/index.md#herdr-cockpit)).
+  An absent binary is a single informational line with the install
+  channels. A below-floor version (or a `--version` the CLI rejects or
+  that cannot be parsed) is a warning whose upgrade guidance follows the
+  **install channel**: brew/mise/nix installs are told to update through
+  their package manager (`brew upgrade herdr`, `mise upgrade herdr`,
+  `nix profile upgrade --all`) — never `herdr update` — while a direct
+  install may use `herdr update`; an unknown channel gets the neutral
+  https://herdr.dev/tui/docs/install/ page.
+- **Server state, as data.** `herdr status server --json` is parsed for
+  `running` / `version` / `server_binary_stale` — never exit codes, which
+  say nothing about readiness. A server that is not running is reported
+  with the exact start command (`herdr --session sandboxctl server
+  start`); a stale server binary (the running server predates the CLI) is
+  a separate warning. "Binary/version unavailable" and "server not
+  running" are always distinct lines.
+- **Install-channel awareness.** The *resolved* binary path (symlinks
+  followed) names the install channel — Homebrew Cellar, mise, nix store,
+  or direct — resolved independently of the version gate, so even a
+  below-floor binary gets channel-correct guidance. Package-manager
+  channels (and a stale server binary) get the update discipline: update
+  through the channel, never `herdr update`, which package-manager
+  installs do not support.
+
+The check talks only to the local binary and its local session socket:
+the default doctor run makes no network calls for herdr.
+
+### `doctor --herdr`
+
+With `--herdr`, doctor adds a *Herdr Agents* section. It first reports
+**agent-manifest parity** — a host-level check that renders even on a
+fresh machine with no recorded workspaces: `herdr server
+agent-manifests` is compared against the agent kinds sandboxctl cockpits
+launch (`pi` and `opencode`), so a missing manifest (detection for that
+kind cannot work) is visible before the first cockpit is ever opened.
+
+Then, for `NAME` when given, otherwise for **every sandbox with a
+recorded herdr workspace** (running or not), it reports each cockpit
+pane's detected agent. The verbs are pane-keyed (`herdr agent get
+<pane>` / `herdr agent explain <pane>`, matching the [open
+documentation](open.md#herdr-cockpit-herdr)): the agent kind, the
+detection state machine's final state, and the manifest source/version
+from `agent get`, plus the detection trail from `agent explain`.
+
+Dead panes (whose listed agent is stale knowledge, not a live
+confirmation), gone workspaces (rebuilt on the next `open --herdr`), a
+down server, a failed detection listing (per-pane agent state *unknown* —
+never misread as "no agent detected"), and an absent binary are all
+reported as advisory lines with the exact remediation. Only detection
+facts are rendered — never raw herdr payloads — and every herdr-sourced
+free text (including the explain conclusion/steps, which may echo pane
+process argv/env) passes through sandboxctl's credential redaction.
 
 ## Status
 

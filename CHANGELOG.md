@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.13.0 (2026-12-03)
+
+### Features
+
+- **doctor**: Herdr checks and per-pane agent summary
+  ([`28f17df`](https://github.com/butler54/sandboxctl/commit/28f17dfb59cf52b5acd53e8e1774a2031489350d))
+
+
 ## v2.12.0 (2026-12-03)
 
 ### Features

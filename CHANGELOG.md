@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.12.0 (2026-12-03)
+
+### Features
+
+- **config**: [herdr] section and opt-out precedence
+  ([`e06f9dc`](https://github.com/butler54/sandboxctl/commit/e06f9dc2477b97d56dd946c3402873b224afbdbd))
+
+
 ## v2.11.0 (2026-12-03)
 
 ### Features

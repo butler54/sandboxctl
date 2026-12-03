@@ -1,0 +1,7 @@
+{
+  "status": "server_binary_stale",
+  "running": true,
+  "version": "0.9.4",
+  "cli_version": "0.9.5",
+  "socket": "/home/agent/.config/herdr/sessions/default/herdr.sock"
+}

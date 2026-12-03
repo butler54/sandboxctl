@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 import typer
 
 from sandboxctl import openshell as osh
-from sandboxctl.config import SandboxctlConfig, find_vscode_bin
+from sandboxctl.config import SandboxctlConfig, find_vscode_bin, resolve_herdr_enabled
 from sandboxctl.credentials import upsert_bashrc_export
 from sandboxctl.extensions import classify_remote_extensions, install_extensions
 from sandboxctl.health import (
@@ -688,10 +688,26 @@ def open_sandbox(
     mode: str | None = None,
     new_session: bool = False,
     herdr: bool = False,
+    no_herdr: bool = False,
 ) -> None:
+    # ── Herdr cockpit resolution (#317) ───────────────────────────────────────
+    # Decide before any herdr or health side effect: the tri-state
+    # precedence is [herdr] enabled < SANDBOXCTL_HERDR_ENABLED /
+    # SANDBOXCTL_NO_HERDR < --herdr / --no-herdr (the opt-out always wins).
+    # A requested cockpit is inert (with a printed note) in non-TTY/CI
+    # contexts — a herdr server is never spawned there.
+    try:
+        herdr_decision = resolve_herdr_enabled(config, herdr, no_herdr)
+    except ValueError as exc:
+        typer.echo(f"ERROR: {exc}")
+        raise typer.Exit(1) from None
+    if herdr_decision.note is not None:
+        typer.echo(herdr_decision.note)
+
     # --herdr cockpit (#314): reject combinations that fight the cockpit's
-    # own pane management before any health check or herdr call runs.
-    if herdr and mode in ("shell", "code", "both", "opencode-server"):
+    # own pane management before any health check or herdr call runs. The
+    # check keys on the requested flag (--no-herdr still wins silently).
+    if herdr and not no_herdr and mode in ("shell", "code", "both", "opencode-server"):
         flag = {
             "shell": "--shell",
             "code": "--code-only",
@@ -755,24 +771,38 @@ def open_sandbox(
     if mode is None:
         mode = agent
 
-    # ── Herdr cockpit (#314) ──────────────────────────────────────────────────
+    # ── Herdr cockpit (#314, #317) ────────────────────────────────────────────
     # The agent was resolved above exactly like the non-cockpit modes: the
     # recorded agent by default, an explicit --pi-only/--claude-only
     # override otherwise (opencode needs no flag — it is the profile
     # default). HERDR_AGENT is derived from that same resolution and set
     # inline on the agent pane's wrapper command inside the cockpit.
-    if herdr:
+    # The cockpit runs for an explicit --herdr and for the config/env
+    # auto-activation — but only in an agent mode: --shell, --code, and
+    # --opencode-server keep their own behavior when [herdr] enabled.
+    if herdr_decision.enabled:
         from sandboxctl.associations import AssociationStoreError
         from sandboxctl.herdr import HerdrError
-        from sandboxctl.herdr_cockpit import HerdrCockpitError, open_herdr_cockpit
+        from sandboxctl.herdr_cockpit import HerdrCockpitError, is_agent_mode, open_herdr_cockpit
         from sandboxctl.herdr_workspace import HerdrIdentityError
 
-        try:
-            open_herdr_cockpit(name, config, agent=mode, new_session=new_session)
-        except (HerdrError, HerdrCockpitError, HerdrIdentityError, AssociationStoreError) as exc:
-            typer.echo(f"✗ {exc}")
-            raise typer.Exit(1) from None
-        return
+        if is_agent_mode(mode):
+            try:
+                attach_exit = open_herdr_cockpit(
+                    name,
+                    config,
+                    agent=mode,
+                    new_session=new_session,
+                    right_ratio=config.herdr.right_ratio,
+                    attach_on_open=config.herdr.attach_on_open,
+                )
+            except (HerdrError, HerdrCockpitError, HerdrIdentityError, AssociationStoreError) as exc:
+                typer.echo(f"✗ {exc}")
+                raise typer.Exit(1) from None
+            if attach_exit:
+                # The attached TUI's exit status is this command's exit status.
+                raise typer.Exit(attach_exit)
+            return
 
     if mode == "shell":
         osh.sandbox_connect(name)

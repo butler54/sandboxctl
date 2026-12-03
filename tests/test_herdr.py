@@ -439,6 +439,86 @@ class TestPayloadFreeVerbs:
             client.pane_run("pane-1", [])
 
 
+class TestConfiguredMinVersion:
+    """The [herdr] min_version config key raises the version floor (#317)."""
+
+    def test_below_configured_floor_is_rejected(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout="herdr 0.9.5\n"), finder=_fake_finder, min_version="1.0.0")
+        with pytest.raises(herdr.HerdrVersionError) as excinfo:
+            client.ensure_available()
+        assert "1.0.0" in excinfo.value.message
+        assert "brew upgrade" in excinfo.value.message
+
+    def test_at_configured_floor_passes(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout="herdr 1.0.0\n"), finder=_fake_finder, min_version="1.0.0")
+        assert client.ensure_available() == "1.0.0"
+
+    def test_unconfigured_floor_keeps_the_module_default(self) -> None:
+        """min_version only ever raises the floor, never lowers it below 0.9.5."""
+        client = CliHerdrClient(runner=_fake_runner(stdout="herdr 0.9.4\n"), finder=_fake_finder, min_version="0.9.4")
+        with pytest.raises(herdr.HerdrVersionError) as excinfo:
+            client.ensure_available()
+        assert "0.9.5" in excinfo.value.message
+
+    def test_unparsable_configured_floor_fails_loudly(self) -> None:
+        with pytest.raises(herdr.HerdrUnparsableOutputError):
+            CliHerdrClient(min_version="not-a-version")
+
+
+class TestAttachVerb:
+    """`attach` — payload-free AND interactive: the TUI's exit status is data (#317)."""
+
+    def test_attach_returns_the_tui_exit_status(self) -> None:
+        """A non-zero attach exit is propagated, never mapped onto the taxonomy."""
+        calls: list[list[str]] = []
+        client = CliHerdrClient(
+            finder=_fake_finder,
+            interactive_runner=_fake_runner(returncode=3, calls=calls),
+        )
+        assert client.attach() == 3
+        assert calls == [["herdr", "attach"]]
+
+    def test_attach_argv_carries_the_session(self) -> None:
+        calls: list[list[str]] = []
+        client = CliHerdrClient(
+            session="sandboxctl",
+            finder=_fake_finder,
+            interactive_runner=_fake_runner(calls=calls),
+        )
+        assert client.attach() == 0
+        assert calls == [["herdr", "--session", "sandboxctl", "attach"]]
+
+    def test_attach_never_parses_output(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = CliHerdrClient(finder=_fake_finder, interactive_runner=_fake_runner(stdout="stray output\n"))
+
+        def _forbidden(*args: object, **kwargs: object) -> object:
+            raise AssertionError("attach is payload-free: its stdout must never be parsed")
+
+        monkeypatch.setattr(herdr.json, "loads", _forbidden)
+        assert client.attach() == 0
+
+    def test_attach_startup_failure_is_binary_missing(self) -> None:
+        client = CliHerdrClient(
+            finder=_fake_finder,
+            interactive_runner=_fake_runner(error=FileNotFoundError("herdr")),
+        )
+        with pytest.raises(herdr.HerdrBinaryMissingError):
+            client.attach()
+
+    def test_attach_via_fake_herdr_script(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """End to end against fake-herdr: payload-free, exit 0 by default."""
+        record = _fake_herdr_env(tmp_path, monkeypatch)
+        client = CliHerdrClient(binary=str(FAKE_HERDR), session="sandboxctl")
+        assert client.attach() == 0
+        assert _invocations(record) == [[str(FAKE_HERDR), "--session", "sandboxctl", "attach"]]
+
+    def test_attach_exit_status_via_fake_herdr_script(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("FAKE_HERDR_ATTACH_EXIT", "7")
+        _fake_herdr_env(tmp_path, monkeypatch)
+        client = CliHerdrClient(binary=str(FAKE_HERDR))
+        assert client.attach() == 7
+
+
 class TestProtocolSeam:
     """CliHerdrClient satisfies the HerdrClient seam."""
 

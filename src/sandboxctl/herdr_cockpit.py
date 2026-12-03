@@ -11,7 +11,18 @@ herdr preview.
 Workspace identity, reuse, and rebuild are :func:`ensure_herdr_workspace`'s
 (#315): a repeat ``open --herdr`` never duplicates a workspace, it re-verifies
 the recorded one and focuses it. This module owns layout, pane commands,
-server availability, and focus.
+server availability, focus, and — since #317 — the post-focus attach.
+
+**Configuration and precedence (#317).** Whether an ``open`` builds a
+cockpit is resolved by
+:func:`sandboxctl.config.resolve_herdr_enabled` *before any herdr or
+health side effect*: ``[herdr] enabled`` < ``SANDBOXCTL_HERDR_ENABLED`` /
+``SANDBOXCTL_NO_HERDR`` < ``--herdr`` / ``--no-herdr`` (the opt-out always
+wins). A plain ``open <name>`` in an agent mode auto-activates the cockpit
+when the resolved setting is on; non-TTY/CI contexts stay inert. The
+``[herdr]`` section also tunes the cockpit: ``binary`` and ``min_version``
+ride on the client, ``right_ratio`` sizes the split, and ``attach_on_open``
+attaches the TUI below.
 
 **Agent detection (``HERDR_AGENT``).** herdr reads the agent kind from the
 *exec-time environment* of the host-side process running in a pane (macOS
@@ -36,7 +47,14 @@ error naming https://herdr.dev/tui/docs/install/ (never an auto-install).
 **In-pane behaviour.** herdr sets ``HERDR_ENV=1`` in its panes; an
 ``open --herdr`` invoked from inside one splits the *current* pane
 (``pane split --current``) instead of creating a workspace, records no
-mapping, and never focuses.
+mapping, never focuses, and never attaches (the TUI is already running).
+
+**Recursion guard.** Both pane commands append ``--no-herdr``: with
+``[herdr] enabled = true`` the agent pane's ``sandboxctl open <name>``
+would otherwise auto-activate the cockpit again — a cockpit building
+cockpits — and the shell pane's open must stay a plain shell open. The
+guard is unconditional (not gated on the config) so it also covers env
+switches and future activation paths.
 
 Known upstream interop (documented, deliberately not coded around):
 
@@ -77,6 +95,7 @@ __all__ = [
     "herdr_agent_hint",
     "herdr_agent_open_flag",
     "inpane_herdr_client",
+    "is_agent_mode",
     "open_herdr_cockpit",
     "shell_pane_command",
 ]
@@ -164,6 +183,26 @@ def herdr_agent_open_flag(agent: str) -> str | None:
     return f"--{agent}-only"
 
 
+#: The ``--no-herdr`` appended to both pane commands: the recursion guard.
+#: With ``[herdr] enabled = true`` (or an env switch) the plain opens the
+#: cockpit types into its own panes would auto-activate the cockpit again;
+#: the explicit opt-out always wins, so the guard holds for every
+#: activation layer (#317).
+PANE_NO_HERDR_FLAG = "--no-herdr"
+
+
+def is_agent_mode(mode: str) -> bool:
+    """Whether an ``open`` mode is a coding-agent mode the cockpit can host.
+
+    Used by ``open`` to decide whether a config/env-enabled cockpit
+    auto-activates (#317): only plain agent opens (``opencode``/``pi``, the
+    legacy ``claude`` mode, and future agents derived from
+    :data:`SUPPORTED_AGENTS`) do — ``--shell``, ``--code``, ``--code-only``,
+    and ``--opencode-server`` keep their own behavior.
+    """
+    return mode in SUPPORTED_AGENTS or mode in _EXTRA_HERDR_AGENTS
+
+
 def agent_pane_command(name: str, agent: str, *, new_session: bool = False) -> list[str]:
     """The agent pane's wrapper command (typed into the pane's shell).
 
@@ -173,7 +212,9 @@ def agent_pane_command(name: str, agent: str, *, new_session: bool = False) -> l
     into the pane's shell (the shell runs ``env(1)``) or *execs* the argv
     directly (``execvp`` of ``env`` sets the variable for the child).
     Nothing is ever exported or persisted. The full ``sandboxctl open``
-    runs inside the pane (health check, session resume, fallbacks included).
+    runs inside the pane (health check, session resume, fallbacks included),
+    with ``--no-herdr`` so the pane command never re-activates the cockpit
+    when ``[herdr] enabled = true`` (#317 recursion guard).
     """
     command = ["env", f"{HERDR_AGENT_VAR}={herdr_agent_hint(agent)}", "sandboxctl", "open", name]
     flag = herdr_agent_open_flag(agent)
@@ -181,13 +222,18 @@ def agent_pane_command(name: str, agent: str, *, new_session: bool = False) -> l
         command.append(flag)
     if new_session:
         command.append("--new")
+    command.append(PANE_NO_HERDR_FLAG)
     _check_pane_command(command)
     return command
 
 
 def shell_pane_command(name: str) -> list[str]:
-    """The shell pane's command — no ``HERDR_AGENT`` (detection is agent-only)."""
-    command = ["sandboxctl", "open", name, "--shell"]
+    """The shell pane's command — no ``HERDR_AGENT`` (detection is agent-only).
+
+    Carries ``--no-herdr`` like the agent pane's command: a shell pane must
+    stay a plain shell open even when the cockpit is config-enabled (#317).
+    """
+    command = ["sandboxctl", "open", name, "--shell", PANE_NO_HERDR_FLAG]
     _check_pane_command(command)
     return command
 
@@ -259,7 +305,7 @@ def ensure_herdr_server(client: HerdrClient, *, echo: Callable[[str], None] = ty
         time.sleep(_SERVER_READY_POLL_INTERVAL)
 
 
-def inpane_herdr_client() -> HerdrClient:
+def inpane_herdr_client(config: SandboxctlConfig | None = None) -> HerdrClient:
     """The client for an open invoked *inside* a herdr pane.
 
     ``HERDR_ENV=1`` means sandboxctl is running in one of the user's herdr
@@ -269,10 +315,18 @@ def inpane_herdr_client() -> HerdrClient:
     herdr exposes the pane's session as ``HERDR_SESSION``, in which case
     that session is used. The server is necessarily up — sandboxctl is
     running inside one of its panes — so no availability gating runs.
+    The ``[herdr]`` ``binary``/``min_version`` overrides (#317) still
+    apply when a config is given.
     """
     from sandboxctl.herdr import CliHerdrClient
 
-    return CliHerdrClient(session=os.environ.get(HERDR_SESSION_VAR) or None)
+    binary = config.herdr.binary if config is not None and config.herdr.binary else "herdr"
+    min_version = config.herdr.min_version if config is not None else None
+    return CliHerdrClient(
+        session=os.environ.get(HERDR_SESSION_VAR) or None,
+        binary=binary,
+        min_version=min_version,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -337,19 +391,27 @@ def _pane_run_checked(
         client.pane_run(pane, command)
 
 
-def _split_cockpit_panes(client: HerdrClient, *, pane: str | None = None, current: bool = False) -> tuple[str, str]:
+def _split_cockpit_panes(
+    client: HerdrClient,
+    *,
+    pane: str | None = None,
+    current: bool = False,
+    ratio: float = SHELL_PANE_RATIO,
+) -> tuple[str, str]:
     """Split a pane for the shell side; returns ``(agent pane, shell pane)``.
 
     The envelope's ``pane`` is the new (right-hand) pane; ``source`` is the
     pane that was split. An explicit split already knows its source, but a
     ``--current`` split needs the envelope to report it — without it the
     agent command could not be addressed, so the payload is rejected.
+    ``ratio`` is the ``[herdr] right_ratio`` config value (#317); the
+    module default matches the historical 0.38.
     """
     payload = client.pane_split(
         pane,
         current=current,
         direction=SHELL_PANE_DIRECTION,
-        ratio=SHELL_PANE_RATIO,
+        ratio=ratio,
         no_focus=True,
     )
     shell_pane = payload.get("pane")
@@ -379,13 +441,19 @@ def open_herdr_cockpit(
     new_session: bool = False,
     client: HerdrClient | None = None,
     inpane: bool | None = None,
+    right_ratio: float = SHELL_PANE_RATIO,
+    attach_on_open: bool = True,
     echo: Callable[[str], None] = typer.echo,
-) -> None:
+) -> int:
     """Build (or re-verify and focus) the sandbox's 2-pane herdr cockpit.
 
     Resolution of the agent happens in the caller (``open``): the recorded
     agent by default, an explicit ``--pi-only``/``--claude-only`` override
-    otherwise. Raises :class:`HerdrCockpitError` /
+    otherwise. ``right_ratio`` and ``attach_on_open`` come from the
+    ``[herdr]`` config section (#317); with ``attach_on_open`` the herdr
+    TUI is attached to the cockpit session after the focus and the TUI's
+    exit status becomes this function's return value (0 otherwise).
+    Raises :class:`HerdrCockpitError` /
     :class:`~sandboxctl.herdr.HerdrError` /
     :class:`~sandboxctl.herdr_workspace.HerdrIdentityError` /
     :class:`~sandboxctl.associations.AssociationStoreError` with actionable
@@ -403,15 +471,16 @@ def open_herdr_cockpit(
         # Inside the user's herdr pane: the split must reach the server
         # that owns that pane (not the cockpit session), and the server is
         # necessarily up — sandboxctl is running inside one of its panes.
+        # No attach either: the TUI is already running (#317).
         if client is None:
-            client = inpane_herdr_client()
-        _open_in_current_pane(name, client, agent=hint, new_session=new_session, echo=echo)
-        return
+            client = inpane_herdr_client(config)
+        _open_in_current_pane(name, client, agent=hint, new_session=new_session, right_ratio=right_ratio, echo=echo)
+        return 0
 
     if client is None:
         from sandboxctl.herdr_workspace import default_herdr_client
 
-        client = default_herdr_client()
+        client = default_herdr_client(config)
     ensure_herdr_server(client, echo=echo)
 
     from sandboxctl.herdr_workspace import (
@@ -430,7 +499,9 @@ def open_herdr_cockpit(
         state = ensure_herdr_workspace(name, config, client=client, no_focus=True)
     if not _cockpit_ready(config, state):
         try:
-            _build_cockpit_panes(name, state, client, agent=hint, new_session=new_session, echo=echo)
+            _build_cockpit_panes(
+                name, state, client, agent=hint, new_session=new_session, right_ratio=right_ratio, echo=echo
+            )
         except (HerdrError, HerdrCockpitError):
             # Never leave a half-built workspace behind: the next open
             # would find live panes and report a cockpit that never
@@ -458,6 +529,15 @@ def open_herdr_cockpit(
         f"Herdr cockpit for '{name}' ready: workspace {state.workspace_id} focused "
         f"({state.detail}; agent left, sandbox shell right)"
     )
+    if attach_on_open:
+        # Attach the TUI to the cockpit session so the just-built (or
+        # focused) cockpit takes over this terminal; the TUI's exit status
+        # is the caller's exit status (#317).
+        from sandboxctl.herdr_workspace import HERDR_COCKPIT_SESSION
+
+        echo(f"Attaching to the cockpit: herdr --session {HERDR_COCKPIT_SESSION} attach")
+        return client.attach()
+    return 0
 
 
 def _cockpit_ready(config: SandboxctlConfig, state: HerdrWorkspaceState) -> bool:
@@ -475,12 +555,13 @@ def _build_cockpit_panes(
     *,
     agent: str,
     new_session: bool,
+    right_ratio: float,
     echo: Callable[[str], None],
 ) -> None:
     """Split the fresh workspace and launch both pane commands (agent first)."""
     if not state.panes:
         raise HerdrCockpitError(f"herdr workspace {state.workspace_id} was created without panes")
-    agent_pane, shell_pane = _split_cockpit_panes(client, pane=state.panes[0])
+    agent_pane, shell_pane = _split_cockpit_panes(client, pane=state.panes[0], ratio=right_ratio)
     _pane_run_checked(client, agent_pane, agent_pane_command(name, agent, new_session=new_session), echo=echo)
     _pane_run_checked(client, shell_pane, shell_pane_command(name), echo=echo)
 
@@ -491,6 +572,7 @@ def _open_in_current_pane(
     *,
     agent: str,
     new_session: bool,
+    right_ratio: float,
     echo: Callable[[str], None],
 ) -> None:
     """Split the current pane into the cockpit: no workspace, no mapping, no focus.
@@ -502,7 +584,7 @@ def _open_in_current_pane(
     and is on #319's live smoke checklist.
     """
     echo(f"Splitting the current herdr pane into a cockpit for '{name}' (agent: {agent})...")
-    agent_pane, shell_pane = _split_cockpit_panes(client, current=True)
+    agent_pane, shell_pane = _split_cockpit_panes(client, current=True, ratio=right_ratio)
     _pane_run_checked(client, shell_pane, shell_pane_command(name), echo=echo)
     _pane_run_checked(client, agent_pane, agent_pane_command(name, agent, new_session=new_session), echo=echo)
     echo(f"Herdr cockpit for '{name}' ready in the current pane (agent left, sandbox shell right)")

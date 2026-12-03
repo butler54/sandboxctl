@@ -1,11 +1,16 @@
-"""Tests for the ``--herdr`` cockpit (#314).
+"""Tests for the ``--herdr`` cockpit (#314) and its config section (#317).
 
 All herdr traffic goes through the doc-derived fake-herdr script in
 ``tests/data/herdr/`` driven by ``FAKE_HERDR_STATE`` (see that directory's
 README): the default ``uv run pytest`` never needs a real herdr binary.
 Pane-run commands are asserted as *exact* argv (the inline ``HERDR_AGENT``
-assignment is the detection contract), and env scoping is asserted both on
-the recorded pane commands and on every file sandboxctl writes.
+assignment is the detection contract, and the trailing ``--no-herdr`` is
+the recursion guard), and env scoping is asserted both on the recorded
+pane commands and on every file sandboxctl writes. The #317 coverage
+drives the precedence matrix, the non-TTY/CI inertness gate,
+``attach_on_open``, and the ``binary``/``min_version``/``right_ratio``
+wiring through the same fake; CLI tests force an interactive terminal
+(``_force_interactive``) because CliRunner's stdout is never a tty.
 """
 
 from __future__ import annotations
@@ -20,7 +25,7 @@ from typer.testing import CliRunner
 
 from sandboxctl import herdr_cockpit, herdr_workspace
 from sandboxctl.cli import app
-from sandboxctl.config import SandboxctlConfig
+from sandboxctl.config import HerdrConfig, SandboxctlConfig
 from sandboxctl.herdr import (
     CliHerdrClient,
     HerdrBinaryMissingError,
@@ -60,6 +65,19 @@ def _config(tmp_path: Path) -> SandboxctlConfig:
     """A config whose writes land under ``<tmp>/cfg`` (kept separate from the
     fake-herdr record/state files, which live in ``<tmp>`` itself)."""
     return SandboxctlConfig(config_dir=tmp_path / "cfg", profiles_dir=tmp_path / "cfg" / "profiles")
+
+
+def _force_interactive(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the herdr resolver see an interactive terminal.
+
+    CLI tests run under CliRunner, whose stdout is never a tty (and CI
+    exports ``CI``), so an *on* cockpit decision would be inert without
+    this. Tests of the non-TTY/CI gate itself simply skip the helper.
+    """
+    monkeypatch.setattr("sandboxctl.config._stdout_isatty", lambda: True)
+    monkeypatch.setattr("sandboxctl.config._ci_detected", lambda: False)
+    monkeypatch.delenv("SANDBOXCTL_NO_HERDR", raising=False)
+    monkeypatch.delenv("SANDBOXCTL_HERDR_ENABLED", raising=False)
 
 
 def _fake_herdr(
@@ -141,6 +159,7 @@ class TestPaneCommands:
         flag = AGENT_OPEN_FLAGS[agent]
         if flag is not None:
             expected.append(flag)
+        expected.append("--no-herdr")  # recursion guard (#317)
         assert command == expected
 
     def test_agent_pane_command_inlines_new_session(self) -> None:
@@ -152,11 +171,12 @@ class TestPaneCommands:
             "mybox",
             "--pi-only",
             "--new",
+            "--no-herdr",
         ]
 
     def test_shell_pane_command_carries_no_hint(self) -> None:
         command = shell_pane_command("mybox")
-        assert command == ["sandboxctl", "open", "mybox", "--shell"]
+        assert command == ["sandboxctl", "open", "mybox", "--shell", "--no-herdr"]
         assert not any(HERDR_AGENT_VAR in token for token in command)
 
     @pytest.mark.parametrize("command", [agent_pane_command("mybox", "pi"), shell_pane_command("mybox")])
@@ -182,7 +202,15 @@ class TestPaneCommands:
             "open",
             "mybox",
             "--gemini-only",
+            "--no-herdr",
         ]
+
+    def test_pane_commands_carry_the_recursion_guard(self) -> None:
+        """With [herdr] enabled = true the cockpit's own pane commands are
+        plain opens that would auto-activate the cockpit again — both must
+        carry --no-herdr, which always wins (#317)."""
+        for command in (agent_pane_command("mybox", "pi"), shell_pane_command("mybox")):
+            assert "--no-herdr" in command
 
     def test_unmapped_agent_fails_loudly(self) -> None:
         with pytest.raises(HerdrCockpitError, match="no herdr cockpit mapping"):
@@ -298,8 +326,9 @@ class TestOpenHerdrCockpitWorkspace:
         flag = AGENT_OPEN_FLAGS[agent]
         if flag is not None:
             agent_command.append(flag)
+        agent_command.append("--no-herdr")
         assert ["pane", "run", "pane-1", "--", *agent_command] in calls
-        assert ["pane", "run", "pane-2", "--", "sandboxctl", "open", "mybox", "--shell"] in calls
+        assert ["pane", "run", "pane-2", "--", "sandboxctl", "open", "mybox", "--shell", "--no-herdr"] in calls
         # ... and focus the workspace once both panes carry their commands.
         assert ["workspace", "focus", "ws-1"] in calls
         # The 2-pane layout is real server-side and the mapping is recorded
@@ -380,8 +409,19 @@ class TestOpenHerdrCockpitWorkspace:
         assert len([call for call in calls if call[:2] == ["workspace", "create"]]) == 2
         runs = _pane_run_calls(tmp_path)
         assert len(runs) == 4  # two failed attempts, then agent + shell
-        assert ["pane", "run", "pane-3", "--", "env", "HERDR_AGENT=opencode", "sandboxctl", "open", "mybox"] in calls
-        assert ["pane", "run", "pane-4", "--", "sandboxctl", "open", "mybox", "--shell"] in calls
+        assert [
+            "pane",
+            "run",
+            "pane-3",
+            "--",
+            "env",
+            "HERDR_AGENT=opencode",
+            "sandboxctl",
+            "open",
+            "mybox",
+            "--no-herdr",
+        ] in calls
+        assert ["pane", "run", "pane-4", "--", "sandboxctl", "open", "mybox", "--shell", "--no-herdr"] in calls
         assert herdr_workspace.lookup_herdr_workspace(config, "mybox").cockpit_ready is True
 
     def test_new_session_is_passed_through_to_the_agent_pane(
@@ -405,8 +445,9 @@ class TestOpenHerdrCockpitWorkspace:
                 "mybox",
                 "--pi-only",
                 "--new",
+                "--no-herdr",
             ],
-            ["pane", "run", "pane-2", "--", "sandboxctl", "open", "mybox", "--shell"],
+            ["pane", "run", "pane-2", "--", "sandboxctl", "open", "mybox", "--shell", "--no-herdr"],
         ]
 
     def test_herdr_unavailable_propagates(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -443,8 +484,20 @@ class TestOpenHerdrCockpitInPane:
         # shell pane's): its shell only consumes the line once sandboxctl
         # exits. The agent command still carries the inline hint.
         assert _pane_run_calls(tmp_path) == [
-            ["pane", "run", "pane-10", "--", "sandboxctl", "open", "mybox", "--shell"],
-            ["pane", "run", "pane-9", "--", "env", "HERDR_AGENT=pi", "sandboxctl", "open", "mybox", "--pi-only"],
+            ["pane", "run", "pane-10", "--", "sandboxctl", "open", "mybox", "--shell", "--no-herdr"],
+            [
+                "pane",
+                "run",
+                "pane-9",
+                "--",
+                "env",
+                "HERDR_AGENT=pi",
+                "sandboxctl",
+                "open",
+                "mybox",
+                "--pi-only",
+                "--no-herdr",
+            ],
         ]
         # No workspace was created, focused, or recorded.
         assert [call for call in calls if call[:2] == ["workspace", "create"]] == []
@@ -460,7 +513,7 @@ class TestOpenHerdrCockpitInPane:
         config = _config(tmp_path)
         client, state = _fake_herdr(tmp_path, monkeypatch, session=None)
         _seed_workspace(state, "ws-9", "pane-9")
-        monkeypatch.setattr(herdr_cockpit, "inpane_herdr_client", lambda: client)
+        monkeypatch.setattr(herdr_cockpit, "inpane_herdr_client", lambda *args, **kwargs: client)
         monkeypatch.setenv("HERDR_ENV", "1")
 
         open_herdr_cockpit("mybox", config, agent="opencode", echo=lambda message: None)
@@ -594,7 +647,8 @@ class TestOpenCli:
         """A healthy sandbox on a fake-herdr host; tmp_path holds the record."""
         config = _config(tmp_path)
         client, state = _fake_herdr(tmp_path, monkeypatch)
-        monkeypatch.setattr(herdr_workspace, "default_herdr_client", lambda: client)
+        _force_interactive(monkeypatch)
+        monkeypatch.setattr(herdr_workspace, "default_herdr_client", lambda *args, **kwargs: client)
         report = MagicMock(healthy=True)
         monkeypatch.setattr("sandboxctl.cli.load_config", lambda: config)
         monkeypatch.setattr("sandboxctl.open_cmd.diagnose", MagicMock(return_value=report))
@@ -612,9 +666,20 @@ class TestOpenCli:
         calls = _verbs(tmp_path)
         assert ["workspace", "create", "--label", "mybox", "--no-focus", "--json"] in calls
         assert ["pane", "split", "pane-1", "--direction", "right", "--ratio", "0.38", "--no-focus", "--json"] in calls
-        agent_command = ["pane", "run", "pane-1", "--", "env", "HERDR_AGENT=opencode", "sandboxctl", "open", "mybox"]
+        agent_command = [
+            "pane",
+            "run",
+            "pane-1",
+            "--",
+            "env",
+            "HERDR_AGENT=opencode",
+            "sandboxctl",
+            "open",
+            "mybox",
+            "--no-herdr",
+        ]
         assert agent_command in calls
-        assert ["pane", "run", "pane-2", "--", "sandboxctl", "open", "mybox", "--shell"] in calls
+        assert ["pane", "run", "pane-2", "--", "sandboxctl", "open", "mybox", "--shell", "--no-herdr"] in calls
         assert ["workspace", "focus", "ws-1"] in calls
 
     def test_recorded_pi_agent_drives_the_cockpit(
@@ -629,9 +694,19 @@ class TestOpenCli:
         result = runner.invoke(app, ["open", "mybox", "--herdr"])
 
         assert result.exit_code == 0, result.output
-        assert ["pane", "run", "pane-1", "--", "env", "HERDR_AGENT=pi", "sandboxctl", "open", "mybox", "--pi-only"] in (
-            _verbs(tmp_path)
-        )
+        assert [
+            "pane",
+            "run",
+            "pane-1",
+            "--",
+            "env",
+            "HERDR_AGENT=pi",
+            "sandboxctl",
+            "open",
+            "mybox",
+            "--pi-only",
+            "--no-herdr",
+        ] in _verbs(tmp_path)
 
     def test_explicit_pi_flag_overrides_the_recorded_agent(
         self,
@@ -640,9 +715,19 @@ class TestOpenCli:
     ) -> None:
         result = runner.invoke(app, ["open", "mybox", "--herdr", "--pi-only"])
         assert result.exit_code == 0, result.output
-        assert ["pane", "run", "pane-1", "--", "env", "HERDR_AGENT=pi", "sandboxctl", "open", "mybox", "--pi-only"] in (
-            _verbs(tmp_path)
-        )
+        assert [
+            "pane",
+            "run",
+            "pane-1",
+            "--",
+            "env",
+            "HERDR_AGENT=pi",
+            "sandboxctl",
+            "open",
+            "mybox",
+            "--pi-only",
+            "--no-herdr",
+        ] in _verbs(tmp_path)
 
     @pytest.mark.parametrize(
         "flag",
@@ -656,7 +741,7 @@ class TestOpenCli:
     ) -> None:
         config = _config(tmp_path)
         client, _ = _fake_herdr(tmp_path, monkeypatch)
-        monkeypatch.setattr(herdr_workspace, "default_herdr_client", lambda: client)
+        monkeypatch.setattr(herdr_workspace, "default_herdr_client", lambda *args, **kwargs: client)
         monkeypatch.setattr("sandboxctl.cli.load_config", lambda: config)
         diagnose = MagicMock()
         monkeypatch.setattr("sandboxctl.open_cmd.diagnose", diagnose)
@@ -674,7 +759,7 @@ class TestOpenCli:
         (tri-state plumbing; it will override a future config default too)."""
         config = _config(tmp_path)
 
-        def _forbidden() -> CliHerdrClient:
+        def _forbidden(*args: object, **kwargs: object) -> CliHerdrClient:
             raise AssertionError("herdr must not be invoked when --no-herdr wins")
 
         monkeypatch.setattr(herdr_workspace, "default_herdr_client", _forbidden)
@@ -694,7 +779,7 @@ class TestOpenCli:
         """Plain `open` never touches herdr and keeps its agent behavior."""
         config = _config(tmp_path)
 
-        def _forbidden() -> CliHerdrClient:
+        def _forbidden(*args: object, **kwargs: object) -> CliHerdrClient:
             raise AssertionError("herdr must not be invoked without --herdr")
 
         monkeypatch.setattr(herdr_workspace, "default_herdr_client", _forbidden)
@@ -712,8 +797,9 @@ class TestOpenCli:
 
     def test_absent_herdr_is_an_actionable_error(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         config = _config(tmp_path)
+        _force_interactive(monkeypatch)
         monkeypatch.setattr(
-            herdr_workspace, "default_herdr_client", lambda: CliHerdrClient(binary="/nonexistent/herdr")
+            herdr_workspace, "default_herdr_client", lambda *args, **kwargs: CliHerdrClient(binary="/nonexistent/herdr")
         )
         report = MagicMock(healthy=True)
         monkeypatch.setattr("sandboxctl.cli.load_config", lambda: config)
@@ -796,7 +882,8 @@ class TestOpenCli:
         config = _config(tmp_path)
         client, state = _fake_herdr(tmp_path, monkeypatch, session=None)
         _seed_workspace(state, "ws-9", "pane-9")
-        monkeypatch.setattr(herdr_cockpit, "inpane_herdr_client", lambda: client)
+        _force_interactive(monkeypatch)
+        monkeypatch.setattr(herdr_cockpit, "inpane_herdr_client", lambda *args, **kwargs: client)
         monkeypatch.setenv("HERDR_ENV", "1")
         report = MagicMock(healthy=True)
         monkeypatch.setattr("sandboxctl.cli.load_config", lambda: config)
@@ -826,6 +913,317 @@ class TestOpenCli:
         assert all(call[:2] != ["--session", "sandboxctl"] for call in raw)
         assert [call for call in calls if call[:2] == ["workspace", "create"]] == []
         assert [call for call in calls if call[:2] == ["workspace", "focus"]] == []
+
+
+class _CliEnv:
+    """Shared setup for `open` CLI tests that drive a [herdr] config (#317)."""
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        herdr_config: HerdrConfig | None = None,
+        interactive: bool = True,
+        client: CliHerdrClient | None = None,
+    ) -> None:
+        self.tmp_path = tmp_path
+        self.config = SandboxctlConfig(
+            config_dir=tmp_path / "cfg",
+            profiles_dir=tmp_path / "cfg" / "profiles",
+            herdr=herdr_config or HerdrConfig(),
+        )
+        self.client, self.state = _fake_herdr(tmp_path, monkeypatch)
+        if client is not None:
+            self.client = client
+        if interactive:
+            _force_interactive(monkeypatch)
+        monkeypatch.setattr(herdr_workspace, "default_herdr_client", lambda *args, **kwargs: self.client)
+        report = MagicMock(healthy=True)
+        monkeypatch.setattr("sandboxctl.cli.load_config", lambda: self.config)
+        monkeypatch.setattr("sandboxctl.open_cmd.diagnose", MagicMock(return_value=report))
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.ensure_ssh_keepalive", MagicMock())
+        self.exec_interactive = MagicMock(return_value=0)
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.sandbox_exec_interactive", self.exec_interactive)
+
+    def verbs(self) -> list[list[str]]:
+        return _verbs(self.tmp_path)
+
+    def created_workspaces(self) -> int:
+        return len([call for call in self.verbs() if call[:2] == ["workspace", "create"]])
+
+
+class TestHerdrConfigActivation:
+    """`[herdr] enabled = true` auto-activates the cockpit — and every opt-out wins (#317)."""
+
+    def test_enabled_config_plain_open_builds_the_cockpit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A plain `open <name>` in an agent mode builds the cockpit when
+        [herdr] enabled = true — no --herdr flag needed."""
+        env = _CliEnv(tmp_path, monkeypatch, herdr_config=HerdrConfig(enabled=True))
+
+        result = runner.invoke(app, ["open", "mybox"])
+
+        assert result.exit_code == 0, result.output
+        assert "Herdr cockpit for 'mybox' ready" in result.output
+        assert env.created_workspaces() == 1
+        assert env.exec_interactive.call_count == 0  # the agent runs in a pane, not here
+
+    def test_disabled_config_plain_open_changes_nothing(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        env = _CliEnv(tmp_path, monkeypatch)  # [herdr] enabled = false (default)
+
+        result = runner.invoke(app, ["open", "mybox"])
+
+        assert result.exit_code == 0, result.output
+        assert env.verbs() == []
+        assert env.exec_interactive.call_count == 1
+
+    def test_no_herdr_overrides_enabled_config(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """--no-herdr always wins: enabled=true + --no-herdr is a plain open."""
+        env = _CliEnv(tmp_path, monkeypatch, herdr_config=HerdrConfig(enabled=True))
+
+        result = runner.invoke(app, ["open", "mybox", "--no-herdr"])
+
+        assert result.exit_code == 0, result.output
+        assert env.verbs() == []
+        assert env.exec_interactive.call_count == 1
+
+    def test_env_kill_switch_overrides_enabled_config(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        env = _CliEnv(tmp_path, monkeypatch, herdr_config=HerdrConfig(enabled=True))
+        monkeypatch.setenv("SANDBOXCTL_NO_HERDR", "1")
+
+        result = runner.invoke(app, ["open", "mybox"])
+
+        assert result.exit_code == 0, result.output
+        assert env.verbs() == []
+        assert env.exec_interactive.call_count == 1
+
+    def test_env_enable_switch_builds_the_cockpit(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """SANDBOXCTL_HERDR_ENABLED beats [herdr] enabled = false."""
+        env = _CliEnv(tmp_path, monkeypatch)
+        monkeypatch.setenv("SANDBOXCTL_HERDR_ENABLED", "1")
+
+        result = runner.invoke(app, ["open", "mybox"])
+
+        assert result.exit_code == 0, result.output
+        assert env.created_workspaces() == 1
+
+    def test_enabled_config_shell_flag_keeps_plain_shell(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Auto-activation is agent-mode only: --shell keeps its own behavior."""
+        env = _CliEnv(tmp_path, monkeypatch, herdr_config=HerdrConfig(enabled=True))
+        connect = MagicMock()
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.sandbox_connect", connect)
+
+        result = runner.invoke(app, ["open", "mybox", "--shell"])
+
+        assert result.exit_code == 0, result.output
+        connect.assert_called_once()
+        assert env.verbs() == []
+
+    def test_enabled_config_recursion_guard(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The cockpit's own pane commands (which carry --no-herdr) must not
+        re-activate the cockpit when [herdr] enabled = true: simulating the
+        agent pane's recorded command builds exactly one workspace."""
+        env = _CliEnv(tmp_path, monkeypatch, herdr_config=HerdrConfig(enabled=True))
+
+        first = runner.invoke(app, ["open", "mybox"])
+        assert first.exit_code == 0, first.output
+        assert env.created_workspaces() == 1
+
+        # The agent pane's wrapper command runs `sandboxctl open mybox
+        # --no-herdr` once its shell consumes the line — replay it.
+        agent_runs = [run for run in _pane_run_calls(tmp_path) if run[2] == "pane-1"]
+        assert agent_runs[0][-1] == "--no-herdr"
+        recursive = runner.invoke(app, ["open", "mybox", "--no-herdr"])
+
+        assert recursive.exit_code == 0, recursive.output
+        assert env.created_workspaces() == 1  # no second cockpit, ever
+        assert env.exec_interactive.call_count == 1  # the pane ran a plain agent open
+
+
+class TestHerdrNonInteractiveGate:
+    """Non-TTY/CI contexts: a requested cockpit is inert, a server is never spawned (#317)."""
+
+    def test_herdr_flag_is_inert_without_a_tty(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """--herdr under CliRunner (stdout is never a tty): a printed note,
+        no client construction, no server spawn, and the plain open proceeds."""
+        monkeypatch.delenv("CI", raising=False)
+        env = _CliEnv(tmp_path, monkeypatch, interactive=False)
+
+        def _forbidden(*args: object, **kwargs: object) -> CliHerdrClient:
+            raise AssertionError("no herdr client may be created in a non-TTY context")
+
+        monkeypatch.setattr(herdr_workspace, "default_herdr_client", _forbidden)
+
+        result = runner.invoke(app, ["open", "mybox", "--herdr"])
+
+        assert result.exit_code == 0, result.output
+        assert "no interactive terminal" in result.output
+        assert env.exec_interactive.call_count == 1  # plain agent open ran
+        assert _verbs(tmp_path) == []  # nothing was spawned, not even --version
+
+    def test_enabled_config_is_inert_without_a_tty(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("CI", raising=False)
+        env = _CliEnv(tmp_path, monkeypatch, herdr_config=HerdrConfig(enabled=True), interactive=False)
+
+        result = runner.invoke(app, ["open", "mybox"])
+
+        assert result.exit_code == 0, result.output
+        assert "no interactive terminal" in result.output
+        assert env.verbs() == []
+        assert env.exec_interactive.call_count == 1
+
+    def test_ci_environment_is_inert_even_on_a_tty(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """CI beats a real terminal: never force-spawn a server under CI."""
+        monkeypatch.setattr("sandboxctl.config._stdout_isatty", lambda: True)
+        monkeypatch.delenv("SANDBOXCTL_NO_HERDR", raising=False)
+        monkeypatch.delenv("SANDBOXCTL_HERDR_ENABLED", raising=False)
+        monkeypatch.setenv("CI", "true")
+        env = _CliEnv(tmp_path, monkeypatch, herdr_config=HerdrConfig(enabled=True), interactive=False)
+
+        result = runner.invoke(app, ["open", "mybox", "--herdr"])
+
+        assert result.exit_code == 0, result.output
+        assert "no interactive terminal" in result.output
+        assert env.verbs() == []
+        assert env.exec_interactive.call_count == 1
+
+    def test_no_herdr_wins_silently_without_a_note(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An opt-out is not a suppression: no note, no herdr, plain open."""
+        monkeypatch.delenv("CI", raising=False)
+        env = _CliEnv(tmp_path, monkeypatch, herdr_config=HerdrConfig(enabled=True), interactive=False)
+
+        result = runner.invoke(app, ["open", "mybox", "--no-herdr"])
+
+        assert result.exit_code == 0, result.output
+        assert "no interactive terminal" not in result.output
+        assert env.exec_interactive.call_count == 1
+
+    def test_mistyped_env_switch_is_an_actionable_error(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        _CliEnv(tmp_path, monkeypatch)
+        monkeypatch.setenv("SANDBOXCTL_NO_HERDR", "maybe")
+
+        result = runner.invoke(app, ["open", "mybox"])
+
+        assert result.exit_code == 1
+        assert "SANDBOXCTL_NO_HERDR" in result.output
+        assert "must be a boolean" in result.output
+
+
+class TestAttachOnOpen:
+    """`[herdr] attach_on_open`: attach the TUI after building/focusing (#317)."""
+
+    def test_attach_runs_after_focus_by_default(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        env = _CliEnv(tmp_path, monkeypatch)
+
+        result = runner.invoke(app, ["open", "mybox", "--herdr"])
+
+        assert result.exit_code == 0, result.output
+        calls = env.verbs()
+        assert ["workspace", "focus", "ws-1"] in calls
+        assert ["attach"] in calls
+        # Attach is the last verb, strictly after the focus.
+        assert calls.index(["workspace", "focus", "ws-1"]) < calls.index(["attach"])
+        assert "Attaching to the cockpit" in result.output
+
+    def test_attach_on_open_false_never_attaches(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        env = _CliEnv(tmp_path, monkeypatch, herdr_config=HerdrConfig(attach_on_open=False))
+
+        result = runner.invoke(app, ["open", "mybox", "--herdr"])
+
+        assert result.exit_code == 0, result.output
+        assert ["attach"] not in env.verbs()
+
+    def test_inpane_open_never_attaches(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The TUI is already running when the open happens inside a pane."""
+        env = _CliEnv(
+            tmp_path,
+            monkeypatch,
+            herdr_config=HerdrConfig(enabled=True),
+            client=_fake_herdr(tmp_path, monkeypatch, session=None)[0],
+        )
+        _seed_workspace(env.state, "ws-9", "pane-9")
+        monkeypatch.setattr(herdr_cockpit, "inpane_herdr_client", lambda *args, **kwargs: env.client)
+        monkeypatch.setenv("HERDR_ENV", "1")
+
+        result = runner.invoke(app, ["open", "mybox"])
+
+        assert result.exit_code == 0, result.output
+        assert "ready in the current pane" in result.output
+        assert ["attach"] not in env.verbs()
+
+    def test_attach_exit_status_becomes_the_open_exit_code(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The attached TUI's exit status is `open`'s exit status."""
+        _CliEnv(tmp_path, monkeypatch)
+        monkeypatch.setenv("FAKE_HERDR_ATTACH_EXIT", "7")
+
+        result = runner.invoke(app, ["open", "mybox", "--herdr"])
+
+        assert result.exit_code == 7
+
+
+class TestHerdrConfigWiring:
+    """`[herdr]` binary / min_version / right_ratio reach the client and the split (#317)."""
+
+    def test_right_ratio_from_config_sizes_the_split(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        env = _CliEnv(tmp_path, monkeypatch, herdr_config=HerdrConfig(enabled=True, right_ratio=0.5))
+
+        result = runner.invoke(app, ["open", "mybox"])
+
+        assert result.exit_code == 0, result.output
+        assert ["pane", "split", "pane-1", "--direction", "right", "--ratio", "0.5", "--no-focus", "--json"] in (
+            env.verbs()
+        )
+
+    def test_binary_override_replaces_path_discovery(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """config.herdr.binary points the real default client at fake-herdr —
+        no default_herdr_client monkeypatch, no `herdr` on PATH."""
+        _fake_herdr(tmp_path, monkeypatch)
+        record = tmp_path / "record.jsonl"
+        _force_interactive(monkeypatch)
+        config = SandboxctlConfig(
+            config_dir=tmp_path / "cfg",
+            profiles_dir=tmp_path / "cfg" / "profiles",
+            herdr=HerdrConfig(enabled=True, binary=str(FAKE_HERDR)),
+        )
+        report = MagicMock(healthy=True)
+        monkeypatch.setattr("sandboxctl.cli.load_config", lambda: config)
+        monkeypatch.setattr("sandboxctl.open_cmd.diagnose", MagicMock(return_value=report))
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.ensure_ssh_keepalive", MagicMock())
+
+        result = runner.invoke(app, ["open", "mybox"])
+
+        assert result.exit_code == 0, result.output
+        # Every recorded invocation drove the configured binary, not a
+        # PATH-discovered `herdr` (which does not exist here).
+        raw = [json.loads(line)["argv"] for line in record.read_text().splitlines()]
+        assert raw
+        assert all(call[0] == str(FAKE_HERDR) for call in raw)
+        assert ["workspace", "create", "--label", "mybox", "--no-focus", "--json"] in _verbs(tmp_path)
+
+    def test_min_version_from_config_gates_availability(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A raised floor rejects an installed 0.9.5 with the configured value —
+        through the real default_herdr_client factory, like the binary test."""
+        _fake_herdr(tmp_path, monkeypatch)
+        _force_interactive(monkeypatch)
+        config = SandboxctlConfig(
+            config_dir=tmp_path / "cfg",
+            profiles_dir=tmp_path / "cfg" / "profiles",
+            herdr=HerdrConfig(binary=str(FAKE_HERDR), min_version="1.0.0"),
+        )
+        report = MagicMock(healthy=True)
+        monkeypatch.setattr("sandboxctl.cli.load_config", lambda: config)
+        monkeypatch.setattr("sandboxctl.open_cmd.diagnose", MagicMock(return_value=report))
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.ensure_ssh_keepalive", MagicMock())
+
+        result = runner.invoke(app, ["open", "mybox", "--herdr"])
+
+        assert result.exit_code == 1
+        assert "1.0.0" in result.output
+        assert "brew upgrade" in result.output
 
 
 class TestCockpitReadyMapping:

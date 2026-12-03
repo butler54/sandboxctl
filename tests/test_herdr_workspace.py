@@ -654,7 +654,7 @@ class TestHerdrCli:
             gateways={"k8s-prod": GatewayEntry()},
         )
         client, state = _fake_herdr(tmp_path, monkeypatch)
-        monkeypatch.setattr(herdr_workspace, "default_herdr_client", lambda: client)
+        monkeypatch.setattr(herdr_workspace, "default_herdr_client", lambda *args, **kwargs: client)
         return config, state
 
     def test_status_live_workspace(self, herdr_env: tuple[SandboxctlConfig, Path]) -> None:
@@ -788,7 +788,7 @@ class TestLifecycleHooks:
     """delete closes/clears; restart invalidates; both no-op without herdr."""
 
     def _patch_client(self, monkeypatch: pytest.MonkeyPatch, client: CliHerdrClient) -> None:
-        monkeypatch.setattr(herdr_workspace, "default_herdr_client", lambda: client)
+        monkeypatch.setattr(herdr_workspace, "default_herdr_client", lambda *args, **kwargs: client)
 
     def test_delete_hook_closes_the_workspace(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         config = _config(tmp_path)
@@ -839,7 +839,7 @@ class TestLifecycleHooks:
     ) -> None:
         config = _config(tmp_path)
 
-        def _forbidden() -> CliHerdrClient:
+        def _forbidden(*args: object, **kwargs: object) -> CliHerdrClient:
             raise AssertionError("herdr must not be invoked when no mapping exists")
 
         monkeypatch.setattr(herdr_workspace, "default_herdr_client", _forbidden)

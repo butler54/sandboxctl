@@ -6,6 +6,7 @@ import dataclasses
 import os
 import re
 import shutil
+import sys
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, ClassVar
@@ -132,6 +133,68 @@ class MlflowConfig(_SubConfig):
             msg = f"tracking_uri scheme must be http or https, got {parsed.scheme}"
             raise ValueError(msg)
 
+        return self
+
+
+class HerdrConfig(_SubConfig):
+    """The ``[herdr]`` section: Herdr cockpit settings and opt-outs (#317).
+
+    ``enabled`` defaults to false — the cockpit is a preview (live smoke
+    testing pending, #319) and must never activate without an explicit
+    opt-in. Whether one ``open`` invocation builds a cockpit is resolved by
+    :func:`resolve_herdr_enabled` with the precedence
+    ``[herdr] enabled`` < ``SANDBOXCTL_HERDR_ENABLED`` /
+    ``SANDBOXCTL_NO_HERDR`` < ``--herdr`` / ``--no-herdr`` (the explicit
+    ``--no-herdr`` always wins).
+    """
+
+    # Auto-activate the cockpit for a plain `open <name>` in an agent mode
+    # (opencode/pi/claude). Non-agent modes (--shell, --code, ...) never do.
+    enabled: bool = False
+    # Explicit herdr binary — an absolute path or a PATH name. Empty (the
+    # default) discovers `herdr` on PATH at call time.
+    binary: str = ""
+    # Minimum herdr version the cockpit requires (dotted, >= 2 components).
+    min_version: str = "0.9.5"
+    # Fraction of the terminal width given to the right-hand (shell) pane.
+    right_ratio: float = 0.38
+    # Attach the herdr TUI (`herdr --session sandboxctl attach`) in the
+    # current terminal after building/focusing the cockpit.
+    attach_on_open: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_unimplemented_keys(cls, values: object) -> object:
+        """Fail loudly on `extra_panes`: it is deferred, not silently ignored.
+
+        A configured-but-ignored key would read as "worked"; the cockpit is
+        a fixed 2-pane layout until extra panes are actually implemented.
+        """
+        if isinstance(values, dict) and "extra_panes" in values:
+            raise ValueError(
+                "herdr.extra_panes is not implemented yet — the cockpit is a fixed "
+                "2-pane layout (coding agent left, sandbox shell right); remove the "
+                "key (extra panes are tracked as a future [herdr] key)"
+            )
+        return values
+
+    @model_validator(mode="after")
+    def _validate_and_expand(self) -> HerdrConfig:
+        if not 0.1 <= self.right_ratio <= 0.9:
+            raise ValueError(
+                f"herdr.right_ratio must be between 0.1 and 0.9 (the fraction of the "
+                f"terminal width given to the right-hand shell pane), got {self.right_ratio}"
+            )
+        if not re.fullmatch(r"\d+(?:\.\d+)+", self.min_version):
+            raise ValueError(
+                f"herdr.min_version must be a dotted version with at least two components "
+                f"(e.g. '0.9.5'), got {self.min_version!r}"
+            )
+        if self.binary:
+            if any(character in self.binary for character in "\x00\n\r\t"):
+                raise ValueError(f"herdr.binary must be a path string without control characters, got {self.binary!r}")
+            if self.binary.startswith("~"):
+                object.__setattr__(self, "binary", str(Path(self.binary).expanduser()))
         return self
 
 
@@ -398,6 +461,7 @@ class SandboxctlConfig(BaseSettings):
     backup: BackupConfig = Field(default_factory=BackupConfig)
     mlflow: MlflowConfig = Field(default_factory=MlflowConfig)
     opencode: OpencodeConfig = Field(default_factory=OpencodeConfig)
+    herdr: HerdrConfig = Field(default_factory=HerdrConfig)
 
     _config_dir_override: ClassVar[Path | None] = None
 
@@ -491,6 +555,134 @@ class SandboxctlConfig(BaseSettings):
         return self.mlflow.tracking_uri
 
 
+# ---------------------------------------------------------------------------
+# Herdr cockpit resolution (#317)
+# ---------------------------------------------------------------------------
+
+#: Runtime kill-switch: when truthy, no `open` builds a Herdr cockpit
+#: (beats `[herdr] enabled` and `SANDBOXCTL_HERDR_ENABLED`; the explicit
+#: ``--herdr`` CLI flag still wins — a human typing it is the strongest
+#: possible signal). A runtime switch, not a config key.
+HERDR_ENV_KILL_SWITCH = "SANDBOXCTL_NO_HERDR"
+
+#: Runtime enable-switch: force the cockpit on without touching config.toml.
+HERDR_ENV_ENABLED_SWITCH = "SANDBOXCTL_HERDR_ENABLED"
+
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSEY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
+
+#: The note printed when a requested cockpit was suppressed because the
+#: context is non-interactive: the cockpit never spawns a herdr server there.
+HERDR_INERT_NOTE = (
+    "NOTE: the Herdr cockpit was not started — no interactive terminal was detected "
+    "(non-TTY or CI context), and a cockpit is never spawned there. "
+    "Run `sandboxctl open <name> --herdr` from an interactive terminal to use it."
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class HerdrOpenDecision:
+    """The effective Herdr-cockpit decision for one ``open`` invocation.
+
+    ``source`` names the highest-precedence layer that expressed an opinion:
+    ``"cli-no-herdr"``, ``"cli-herdr"``, ``"env-kill-switch"``, ``"env"``,
+    ``"config"``, or ``"default"`` (nothing asked for a cockpit).
+    """
+
+    enabled: bool
+    source: str
+    #: Set when a requested cockpit was suppressed by the non-TTY/CI gate:
+    #: the caller prints it so the silence is explained, never mysterious.
+    note: str | None = None
+
+
+def _env_bool(name: str) -> bool | None:
+    """Parse a runtime env switch: ``True``/``False``, or ``None`` when unset.
+
+    A value that is neither a recognized truthy nor falsey string is a loud
+    ``ValueError`` — a mistyped kill-switch must never silently read as off.
+    """
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return None
+    value = raw.strip().lower()
+    if value in _TRUTHY_ENV_VALUES:
+        return True
+    if value in _FALSEY_ENV_VALUES:
+        return False
+    raise ValueError(f"{name} must be a boolean (1/true/yes/on or 0/false/no/off), got {raw!r}")
+
+
+def _stdout_isatty() -> bool:
+    """Whether stdout is an interactive terminal (injectable for tests)."""
+    return bool(sys.stdout.isatty())
+
+
+#: CI environments export these; any truthy one means "never spawn a cockpit".
+_CI_ENV_VARS = ("CI", "GITLAB_CI", "GITHUB_ACTIONS")
+
+
+def _ci_detected() -> bool:
+    """Whether a CI environment is detected (injectable for tests)."""
+    return any(os.environ.get(name) for name in _CI_ENV_VARS)
+
+
+def _gate_herdr_interactive(is_tty: bool | None, ci: bool | None, source: str) -> HerdrOpenDecision:
+    """Gate an *on* decision on an interactive context.
+
+    A cockpit needs the terminal (its panes and — with ``attach_on_open`` —
+    the TUI itself), and a non-interactive context must never end up
+    auto-starting a herdr server. Any layer that resolves *on* — an explicit
+    ``--herdr`` included — is therefore inert with a printable note instead.
+    """
+    if is_tty is None:
+        is_tty = _stdout_isatty()
+    if ci is None:
+        ci = _ci_detected()
+    if not is_tty or ci:
+        return HerdrOpenDecision(False, source, note=HERDR_INERT_NOTE)
+    return HerdrOpenDecision(True, source)
+
+
+def resolve_herdr_enabled(
+    config: SandboxctlConfig,
+    cli_herdr: bool = False,
+    cli_no_herdr: bool = False,
+    *,
+    is_tty: bool | None = None,
+    ci: bool | None = None,
+) -> HerdrOpenDecision:
+    """Resolve whether this ``open`` invocation builds a Herdr cockpit (#317).
+
+    Precedence, highest first:
+
+    1. ``--no-herdr`` — the explicit opt-out, always wins;
+    2. ``--herdr`` — the explicit opt-in (beats every env switch);
+    3. ``SANDBOXCTL_NO_HERDR`` — the env kill-switch (beats 4);
+    4. ``SANDBOXCTL_HERDR_ENABLED`` — the env enable-switch;
+    5. ``[herdr] enabled`` — the config default.
+
+    Any layer that resolves *on* is then gated on an interactive context:
+    non-TTY or CI stays inert (``enabled=False`` plus a printable ``note``)
+    and never spawns a herdr server. Raises ``ValueError`` for an
+    unparseable runtime env value so a mistyped switch fails loudly.
+    """
+    if cli_no_herdr:
+        return HerdrOpenDecision(False, "cli-no-herdr")
+    if cli_herdr:
+        return _gate_herdr_interactive(is_tty, ci, "cli-herdr")
+    if _env_bool(HERDR_ENV_KILL_SWITCH) is True:
+        return HerdrOpenDecision(False, "env-kill-switch")
+    env_enabled = _env_bool(HERDR_ENV_ENABLED_SWITCH)
+    if env_enabled is not None:
+        if not env_enabled:
+            return HerdrOpenDecision(False, "env")
+        return _gate_herdr_interactive(is_tty, ci, "env")
+    if config.herdr.enabled:
+        return _gate_herdr_interactive(is_tty, ci, "config")
+    return HerdrOpenDecision(False, "default")
+
+
 def load_config(config_dir: Path | None = None) -> SandboxctlConfig:
     """Load config with optional config_dir override (mainly for testing)."""
     SandboxctlConfig._config_dir_override = config_dir
@@ -543,6 +735,18 @@ CONFIG_TEMPLATE = """\
 
 [backup]
 # extra_paths = [".some-plugin"]
+
+[herdr]
+# Herdr cockpit (preview): a 2-pane herdr workspace per sandbox — the coding
+# agent left, an interactive sandbox shell right (docs/commands/open.md).
+# Precedence for whether `open` builds one: [herdr] enabled <
+# SANDBOXCTL_HERDR_ENABLED / SANDBOXCTL_NO_HERDR < --herdr / --no-herdr
+# (--no-herdr always wins). Non-TTY/CI contexts never build a cockpit.
+# enabled = false          # auto-activate the cockpit for a plain `open <name>` in an agent mode
+# binary = ""              # explicit herdr binary path (default: discover `herdr` on PATH)
+# min_version = "0.9.5"    # required herdr version floor
+# right_ratio = 0.38       # fraction of the terminal width given to the right (shell) pane
+# attach_on_open = true    # attach `herdr --session sandboxctl` after building/focusing the cockpit
 
 [opencode]
 # openai_accounts = ["work"]

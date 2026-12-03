@@ -45,6 +45,9 @@ driven entirely by environment variables:
   — for testing the cockpit's run-check-retry-once behavior.
 - ``FAKE_HERDR_EMPTY_CREATE=1``: create workspaces with no panes — for
   testing the cockpit's "created without panes" failure.
+- ``FAKE_HERDR_ATTACH_EXIT``: exit code returned by ``attach`` (default 0)
+  — for testing that ``open`` propagates the attached TUI's exit status
+  (#317). ``attach`` is payload-free and never reads the terminal.
 
 Simulated surface (mirrors the shapes captured in issue #313):
 
@@ -55,6 +58,9 @@ Simulated surface (mirrors the shapes captured in issue #313):
 - ``herdr [...] pane split ... --json``        -> fixture on stdout, exit 0
 - ``herdr [...] pane run ...`` / ``send-text`` -> empty payload, exit 0
 - ``herdr [...] server start`` / ``workspace focus <id>`` -> empty, exit 0
+- ``herdr [...] attach``                        -> empty, exit 0 (or
+  ``FAKE_HERDR_ATTACH_EXIT``) — payload-free and interactive in the real
+  CLI; the fake never touches the terminal (#317)
 - anything else                                -> usage error on stderr, exit 2
 
 Stateful additions (issue #315, same doc-derived shapes):
@@ -437,6 +443,14 @@ def main(argv: list[str]) -> int:
 
     if words[:2] == ["pane", "split"]:
         return _emit("pane-split.json")
+
+    if words[:1] == ["attach"]:
+        # Payload-free interactive verb (#317): the real TUI takes over the
+        # terminal; the fake only reports the scripted exit status.
+        try:
+            return int(os.environ.get("FAKE_HERDR_ATTACH_EXIT", "0") or "0")
+        except ValueError:
+            return 0
 
     if words[:2] == ["server", "start"] or words[:2] == ["workspace", "focus"]:
         return 0  # payload-free verbs

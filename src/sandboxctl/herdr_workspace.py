@@ -484,7 +484,7 @@ class HerdrWorkspaceState:
     detail: str
 
 
-def default_herdr_client() -> HerdrClient:
+def default_herdr_client(config: SandboxctlConfig | None = None) -> HerdrClient:
     """Build the herdr client used by CLI-facing flows.
 
     A named factory (not an inline ``CliHerdrClient()``) so tests inject the
@@ -495,8 +495,14 @@ def default_herdr_client() -> HerdrClient:
     the cockpit, ``herdr status``/``close``, and the delete/restart
     lifecycle hooks — talks to the same server, so a workspace the cockpit
     created is always the one status reports and close releases.
+
+    Since #317 the ``[herdr]`` config section rides along when a config is
+    given: ``binary`` replaces PATH discovery and ``min_version`` raises the
+    version floor. Without a config the module defaults apply.
     """
-    return CliHerdrClient(session=HERDR_COCKPIT_SESSION)
+    binary = config.herdr.binary if config is not None and config.herdr.binary else "herdr"
+    min_version = config.herdr.min_version if config is not None else None
+    return CliHerdrClient(session=HERDR_COCKPIT_SESSION, binary=binary, min_version=min_version)
 
 
 def ensure_herdr_workspace(
@@ -543,7 +549,7 @@ def ensure_herdr_workspace(
     association store.
     """
     if client is None:
-        client = default_herdr_client()
+        client = default_herdr_client(config)
     scope = resolve_herdr_scope(config, sandbox_name, gateway)
     token = herdr_identity_token(scope, sandbox_name)
     mapping = lookup_herdr_workspace(config, sandbox_name, gateway=scope)
@@ -648,7 +654,7 @@ def release_herdr_workspace(
     if mapping is None:
         return False
     if client is None:
-        client = default_herdr_client()
+        client = default_herdr_client(config)
     closed = False
     try:
         client.workspace_close(mapping.workspace_id)
@@ -699,7 +705,7 @@ def describe_herdr_workspace(
     association store — a caller-facing failure.
     """
     if client is None:
-        client = default_herdr_client()
+        client = default_herdr_client(config)
     scope = resolve_herdr_scope(config, sandbox_name, gateway)
     mapping = lookup_herdr_workspace(config, sandbox_name, gateway=scope)
     if mapping is None:

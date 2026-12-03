@@ -34,6 +34,8 @@ report-metadata`, `pane process-info`) to a stateful simulation backed by
 that file, so lifecycle tests can create, kill, and drop workspaces by
 editing the state. The #314 cockpit verbs (`server start`, `pane split`,
 `pane run`, `workspace focus`, and `status server` after a start) join the
-stateful simulation on the same file. Live validation against a real herdr
-is opt-in via #319 and must use a named session (`herdr --session <name>`)
-for isolation.
+stateful simulation on the same file. `attach` (#317) is payload-free and
+stateless — it exits 0, or `FAKE_HERDR_ATTACH_EXIT` when set, so tests can
+assert that `open` propagates the attached TUI's exit status. Live
+validation against a real herdr is opt-in via #319 and must use a named
+session (`herdr --session <name>`) for isolation.

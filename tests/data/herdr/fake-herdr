@@ -115,7 +115,7 @@ def _workspace_envelope(state: dict, workspace: dict) -> dict:
         "id": workspace["id"],
         "name": workspace["name"],
         "panes": [dict(pane) for pane in workspace["panes"]],
-        "socket": f"/home/agent/.config/herdr/sessions/default/herdr.sock",
+        "socket": "/home/agent/.config/herdr/sessions/default/herdr.sock",
         "created_at": workspace.get("created_at", "2026-12-03T10:00:00Z"),
         "focused": True,
     }
@@ -188,9 +188,7 @@ def _stateful(words: list[str]) -> int | None:
         if owner is None:
             return _error("error-pane-not-found.json")
         if pane_id in state.get("dead_panes", []):
-            return _emit_json(
-                {"pane": pane_id, "alive": False, "process": None, "exit_code": 137}
-            )
+            return _emit_json({"pane": pane_id, "alive": False, "process": None, "exit_code": 137})
         return _emit_json(
             {
                 "pane": pane_id,

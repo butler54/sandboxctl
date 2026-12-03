@@ -44,6 +44,19 @@ stateless — it exits 0, or `FAKE_HERDR_ATTACH_EXIT` when set, so tests can
 assert that `open` propagates the attached TUI's exit status. The #316
 agent verbs (`agent list/get/explain`, `server agent-manifests`) join the
 stateful simulation too: seed `agents` / `agent_manifests` in the state
-file to script detections and manifest parity. Live
-validation against a real herdr is opt-in via #319 and must use a named
-session (`herdr --session <name>`) for isolation.
+file to script detections and manifest parity. `server stop` (#319)
+joins the stateful simulation as well (`FAKE_HERDR_SERVER_STOP_MISSING=1`
+simulates a herdr without the verb, for the live-teardown fallback).
+Live validation against a real herdr is opt-in via #319 and must use a
+named session (`herdr --session <name>`) for isolation.
+
+**Shape guard (#319).** `tests/test_herdr_fixtures.py` parses every
+fixture here through the client's real parsers (`CliHerdrClient` and its
+consumers), so an edit that drifts a fixture's shape — or a herdr schema
+change once fixtures are recaptured from a live binary — fails that test
+instead of a user session. It also pins the pane-keyed `agent list` shape
+(the #314 docs render the listing as `kind state <ws>:<pane>`) with both
+the `id` and `pane` tolerances, and checks this script's emissions still
+parse (script ↔ fixture parity). The opt-in live smoke itself lives in
+`tests/test_herdr_live.py` behind `SANDBOXCTL_HERDR_LIVE=1` (see
+docs/commands/herdr.md#live-smoke-tests).

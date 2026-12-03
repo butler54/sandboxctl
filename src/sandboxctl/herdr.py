@@ -19,9 +19,10 @@ Contract notes (spiked 2026-12-02 against herdr 0.9.5, see issue #313):
   exit 2. ``FileNotFoundError`` (no binary) and unparsable output are
   distinct failures, not flavors of "command failed".
 - Layout commands answer with JSON envelopes on stdout; ``pane run`` /
-  ``send-text`` are payload-free (empty stdout on success) and must never
-  be fed through ``json.loads`` — hence the two explicit helpers instead
-  of a boolean ``expect_json`` flag.
+  ``send-text`` (and, since #315, ``workspace close`` /
+  ``workspace report-metadata``) are payload-free (empty stdout on success)
+  and must never be fed through ``json.loads`` — hence the two explicit
+  helpers instead of a boolean ``expect_json`` flag.
 - Herdr's schema may grow: parsers tolerate unknown fields and only
   require the fields this module actually consumes.
 - A stale server binary (``server_binary_stale``) is tolerated — reported
@@ -53,6 +54,7 @@ __all__ = [
     "HerdrUnparsableOutputError",
     "HerdrVersionError",
     "MIN_VERSION_TEXT",
+    "PaneProcessInfo",
     "ServerStatus",
     "parse_herdr_version",
     "resolve_herdr_binary",
@@ -137,6 +139,21 @@ class ServerStatus:
     status: str
     version: str | None = None
     binary_stale: bool = False
+
+
+@dataclass(frozen=True)
+class PaneProcessInfo:
+    """Parsed ``herdr pane process-info <pane> --json`` payload.
+
+    ``alive`` is the pane's foreground process state (data, never the exit
+    code). ``pid`` comes from the nested ``process`` object and is optional:
+    herdr reports it for a running process and nulls the whole ``process``
+    field for a dead one, so only ``pane`` and ``alive`` are required.
+    """
+
+    pane: str
+    alive: bool
+    pid: int | None = None
 
 
 def _subprocess_runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -321,6 +338,18 @@ class HerdrClient(Protocol):
         """Create a workspace; returns the JSON envelope (unknown fields kept)."""
         ...
 
+    def workspace_get(self, workspace: str) -> dict[str, Any]:
+        """Fetch a workspace by id; raises HerdrError (workspace_not_found) when gone."""
+        ...
+
+    def workspace_close(self, workspace: str) -> int:
+        """Close a workspace — payload-free verb: empty stdout on success."""
+        ...
+
+    def workspace_report_metadata(self, workspace: str, *, source: str, token: str) -> int:
+        """Stamp metadata server-side — payload-free verb (issue #315)."""
+        ...
+
     def workspace_split(self, workspace: str, *, direction: str = "right") -> dict[str, Any]:
         """Split a workspace; returns the JSON envelope (unknown fields kept)."""
         ...
@@ -331,6 +360,10 @@ class HerdrClient(Protocol):
 
     def pane_send_text(self, pane: str, text: str) -> int:
         """Send raw text to a pane (payload-free verb: empty stdout on success)."""
+        ...
+
+    def pane_process_info(self, pane: str) -> PaneProcessInfo:
+        """Liveness of a pane's process from ``pane process-info --json`` (data)."""
         ...
 
 
@@ -409,6 +442,26 @@ class CliHerdrClient:
         """Create a workspace (doc-derived argv; live validation in #319)."""
         return _herdr_json(self._argv(["workspace", "create", name, "--json"]), runner=self._runner)
 
+    def workspace_get(self, workspace: str) -> dict[str, Any]:
+        """Fetch a workspace by id (doc-derived argv; live validation in #319)."""
+        return _herdr_json(self._argv(["workspace", "get", workspace, "--json"]), runner=self._runner)
+
+    def workspace_close(self, workspace: str) -> int:
+        """Close a workspace — payload-free; stdout is never parsed."""
+        return _herdr_run(self._argv(["workspace", "close", workspace]), runner=self._runner)
+
+    def workspace_report_metadata(self, workspace: str, *, source: str, token: str) -> int:
+        """Stamp workspace metadata server-side — payload-free (issue #315).
+
+        Doc-derived argv (no ``--json``): ``workspace report-metadata <id>
+        --source <source> --token <token>``. Like ``pane run`` it succeeds
+        with an empty payload, so it goes through :func:`_herdr_run`.
+        """
+        return _herdr_run(
+            self._argv(["workspace", "report-metadata", workspace, "--source", source, "--token", token]),
+            runner=self._runner,
+        )
+
     def workspace_split(self, workspace: str, *, direction: str = "right") -> dict[str, Any]:
         """Split a workspace (doc-derived argv; live validation in #319)."""
         return _herdr_json(
@@ -423,3 +476,22 @@ class CliHerdrClient:
     def pane_send_text(self, pane: str, text: str) -> int:
         """Send raw text to a pane — payload-free; stdout is never parsed."""
         return _herdr_run(self._argv(["send-text", pane, "--text", text]), runner=self._runner)
+
+    def pane_process_info(self, pane: str) -> PaneProcessInfo:
+        """Parse ``pane`` / ``alive`` (and optional ``pid``); never the exit code.
+
+        Like ``status server``, liveness is *data*: the payload is the only
+        truth, and a missing ``pane`` (str) or ``alive`` (bool) field is
+        unparsable output rather than a guess.
+        """
+        payload = _herdr_json(self._argv(["pane", "process-info", pane, "--json"]), runner=self._runner)
+        pane_id = payload.get("pane")
+        alive = payload.get("alive")
+        if not isinstance(pane_id, str) or not isinstance(alive, bool):
+            raise HerdrUnparsableOutputError(
+                "herdr pane process-info payload lacks the required 'pane' (str) "
+                f"and 'alive' (bool) fields: {payload!r}"
+            )
+        process = payload.get("process")
+        pid = process.get("pid") if isinstance(process, dict) else None
+        return PaneProcessInfo(pane=pane_id, alive=alive, pid=pid if isinstance(pid, int) else None)

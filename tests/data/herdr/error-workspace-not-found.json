@@ -1,0 +1,8 @@
+{
+  "id": "req-4c21",
+  "error": {
+    "code": "workspace_not_found",
+    "message": "no workspace with id 'ws-7f3a2b'",
+    "retryable": false
+  }
+}

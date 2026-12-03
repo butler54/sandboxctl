@@ -1,0 +1,10 @@
+{
+  "pane": "pane-1",
+  "alive": true,
+  "process": {
+    "pid": 4821,
+    "command": ["/usr/local/bin/opencode"],
+    "state": "running"
+  },
+  "hint": "extra fields are tolerated"
+}

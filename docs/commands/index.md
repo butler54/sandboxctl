@@ -21,6 +21,7 @@ Complete reference for all sandboxctl commands.
 | [doctor](doctor.md) | Diagnose and recover sandbox issues | Implemented |
 | [mcp-auth](mcp-auth.md) | Complete remote MCP server OAuth inside a sandbox | Implemented |
 | [policy](policy.md) | Show and reconcile sandbox policy drift | Implemented |
+| [herdr](herdr.md) | Inspect and manage a sandbox's Herdr cockpit workspace | Implemented |
 
 ## Setup
 

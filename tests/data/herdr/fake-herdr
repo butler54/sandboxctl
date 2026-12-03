@@ -427,9 +427,7 @@ def _stateful(words: list[str]) -> int | None:
         if os.environ.get("FAKE_HERDR_AGENT_MALFORMED"):
             # Malformed JSON carrying secret-looking keys: the client must
             # report unparsable output WITHOUT echoing the raw payload.
-            sys.stdout.write(
-                '{"api_key": "sk-live-fake-herdr", "OPENAI_API_KEY": "sk-live-fake-herdr-2", "pane": "p'
-            )
+            sys.stdout.write('{"api_key": "sk-live-fake-herdr", "OPENAI_API_KEY": "sk-live-fake-herdr-2", "pane": "p')
             return 0
         agents = state.get("agents")
         if agents is None:

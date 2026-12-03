@@ -8,7 +8,10 @@ sandbox name on two gateways never shares a workspace. `delete` and
 `restart` close and forget the workspace automatically; these commands
 exist for inspection and manual cleanup.
 
-Requires the Herdr TUI (`herdr` >= 0.9.5) with its server running.
+Requires the Herdr TUI (`herdr` >= 0.9.5) with its server running. For
+installing and validating the right herdr product, an end-to-end walkthrough,
+and the known limitations, see the
+[Herdr cockpit guide](../herdr.md).
 
 ## Sessions
 

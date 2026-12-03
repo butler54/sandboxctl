@@ -243,7 +243,10 @@ Every doctor run includes a *Herdr* section for the
 [Herdr TUI](herdr.md) (the optional cockpit host), and `--herdr` adds a
 per-sandbox agent summary. The section is **advisory**: herdr is optional,
 so no herdr state — absent binary, below-floor version, or a down server —
-changes the doctor exit status.
+changes the doctor exit status. See the
+[Herdr cockpit guide](../herdr.md) for installing and validating the right
+herdr product and the channel-correct update discipline behind the guidance
+below.
 
 The default section checks, in order:
 

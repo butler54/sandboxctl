@@ -122,7 +122,9 @@ preferable way to expose the port; sandboxctl does not depend on it.
 > live herdr binary yet — live smoke testing is tracked in #319 and may
 > change the interop. **Release gate:** the cockpit must not be announced
 > as generally available (or enabled by any config default) until #319's
-> live smoke test passes against herdr 0.9.5.
+> live smoke test passes against herdr 0.9.5. For a from-zero walkthrough
+> (install checklist, verification, known limitations) see the
+> [Herdr cockpit guide](../herdr.md).
 
 `sandboxctl open NAME --herdr` opens the sandbox in a
 [Herdr TUI](https://herdr.dev/tui/) workspace as a 2-pane cockpit: the
@@ -257,6 +259,8 @@ sandboxctl open my-project --no-herdr
   behavior above
 - `sandboxctl herdr status` — inspect a sandbox's Herdr cockpit workspace
   (id, pane liveness, identity token)
+- [Herdr cockpit guide](../herdr.md) — install the right herdr product,
+  end-to-end walkthrough, and known limitations
 - [Egress troubleshooting](doctor.md) — `open` prints a warning when the
   sandbox's policy has drifted from its profile; run
   `sandboxctl policy sync NAME` to reconcile

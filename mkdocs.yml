@@ -55,6 +55,7 @@ nav:
     - Overview: configuration/index.md
     - Profiles: configuration/profiles.md
     - Credentials: configuration/credentials.md
+  - Herdr Cockpit Guide: herdr.md
   - Troubleshooting Egress: troubleshooting-egress.md
   - Troubleshooting SSH: troubleshooting-ssh.md
   - Contributing: contributing.md

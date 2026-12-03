@@ -324,7 +324,9 @@ The `[herdr]` section configures the
 [Herdr](https://herdr.dev/tui/) cockpit that `sandboxctl open` can build: a
 2-pane herdr workspace per sandbox with the coding agent on the left and an
 interactive sandbox shell on the right (see
-[the open command](../commands/open.md#herdr-cockpit-herdr)).
+[the open command](../commands/open.md#herdr-cockpit-herdr) and the
+[Herdr cockpit guide](../herdr.md) for installing herdr, the end-to-end
+walkthrough, and the known limitations).
 
 ```toml
 [herdr]

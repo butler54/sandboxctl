@@ -9,7 +9,7 @@ Complete reference for all sandboxctl commands.
 | [create](create.md) | Create a sandbox from a profile | Implemented |
 | [open](open.md) | Open a sandbox (coding agent, VS Code, or shell) | Implemented |
 | [delete](delete.md) | Delete a sandbox | Implemented |
-| [restart](restart.md) | Restart a sandbox | Planned |
+| [restart](restart.md) | Restart a sandbox (interactive confirm; `--yes` for scripts) | Implemented |
 
 ## Inspection
 
@@ -28,6 +28,6 @@ Complete reference for all sandboxctl commands.
 | Command | Description | Status |
 |---------|-------------|--------|
 | [init](init.md) | Create a new profile skeleton | Implemented |
-| [setup](setup.md) | Initial setup and credential configuration | Planned |
+| [setup](setup.md) | Initial setup, credential configuration, and provider adoption | Implemented |
 | [upgrade](upgrade.md) | Upgrade OpenShell to latest version | Implemented |
 | [config](config.md) | Manage sandboxctl configuration | Implemented |

@@ -812,11 +812,30 @@ def upgrade() -> None:
 
 
 @app.command()
-def setup() -> None:
+def setup(
+    adopt_providers: bool = typer.Option(
+        False,
+        "--adopt-providers",
+        help=(
+            "Verify configured gateway providers against the live gateway and record trusted "
+            "identities for pre-2.x providers (non-destructive: nothing is deleted)."
+        ),
+    ),
+    gateway: str | None = typer.Option(
+        None,
+        "--gateway",
+        help="Gateway key to adopt providers on (default: the active gateway).",
+    ),
+) -> None:
     """First-time setup: prerequisites, SSH key, credentials, providers."""
-    from sandboxctl.setup_cmd import run_setup
+    from sandboxctl.setup_cmd import run_provider_adoption, run_setup
 
     cfg = load_config()
+    if adopt_providers:
+        failures = run_provider_adoption(cfg, gateway)
+        if failures:
+            raise typer.Exit(1)
+        return
     run_setup(cfg)
 
 

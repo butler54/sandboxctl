@@ -393,3 +393,135 @@ class TestFindProviderOverlap:
         assert find_provider_overlap({}, {"_provider_x": set()}) is None
         assert find_provider_overlap("not a mapping", {"_provider_x": {("h", 1)}}) is None
         assert find_provider_overlap({"network_policies": []}, {"_provider_x": {("h", 1)}}) is None
+
+
+class TestProviderOverlapRedundancy:
+    """#357 migration friction: identical hand-authored stanzas warn instead of failing.
+
+    Profiles that predate composed ``_provider_*`` rules carry hand-authored
+    provider stanzas. One that is semantically identical to the composed rule
+    is redundant (warning, removal recommended); genuinely conflicting
+    metadata still fails closed (#218).
+    """
+
+    def _policy(self, endpoint: dict) -> dict:
+        return {"network_policies": {"enmaas": {"endpoints": [endpoint]}}}
+
+    def _spec(self, endpoint: dict) -> dict:
+        from sandboxctl.policy import ProviderRuleSpec, rule_endpoint_specs
+
+        return ProviderRuleSpec(endpoints=rule_endpoint_specs({"endpoints": [endpoint]}))
+
+    def test_identical_stanza_is_redundant_warning(self) -> None:
+        """A stanza matching the composed rule exactly is allowed with a warning."""
+        from sandboxctl.policy import evaluate_provider_overlap
+
+        endpoint = {"host": "api.enmaas.devshift.net", "port": 443, "protocol": "rest", "enforcement": "enforce"}
+        finding = evaluate_provider_overlap(
+            self._policy(endpoint),
+            {"_provider_enmaas": {("api.enmaas.devshift.net", 443)}},
+            {"_provider_enmaas": self._spec(endpoint)},
+        )
+        assert finding.error is None
+        assert finding.warning is not None
+        assert "'enmaas'" in finding.warning
+        assert "redundant" in finding.warning
+
+    def test_stanza_without_declared_access_is_still_redundant(self) -> None:
+        """The composed rule's access preset scopes the provider credential grant;
+        a hand-authored allow rule that omits it is still semantically identical."""
+        from sandboxctl.policy import evaluate_provider_overlap
+
+        composed = {
+            "host": "api.enmaas.devshift.net",
+            "port": 443,
+            "protocol": "rest",
+            "access": "read-write",
+            "enforcement": "enforce",
+        }
+        hand = {"host": "api.enmaas.devshift.net", "port": 443, "protocol": "rest", "enforcement": "enforce"}
+        finding = evaluate_provider_overlap(
+            self._policy(hand),
+            {"_provider_enmaas": {("api.enmaas.devshift.net", 443)}},
+            {"_provider_enmaas": self._spec(composed)},
+        )
+        assert finding.error is None
+        assert finding.warning is not None
+
+    def test_conflicting_enforcement_still_rejected(self) -> None:
+        """#218 regression: audit-vs-enforce on the same endpoint fails closed."""
+        from sandboxctl.policy import evaluate_provider_overlap
+
+        composed = {"host": "api.enmaas.devshift.net", "port": 443, "protocol": "rest", "enforcement": "enforce"}
+        hand = {"host": "api.enmaas.devshift.net", "port": 443, "protocol": "rest", "enforcement": "audit"}
+        finding = evaluate_provider_overlap(
+            self._policy(hand),
+            {"_provider_enmaas": {("api.enmaas.devshift.net", 443)}},
+            {"_provider_enmaas": self._spec(composed)},
+        )
+        assert finding.error is not None
+        assert finding.warning is None
+
+    def test_l4_hand_rule_against_rest_composed_rule_still_rejected(self) -> None:
+        """#218 incident 2: protocol absent on the hand side conflicts with rest."""
+        from sandboxctl.policy import evaluate_provider_overlap
+
+        composed = {"host": "api.enmaas.devshift.net", "port": 443, "protocol": "rest", "enforcement": "enforce"}
+        hand = {"host": "api.enmaas.devshift.net", "port": 443, "enforcement": "enforce"}
+        finding = evaluate_provider_overlap(
+            self._policy(hand),
+            {"_provider_enmaas": {("api.enmaas.devshift.net", 443)}},
+            {"_provider_enmaas": self._spec(composed)},
+        )
+        assert finding.error is not None
+
+    def test_missing_enforcement_on_hand_side_still_rejected(self) -> None:
+        """#218 incident 2: absent-vs-present metadata fails closed."""
+        from sandboxctl.policy import evaluate_provider_overlap
+
+        composed = {"host": "api.enmaas.devshift.net", "port": 443, "protocol": "rest", "enforcement": "enforce"}
+        hand = {"host": "api.enmaas.devshift.net", "port": 443, "protocol": "rest"}
+        finding = evaluate_provider_overlap(
+            self._policy(hand),
+            {"_provider_enmaas": {("api.enmaas.devshift.net", 443)}},
+            {"_provider_enmaas": self._spec(composed)},
+        )
+        assert finding.error is not None
+
+    def test_partial_endpoint_coverage_is_not_redundant(self) -> None:
+        """A stanza covering only one of the composed rule's endpoints still conflicts."""
+        from sandboxctl.policy import evaluate_provider_overlap
+
+        composed_one = {"host": "api.enmaas.devshift.net", "port": 443, "protocol": "rest", "enforcement": "enforce"}
+        composed_two = {"host": "cdn.enmaas.devshift.net", "port": 443, "protocol": "rest", "enforcement": "enforce"}
+        spec = self._spec(composed_one)
+        spec.endpoints[("cdn.enmaas.devshift.net", 443)] = {**composed_two}
+        finding = evaluate_provider_overlap(
+            self._policy(composed_one),
+            {"_provider_enmaas": {("api.enmaas.devshift.net", 443), ("cdn.enmaas.devshift.net", 443)}},
+            {"_provider_enmaas": spec},
+        )
+        assert finding.error is not None
+        assert finding.warning is None
+
+    def test_extra_hand_endpoint_is_not_redundant(self) -> None:
+        """A stanza covering more than the composed rule is broader, not identical."""
+        from sandboxctl.policy import evaluate_provider_overlap
+
+        composed = {"host": "api.enmaas.devshift.net", "port": 443, "protocol": "rest", "enforcement": "enforce"}
+        hand = {**composed}
+        policy = {"network_policies": {"enmaas": {"endpoints": [hand, {**composed, "host": "other.example.com"}]}}}
+        finding = evaluate_provider_overlap(
+            policy,
+            {"_provider_enmaas": {("api.enmaas.devshift.net", 443)}},
+            {"_provider_enmaas": self._spec(composed)},
+        )
+        assert finding.error is not None
+
+    def test_strict_guard_still_rejects_redundant_stanza(self) -> None:
+        """Without specs the strict #218 guard keeps rejecting any overlap."""
+        endpoint = {"host": "api.enmaas.devshift.net", "port": 443, "protocol": "rest", "enforcement": "enforce"}
+        rules = {"_provider_enmaas": {("api.enmaas.devshift.net", 443)}}
+        message = find_provider_overlap(self._policy(endpoint), rules)
+        assert message is not None
+        assert "authoritative" in message

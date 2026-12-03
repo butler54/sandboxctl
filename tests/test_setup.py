@@ -400,7 +400,6 @@ class TestSetupProviders:
             patch("sandboxctl.setup_cmd.settings_set"),
             patch("sandboxctl.setup_cmd.verify_provider_reuse", return_value=False),
             patch("sandboxctl.setup_cmd.provider_create") as mock_create,
-            patch("sandboxctl.setup_cmd.provider_delete"),
             patch("sandboxctl.setup_cmd.provider_profile_import") as mock_import,
         ):
             _setup_providers(config, "token")

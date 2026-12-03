@@ -13,12 +13,39 @@ import warnings
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 import yaml
 
 
 class SandboxError(Exception):
     """Raised when an openshell command fails."""
+
+
+class ProviderPinnedError(SandboxError):
+    """A gateway provider attached to running sandboxes cannot be replaced (#357).
+
+    Raised instead of attempting (or retrying) a deletion when a provider that
+    fails identity verification is attached to at least one sandbox. The
+    provider is never deleted or modified in this state: pre-2.x sandboxes pin
+    providers they still depend on, so destroying the provider would break
+    them. Callers either adopt the provider (verified live), register a new
+    versioned identity for the new sandbox, or fail with guidance.
+    """
+
+    def __init__(self, name: str, sandboxes: list[str], reason: str) -> None:
+        self.provider_name = name
+        self.sandboxes = list(sandboxes)
+        listing = ", ".join(self.sandboxes)
+        message = (
+            f"gateway provider '{name}' is attached to sandbox(es): {listing}. "
+            "It was NOT deleted or modified. "
+            f"{reason} "
+            "Correct the provider configuration so the identity matches, or remove those sandboxes, "
+            "then retry. Providers whose live identity already matches can be recorded as trusted "
+            "non-destructively with 'sandboxctl setup --adopt-providers'."
+        )
+        super().__init__(message)
 
 
 class SshAliasAmbiguityError(SandboxError):
@@ -524,6 +551,16 @@ def provider_list(gateway: str | None = None) -> str:
     return result.stdout
 
 
+def provider_read(name: str, *, gateway: str | None = None) -> dict | None:
+    """Read one gateway provider (name/type/credential/config keys, labels).
+
+    Returns ``None`` when no provider of that name exists. Raises
+    :class:`SandboxError` when the provider list cannot be read — callers
+    must not mistake an unreadable gateway for an absent provider.
+    """
+    return _lookup_existing_provider(name, gateway)
+
+
 # Gateway providers are reused when a running sandbox pins them (delete is a
 # no-op and create reports "already exists"). Reuse is only safe when the
 # existing provider object is the one this request asked for: the same
@@ -534,6 +571,9 @@ def provider_list(gateway: str | None = None) -> str:
 # gateway refused to create a duplicate.
 _PROVIDER_IDENTITY_LABEL = "sandboxctl-provider-identity"
 _PROVIDER_IDENTITY_DIGEST_LENGTH = 32
+# Public alias: the adoption command reports on labels without reaching into
+# the module's private namespace.
+PROVIDER_IDENTITY_LABEL = _PROVIDER_IDENTITY_LABEL
 
 
 @dataclass(frozen=True)
@@ -720,7 +760,28 @@ def _provider_reuse_failure(name: str, reason: str) -> SandboxError:
     )
 
 
-def _assert_provider_identity(name: str, existing: dict, expected: ProviderIdentity) -> None:
+class ProviderAdoption(Protocol):
+    """Read/write seam for local trusted-identity records (#357 adoption).
+
+    A provider created before the versioned identity-label scheme carries no
+    gateway label, so label-based verification fails closed. Adoption verifies
+    the provider's *live* identity instead and records the verified digest
+    locally so subsequent operations recognize it. Implemented by
+    :mod:`sandboxctl.provider_adoption`; openshell only depends on this
+    protocol to avoid a config-layer import.
+    """
+
+    def trusted_digest(self, name: str) -> str | None:
+        """Return the locally recorded (adopted) identity digest, or None."""
+        ...
+
+    def record(self, name: str, digest: str) -> None:
+        """Record a live-verified identity digest for a provider."""
+        ...
+
+
+def _identity_field_problems(existing: dict, expected: ProviderIdentity) -> list[str]:
+    """Compare the live provider fields the gateway exposes (no secrets)."""
     problems: list[str] = []
 
     existing_type = existing.get("type")
@@ -743,16 +804,184 @@ def _assert_provider_identity(name: str, existing: dict, expected: ProviderIdent
         problems.append(
             f"config keys {sorted(set(existing_config))} do not match requested {sorted(set(expected.config_keys))}"
         )
+    return problems
+
+
+def _live_endpoint_identity_problems(expected: ProviderIdentity, *, gateway: str | None) -> list[str]:
+    """Compare the desired endpoints against the gateway's live provider profile.
+
+    The provider object does not expose endpoints, but the profile it was
+    created from does: the gateway derives an attached sandbox's egress from
+    that profile. Exporting it and comparing endpoint identities proves the
+    *new* sandbox would get exactly the requested endpoints — the same
+    property the recorded identity label asserts.
+    """
+    if not expected.provider_type:
+        return ["the provider profile id is unavailable, so endpoints cannot be verified"]
+    export_cmd = ["openshell", "provider", "profile", "export", "--global", "--output", "yaml", expected.provider_type]
+    result = _run(export_cmd, check=False, capture=True, env=_cli_env(gateway))
+    if result.returncode != 0:
+        details = (result.stderr or result.stdout).strip()
+        reason = f"the live provider profile '{expected.provider_type}' could not be read"
+        if details:
+            reason = f"{reason}: {details}"
+        return [reason]
+    live = provider_identity_from_profile(expected.provider_type, (), result.stdout)
+    if set(live.endpoints) != set(expected.endpoints):
+        return [
+            "the live provider profile endpoints "
+            f"{sorted(live.endpoints)} do not match the requested {sorted(expected.endpoints)}"
+        ]
+    return []
+
+
+def verify_provider_identity(
+    name: str,
+    identity: ProviderIdentity,
+    *,
+    gateway: str | None = None,
+    adoption: ProviderAdoption | None = None,
+) -> tuple[bool, list[str]]:
+    """Verify an existing provider against ``identity`` without mutating anything.
+
+    Returns ``(verified, problems)``. A provider carrying a matching identity
+    label verifies as before. A provider *without* a label (created before the
+    versioned label scheme) can be adopted: its live type/credential/config
+    references are compared against the request, its endpoints against the
+    gateway's live provider profile, and a successful adoption is recorded
+    through ``adoption`` so later operations recognize the provider. Adoption
+    never deletes or replaces anything.
+    """
+    try:
+        existing = _lookup_existing_provider(name, gateway)
+    except SandboxError as exc:
+        raise _provider_reuse_failure(name, f"the existing provider could not be inspected ({exc})") from exc
+    if existing is None:
+        return False, ["the provider does not exist on the gateway"]
+
+    problems = _identity_field_problems(existing, identity)
+    labels = existing.get("labels")
+    recorded = labels.get(_PROVIDER_IDENTITY_LABEL) if isinstance(labels, dict) else None
+    if isinstance(recorded, str) and recorded:
+        if recorded != identity.digest():
+            problems.append("the attached endpoint/credential identity differs from the request")
+    elif adoption is not None:
+        # Pre-2.x provider without a gateway label (#357): adopt it when the
+        # live gateway state proves it is the provider this request asks for.
+        # Field problems already disqualify adoption, so the live endpoint
+        # read is only needed when everything else matches.
+        if adoption.trusted_digest(name) != identity.digest() and not problems:
+            problems.extend(_live_endpoint_identity_problems(identity, gateway=gateway))
+        if not problems:
+            adoption.record(name, identity.digest())
+    else:
+        problems.append("no sandboxctl identity label is attached to the provider")
+    return (not problems), problems
+
+
+def _assert_provider_identity(
+    name: str,
+    existing: dict,
+    expected: ProviderIdentity,
+    *,
+    gateway: str | None = None,
+    adoption: ProviderAdoption | None = None,
+) -> None:
+    problems = _identity_field_problems(existing, expected)
 
     labels = existing.get("labels")
     recorded = labels.get(_PROVIDER_IDENTITY_LABEL) if isinstance(labels, dict) else None
     if not isinstance(recorded, str) or not recorded:
-        problems.append("no sandboxctl identity label is attached to the provider")
+        if adoption is not None:
+            # Pre-2.x provider without a gateway label (#357): adopt it when
+            # the live gateway state proves it is the provider this request
+            # asks for, recording the verified identity for later operations.
+            # Field problems already disqualify adoption, so the live
+            # endpoint read only runs when everything else matches.
+            if adoption.trusted_digest(name) != expected.digest() and not problems:
+                problems.extend(_live_endpoint_identity_problems(expected, gateway=gateway))
+            if not problems:
+                adoption.record(name, expected.digest())
+        else:
+            problems.append("no sandboxctl identity label is attached to the provider")
     elif recorded != expected.digest():
         problems.append("the attached endpoint/credential identity differs from the request")
 
     if problems:
         raise _provider_reuse_failure(name, "; ".join(problems))
+
+
+_ATTACHED_SANDBOXES_RE = re.compile(r"attached to sandbox\(es\):\s*(.+)", re.IGNORECASE)
+
+
+def _parse_attached_sandboxes(details: str) -> list[str]:
+    """Extract sandbox names from a gateway delete refusal (#357)."""
+    match = _ATTACHED_SANDBOXES_RE.search(details)
+    if match is None:
+        return []
+    return [name.strip() for name in match.group(1).split(",") if name.strip()]
+
+
+def provider_attached_sandboxes(name: str, *, gateway: str | None = None) -> list[str]:
+    """Return the names of sandboxes that have ``name`` attached.
+
+    Uses the gateway's own read APIs (sandbox list plus per-sandbox provider
+    list); nothing is mutated. A provider attached to any sandbox must never
+    be deleted or replaced (#357): the pinning sandboxes' egress rules and
+    credentials were baked in at their creation.
+    """
+    result = _run(
+        ["openshell", "sandbox", "list", "--output", "json"],
+        check=False,
+        capture=True,
+        env=_cli_env(gateway),
+    )
+    if result.returncode != 0:
+        details = (result.stderr or result.stdout).strip()
+        message = "sandbox list failed while checking provider attachment"
+        if details:
+            message = f"{message}: {details}"
+        raise SandboxError(message)
+    if not result.stdout.strip():
+        return []
+    try:
+        payload = json.loads(result.stdout)
+    except (TypeError, ValueError) as exc:
+        raise SandboxError("sandbox list returned invalid JSON while checking provider attachment") from exc
+    sandbox_names = [
+        entry["name"]
+        for entry in (payload.get("sandboxes") if isinstance(payload, dict) else None) or []
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"]
+    ]
+    attached: list[str] = []
+    for sandbox_name in sandbox_names:
+        listing = _run(
+            ["openshell", "sandbox", "provider", "list", sandbox_name, "--output", "json"],
+            check=False,
+            capture=True,
+            env=_cli_env(gateway),
+        )
+        if listing.returncode != 0:
+            # The sandbox may be mid-deletion or unreadable. Failing loud is
+            # safer than silently concluding "unattached": the caller uses
+            # this to decide whether a delete is allowed.
+            details = (listing.stderr or listing.stdout).strip()
+            message = f"provider list failed for sandbox '{sandbox_name}' while checking provider attachment"
+            if details:
+                message = f"{message}: {details}"
+            raise SandboxError(message)
+        try:
+            providers_payload = json.loads(listing.stdout)
+        except (TypeError, ValueError) as exc:
+            raise SandboxError(
+                f"provider list for sandbox '{sandbox_name}' returned invalid JSON while checking provider attachment"
+            ) from exc
+        entries = providers_payload.get("providers") if isinstance(providers_payload, dict) else None
+        if isinstance(entries, list) and any(
+            isinstance(entry, dict) and entry.get("name") == name for entry in entries
+        ):
+            attached.append(sandbox_name)
+    return attached
 
 
 def _delete_provider_verified(name: str, *, gateway: str | None = None) -> None:
@@ -761,7 +990,9 @@ def _delete_provider_verified(name: str, *, gateway: str | None = None) -> None:
     An unpinned provider can be replaced, but only if the deletion actually
     happened. A gateway that refuses the delete (for example because a running
     sandbox pins the provider) must fail closed rather than let callers create a
-    sandbox against an object whose identity they could not change.
+    sandbox against an object whose identity they could not change. A refusal
+    that names attached sandboxes raises :class:`ProviderPinnedError` so the
+    caller takes the non-destructive path instead (#357).
     """
     env = _cli_env(gateway)
     result = _run(["openshell", "provider", "delete", name], check=False, capture=True, env=env)
@@ -771,6 +1002,13 @@ def _delete_provider_verified(name: str, *, gateway: str | None = None) -> None:
         raise _provider_reuse_failure(name, f"replacement deletion could not be verified ({exc})") from exc
     if remaining is not None:
         details = (result.stderr or result.stdout).strip()
+        sandboxes = _parse_attached_sandboxes(details)
+        if sandboxes:
+            raise ProviderPinnedError(
+                name,
+                sandboxes,
+                "The gateway refused to delete it because those sandboxes pin it.",
+            )
         reason = "the existing provider is pinned or the gateway refused to delete it"
         if details:
             reason = f"{reason}: {details}"
@@ -783,22 +1021,26 @@ def verify_provider_reuse(
     *,
     gateway: str | None = None,
     replace_unpinned: bool = True,
+    adoption: ProviderAdoption | None = None,
 ) -> bool:
     """Verify a provider matches ``identity`` before shared state changes.
 
     Returns ``False`` when no provider exists (or an unpinned, mismatched
     provider was verified deleted so the caller can recreate it), and ``True``
     when an existing provider's type, credential/config references, endpoints,
-    and identity label all match.
+    and identity label all match — or when a pre-label provider is adopted
+    after its live identity verifies against the request (#357).
 
-    When ``replace_unpinned`` is true (the default), a mismatched provider is
-    deleted first and its absence is verified. That makes a normal endpoint edit
-    or an upgrade of a provider created before identity labels existed work
-    without manual ``openshell provider delete``. If the provider cannot be
-    deleted and verified gone — typically because a running sandbox pins it —
-    :class:`SandboxError` is raised. Callers must run this before writing or
-    importing the provider profile: a failed replacement must leave the running
-    sandbox's profile untouched.
+    When ``replace_unpinned`` is true (the default), a mismatched provider
+    that is not attached to any sandbox is deleted first and its absence is
+    verified. That makes a normal endpoint edit or an upgrade of a provider
+    created before identity labels existed work without manual
+    ``openshell provider delete``. A provider attached to any sandbox is never
+    deleted: attachment is checked up front, and a delete the gateway refused
+    because of attachment raises :class:`ProviderPinnedError` instead of
+    blocking every create on the gateway (#357). Callers must run this before
+    writing or importing the provider profile: a failed replacement must
+    leave the running sandbox's profile untouched.
     """
     if identity is None:
         return False
@@ -809,11 +1051,45 @@ def verify_provider_reuse(
     if existing is None:
         return False
     try:
-        _assert_provider_identity(name, existing, identity)
-    except SandboxError:
+        _assert_provider_identity(name, existing, identity, gateway=gateway, adoption=adoption)
+    except SandboxError as exc:
         if not replace_unpinned:
             raise
-        _delete_provider_verified(name, gateway=gateway)
+        # #357: never attempt to delete a provider a running sandbox pins.
+        # Attachment is checked before the delete; when the check itself
+        # fails, the gateway's own refusal is parsed in the delete path and
+        # still surfaces as ProviderPinnedError.
+        try:
+            attached = provider_attached_sandboxes(name, gateway=gateway)
+        except SandboxError:
+            attached = None
+        if attached:
+            raise ProviderPinnedError(
+                name,
+                attached,
+                f"Its identity could not be verified against this request ({exc}).",
+            ) from exc
+        try:
+            _delete_provider_verified(name, gateway=gateway)
+        except ProviderPinnedError:
+            raise
+        except SandboxError:
+            if attached is None:
+                # The attachment pre-check failed and the delete was refused:
+                # the refusal may name an attachment the pre-check could not
+                # see. Re-check so a pinned provider reports the
+                # non-destructive path instead of a generic failure.
+                try:
+                    rechecked = provider_attached_sandboxes(name, gateway=gateway)
+                except SandboxError:
+                    rechecked = []
+                if rechecked:
+                    raise ProviderPinnedError(
+                        name,
+                        rechecked,
+                        f"Its identity could not be verified against this request ({exc}).",
+                    ) from exc
+            raise
         return False
     return True
 
@@ -995,11 +1271,15 @@ def provider_create(
     from_gcloud_adc: bool = False,
     gateway: str | None = None,
     identity: ProviderIdentity | None = None,
+    adoption: ProviderAdoption | None = None,
 ) -> None:
     env = _cli_env(gateway)
     expected = identity or _provider_identity_from_arguments(provider_type, credential)
     # Delete first so stale credentials are never inherited (upsert semantics).
-    # No-op when the provider does not exist (check=False).
+    # No-op when the provider does not exist (check=False). A provider
+    # attached to running sandboxes is never deleted by this: the gateway
+    # refuses the delete (failed_precondition), and the create below then
+    # verifies the existing object instead of replacing it.
     _run(["openshell", "provider", "delete", name], check=False, capture=True, env=env)
     cmd = ["openshell", "provider", "create", "--name", name, "--type", provider_type]
     cmd += ["--from-gcloud-adc"] if from_gcloud_adc else ["--credential", credential]
@@ -1018,7 +1298,7 @@ def provider_create(
                 raise _provider_reuse_failure(name, f"the existing provider could not be inspected ({exc})") from exc
             if existing is None:
                 raise _provider_reuse_failure(name, "the gateway did not return the existing provider")
-            _assert_provider_identity(name, existing, expected)
+            _assert_provider_identity(name, existing, expected, gateway=gateway, adoption=adoption)
             # The identity only records references, never secret values. A
             # same-reference rotation would otherwise silently stay pinned to
             # the revoked value. Push the current value while the same

@@ -4609,7 +4609,7 @@ class TestProviderOverlapRejection:
         )
         providers_dir = config.config_dir / "providers"
         (providers_dir / "google-vertex-ai.yaml").write_text(
-            yaml.safe_dump({"endpoints": [{"host": "aiplatform.googleapis.com", "port": 443}]})
+            yaml.safe_dump({"endpoints": [{"host": "aiplatform.googleapis.com", "port": 443, "protocol": "rest"}]})
         )
         with pytest.raises(SandboxError, match="aiplatform.googleapis.com:443") as excinfo:
             self._run_create(profile, config, ["vertex-claude"])

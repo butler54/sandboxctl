@@ -7,6 +7,7 @@ import fnmatch
 import json
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
@@ -164,25 +165,167 @@ def _identities_overlap(left: EndpointIdentity, right: EndpointIdentity) -> bool
 
 
 def find_provider_overlap(policy_data: object, provider_rules: dict[str, set[EndpointIdentity]]) -> str | None:
-    """Detect endpoint overlap between composed ``_provider_*`` rules and hand-authored rules (#218).
+    """Strict #218 overlap guard: an error message, or None when no rule overlaps.
+
+    Redundancy (#357 migration friction) is not considered here — use
+    :func:`evaluate_provider_overlap` with provider rule specs when callers
+    can distinguish a semantically identical hand-authored stanza from a
+    conflicting one.
+    """
+    return evaluate_provider_overlap(policy_data, provider_rules).error
+
+
+# Endpoint metadata that must agree exactly between a hand-authored rule and
+# the composed provider rule covering the same endpoint. Absent-versus-present
+# is a conflict: those differences pass the gateway's ambiguity validation yet
+# break clients at runtime (#218, incident 2).
+_ENDPOINT_METADATA_STRICT_KEYS = (
+    "protocol",
+    "enforcement",
+    "tls",
+    "path",
+    "allowed_ips",
+    "allow_encoded_slash",
+    "websocket_credential_rewrite",
+    "persisted_queries",
+    "rules",
+    "deny_rules",
+)
+# Keys compared only when both sides declare them. ``access`` on a composed
+# provider rule scopes the provider's own credential grant (an L7 preset from
+# the provider profile); hand-authored allow rules predate that field and
+# rarely declare it, while every other mismatch stays a hard conflict.
+_ENDPOINT_METADATA_COMPAT_KEYS = ("access",)
+# Rule-level keys compared only when both sides declare them.
+_RULE_METADATA_COMPAT_KEYS = ("binaries",)
+
+
+@dataclass
+class ProviderRuleSpec:
+    """Full endpoint description of one composed ``_provider_*`` rule.
+
+    ``endpoints`` maps each (host, port) identity to its endpoint metadata
+    (protocol, enforcement, tls, path, ...). ``rule_metadata`` carries
+    rule-level settings such as ``binaries``. Used to decide whether a
+    hand-authored rule overlapping the composed rule is *redundant* (same
+    semantics — allowed with a warning, #357) or *conflicting* (rejected,
+    #218).
+    """
+
+    endpoints: dict[EndpointIdentity, dict] = dataclasses.field(default_factory=dict)
+    rule_metadata: dict = dataclasses.field(default_factory=dict)
+
+
+@dataclass
+class ProviderOverlapFinding:
+    """Result of the composed-vs-hand-authored overlap evaluation."""
+
+    error: str | None = None
+    warning: str | None = None
+
+
+def endpoint_metadata(endpoint: dict) -> dict:
+    """Policy-relevant metadata of one endpoint (everything but host/port)."""
+    metadata: dict = {}
+    for key in _ENDPOINT_METADATA_STRICT_KEYS:
+        if key in endpoint:
+            metadata[key] = endpoint[key]
+    for key in _ENDPOINT_METADATA_COMPAT_KEYS:
+        if key in endpoint:
+            metadata[key] = endpoint[key]
+    return metadata
+
+
+def rule_endpoint_specs(rule: dict) -> dict[EndpointIdentity, dict]:
+    """Endpoint identities and metadata covered by one network policy rule.
+
+    Mirrors :func:`_rule_endpoint_identities`: a rule may carry its endpoint
+    inline (L4 shorthand — the rule dict itself supplies the metadata) and/or
+    under an ``endpoints`` list.
+    """
+    endpoints = [rule, *(rule.get("endpoints") if isinstance(rule.get("endpoints"), list) else [])]
+    specs: dict[EndpointIdentity, dict] = {}
+    for endpoint in endpoints:
+        identity = _endpoint_identity(endpoint)
+        if identity is not None and isinstance(endpoint, dict):
+            specs[identity] = endpoint_metadata(endpoint)
+    return specs
+
+
+def _metadata_conflicts(hand_metadata: dict, provider_metadata: dict) -> bool:
+    for key in _ENDPOINT_METADATA_STRICT_KEYS:
+        if (key in hand_metadata) != (key in provider_metadata):
+            return True
+        if key in hand_metadata and hand_metadata[key] != provider_metadata[key]:
+            return True
+    for key in _ENDPOINT_METADATA_COMPAT_KEYS:
+        if key in hand_metadata and key in provider_metadata and hand_metadata[key] != provider_metadata[key]:
+            return True
+    return False
+
+
+def _hand_rule_is_redundant(hand_rule: dict, spec: ProviderRuleSpec) -> bool:
+    """Whether a hand-authored rule is semantically identical to a composed rule.
+
+    True only when the two rules cover exactly the same endpoints (matched as
+    patterns, both directions) and every compared metadata key agrees. A
+    redundant rule is safe to keep but should be removed — the composed
+    ``_provider_*`` rule is authoritative (#357 migration friction item 1).
+    """
+    hand_specs = rule_endpoint_specs(hand_rule)
+    if not hand_specs or not spec.endpoints:
+        return False
+    hand_identities = set(hand_specs)
+    provider_identities = set(spec.endpoints)
+    for hand in hand_identities:
+        if not any(_identities_overlap(hand, provider) for provider in provider_identities):
+            return False
+    for provider in provider_identities:
+        if not any(_identities_overlap(hand, provider) for hand in hand_identities):
+            return False
+    for hand_identity, hand_metadata in hand_specs.items():
+        for provider_identity, provider_metadata in spec.endpoints.items():
+            if not _identities_overlap(hand_identity, provider_identity):
+                continue
+            if _metadata_conflicts(hand_metadata, provider_metadata):
+                return False
+    hand_rule_metadata = {
+        key: hand_rule[key] for key in _RULE_METADATA_COMPAT_KEYS if key in hand_rule and isinstance(hand_rule, dict)
+    }
+    for key, value in hand_rule_metadata.items():
+        if key in spec.rule_metadata and spec.rule_metadata[key] != value:
+            return False
+    return True
+
+
+def evaluate_provider_overlap(
+    policy_data: object,
+    provider_rules: dict[str, set[EndpointIdentity]],
+    provider_rule_specs: dict[str, ProviderRuleSpec] | None = None,
+) -> ProviderOverlapFinding:
+    """Evaluate endpoint overlap between composed ``_provider_*`` and hand rules.
 
     ``provider_rules`` maps composed rule names (``_provider_<id>``) to the
     (host, port) identities they cover — either composed locally at create
     time or read back from a sandbox's effective policy at sync time. Any
-    endpoint shared with a non-``_provider_`` rule in ``policy_data`` is an
-    error regardless of whether explicit metadata values conflict: L4-vs-REST
-    and absent-vs-present metadata differences pass the gateway's ambiguity
-    validation yet break clients at runtime (issue #218, incident 2).
+    endpoint shared with a non-``_provider_`` rule in ``policy_data`` is a
+    conflict regardless of whether explicit metadata values conflict: L4-vs-
+    REST and absent-vs-present metadata differences pass the gateway's
+    ambiguity validation yet break clients at runtime (issue #218, incident
+    2) — unless ``provider_rule_specs`` proves the hand-authored rule is
+    semantically identical to the composed one, in which case it is reported
+    as redundant (a warning recommending removal, #357 migration friction).
 
     Hosts and ports are matched as patterns: the gateway accepts glob hosts
     (e.g. ``*-aiplatform.googleapis.com``), and an exact set intersection
     would silently miss a hand-authored rule covered by such a pattern.
 
-    Returns an actionable message, or None when no rule overlaps.
+    Returns a finding carrying at most one of an actionable error or a
+    redundancy warning; both are None when no rule overlaps.
     """
     network_policies = policy_data.get("network_policies", {}) if isinstance(policy_data, dict) else {}
     if not isinstance(network_policies, dict):
-        return None
+        return ProviderOverlapFinding()
     for provider_rule, identities in provider_rules.items():
         if not identities:
             continue
@@ -206,13 +349,26 @@ def find_provider_overlap(policy_data: object, provider_rules: dict[str, set[End
                     if hand_host == host and str(hand_port) == str(port)
                     else f" (provider pattern {pattern[0]}:{pattern[1]})"
                 )
-                return (
-                    f"network policy rule '{name}' overlaps composed provider rule "
-                    f"'{provider_rule}' on {host}:{port}{detail}. Composed _provider_* rules are "
-                    "authoritative for provider egress — remove the hand-authored "
-                    f"'{name}' rule from the profile policy"
+                spec = provider_rule_specs.get(provider_rule) if provider_rule_specs is not None else None
+                if spec is not None and _hand_rule_is_redundant(rule, spec):
+                    return ProviderOverlapFinding(
+                        warning=(
+                            f"network policy rule '{name}' duplicates composed provider rule "
+                            f"'{provider_rule}' on {host}:{port}{detail}. The hand-authored rule is "
+                            "redundant — composed _provider_* rules are authoritative for provider "
+                            f"egress; remove the '{name}' rule from the profile policy (see "
+                            "docs/configuration/credentials.md, 'Provider egress and trusted records')"
+                        )
+                    )
+                return ProviderOverlapFinding(
+                    error=(
+                        f"network policy rule '{name}' overlaps composed provider rule "
+                        f"'{provider_rule}' on {host}:{port}{detail}. Composed _provider_* rules are "
+                        "authoritative for provider egress — remove the hand-authored "
+                        f"'{name}' rule from the profile policy"
+                    )
                 )
-    return None
+    return ProviderOverlapFinding()
 
 
 def effective_provider_rules(sandbox_name: str) -> dict[str, set[EndpointIdentity]]:
@@ -261,6 +417,57 @@ def effective_provider_rules(sandbox_name: str) -> dict[str, set[EndpointIdentit
         for name, rule in network_policies.items()
         if name.startswith("_provider_") and isinstance(rule, dict)
     }
+
+
+def effective_provider_rule_specs(sandbox_name: str) -> dict[str, ProviderRuleSpec]:
+    """Full specs of a sandbox's composed ``_provider_*`` rules (sync path).
+
+    Like :func:`effective_provider_rules` but carries endpoint metadata, so
+    the #357 redundancy check can distinguish a hand-authored rule that is
+    semantically identical to the composed rule from a conflicting one.
+    Fails closed on read/parse problems exactly like the identity-only
+    variant.
+    """
+    try:
+        output = osh.policy_get_full(sandbox_name)
+    except OSError as exc:
+        msg = (
+            f"could not read the effective policy for sandbox '{sandbox_name}' "
+            f"(policy get --full failed: {exc}); refusing to sync without the "
+            "composed provider rules — retry, or run 'sandboxctl doctor'"
+        )
+        raise PolicyReadError(msg) from exc
+    if not isinstance(output, str) or not output.strip():
+        msg = (
+            f"could not read the effective policy for sandbox '{sandbox_name}' "
+            "(policy get --full returned no output); refusing to sync without "
+            "the composed provider rules — retry, or run 'sandboxctl doctor'"
+        )
+        raise PolicyReadError(msg)
+    try:
+        effective = json.loads(output)["policy"]
+    except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        msg = (
+            f"could not parse the effective policy for sandbox '{sandbox_name}' "
+            "(policy get --full returned invalid JSON); refusing to sync without "
+            "the composed provider rules — retry, or run 'sandboxctl doctor'"
+        )
+        raise PolicyReadError(msg) from exc
+    network_policies = effective.get("network_policies") if isinstance(effective, dict) else None
+    if not isinstance(network_policies, dict):
+        msg = (
+            f"could not determine the composed provider rules from the effective policy "
+            f"for sandbox '{sandbox_name}' (policy get --full had no network_policies "
+            "mapping); refusing to sync — retry, or run 'sandboxctl doctor'"
+        )
+        raise PolicyReadError(msg)
+    specs: dict[str, ProviderRuleSpec] = {}
+    for name, rule in network_policies.items():
+        if not name.startswith("_provider_") or not isinstance(rule, dict):
+            continue
+        rule_metadata = {key: rule[key] for key in _RULE_METADATA_COMPAT_KEYS if key in rule}
+        specs[name] = ProviderRuleSpec(endpoints=rule_endpoint_specs(rule), rule_metadata=rule_metadata)
+    return specs
 
 
 def _binary_path(entry: object) -> str | None:
@@ -759,14 +966,17 @@ def fix_policy_drift(sandbox_name: str, config: SandboxctlConfig) -> FixResult:
     # Fail closed before reloading: a hand-authored rule that overlaps a
     # composed _provider_* rule passes the gateway's ambiguity validation when
     # the metadata differs subtly (L4 vs REST, absent vs present) yet breaks
-    # clients at runtime (#218).
+    # clients at runtime (#218). A rule that is semantically identical to the
+    # composed one is redundant, not conflicting: it is reported so the
+    # profile can be cleaned up, but does not block the reload (#357).
     try:
         provider_rules = effective_provider_rules(sandbox_name)
+        provider_specs = effective_provider_rule_specs(sandbox_name)
     except PolicyReadError as exc:
         return FixResult(False, "Policy drift", f"policy reload refused: {exc}")
-    overlap = find_provider_overlap(desired, provider_rules)
-    if overlap:
-        return FixResult(False, "Policy drift", f"policy reload rejected: {overlap}")
+    overlap = evaluate_provider_overlap(desired, provider_rules, provider_specs)
+    if overlap.error:
+        return FixResult(False, "Policy drift", f"policy reload rejected: {overlap.error}")
     try:
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "policy.yaml"
@@ -778,4 +988,9 @@ def fix_policy_drift(sandbox_name: str, config: SandboxctlConfig) -> FixResult:
     verified = policy_drift_state(sandbox_name, profile_name, config)
     if verified.status != "current":
         return FixResult(False, "Policy drift", "policy reload verification failed")
-    return FixResult(True, "Policy drift", "network policy reloaded")
+    # A redundant hand-authored stanza does not block the reload, but the
+    # finding is surfaced so the profile can be cleaned up (#357).
+    details = "network policy reloaded"
+    if overlap.warning:
+        details = f"{details}; warning: {overlap.warning}"
+    return FixResult(True, "Policy drift", details)

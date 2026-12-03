@@ -6,22 +6,27 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import typer
 
+from sandboxctl import openshell as osh
 from sandboxctl.config import SandboxctlConfig, ensure_config_dir, find_vscode_bin, resolved_custom_providers
 from sandboxctl.credentials import get_credential, store_credential
 from sandboxctl.openshell import (
+    PROVIDER_IDENTITY_LABEL,
     gateway_status,
     provider_create,
-    provider_delete,
     provider_identity_from_adc_profile,
     provider_identity_from_profile,
     provider_profile_import,
     settings_set,
+    verify_provider_identity,
     verify_provider_reuse,
 )
 from sandboxctl.profile import list_profiles, load_profile
+from sandboxctl.provider_adoption import AdoptionRecordError, adoption_context
+from sandboxctl.provider_adoption import record as record_adoption
 from sandboxctl.provider_profiles import (
     GITHUB_PROFILE,
     GOOGLE_VERTEX_AI_PROFILE,
@@ -29,6 +34,10 @@ from sandboxctl.provider_profiles import (
     kebab_provider_id,
     reserved_provider_name_collisions,
 )
+
+if TYPE_CHECKING:
+    from sandboxctl.create import ProviderPlan
+    from sandboxctl.models import Profile
 
 
 def _check_prerequisites() -> None:
@@ -334,6 +343,10 @@ def _setup_providers(config: SandboxctlConfig, github_token: str | None) -> None
     typer.echo("\n--- Providers ---")
 
     reserved_custom_ids = _reserved_setup_provider_ids(config)
+    # #357: setup adopts pre-label providers whose live identity matches
+    # instead of demanding their deletion, and never deletes a provider a
+    # running sandbox pins.
+    adoption = adoption_context(config, None)
 
     settings_set("providers_v2_enabled", "true")
     typer.echo("  providers_v2_enabled: true")
@@ -348,7 +361,7 @@ def _setup_providers(config: SandboxctlConfig, github_token: str | None) -> None
         # (GOOGLE_VERTEX_AI_TOKEN), not the service-account token key. A
         # pinned provider created here must be verifiable by create.
         vertex_identity = provider_identity_from_adc_profile("google-vertex-ai", GOOGLE_VERTEX_AI_PROFILE)
-        verify_provider_reuse("vertex-claude", vertex_identity)
+        verify_provider_reuse("vertex-claude", vertex_identity, adoption=adoption)
         yaml_path = _write_vertex_provider_yaml(config.config_dir)
         provider_profile_import(yaml_path, "google-vertex-ai")
         provider_create("vertex-claude", "google-vertex-ai", from_gcloud_adc=True, identity=vertex_identity)
@@ -357,10 +370,9 @@ def _setup_providers(config: SandboxctlConfig, github_token: str | None) -> None
 
     if github_token:
         github_identity = provider_identity_from_profile("github", ("GITHUB_TOKEN",), GITHUB_PROFILE)
-        verify_provider_reuse("github", github_identity)
+        verify_provider_reuse("github", github_identity, adoption=adoption)
         yaml_path = _write_github_provider_yaml(config.config_dir)
         provider_profile_import(yaml_path, "github")
-        provider_delete("github")
         provider_create("github", "github", f"GITHUB_TOKEN={github_token}", identity=github_identity)
         typer.echo("  github: configured")
 
@@ -389,10 +401,9 @@ def _setup_providers(config: SandboxctlConfig, github_token: str | None) -> None
                 gateway_id, provider.display_name, provider.base_url, provider.api_key_env
             )
             custom_identity = provider_identity_from_profile(gateway_id, (provider.api_key_env,), content)
-            verify_provider_reuse(gateway_id, custom_identity)
+            verify_provider_reuse(gateway_id, custom_identity, adoption=adoption)
             yaml_path = _write_custom_provider_yaml(config.config_dir, gateway_id, content)
             provider_profile_import(yaml_path, gateway_id)
-            provider_delete(gateway_id)
             provider_create(
                 gateway_id,
                 gateway_id,
@@ -400,6 +411,147 @@ def _setup_providers(config: SandboxctlConfig, github_token: str | None) -> None
                 identity=custom_identity,
             )
             typer.echo(f"  {provider_id}: configured (provider: {gateway_id})")
+
+
+def _adoption_candidate_plans(config: SandboxctlConfig) -> list[ProviderPlan]:
+    """Provider plans whose gateway identities adoption should verify.
+
+    The canonical plan (no profile/agent context) plus every profile's plan —
+    agent-scoped names (pi's versioned ids) name distinct gateway providers,
+    so each spelling must be adopted on its own. Duplicated names (the same
+    provider planned by several profiles) are collapsed to the first plan.
+    """
+    from sandboxctl.create import plan_providers
+
+    candidates: list[ProviderPlan] = []
+    seen: set[str] = set()
+    profiles: list[Profile | None] = [None]
+    profiles.extend(
+        profile
+        for profile in (_load_profile_quietly(name, config) for name in list_profiles(config))
+        if profile is not None
+    )
+    for profile in profiles:
+        try:
+            plans = plan_providers(config, profile=profile)
+        except Exception:  # noqa: BLE001, S112 — a broken profile must not block adoption
+            continue
+        for plan in plans:
+            if plan.skip_message or plan.name in seen:
+                continue
+            seen.add(plan.name)
+            candidates.append(plan)
+    return candidates
+
+
+def _load_profile_quietly(name: str, config: SandboxctlConfig) -> Profile | None:
+    try:
+        return load_profile(name, config)
+    except Exception:  # noqa: BLE001 — unreadable profiles are skipped
+        return None
+
+
+def run_provider_adoption(config: SandboxctlConfig, gateway_key: str | None = None) -> int:
+    """Adopt existing gateway providers non-destructively (#357).
+
+    Verifies every configured provider identity against the live gateway and
+    records a trusted identity for providers that predate the versioned
+    label scheme, so their reconciliation reuses them instead of demanding a
+    deletion the gateway refuses while sandboxes pin the provider. Nothing is
+    ever deleted: providers that cannot be verified are reported with the
+    mismatch reasons for the operator to fix.
+
+    Returns the number of providers that still mismatch.
+    """
+    from sandboxctl.create import _provider_plan_identity
+
+    gateway: str | None = None
+    if gateway_key:
+        from sandboxctl.gateways import resolve_openshell_name
+
+        gateway = resolve_openshell_name(config, gateway_key)
+
+    typer.echo("=" * 40)
+    typer.echo("sandboxctl setup --adopt-providers")
+    typer.echo("=" * 40)
+    typer.echo(
+        "Verifying configured providers against the live gateway and recording\n"
+        "trusted identities for pre-2.x providers. Nothing is deleted or replaced."
+    )
+
+    plans = _adoption_candidate_plans(config)
+    if not plans:
+        typer.echo("\nNo provider identities are configured; nothing to adopt.")
+        return 0
+
+    adoption = adoption_context(config, gateway)
+    failures = 0
+    for plan in plans:
+        identity = _provider_plan_identity(plan)
+        if identity is None:
+            typer.echo(f"  {plan.name}: no verifiable identity is planned for this provider, skipped")
+            continue
+        try:
+            existing = osh.provider_read(plan.name, gateway=gateway)
+        except osh.SandboxError as exc:
+            typer.echo(f"  {plan.name}: could not be read from the gateway ({exc}); NOT modified")
+            failures += 1
+            continue
+        if existing is None:
+            typer.echo(f"  {plan.name}: not present on the gateway (it will be created on the next create)")
+            continue
+        labels = existing.get("labels")
+        recorded = labels.get(PROVIDER_IDENTITY_LABEL) if isinstance(labels, dict) else None
+        if isinstance(recorded, str) and recorded == identity.digest():
+            typer.echo(f"  {plan.name}: already trusted (identity label matches)")
+            continue
+        try:
+            # Live verification (type/credential/config references plus the
+            # gateway's live provider profile endpoints) records the trusted
+            # identity on success; it never deletes or replaces anything.
+            verified, problems = verify_provider_identity(plan.name, identity, gateway=gateway, adoption=adoption)
+        except osh.SandboxError as exc:
+            typer.echo(f"  {plan.name}: could not be verified against the live gateway ({exc}); NOT modified")
+            failures += 1
+            continue
+        if not verified:
+            typer.echo(f"  {plan.name}: MISMATCH — left untouched, nothing was deleted:")
+            for problem in problems:
+                typer.echo(f"    - {problem}")
+            typer.echo(
+                "    Correct the provider configuration (or remove the sandboxes pinning it), "
+                "then re-run 'sandboxctl setup --adopt-providers'."
+            )
+            failures += 1
+            continue
+        try:
+            attached = osh.provider_attached_sandboxes(plan.name, gateway=gateway)
+        except osh.SandboxError:
+            attached = []
+        try:
+            # Re-record with the pinning sandboxes as evidence (the record
+            # written during verification carries the digest already).
+            record_adoption(config, gateway, plan.name, identity.digest(), attached_sandboxes=attached)
+        except AdoptionRecordError as exc:
+            typer.echo(f"  {plan.name}: verified, but the adoption record could not be written ({exc})")
+            failures += 1
+            continue
+        if attached:
+            typer.echo(
+                f"  {plan.name}: adopted — live identity verified and recorded as trusted "
+                f"(pinned by: {', '.join(attached)})"
+            )
+        else:
+            typer.echo(f"  {plan.name}: adopted — live identity verified and recorded as trusted")
+
+    typer.echo("\n" + "=" * 40)
+    if failures:
+        typer.echo(f"{failures} provider(s) could not be adopted; nothing was deleted or replaced.")
+        typer.echo("Fix the reported mismatches, then re-run 'sandboxctl setup --adopt-providers'.")
+    else:
+        typer.echo("Adoption complete; nothing was deleted or replaced.")
+    typer.echo("=" * 40)
+    return failures
 
 
 def _setup_mlflow(config: SandboxctlConfig) -> None:

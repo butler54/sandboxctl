@@ -772,7 +772,18 @@ class TestPolicySyncProviderOverlap:
     _OVERLAPPING = json.dumps(
         {
             "policy": {
-                "network_policies": {"_provider_matilda": {"endpoints": [{"host": "matilda.example.com", "port": 443}]}}
+                "network_policies": {
+                    "_provider_matilda": {
+                        "endpoints": [
+                            {
+                                "host": "matilda.example.com",
+                                "port": 443,
+                                "protocol": "rest",
+                                "enforcement": "enforce",
+                            }
+                        ]
+                    }
+                }
             }
         }
     )
@@ -884,7 +895,16 @@ class TestPolicySyncProviderOverlap:
             {
                 "policy": {
                     "network_policies": {
-                        "_provider_vertex-claude": {"endpoints": [{"host": "*-aiplatform.googleapis.com", "port": 443}]}
+                        "_provider_vertex-claude": {
+                            "endpoints": [
+                                {
+                                    "host": "*-aiplatform.googleapis.com",
+                                    "port": 443,
+                                    "protocol": "rest",
+                                    "enforcement": "enforce",
+                                }
+                            ]
+                        }
                     }
                 }
             }
@@ -899,3 +919,38 @@ class TestPolicySyncProviderOverlap:
         assert "_provider_vertex-claude" in result.details
         assert re.search(r"us-central1-aiplatform\.googleapis\.com:443", result.details)
         policy_set.assert_not_called()
+
+
+class TestPolicySyncRedundantStanza:
+    """#357: a hand-authored stanza identical to the composed rule warns, not blocks."""
+
+    def test_sync_with_redundant_stanza_reloads_with_warning(self, tmp_path: Path) -> None:
+        config = _config_with_policy(tmp_path)
+        endpoint = {
+            "host": "matilda.example.com",
+            "port": 443,
+            "protocol": "rest",
+            "enforcement": "enforce",
+        }
+        (tmp_path / "profiles" / "dev" / "policy.yaml").write_text(
+            "network_policies:\n"
+            "  matilda:\n"
+            "    endpoints:\n"
+            "      - host: matilda.example.com\n"
+            "        port: 443\n"
+            "        protocol: rest\n"
+            "        enforcement: enforce\n"
+        )
+        composed_full = json.dumps({"policy": {"network_policies": {"_provider_matilda": {"endpoints": [endpoint]}}}})
+        # The post-reload active policy: exactly the rendered profile policy.
+        desired = json.dumps({"policy": {"network_policies": {"matilda": {"endpoints": [endpoint]}}}})
+        with (
+            patch("sandboxctl.policy.osh.policy_get_base", side_effect=[_DRIFTED, desired, desired]),
+            patch("sandboxctl.policy.osh.policy_get_full", return_value=composed_full),
+            patch("sandboxctl.policy.osh.policy_set") as policy_set,
+        ):
+            result = fix_policy_drift("dev", config)
+        assert result.success
+        policy_set.assert_called_once()
+        assert "redundant" in result.details
+        assert "_provider_matilda" in result.details

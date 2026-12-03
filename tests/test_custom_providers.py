@@ -1343,7 +1343,6 @@ class TestSetupCmdProviders:
             patch("sandboxctl.setup_cmd.settings_set"),
             patch("sandboxctl.setup_cmd.verify_provider_reuse", return_value=False),
             patch("sandboxctl.setup_cmd.provider_profile_import", side_effect=fake_import),
-            patch("sandboxctl.setup_cmd.provider_delete") as mock_delete,
             patch("sandboxctl.setup_cmd.provider_create", side_effect=fake_create) as mock_create,
             patch("sandboxctl.setup_cmd.get_credential", return_value="sk-custom"),
             patch("sandboxctl.setup_cmd.typer.echo") as mock_echo,
@@ -1351,7 +1350,6 @@ class TestSetupCmdProviders:
             _setup_providers(config, None)
 
         assert order.index(("import", "my-llm")) < order.index(("create", "my-llm"))
-        mock_delete.assert_called_once_with("my-llm")
         mock_create.assert_called_once_with("my-llm", "my-llm", "MY_LLM_API_KEY=sk-custom", identity=ANY)
         assert (tmp_path / "providers" / "my-llm.yaml").exists()
         assert any("my-llm: configured" in str(call) for call in mock_echo.call_args_list)
@@ -1488,7 +1486,6 @@ class TestReservedGatewayProviderNames:
             patch("sandboxctl.setup_cmd.typer.echo") as mock_echo,
             patch("sandboxctl.setup_cmd.settings_set") as mock_settings,
             patch("sandboxctl.setup_cmd.provider_profile_import") as mock_import,
-            patch("sandboxctl.setup_cmd.provider_delete") as mock_delete,
             patch("sandboxctl.setup_cmd.provider_create") as mock_create,
             patch("sandboxctl.setup_cmd.get_credential", return_value="token"),
         ):
@@ -1496,7 +1493,6 @@ class TestReservedGatewayProviderNames:
 
         mock_settings.assert_called_once_with("providers_v2_enabled", "true")
         mock_import.assert_not_called()
-        mock_delete.assert_not_called()
         mock_create.assert_not_called()
         assert any("reserved" in str(call) for call in mock_echo.call_args_list)
         assert not (tmp_path / "providers").exists()
@@ -1525,7 +1521,6 @@ class TestReservedGatewayProviderNames:
             patch("sandboxctl.setup_cmd.typer.echo") as mock_echo,
             patch("sandboxctl.setup_cmd.settings_set"),
             patch("sandboxctl.setup_cmd.provider_profile_import") as mock_import,
-            patch("sandboxctl.setup_cmd.provider_delete") as mock_delete,
             patch("sandboxctl.setup_cmd.provider_create") as mock_create,
             patch("sandboxctl.setup_cmd.verify_provider_reuse", return_value=False),
             patch("sandboxctl.setup_cmd.get_credential", side_effect=credential_for),
@@ -1533,7 +1528,6 @@ class TestReservedGatewayProviderNames:
             _setup_providers(config, None)
 
         assert any("github: reserved" in str(call) for call in mock_echo.call_args_list)
-        mock_delete.assert_called_once_with("my-llm")
         mock_import.assert_called_once()
         assert mock_import.call_args.args[1] == "my-llm"
         mock_create.assert_called_once_with("my-llm", "my-llm", "MY_LLM_API_KEY=sk-custom", identity=ANY)

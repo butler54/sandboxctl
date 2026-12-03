@@ -63,10 +63,12 @@ from sandboxctl.models import SUPPORTED_AGENTS
 
 if TYPE_CHECKING:
     from sandboxctl.config import SandboxctlConfig
+    from sandboxctl.herdr_workspace import HerdrWorkspaceState
 
 __all__ = [
     "HERDR_AGENT_VAR",
     "HERDR_ENV_VAR",
+    "HERDR_SESSION_VAR",
     "HerdrCockpitError",
     "SHELL_PANE_DIRECTION",
     "SHELL_PANE_RATIO",
@@ -74,6 +76,7 @@ __all__ = [
     "ensure_herdr_server",
     "herdr_agent_hint",
     "herdr_agent_open_flag",
+    "inpane_herdr_client",
     "open_herdr_cockpit",
     "shell_pane_command",
 ]
@@ -83,6 +86,11 @@ HERDR_ENV_VAR = "HERDR_ENV"
 
 #: The agent-kind hint herdr's detection reads from the wrapper process env.
 HERDR_AGENT_VAR = "HERDR_AGENT"
+
+#: The session name herdr exposes to panes, when it exposes one. Honoured
+#: for in-pane opens so ``pane split --current`` reaches the server that
+#: owns the current pane; unset means herdr's default session.
+HERDR_SESSION_VAR = "HERDR_SESSION"
 
 #: Legacy agent kinds herdr detects that profiles cannot select (yet):
 #: Claude Code remains an explicit ``--claude-only`` launch mode.
@@ -106,6 +114,19 @@ _PANE_SAFE_TOKEN = re.compile(r"[A-Za-z0-9._-]+\Z")
 #: pane's ``.zshrc`` may still be initializing when the split returns.
 _PANE_SHELL_WAIT_SECONDS = 5.0
 _PANE_SHELL_POLL_INTERVAL = 0.1
+
+#: How long to wait for the auto-started server to answer as ready: the
+#: start command returning only proves it was accepted, never that the
+#: server came up, so readiness is re-read as data until this window ends.
+_SERVER_READY_WAIT_SECONDS = 5.0
+_SERVER_READY_POLL_INTERVAL = 0.1
+
+#: Pane-run failures worth exactly one retry: the pane shell was not ready
+#: for input yet (herdr's own ``pane_not_ready`` signal) or the pane had
+#: not finished registering when the split returned (``pane_not_found``).
+#: Everything else — timeouts, syntax errors, unparsable output — is not
+#: transient and propagates immediately.
+_PANE_RUN_RETRYABLE_CODES = frozenset({"pane_not_ready", "pane_not_found"})
 
 
 class HerdrCockpitError(Exception):
@@ -146,12 +167,15 @@ def herdr_agent_open_flag(agent: str) -> str | None:
 def agent_pane_command(name: str, agent: str, *, new_session: bool = False) -> list[str]:
     """The agent pane's wrapper command (typed into the pane's shell).
 
-    ``HERDR_AGENT`` is an inline shell assignment on this one command — the
-    only place it exists — so herdr's exec-time env detection sees it while
-    nothing is ever exported or persisted. The full ``sandboxctl open``
+    ``HERDR_AGENT`` must reach the host-side ``sandboxctl`` process's
+    exec-time environment — the only place it ever exists — so the command
+    is prefixed with ``env``: that works whether herdr *types* the line
+    into the pane's shell (the shell runs ``env(1)``) or *execs* the argv
+    directly (``execvp`` of ``env`` sets the variable for the child).
+    Nothing is ever exported or persisted. The full ``sandboxctl open``
     runs inside the pane (health check, session resume, fallbacks included).
     """
-    command = [f"{HERDR_AGENT_VAR}={herdr_agent_hint(agent)}", "sandboxctl", "open", name]
+    command = ["env", f"{HERDR_AGENT_VAR}={herdr_agent_hint(agent)}", "sandboxctl", "open", name]
     flag = herdr_agent_open_flag(agent)
     if flag is not None:
         command.append(flag)
@@ -194,9 +218,11 @@ def ensure_herdr_server(client: HerdrClient, *, echo: Callable[[str], None] = ty
     An absent binary or a below-floor version propagates as
     :class:`~sandboxctl.herdr.HerdrError` with install/upgrade guidance
     (never an auto-install). A down server is auto-started on the cockpit
-    session and readiness is re-read as *data* (``server_status``); a start
-    that fails, or a server that never comes up, is an actionable error.
-    Exit codes are never branched on (#313).
+    session and readiness is re-read as *data* in a bounded poll — the
+    start command returning only proves it was accepted, so a server that
+    takes a moment to bind its socket is waited for, and only a server
+    that never answers within the window is an error. Exit codes are
+    never branched on (#313).
     """
     from sandboxctl.herdr_workspace import HERDR_COCKPIT_SESSION
 
@@ -212,14 +238,41 @@ def ensure_herdr_server(client: HerdrClient, *, echo: Callable[[str], None] = ty
             f"could not start the herdr server ({exc.code}: {exc.message}) — "
             f"start it manually with `herdr --session {HERDR_COCKPIT_SESSION} server start` and retry"
         ) from exc
-    status = client.server_status()
-    if not status.running:
-        raise HerdrCockpitError(
-            "the herdr server did not come up after "
-            f"`herdr --session {HERDR_COCKPIT_SESSION} server start` (status: {status.status}) — "
-            "start it manually and retry"
-        )
-    return version
+    deadline = time.monotonic() + _SERVER_READY_WAIT_SECONDS
+    failure = ""
+    while True:
+        try:
+            status = client.server_status()
+            if status.running:
+                return version
+            failure = f"status: {status.status}"
+        except HerdrError as exc:
+            # The socket may not exist yet while the server is coming up;
+            # only the deadline turns this into an error.
+            failure = f"{exc.code}: {exc.message}"
+        if time.monotonic() >= deadline:
+            raise HerdrCockpitError(
+                f"the herdr server did not come up within {_SERVER_READY_WAIT_SECONDS:.0f}s after "
+                f"`herdr --session {HERDR_COCKPIT_SESSION} server start` ({failure}) — "
+                "start it manually and retry"
+            )
+        time.sleep(_SERVER_READY_POLL_INTERVAL)
+
+
+def inpane_herdr_client() -> HerdrClient:
+    """The client for an open invoked *inside* a herdr pane.
+
+    ``HERDR_ENV=1`` means sandboxctl is running in one of the user's herdr
+    panes, so ``pane split --current`` must resolve against the server
+    that owns that pane — the user's session, **not** the cockpit session.
+    The client is therefore session-less (herdr's default socket) unless
+    herdr exposes the pane's session as ``HERDR_SESSION``, in which case
+    that session is used. The server is necessarily up — sandboxctl is
+    running inside one of its panes — so no availability gating runs.
+    """
+    from sandboxctl.herdr import CliHerdrClient
+
+    return CliHerdrClient(session=os.environ.get(HERDR_SESSION_VAR) or None)
 
 
 # ---------------------------------------------------------------------------
@@ -251,8 +304,8 @@ def _wait_for_pane_shell(client: HerdrClient, pane: str) -> None:
                 raise
         if time.monotonic() >= deadline:
             raise HerdrCockpitError(
-                f"pane {pane}'s shell did not come up within {_PANE_SHELL_WAIT_SECONDS:.0f}s — "
-                "the cockpit was not finished; re-run `sandboxctl open <name> --herdr`"
+                f"pane {pane}'s shell did not become ready within {_PANE_SHELL_WAIT_SECONDS:.0f}s "
+                "(herdr reports the pane's process not alive)"
             )
         time.sleep(_PANE_SHELL_POLL_INTERVAL)
 
@@ -264,15 +317,23 @@ def _pane_run_checked(
     *,
     echo: Callable[[str], None] = typer.echo,
 ) -> None:
-    """Run a command in a pane: wait for the shell, check the result, retry once."""
+    """Run a command in a pane: wait for the shell, check the result, retry once.
+
+    Only the transient failures in :data:`_PANE_RUN_RETRYABLE_CODES` are
+    retried — a pane that was not ready for input yet. Timeouts, syntax
+    errors, and unparsable output are not transient and propagate
+    immediately; a silently missing pane command is a broken cockpit, not
+    a warning.
+    """
     _wait_for_pane_shell(client, pane)
     try:
         client.pane_run(pane, command)
     except HerdrError as exc:
-        echo(f"  pane run into {pane} failed once ({exc.code}: {exc.message}); retrying after the shell settles...")
+        if exc.code not in _PANE_RUN_RETRYABLE_CODES:
+            raise
+        echo(f"  pane run into {pane} was not ready ({exc.code}); retrying after the shell settles...")
         _wait_for_pane_shell(client, pane)
-        # A second failure propagates loudly: a silently missing pane
-        # command is a broken cockpit, not a warning.
+        # A second failure propagates loudly.
         client.pane_run(pane, command)
 
 
@@ -329,35 +390,67 @@ def open_herdr_cockpit(
     :class:`~sandboxctl.herdr_workspace.HerdrIdentityError` /
     :class:`~sandboxctl.associations.AssociationStoreError` with actionable
     messages — callers turn them into CLI failures.
+
+    A cockpit is only reported ready after both pane commands were
+    confirmed launched (the ``cockpit_ready`` mapping flag): a build that
+    fails is released (close + clear) and raises, so the next open
+    rebuilds instead of focusing a workspace whose panes never started.
     """
     hint = herdr_agent_hint(agent)
+    if inpane is None:
+        inpane = os.environ.get(HERDR_ENV_VAR) == "1"
+    if inpane:
+        # Inside the user's herdr pane: the split must reach the server
+        # that owns that pane (not the cockpit session), and the server is
+        # necessarily up — sandboxctl is running inside one of its panes.
+        if client is None:
+            client = inpane_herdr_client()
+        _open_in_current_pane(name, client, agent=hint, new_session=new_session, echo=echo)
+        return
+
     if client is None:
         from sandboxctl.herdr_workspace import default_herdr_client
 
         client = default_herdr_client()
     ensure_herdr_server(client, echo=echo)
 
-    if inpane is None:
-        inpane = os.environ.get(HERDR_ENV_VAR) == "1"
-    if inpane:
-        _open_in_current_pane(name, client, agent=hint, new_session=new_session, echo=echo)
-        return
-
-    from sandboxctl.herdr_workspace import ensure_herdr_workspace, release_herdr_workspace
+    from sandboxctl.herdr_workspace import (
+        ensure_herdr_workspace,
+        record_herdr_workspace,
+        release_herdr_workspace,
+    )
 
     state = ensure_herdr_workspace(name, config, client=client, no_focus=True)
-    if not state.created and len(state.panes) < 2:
-        # Live but incomplete (an interrupted build): rebuild once so the
-        # cockpit is whole instead of focusing a half-built workspace.
-        echo(f"herdr workspace {state.workspace_id} is incomplete ({len(state.panes)} pane(s)); rebuilding...")
+    if not state.created and not _cockpit_ready(config, state):
+        # Live but never completed (an interrupted build, possibly by an
+        # older sandboxctl): rebuild instead of focusing a cockpit whose
+        # pane commands were never confirmed launched.
+        echo(f"herdr workspace {state.workspace_id} has no completed cockpit; rebuilding...")
         release_herdr_workspace(name, config, client=client)
         state = ensure_herdr_workspace(name, config, client=client, no_focus=True)
-    if state.created:
-        if not state.panes:
-            raise HerdrCockpitError(f"herdr workspace {state.workspace_id} was created without panes")
-        agent_pane, shell_pane = _split_cockpit_panes(client, pane=state.panes[0])
-        _pane_run_checked(client, agent_pane, agent_pane_command(name, hint, new_session=new_session), echo=echo)
-        _pane_run_checked(client, shell_pane, shell_pane_command(name), echo=echo)
+    if not _cockpit_ready(config, state):
+        try:
+            _build_cockpit_panes(name, state, client, agent=hint, new_session=new_session, echo=echo)
+        except (HerdrError, HerdrCockpitError):
+            # Never leave a half-built workspace behind: the next open
+            # would find live panes and report a cockpit that never
+            # launched anything. Release (best-effort — the build failure
+            # is the error that matters) and let it raise.
+            try:
+                release_herdr_workspace(name, config, client=client)
+            except Exception:  # noqa: BLE001, S110 — the build failure is the real error
+                pass
+            raise
+        # Only now — both pane commands confirmed launched — is the cockpit
+        # ready; repeat opens reuse it instead of rebuilding.
+        record_herdr_workspace(
+            config,
+            name,
+            gateway=state.gateway,
+            workspace_id=state.workspace_id,
+            token=state.token,
+            cockpit_ready=True,
+        )
     # Focus last (and only out-of-pane): both panes exist and carry their
     # commands by the time the workspace takes the foreground.
     client.workspace_focus(state.workspace_id)
@@ -365,6 +458,31 @@ def open_herdr_cockpit(
         f"Herdr cockpit for '{name}' ready: workspace {state.workspace_id} focused "
         f"({state.detail}; agent left, sandbox shell right)"
     )
+
+
+def _cockpit_ready(config: SandboxctlConfig, state: HerdrWorkspaceState) -> bool:
+    """Whether the ensured workspace's mapping carries the readiness flag."""
+    from sandboxctl.herdr_workspace import lookup_herdr_workspace
+
+    mapping = lookup_herdr_workspace(config, state.sandbox, gateway=state.gateway)
+    return mapping is not None and mapping.workspace_id == state.workspace_id and mapping.cockpit_ready
+
+
+def _build_cockpit_panes(
+    name: str,
+    state: HerdrWorkspaceState,
+    client: HerdrClient,
+    *,
+    agent: str,
+    new_session: bool,
+    echo: Callable[[str], None],
+) -> None:
+    """Split the fresh workspace and launch both pane commands (agent first)."""
+    if not state.panes:
+        raise HerdrCockpitError(f"herdr workspace {state.workspace_id} was created without panes")
+    agent_pane, shell_pane = _split_cockpit_panes(client, pane=state.panes[0])
+    _pane_run_checked(client, agent_pane, agent_pane_command(name, agent, new_session=new_session), echo=echo)
+    _pane_run_checked(client, shell_pane, shell_pane_command(name), echo=echo)
 
 
 def _open_in_current_pane(
@@ -375,9 +493,16 @@ def _open_in_current_pane(
     new_session: bool,
     echo: Callable[[str], None],
 ) -> None:
-    """Split the current pane into the cockpit: no workspace, no mapping, no focus."""
+    """Split the current pane into the cockpit: no workspace, no mapping, no focus.
+
+    The current pane is busy running this very command, so its (agent)
+    command is typed **last**, after the fresh shell pane's — the pane's
+    shell only consumes the line after sandboxctl exits. That reliance on
+    the shell consuming queued input is unverified against a live herdr
+    and is on #319's live smoke checklist.
+    """
     echo(f"Splitting the current herdr pane into a cockpit for '{name}' (agent: {agent})...")
     agent_pane, shell_pane = _split_cockpit_panes(client, current=True)
-    _pane_run_checked(client, agent_pane, agent_pane_command(name, agent, new_session=new_session), echo=echo)
     _pane_run_checked(client, shell_pane, shell_pane_command(name), echo=echo)
+    _pane_run_checked(client, agent_pane, agent_pane_command(name, agent, new_session=new_session), echo=echo)
     echo(f"Herdr cockpit for '{name}' ready in the current pane (agent left, sandbox shell right)")

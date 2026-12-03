@@ -26,6 +26,10 @@ deterministic by binding it to ``(gateway, sandbox name)``:
   :func:`release_herdr_workspace` is the best-effort hook behind
   ``delete``/``restart``: close the workspace, clear the mapping, and
   never fail the sandbox operation when herdr is absent.
+- **Build completion**: the mapping carries a ``cockpit_ready`` flag,
+  written only after the cockpit's pane commands were confirmed launched
+  (#314). A live workspace without it is an interrupted build — rebuilt,
+  never focused as ready.
 
 The gateway scope is the sandbox's *gateway key* — the same identifier the
 association store records (``gateways.lookup_gateway_association``). Callers
@@ -129,6 +133,10 @@ _HERDR_DOWN_CODES = frozenset({HERDR_BINARY_MISSING, "server_not_running", HERDR
 _WORKSPACE_FIELD = "herdr_workspace"
 # Not a secret: the association-store field *name* for the identity token.
 _TOKEN_FIELD = "herdr_token"  # noqa: S105
+# Written only when the cockpit's pane commands were confirmed launched
+# (#314 review): a live workspace without it is rebuilt, never focused as
+# ready — a successful `workspace create` + split alone proves nothing.
+_COCKPIT_READY_FIELD = "herdr_cockpit_ready"
 
 _TOKEN_UNSAFE = re.compile(r"[^A-Za-z0-9_-]")
 
@@ -187,9 +195,9 @@ def resolve_herdr_scope(config: SandboxctlConfig, sandbox_name: str, gateway: st
     return key if key else ACTIVE_GATEWAY_SCOPE
 
 
-def _mapping_fields(scope: str) -> tuple[str, str]:
+def _mapping_fields(scope: str) -> tuple[str, str, str]:
     suffix = f":{scope}" if scope != ACTIVE_GATEWAY_SCOPE else ""
-    return f"{_WORKSPACE_FIELD}{suffix}", f"{_TOKEN_FIELD}{suffix}"
+    return f"{_WORKSPACE_FIELD}{suffix}", f"{_TOKEN_FIELD}{suffix}", f"{_COCKPIT_READY_FIELD}{suffix}"
 
 
 @dataclass(frozen=True)
@@ -198,6 +206,10 @@ class HerdrWorkspaceMapping:
 
     workspace_id: str
     token: str
+    #: Whether the cockpit's pane commands were confirmed launched (#314).
+    #: A live workspace without it is an interrupted build: rebuilt, never
+    #: focused as ready.
+    cockpit_ready: bool = False
 
 
 def record_herdr_workspace(
@@ -207,6 +219,7 @@ def record_herdr_workspace(
     gateway: str | None = None,
     workspace_id: str,
     token: str,
+    cockpit_ready: bool = False,
 ) -> None:
     """Persist the workspace mapping (gateway-scoped) in the association store.
 
@@ -214,19 +227,30 @@ def record_herdr_workspace(
     raises :class:`~sandboxctl.associations.AssociationStoreError` rather
     than being overwritten. Writing a scoped mapping also drops any legacy
     unscoped fields for the sandbox, so only one form ever lingers.
+
+    ``cockpit_ready`` is written only when True (and cleared otherwise), so
+    a re-record after a rebuild can never leave a stale readiness flag
+    next to a fresh workspace id.
     """
     scope = resolve_herdr_scope(config, sandbox_name, gateway)
-    workspace_field, token_field = _mapping_fields(scope)
+    workspace_field, token_field, ready_field = _mapping_fields(scope)
     sandboxes = associations.load(config)
     entry = sandboxes.get(sandbox_name)
     entry = dict(entry) if isinstance(entry, dict) else {}
     entry[workspace_field] = workspace_id
     entry[token_field] = token
+    # The store only accepts string values, so the flag is the literal
+    # "true"; anything else (or absent) reads as not ready.
+    if cockpit_ready:
+        entry[ready_field] = "true"
+    else:
+        entry.pop(ready_field, None)
     if scope != ACTIVE_GATEWAY_SCOPE:
         # Migration-on-write: a legacy unscoped mapping must not linger
         # next to the scoped one and be re-adopted later.
         entry.pop(_WORKSPACE_FIELD, None)
         entry.pop(_TOKEN_FIELD, None)
+        entry.pop(_COCKPIT_READY_FIELD, None)
     sandboxes[sandbox_name] = entry
     associations.store(config, sandboxes)
 
@@ -249,7 +273,7 @@ def lookup_herdr_workspace(
     duplicating it under a second scope.
     """
     scope = resolve_herdr_scope(config, sandbox_name, gateway)
-    workspace_field, token_field = _mapping_fields(scope)
+    workspace_field, token_field, ready_field = _mapping_fields(scope)
     sandboxes = associations.load(config)
     entry = sandboxes.get(sandbox_name)
     if not isinstance(entry, dict):
@@ -261,7 +285,11 @@ def lookup_herdr_workspace(
             # The token is deterministic; recompute it rather than treating
             # a partially written record as "no workspace".
             token = herdr_identity_token(scope, sandbox_name)
-        return HerdrWorkspaceMapping(workspace_id=workspace_id, token=token)
+        return HerdrWorkspaceMapping(
+            workspace_id=workspace_id,
+            token=token,
+            cockpit_ready=entry.get(ready_field) == "true",
+        )
     if scope == ACTIVE_GATEWAY_SCOPE:
         return None  # unscoped fields are the scoped fields here
     legacy_id = entry.get(_WORKSPACE_FIELD)
@@ -271,12 +299,16 @@ def lookup_herdr_workspace(
     token = entry.get(_TOKEN_FIELD)
     if not isinstance(token, str) or not token:
         token = herdr_identity_token(scope, sandbox_name)
+    cockpit_ready = entry.get(_COCKPIT_READY_FIELD) == "true"
     entry.pop(_WORKSPACE_FIELD, None)
     entry.pop(_TOKEN_FIELD, None)
+    entry.pop(_COCKPIT_READY_FIELD, None)
     entry[workspace_field] = legacy_id
     entry[token_field] = token
+    if cockpit_ready:
+        entry[ready_field] = "true"
     associations.store(config, sandboxes)
-    return HerdrWorkspaceMapping(workspace_id=legacy_id, token=token)
+    return HerdrWorkspaceMapping(workspace_id=legacy_id, token=token, cockpit_ready=cockpit_ready)
 
 
 def clear_herdr_workspace(
@@ -294,10 +326,10 @@ def clear_herdr_workspace(
     discipline as :func:`sandboxctl.gateways.remove_gateway_association`.
     """
     scope = resolve_herdr_scope(config, sandbox_name, gateway)
-    workspace_field, token_field = _mapping_fields(scope)
-    fields = [workspace_field, token_field]
+    workspace_field, token_field, ready_field = _mapping_fields(scope)
+    fields = [workspace_field, token_field, ready_field]
     if scope != ACTIVE_GATEWAY_SCOPE:
-        fields.extend((_WORKSPACE_FIELD, _TOKEN_FIELD))
+        fields.extend((_WORKSPACE_FIELD, _TOKEN_FIELD, _COCKPIT_READY_FIELD))
     sandboxes = associations.load(config)
     entry = sandboxes.get(sandbox_name)
     if not isinstance(entry, dict):

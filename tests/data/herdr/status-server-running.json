@@ -2,7 +2,7 @@
   "status": "running",
   "running": true,
   "version": "0.9.5",
-  "socket": "/home/agent/.config/herdr/sessions/default/herdr.sock",
+  "socket": "/home/agent/.config/herdr/sessions/sandboxctl/herdr.sock",
   "pid": 4242,
   "started_at": "2026-12-03T09:00:00Z"
 }

@@ -10,6 +10,24 @@ exist for inspection and manual cleanup.
 
 Requires the Herdr TUI (`herdr` >= 0.9.5) with its server running.
 
+## Sessions
+
+All sandboxctl↔herdr traffic — the `open --herdr` cockpit, these commands,
+and the `delete`/`restart` lifecycle hooks — runs on the dedicated named
+session `sandboxctl` (socket under
+`~/.config/herdr/sessions/sandboxctl/herdr.sock`), so a bare `herdr` (the
+default session) **will not show** sandboxctl cockpits. View and drive
+them with:
+
+```
+herdr --session sandboxctl
+```
+
+`sandboxctl open NAME --herdr` auto-starts that session's server when it
+is down. The one exception is an `open --herdr` invoked from *inside* a
+herdr pane (`HERDR_ENV=1`): the pane split goes to the session that owns
+the current pane, not the `sandboxctl` session.
+
 ## status
 
 Show a sandbox's workspace: id, existence, pane liveness, and the identity

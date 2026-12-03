@@ -1,0 +1,380 @@
+"""Tests for the Herdr TUI client seam (issue #313).
+
+All herdr responses come from doc-derived fixtures in ``tests/data/herdr/``
+(see that directory's README) or from in-test fake runners: the default
+``uv run pytest`` never needs a real herdr binary. Live validation against
+an installed herdr is opt-in via #319.
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
+
+import pytest
+
+from sandboxctl import herdr
+from sandboxctl.herdr import CliHerdrClient
+
+FIXTURES_DIR = Path(__file__).parent / "data" / "herdr"
+FAKE_HERDR = FIXTURES_DIR / "fake-herdr"
+
+
+def _fixture(name: str) -> str:
+    return (FIXTURES_DIR / name).read_text()
+
+
+def _fake_finder(name: str) -> str | None:
+    """Binary finder that always "finds" the requested name."""
+    return f"/fake/bin/{name}"
+
+
+def _fake_runner(
+    stdout: str = "",
+    stderr: str = "",
+    returncode: int = 0,
+    calls: list[list[str]] | None = None,
+    error: Exception | None = None,
+) -> herdr.Runner:
+    """Runner fake returning canned streams (or raising ``error``)."""
+
+    def run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if calls is not None:
+            calls.append(list(argv))
+        if error is not None:
+            raise error
+        return subprocess.CompletedProcess(list(argv), returncode, stdout, stderr)
+
+    return run
+
+
+def _fake_herdr_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    mode: str = "ok",
+    version: str = "0.9.5",
+) -> Path:
+    """Point the fake-herdr script at the fixtures; returns its record file."""
+    record = tmp_path / "record.jsonl"
+    monkeypatch.setenv("FAKE_HERDR_FIXTURES", str(FIXTURES_DIR))
+    monkeypatch.setenv("FAKE_HERDR_RECORD", str(record))
+    monkeypatch.setenv("FAKE_HERDR_MODE", mode)
+    monkeypatch.setenv("FAKE_HERDR_VERSION", version)
+    return record
+
+
+def _invocations(record: Path) -> list[list[str]]:
+    return [json.loads(line)["argv"] for line in record.read_text().splitlines()]
+
+
+class TestErrorTaxonomy:
+    """HerdrError carries {code, message}; failure modes stay distinguishable."""
+
+    def test_error_envelope_provides_code_and_message(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stderr=_fixture("error-server-not-running.json"), returncode=1))
+        with pytest.raises(herdr.HerdrError) as excinfo:
+            client.server_status()
+        assert excinfo.value.code == "server_not_running"
+        assert "not running" in excinfo.value.message
+        assert "server_not_running" in str(excinfo.value)
+
+    def test_envelope_with_unknown_fields_still_parses(self) -> None:
+        stderr = json.dumps(
+            {
+                "id": "req-1",
+                "trace_id": "new-field",
+                "error": {"code": "pane_gone", "message": "pane exited", "retryable": False},
+            }
+        )
+        with pytest.raises(herdr.HerdrError) as excinfo:
+            herdr._herdr_json(["herdr", "status", "server", "--json"], runner=_fake_runner(stderr=stderr, returncode=1))
+        assert excinfo.value.code == "pane_gone"
+
+    def test_exit_1_without_envelope_is_an_opaque_failure(self) -> None:
+        with pytest.raises(herdr.HerdrError) as excinfo:
+            herdr._herdr_json(["herdr", "status", "server", "--json"], runner=_fake_runner(stderr="boom", returncode=1))
+        assert excinfo.value.code == herdr.HERDR_UNEXPECTED_FAILURE
+        assert "boom" in excinfo.value.message
+
+    def test_exit_2_is_a_syntax_error(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stderr="usage: herdr ...\n", returncode=2))
+        with pytest.raises(herdr.HerdrSyntaxError) as excinfo:
+            client.server_status()
+        assert excinfo.value.code == herdr.HERDR_SYNTAX_ERROR
+        assert "usage" in excinfo.value.message
+
+    def test_envelope_shape_without_code_is_not_an_envelope(self) -> None:
+        stderr = json.dumps({"error": {"detail": "no code field"}})
+        with pytest.raises(herdr.HerdrError) as excinfo:
+            herdr._herdr_json(["herdr", "status", "server", "--json"], runner=_fake_runner(stderr=stderr, returncode=1))
+        assert excinfo.value.code == herdr.HERDR_UNEXPECTED_FAILURE
+
+    def test_runner_file_not_found_is_binary_missing(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(error=FileNotFoundError("herdr")))
+        with pytest.raises(herdr.HerdrBinaryMissingError) as excinfo:
+            client.server_status()
+        assert excinfo.value.code == herdr.HERDR_BINARY_MISSING
+
+    def test_runner_timeout_is_mapped(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(error=subprocess.TimeoutExpired(cmd="herdr", timeout=30)))
+        with pytest.raises(herdr.HerdrError) as excinfo:
+            client.server_status()
+        assert excinfo.value.code == herdr.HERDR_TIMEOUT
+
+    def test_runner_os_error_is_mapped(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(error=OSError("no file descriptors")))
+        with pytest.raises(herdr.HerdrError) as excinfo:
+            client.server_status()
+        assert excinfo.value.code == herdr.HERDR_UNEXPECTED_FAILURE
+
+
+class TestBinaryDiscovery:
+    """shutil.which-based discovery + the 0.9.5 version floor."""
+
+    def test_resolve_returns_executable_path(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(herdr.shutil, "which", lambda name: f"/opt/bin/{name}")
+        assert herdr.resolve_herdr_binary() == "/opt/bin/herdr"
+
+    def test_resolve_missing_binary_names_install_channels(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(herdr.shutil, "which", lambda name: None)
+        with pytest.raises(herdr.HerdrBinaryMissingError) as excinfo:
+            herdr.resolve_herdr_binary()
+        assert "brew install herdr" in excinfo.value.message
+        assert "herdr.dev" in excinfo.value.message
+
+    def test_ensure_available_missing_binary(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(), finder=lambda name: None)
+        with pytest.raises(herdr.HerdrBinaryMissingError):
+            client.ensure_available()
+
+    def test_ensure_available_returns_version_and_uses_resolved_path(self) -> None:
+        calls: list[list[str]] = []
+        client = CliHerdrClient(runner=_fake_runner(stdout="herdr 0.9.5\n", calls=calls), finder=_fake_finder)
+        assert client.ensure_available() == "0.9.5"
+        assert calls == [["/fake/bin/herdr", "--version"]]
+
+    def test_version_below_floor(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout="herdr 0.9.1\n"), finder=_fake_finder)
+        with pytest.raises(herdr.HerdrVersionError) as excinfo:
+            client.ensure_available()
+        assert excinfo.value.code == herdr.HERDR_VERSION_BELOW_FLOOR
+        assert "0.9.1" in excinfo.value.message
+        assert "brew upgrade" in excinfo.value.message  # never `herdr update`
+
+    def test_version_at_floor_passes(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout="herdr 0.9.5 (homebrew)\n"), finder=_fake_finder)
+        assert client.ensure_available() == "0.9.5"
+
+    def test_version_above_floor_with_two_segments_passes(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout="herdr 0.10\n"), finder=_fake_finder)
+        assert client.ensure_available() == "0.10"
+
+    def test_unparsable_version_output(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout="herdr (development build)\n"), finder=_fake_finder)
+        with pytest.raises(herdr.HerdrUnparsableOutputError):
+            client.ensure_available()
+
+    def test_parse_herdr_version_shapes(self) -> None:
+        assert herdr.parse_herdr_version("herdr 0.9.5\n") == (0, 9, 5)
+        assert herdr.parse_herdr_version("herdr 1.2.34\n") == (1, 2, 34)
+        with pytest.raises(herdr.HerdrUnparsableOutputError):
+            herdr.parse_herdr_version("no version here")
+
+
+class TestServerStatus:
+    """Readiness is data from `status server --json` — never exit codes."""
+
+    def test_server_not_running_is_data_not_an_error(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("status-server-not-running.json")))
+        status = client.server_status()
+        assert status.running is False
+        assert status.status == "not_running"
+        assert status.version is None
+
+    def test_server_running(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("status-server-running.json")))
+        status = client.server_status()
+        assert status.running is True
+        assert status.status == "running"
+        assert status.version == "0.9.5"
+        assert status.binary_stale is False
+
+    def test_unknown_fields_are_ignored(self) -> None:
+        payload = json.loads(_fixture("status-server-running.json"))
+        payload["new_field_from_future_herdr"] = {"anything": ["goes", "here"]}
+        client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps(payload)))
+        assert client.server_status().running is True
+
+    def test_stale_server_binary_is_tolerated(self) -> None:
+        """`server_binary_stale` is reported, never raised — and the server's
+        own (below-floor) version must not trip the CLI version gate here."""
+        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("status-server-binary-stale.json")))
+        status = client.server_status()
+        assert status.running is True
+        assert status.binary_stale is True
+        assert status.version == "0.9.4"
+
+    def test_missing_required_fields_is_unparsable(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps({"status": "running"})))
+        with pytest.raises(herdr.HerdrUnparsableOutputError) as excinfo:
+            client.server_status()
+        assert "running" in excinfo.value.message
+
+    def test_malformed_json_is_unparsable(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout="herdr: not json{\n"))
+        with pytest.raises(herdr.HerdrUnparsableOutputError):
+            client.server_status()
+
+    def test_non_object_payload_is_unparsable(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout="[1, 2, 3]\n"))
+        with pytest.raises(herdr.HerdrUnparsableOutputError):
+            client.server_status()
+
+    def test_session_flag_precedes_subcommand(self) -> None:
+        calls: list[list[str]] = []
+        client = CliHerdrClient(
+            runner=_fake_runner(stdout=_fixture("status-server-running.json"), calls=calls),
+            session="sandboxctl-smoke",
+        )
+        client.server_status()
+        assert calls == [["herdr", "--session", "sandboxctl-smoke", "status", "server", "--json"]]
+
+
+class TestLayoutCommands:
+    """Envelope verbs return the parsed payload, unknown fields included."""
+
+    def test_workspace_create(self) -> None:
+        calls: list[list[str]] = []
+        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("workspace-create.json"), calls=calls))
+        payload = client.workspace_create("cockpit")
+        assert payload["name"] == "cockpit"
+        assert payload["panes"][0]["id"] == "pane-1"
+        assert calls == [["herdr", "workspace", "create", "cockpit", "--json"]]
+
+    def test_workspace_split(self) -> None:
+        calls: list[list[str]] = []
+        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("workspace-split.json"), calls=calls))
+        payload = client.workspace_split("cockpit", direction="down")
+        assert payload["pane"] == "pane-2"
+        assert calls == [["herdr", "workspace", "split", "cockpit", "--direction", "down", "--json"]]
+
+    def test_workspace_error_envelope_raises(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stderr=_fixture("error-server-not-running.json"), returncode=1))
+        with pytest.raises(herdr.HerdrError) as excinfo:
+            client.workspace_create("cockpit")
+        assert excinfo.value.code == "server_not_running"
+
+
+class TestPayloadFreeVerbs:
+    """`pane run` / `send-text` succeed with empty payloads — no JSON parsing."""
+
+    def test_pane_run_never_parses_json(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[list[str]] = []
+        client = CliHerdrClient(runner=_fake_runner(calls=calls), finder=_fake_finder)
+
+        def _forbidden(*args: object, **kwargs: object) -> object:
+            raise AssertionError("json.loads must not be called for payload-free verbs")
+
+        monkeypatch.setattr(herdr.json, "loads", _forbidden)
+        assert client.pane_run("pane-1", ["opencode", "--version"]) == 0
+        assert calls == [["herdr", "pane", "run", "pane-1", "--", "opencode", "--version"]]
+
+    def test_pane_send_text_never_parses_json(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[list[str]] = []
+        client = CliHerdrClient(runner=_fake_runner(calls=calls))
+
+        def _forbidden(*args: object, **kwargs: object) -> object:
+            raise AssertionError("json.loads must not be called for payload-free verbs")
+
+        monkeypatch.setattr(herdr.json, "loads", _forbidden)
+        assert client.pane_send_text("pane-1", "npm test\n") == 0
+        assert calls == [["herdr", "send-text", "pane-1", "--text", "npm test\n"]]
+
+    def test_pane_run_failure_envelope_raises(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stderr=_fixture("error-server-not-running.json"), returncode=1))
+        with pytest.raises(herdr.HerdrError) as excinfo:
+            client.pane_run("pane-1", ["opencode"])
+        assert excinfo.value.code == "server_not_running"
+
+    def test_pane_run_syntax_error_raises(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stderr="usage: herdr pane run ...\n", returncode=2))
+        with pytest.raises(herdr.HerdrSyntaxError):
+            client.pane_run("pane-1", [])
+
+
+class TestProtocolSeam:
+    """CliHerdrClient satisfies the HerdrClient seam."""
+
+    def test_concrete_client_is_a_herdr_client(self) -> None:
+        assert isinstance(CliHerdrClient(), herdr.HerdrClient)
+
+    def test_module_seams_exist(self) -> None:
+        """Two explicit functions, not a boolean expect_json flag."""
+        json_signature = inspect.signature(herdr._herdr_json)
+        run_signature = inspect.signature(herdr._herdr_run)
+        assert "expect_json" not in json_signature.parameters
+        assert "expect_json" not in run_signature.parameters
+
+
+class TestFakeHerdrScript:
+    """End-to-end through the real subprocess runner against fake-herdr."""
+
+    def test_server_status_running(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        _fake_herdr_env(tmp_path, monkeypatch)
+        client = CliHerdrClient(binary=str(FAKE_HERDR))
+        status = client.server_status()
+        assert status.running is True
+        assert status.version == "0.9.5"
+
+    def test_server_not_running_exits_zero_and_is_not_an_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _fake_herdr_env(tmp_path, monkeypatch, mode="not_running")
+        client = CliHerdrClient(binary=str(FAKE_HERDR))
+        status = client.server_status()
+        assert status.running is False
+        assert status.status == "not_running"
+
+    def test_error_envelope_from_script(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        _fake_herdr_env(tmp_path, monkeypatch, mode="error")
+        client = CliHerdrClient(binary=str(FAKE_HERDR))
+        with pytest.raises(herdr.HerdrError) as excinfo:
+            client.server_status()
+        assert excinfo.value.code == "server_not_running"
+        assert "herdr server start" in excinfo.value.message
+
+    def test_malformed_output_from_script(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        _fake_herdr_env(tmp_path, monkeypatch, mode="malformed")
+        client = CliHerdrClient(binary=str(FAKE_HERDR))
+        with pytest.raises(herdr.HerdrUnparsableOutputError):
+            client.server_status()
+
+    def test_version_gate_below_floor(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        _fake_herdr_env(tmp_path, monkeypatch, version="0.9.1")
+        client = CliHerdrClient(binary=str(FAKE_HERDR))
+        with pytest.raises(herdr.HerdrVersionError):
+            client.ensure_available()
+
+    def test_ensure_available_via_script(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        record = _fake_herdr_env(tmp_path, monkeypatch)
+        client = CliHerdrClient(binary=str(FAKE_HERDR))
+        assert client.ensure_available() == "0.9.5"
+        assert _invocations(record) == [[str(FAKE_HERDR), "--version"]]
+
+    def test_pane_run_and_session_recorded(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        record = _fake_herdr_env(tmp_path, monkeypatch)
+        client = CliHerdrClient(binary=str(FAKE_HERDR), session="smoke-1")
+        assert client.pane_run("pane-1", ["opencode", "run"]) == 0
+        assert client.pane_send_text("pane-1", "make test\n") == 0
+        assert _invocations(record) == [
+            [str(FAKE_HERDR), "--session", "smoke-1", "pane", "run", "pane-1", "--", "opencode", "run"],
+            [str(FAKE_HERDR), "--session", "smoke-1", "send-text", "pane-1", "--text", "make test\n"],
+        ]
+
+    def test_syntax_error_via_script(self) -> None:
+        with pytest.raises(herdr.HerdrSyntaxError):
+            herdr._herdr_run([str(FAKE_HERDR), "not-a-verb"])

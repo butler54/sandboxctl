@@ -1,0 +1,425 @@
+"""Client seam for the Herdr TUI socket API (herdrdev/herdr >= 0.9.5).
+
+Herdr (https://herdr.dev/tui/) is the terminal workspace manager for coding
+agents. This module is the single seam between sandboxctl and the ``herdr``
+CLI: every herdr invocation sandboxctl makes goes through :func:`_herdr_json`
+or :func:`_herdr_run`, so error taxonomy, version gating, and schema
+tolerance live in exactly one place. This is foundation work for the
+``--herdr`` cockpit; nothing here is user-facing yet.
+
+Not the Herdr GUI app, not herdr-core/``hc`` — the TUI's ``herdr`` CLI only.
+
+Contract notes (spiked 2026-12-02 against herdr 0.9.5, see issue #313):
+
+- ``herdr status server`` exits 0 even when the server is not running:
+  readiness is *data* (``running`` / ``status`` / ``version``), never exit
+  codes. Exit-code branching caused a real bug before (pi-extensions#22).
+- CLI server errors are JSON on **stderr** with exit 1:
+  ``{"id": ..., "error": {"code": ..., "message": ...}}``; syntax errors
+  exit 2. ``FileNotFoundError`` (no binary) and unparsable output are
+  distinct failures, not flavors of "command failed".
+- Layout commands answer with JSON envelopes on stdout; ``pane run`` /
+  ``send-text`` are payload-free (empty stdout on success) and must never
+  be fed through ``json.loads`` — hence the two explicit helpers instead
+  of a boolean ``expect_json`` flag.
+- Herdr's schema may grow: parsers tolerate unknown fields and only
+  require the fields this module actually consumes.
+- A stale server binary (``server_binary_stale``) is tolerated — reported
+  on :class:`ServerStatus`, never raised.
+
+All herdr CLI shapes here are doc-derived (captured in issue #313); live
+validation against a real binary is opt-in via #319. The fake-herdr test
+fixtures under ``tests/data/herdr/`` are derived from the same shapes.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shlex
+import shutil
+import subprocess
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any, Protocol, runtime_checkable
+
+__all__ = [
+    "HERDR_MIN_VERSION",
+    "CliHerdrClient",
+    "HerdrBinaryMissingError",
+    "HerdrClient",
+    "HerdrError",
+    "HerdrSyntaxError",
+    "HerdrUnparsableOutputError",
+    "HerdrVersionError",
+    "MIN_VERSION_TEXT",
+    "ServerStatus",
+    "parse_herdr_version",
+    "resolve_herdr_binary",
+]
+
+#: Minimum herdr version sandboxctl supports (issue #313: version floor 0.9.5).
+HERDR_MIN_VERSION = (0, 9, 5)
+
+#: Human-readable floor for error messages.
+MIN_VERSION_TEXT = ".".join(map(str, HERDR_MIN_VERSION))
+
+#: Local socket calls; anything slower than this is a hang, not a slow server.
+_DEFAULT_TIMEOUT_SECONDS = 30.0
+
+# Taxonomy codes this module assigns itself. When herdr reports a JSON error
+# envelope the code comes from herdr instead (e.g. ``server_not_running``).
+HERDR_BINARY_MISSING = "herdr_binary_missing"
+HERDR_TIMEOUT = "herdr_timeout"
+HERDR_UNPARSABLE_OUTPUT = "herdr_unparsable_output"
+HERDR_SYNTAX_ERROR = "herdr_syntax_error"
+HERDR_UNEXPECTED_FAILURE = "herdr_unexpected_failure"
+HERDR_VERSION_BELOW_FLOOR = "herdr_version_below_floor"
+
+#: An injectable runner: full argv in, completed process out. Never raises
+#: for a non-zero exit (taxonomy is this module's job), but may raise
+#: ``FileNotFoundError`` / ``subprocess.TimeoutExpired`` / ``OSError``.
+Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
+
+
+class HerdrError(Exception):
+    """A herdr command failed.
+
+    Carries the stable ``code`` / ``message`` pair: when herdr reports a
+    JSON error envelope both come from herdr itself (e.g.
+    ``server_not_running``); otherwise the code is one of this module's
+    taxonomy codes (``herdr_binary_missing`` and friends).
+    """
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        self.message = message
+        super().__init__(f"[{code}] {message}")
+
+
+class HerdrBinaryMissingError(HerdrError):
+    """The herdr executable is not installed / not on PATH (FileNotFoundError)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(HERDR_BINARY_MISSING, message)
+
+
+class HerdrUnparsableOutputError(HerdrError):
+    """Herdr produced output this module cannot parse (e.g. malformed JSON)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(HERDR_UNPARSABLE_OUTPUT, message)
+
+
+class HerdrSyntaxError(HerdrError):
+    """Herdr rejected the invocation itself (exit 2: bad CLI usage)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(HERDR_SYNTAX_ERROR, message)
+
+
+class HerdrVersionError(HerdrError):
+    """The installed herdr is older than the supported floor (0.9.5)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(HERDR_VERSION_BELOW_FLOOR, message)
+
+
+@dataclass(frozen=True)
+class ServerStatus:
+    """Parsed ``herdr status server --json`` payload (exit code irrelevant).
+
+    ``binary_stale`` reports a server older than the CLI
+    (``server_binary_stale``); it is tolerated, never raised.
+    """
+
+    running: bool
+    status: str
+    version: str | None = None
+    binary_stale: bool = False
+
+
+def _subprocess_runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    """Default runner: capture text streams, keep non-zero exits, time out."""
+    return subprocess.run(
+        list(argv),
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=_DEFAULT_TIMEOUT_SECONDS,
+    )
+
+
+def resolve_herdr_binary(name: str = "herdr") -> str:
+    """Locate the herdr binary via ``shutil.which``.
+
+    Raises :class:`HerdrBinaryMissingError` when the executable cannot be
+    found, with the documented install channels in the message. An explicit
+    path is returned as-is when executable, so tests can point at a fake.
+    """
+    path = shutil.which(name)
+    if path is None:
+        raise _binary_missing_error(name)
+    return path
+
+
+def _binary_missing_error(name: str) -> HerdrBinaryMissingError:
+    return HerdrBinaryMissingError(
+        f"herdr executable {name!r} not found on PATH — install the Herdr TUI "
+        f"(herdrdev/herdr >= {MIN_VERSION_TEXT}) with `brew install herdr` or "
+        "`curl -fsSL https://herdr.dev/install.sh | sh` "
+        "(see https://herdr.dev/tui/docs/install/)"
+    )
+
+
+_VERSION_RE = re.compile(r"\d+(?:\.\d+)*")
+
+
+def parse_herdr_version(text: str) -> tuple[int, ...]:
+    """Extract a semantic version tuple from ``herdr --version`` output.
+
+    Doc-derived shape: ``herdr 0.9.5``. Raises
+    :class:`HerdrUnparsableOutputError` when no version is present.
+    """
+    match = _VERSION_RE.search(text)
+    if match is None:
+        raise HerdrUnparsableOutputError(f"could not parse a version from herdr output: {text.strip()!r}")
+    return tuple(int(part) for part in match.group(0).split("."))
+
+
+def _parse_error_envelope(stderr: str) -> tuple[str, str] | None:
+    """Parse herdr's stderr error envelope; ``None`` when stderr is not one.
+
+    Doc-derived shape: ``{"id": ..., "error": {"code": ..., "message": ...}}``.
+    Unknown fields are ignored; a missing ``code``/``message`` is not an
+    envelope.
+    """
+    try:
+        envelope = json.loads(stderr)
+    except ValueError:
+        return None
+    if not isinstance(envelope, dict):
+        return None
+    error = envelope.get("error")
+    if not isinstance(error, dict):
+        return None
+    code = error.get("code")
+    message = error.get("message")
+    if not isinstance(code, str) or not isinstance(message, str):
+        return None
+    return code, message
+
+
+def _describe(args: Sequence[str]) -> str:
+    """Human-readable one-liner for error messages (never secrets)."""
+    return " ".join(shlex.quote(str(part)) for part in args)
+
+
+def _invoke(args: Sequence[str], runner: Runner) -> subprocess.CompletedProcess[str]:
+    """Run argv through the injectable runner, mapping start-up failures.
+
+    Non-zero exits are the caller's problem (they carry the taxonomy); only
+    failures to *run* at all are mapped here.
+    """
+    try:
+        return runner(list(args))
+    except FileNotFoundError as exc:
+        raise HerdrBinaryMissingError(f"herdr executable not found: {_describe(args[:1])}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise HerdrError(HERDR_TIMEOUT, f"herdr command timed out: {_describe(args)}") from exc
+    except OSError as exc:
+        raise HerdrError(HERDR_UNEXPECTED_FAILURE, f"herdr command could not start: {exc}") from exc
+
+
+def _raise_for_exit(result: subprocess.CompletedProcess[str], args: Sequence[str]) -> None:
+    """Map a non-zero exit onto the error taxonomy; always raises.
+
+    Exit 2 is a syntax error (herdr rejected the invocation). Any other
+    non-zero exit is a server-side failure: when stderr carries a JSON
+    error envelope its ``code``/``message`` become the :class:`HerdrError`
+    (e.g. ``server_not_running``); otherwise the failure is opaque.
+    """
+    details = result.stderr.strip() or result.stdout.strip()
+    if result.returncode == 2:
+        message = f"herdr rejected the invocation (exit 2): {_describe(args)}"
+        if details:
+            message = f"{message}: {details}"
+        raise HerdrSyntaxError(message)
+    envelope = _parse_error_envelope(result.stderr)
+    if envelope is not None:
+        code, message = envelope
+        raise HerdrError(code, message)
+    message = f"herdr command failed (exit {result.returncode}): {_describe(args)}"
+    if details:
+        message = f"{message}: {details}"
+    raise HerdrError(HERDR_UNEXPECTED_FAILURE, message)
+
+
+def _herdr_json(args: Sequence[str], runner: Runner = _subprocess_runner) -> dict[str, Any]:
+    """Run a herdr verb that answers with a JSON envelope on stdout.
+
+    For envelope verbs (``status server --json``, ``workspace create``, ...).
+    Never use for payload-free verbs (``pane run``, ``send-text``): their
+    empty success payloads must not go through ``json.loads`` — that
+    ambiguity is exactly why this function exists separately from
+    :func:`_herdr_run` (no boolean ``expect_json``).
+
+    Requires a JSON object envelope; tolerates unknown fields inside it.
+    """
+    result = _invoke(args, runner)
+    if result.returncode != 0:
+        _raise_for_exit(result, args)
+    try:
+        payload = json.loads(result.stdout)
+    except ValueError as exc:
+        raise HerdrUnparsableOutputError(
+            f"herdr did not return parsable JSON for {_describe(args)}: {result.stdout.strip()!r}"
+        ) from exc
+    if not isinstance(payload, dict):
+        raise HerdrUnparsableOutputError(
+            f"herdr returned a non-object JSON payload for {_describe(args)}: {result.stdout.strip()!r}"
+        )
+    return payload
+
+
+def _herdr_run(args: Sequence[str], runner: Runner = _subprocess_runner) -> int:
+    """Run a payload-free herdr verb (``pane run``, ``send-text``) for its exit code.
+
+    Success is exit 0 with an empty payload — the exit status *is* the
+    result, and stdout is never parsed. Classifiable failures still raise
+    (missing binary, timeout, exit-1 error envelope, exit-2 syntax error);
+    only a successful run returns.
+    """
+    result = _invoke(args, runner)
+    if result.returncode != 0:
+        _raise_for_exit(result, args)
+    return result.returncode
+
+
+@runtime_checkable
+class HerdrClient(Protocol):
+    """The seam: everything sandboxctl may ask the Herdr TUI to do.
+
+    Implementations raise :class:`HerdrError` subclasses for failures —
+    never sentinel values — and never branch readiness on exit codes.
+    """
+
+    def ensure_available(self) -> str:
+        """Verify the binary exists and meets the version floor.
+
+        Returns the installed version string; raises
+        :class:`HerdrBinaryMissingError` / :class:`HerdrVersionError` /
+        :class:`HerdrUnparsableOutputError`.
+        """
+        ...
+
+    def server_status(self) -> ServerStatus:
+        """Readiness from ``herdr status server --json`` (data, never exit codes)."""
+        ...
+
+    def workspace_create(self, name: str) -> dict[str, Any]:
+        """Create a workspace; returns the JSON envelope (unknown fields kept)."""
+        ...
+
+    def workspace_split(self, workspace: str, *, direction: str = "right") -> dict[str, Any]:
+        """Split a workspace; returns the JSON envelope (unknown fields kept)."""
+        ...
+
+    def pane_run(self, pane: str, command: Sequence[str]) -> int:
+        """Run a command in a pane (payload-free verb: empty stdout on success)."""
+        ...
+
+    def pane_send_text(self, pane: str, text: str) -> int:
+        """Send raw text to a pane (payload-free verb: empty stdout on success)."""
+        ...
+
+
+class CliHerdrClient:
+    """Concrete :class:`HerdrClient` driving the ``herdr`` CLI.
+
+    The runner (subprocess) and binary finder are injectable so tests can
+    use fakes without a herdr install. ``session`` selects a named herdr
+    session (``herdr --session <name>``, socket under
+    ``~/.config/herdr/sessions/<name>/herdr.sock``) — the isolation the
+    live smoke tests will use (#319).
+    """
+
+    def __init__(
+        self,
+        *,
+        binary: str = "herdr",
+        session: str | None = None,
+        runner: Runner = _subprocess_runner,
+        finder: Callable[[str], str | None] = shutil.which,
+    ) -> None:
+        self._binary = binary
+        self._session = session
+        self._runner = runner
+        self._finder = finder
+
+    def _argv(self, args: Sequence[str]) -> list[str]:
+        argv = [self._binary]
+        if self._session is not None:
+            argv.extend(["--session", self._session])
+        argv.extend(str(part) for part in args)
+        return argv
+
+    def ensure_available(self) -> str:
+        """Binary discovery (``shutil.which``) + the 0.9.5 version floor."""
+        path = self._finder(self._binary)
+        if path is None:
+            raise _binary_missing_error(self._binary)
+        result = _invoke([path, "--version"], self._runner)
+        if result.returncode != 0:
+            _raise_for_exit(result, ["herdr", "--version"])
+        version_text = parse_herdr_version(result.stdout)
+        if version_text < HERDR_MIN_VERSION:
+            raise HerdrVersionError(
+                f"herdr {'.'.join(map(str, version_text))} is older than the supported floor "
+                f"{MIN_VERSION_TEXT} — upgrade with `brew upgrade herdr` "
+                "(brew installs update via brew only — never `herdr update`)"
+            )
+        return ".".join(map(str, version_text))
+
+    def server_status(self) -> ServerStatus:
+        """Parse ``running`` / ``status`` / ``version``; never the exit code.
+
+        ``status server`` exits 0 even when the server is not running, so
+        the payload is the only truth. A stale server binary
+        (``server_binary_stale``) is tolerated and reported, not raised.
+        """
+        payload = _herdr_json(self._argv(["status", "server", "--json"]), runner=self._runner)
+        running = payload.get("running")
+        status = payload.get("status")
+        if not isinstance(running, bool) or not isinstance(status, str):
+            raise HerdrUnparsableOutputError(
+                "herdr status server payload lacks the required 'running' (bool) "
+                f"and 'status' (str) fields: {payload!r}"
+            )
+        version = payload.get("version")
+        binary_stale = status == "server_binary_stale" or payload.get("binary_stale") is True
+        return ServerStatus(
+            running=running,
+            status=status,
+            version=version if isinstance(version, str) else None,
+            binary_stale=binary_stale,
+        )
+
+    def workspace_create(self, name: str) -> dict[str, Any]:
+        """Create a workspace (doc-derived argv; live validation in #319)."""
+        return _herdr_json(self._argv(["workspace", "create", name, "--json"]), runner=self._runner)
+
+    def workspace_split(self, workspace: str, *, direction: str = "right") -> dict[str, Any]:
+        """Split a workspace (doc-derived argv; live validation in #319)."""
+        return _herdr_json(
+            self._argv(["workspace", "split", workspace, "--direction", direction, "--json"]),
+            runner=self._runner,
+        )
+
+    def pane_run(self, pane: str, command: Sequence[str]) -> int:
+        """Run a command in a pane — payload-free; stdout is never parsed."""
+        return _herdr_run(self._argv(["pane", "run", pane, "--", *command]), runner=self._runner)
+
+    def pane_send_text(self, pane: str, text: str) -> int:
+        """Send raw text to a pane — payload-free; stdout is never parsed."""
+        return _herdr_run(self._argv(["send-text", pane, "--text", text]), runner=self._runner)

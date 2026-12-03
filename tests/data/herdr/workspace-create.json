@@ -1,0 +1,13 @@
+{
+  "id": "ws-7f3a2b",
+  "name": "cockpit",
+  "panes": [
+    {
+      "id": "pane-1",
+      "title": "agent",
+      "active": true
+    }
+  ],
+  "socket": "/home/agent/.config/herdr/sessions/default/herdr.sock",
+  "created_at": "2026-12-03T10:00:00Z"
+}

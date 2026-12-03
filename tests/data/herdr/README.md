@@ -1,0 +1,27 @@
+# Herdr test fixtures (doc-derived)
+
+All files in this directory are **doc-derived fixtures**, not captures from
+a live binary: they are derived from the shapes captured in
+[butler54/sandboxctl#313](https://github.com/butler54/sandboxctl/issues/313)
+(`herdr status server --json` output, the stderr JSON error envelope, and
+the documented envelope/payload-free split between layout and pane verbs)
+plus the Herdr TUI docs. They exist so the default `uv run pytest` never
+needs the `herdr` binary installed.
+
+Deliberately include unknown/extra fields (`pid`, `hint`, `retryable`, ...)
+so the client's "tolerate schema growth, require only consumed fields"
+contract is exercised on every read.
+
+| Fixture | Shape |
+| --- | --- |
+| `status-server-running.json` | `status server --json` with the server up |
+| `status-server-not-running.json` | `status server --json` on a cold machine (exit 0) |
+| `status-server-binary-stale.json` | tolerated `server_binary_stale` state |
+| `error-server-not-running.json` | stderr JSON error envelope (exit 1) |
+| `workspace-create.json` | layout envelope for `workspace create` |
+| `workspace-split.json` | layout envelope for `workspace split` |
+
+`fake-herdr` is a script that emits these fixtures and records its
+invocations; see its docstring. Live validation against a real herdr is
+opt-in via #319 and must use a named session
+(`herdr --session <name>`) for isolation.

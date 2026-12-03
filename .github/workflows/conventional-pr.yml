@@ -1,7 +1,12 @@
 name: Lint PR title
 
+# pull_request (not pull_request_target): the job only reads the PR title and
+# the base-branch commitlint config, never executes PR code. Local reusable
+# workflow avoids a cross-repository resolution dependency; the check name
+# remains "lint / lint".
+
 on:
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - edited
@@ -13,4 +18,4 @@ permissions: read-all
 
 jobs:
   lint:
-    uses: butler54/sandboxctl-cicd/.github/workflows/commitlint.yml@main
+    uses: ./.github/workflows/commitlint.yml

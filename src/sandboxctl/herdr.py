@@ -20,9 +20,10 @@ Contract notes (spiked 2026-12-02 against herdr 0.9.5, see issue #313):
   distinct failures, not flavors of "command failed".
 - Layout commands answer with JSON envelopes on stdout; ``pane run`` /
   ``send-text`` (and, since #315, ``workspace close`` /
-  ``workspace report-metadata``) are payload-free (empty stdout on success)
-  and must never be fed through ``json.loads`` — hence the two explicit
-  helpers instead of a boolean ``expect_json`` flag.
+  ``workspace report-metadata``; since #314 ``workspace focus`` and
+  ``server start``) are payload-free (empty stdout on success) and must
+  never be fed through ``json.loads`` — hence the two explicit helpers
+  instead of a boolean ``expect_json`` flag.
 - Herdr's schema may grow: parsers tolerate unknown fields and only
   require the fields this module actually consumes.
 - A stale server binary (``server_binary_stale``) is tolerated — reported
@@ -334,8 +335,13 @@ class HerdrClient(Protocol):
         """Readiness from ``herdr status server --json`` (data, never exit codes)."""
         ...
 
-    def workspace_create(self, name: str) -> dict[str, Any]:
-        """Create a workspace; returns the JSON envelope (unknown fields kept)."""
+    def workspace_create(self, name: str, *, no_focus: bool = False) -> dict[str, Any]:
+        """Create a workspace; returns the JSON envelope (unknown fields kept).
+
+        0.9.5 shapes the label as an option (``workspace create --label
+        <name>``); ``no_focus`` adds ``--no-focus`` so the cockpit (#314)
+        can build both panes before the workspace is focused.
+        """
         ...
 
     def workspace_get(self, workspace: str) -> dict[str, Any]:
@@ -346,12 +352,42 @@ class HerdrClient(Protocol):
         """Close a workspace — payload-free verb: empty stdout on success."""
         ...
 
+    def workspace_focus(self, workspace: str) -> int:
+        """Focus a workspace — payload-free verb: empty stdout on success (#314)."""
+        ...
+
     def workspace_report_metadata(self, workspace: str, *, source: str, token: str) -> int:
         """Stamp metadata server-side — payload-free verb (issue #315)."""
         ...
 
     def workspace_split(self, workspace: str, *, direction: str = "right") -> dict[str, Any]:
         """Split a workspace; returns the JSON envelope (unknown fields kept)."""
+        ...
+
+    def server_start(self) -> int:
+        """Start the session's server — payload-free verb (#314).
+
+        Readiness after the start is re-read as *data* via
+        ``server_status``; a zero exit only proves the start command was
+        accepted, never that the server came up.
+        """
+        ...
+
+    def pane_split(
+        self,
+        pane: str | None = None,
+        *,
+        current: bool = False,
+        direction: str = "right",
+        ratio: float = 0.38,
+        no_focus: bool = True,
+    ) -> dict[str, Any]:
+        """Split a pane; returns the JSON envelope (unknown fields kept).
+
+        The envelope carries the new pane under ``pane`` and the pane that
+        was split under ``source`` — a ``--current`` split's caller needs
+        the source id to run the agent command into it (#314).
+        """
         ...
 
     def pane_run(self, pane: str, command: Sequence[str]) -> int:
@@ -438,9 +474,18 @@ class CliHerdrClient:
             binary_stale=binary_stale,
         )
 
-    def workspace_create(self, name: str) -> dict[str, Any]:
-        """Create a workspace (doc-derived argv; live validation in #319)."""
-        return _herdr_json(self._argv(["workspace", "create", name, "--json"]), runner=self._runner)
+    def workspace_create(self, name: str, *, no_focus: bool = False) -> dict[str, Any]:
+        """Create a workspace (doc-derived argv; live validation in #319).
+
+        0.9.5 shapes the label as an option — ``workspace create --label
+        <name>`` — and ``no_focus`` appends ``--no-focus`` so the cockpit
+        (#314) can build both panes before the workspace is focused.
+        """
+        args = ["workspace", "create", "--label", name]
+        if no_focus:
+            args.append("--no-focus")
+        args.append("--json")
+        return _herdr_json(self._argv(args), runner=self._runner)
 
     def workspace_get(self, workspace: str) -> dict[str, Any]:
         """Fetch a workspace by id (doc-derived argv; live validation in #319)."""
@@ -449,6 +494,20 @@ class CliHerdrClient:
     def workspace_close(self, workspace: str) -> int:
         """Close a workspace — payload-free; stdout is never parsed."""
         return _herdr_run(self._argv(["workspace", "close", workspace]), runner=self._runner)
+
+    def workspace_focus(self, workspace: str) -> int:
+        """Focus a workspace — payload-free; stdout is never parsed (#314)."""
+        return _herdr_run(self._argv(["workspace", "focus", workspace]), runner=self._runner)
+
+    def server_start(self) -> int:
+        """Start the session's server — payload-free; stdout is never parsed.
+
+        Doc-derived argv (no ``--json``): ``server start``, scoped to the
+        client's ``--session`` when one is set. Readiness afterwards is
+        re-read as data via :meth:`server_status` — a zero exit never
+        proves the server came up (#313: no exit-code branching).
+        """
+        return _herdr_run(self._argv(["server", "start"]), runner=self._runner)
 
     def workspace_report_metadata(self, workspace: str, *, source: str, token: str) -> int:
         """Stamp workspace metadata server-side — payload-free (issue #315).
@@ -468,6 +527,32 @@ class CliHerdrClient:
             self._argv(["workspace", "split", workspace, "--direction", direction, "--json"]),
             runner=self._runner,
         )
+
+    def pane_split(
+        self,
+        pane: str | None = None,
+        *,
+        current: bool = False,
+        direction: str = "right",
+        ratio: float = 0.38,
+        no_focus: bool = True,
+    ) -> dict[str, Any]:
+        """Split a pane (doc-derived argv; live validation in #319).
+
+        0.9.5 primitive the cockpit builds its 2-pane layout with (#314):
+        ``pane split <pane> --direction <d> --ratio <r> --no-focus --json``,
+        or ``pane split --current ...`` from inside a herdr pane. The
+        envelope answers with the new pane under ``pane`` and the split
+        origin under ``source``; unknown fields are kept.
+        """
+        if current == (pane is not None):
+            raise ValueError("pane_split takes exactly one of pane or current=True")
+        args = ["pane", "split", "--current" if current else str(pane)]
+        args.extend(["--direction", direction, "--ratio", str(ratio)])
+        if no_focus:
+            args.append("--no-focus")
+        args.append("--json")
+        return _herdr_json(self._argv(args), runner=self._runner)
 
     def pane_run(self, pane: str, command: Sequence[str]) -> int:
         """Run a command in a pane — payload-free; stdout is never parsed."""

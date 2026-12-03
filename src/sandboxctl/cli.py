@@ -446,6 +446,17 @@ def open_cmd(
         "--new",
         help="Start a fresh agent session instead of resuming the most recent one.",
     ),
+    herdr: bool = typer.Option(
+        False,
+        "--herdr",
+        help="Open in a Herdr cockpit (preview — herdr interop is doc-derived until live smoke testing): "
+        "the coding agent in one pane, a sandbox shell in the other.",
+    ),
+    no_herdr: bool = typer.Option(
+        False,
+        "--no-herdr",
+        help="Never open the Herdr cockpit (wins over --herdr and any future config default).",
+    ),
 ) -> None:
     """Open a sandbox (default: the recorded coding agent, resuming the most recent session)."""
     from sandboxctl.open_cmd import open_sandbox
@@ -470,7 +481,10 @@ def open_cmd(
         # opencode).
         mode = None
 
-    open_sandbox(name, cfg, mode=mode, new_session=new_session)
+    # --no-herdr is the explicit opt-out and wins silently over --herdr
+    # (tri-state plumbing: it will also override any future config
+    # default the same way).
+    open_sandbox(name, cfg, mode=mode, new_session=new_session, herdr=herdr and not no_herdr)
 
 
 @app.command("delete")
@@ -998,7 +1012,10 @@ def herdr_close_cmd(
         typer.echo(f"✗ {exc}")
         raise typer.Exit(1) from None
     if not server.running:
-        typer.echo(f"✗ herdr server is not running (status: {server.status}) — start it with `herdr server start`")
+        typer.echo(
+            f"✗ herdr server is not running (status: {server.status}) — "
+            "start it with `herdr --session sandboxctl server start`"
+        )
         raise typer.Exit(1)
     try:
         client.workspace_close(mapping.workspace_id)

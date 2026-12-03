@@ -687,7 +687,23 @@ def open_sandbox(
     config: SandboxctlConfig,
     mode: str | None = None,
     new_session: bool = False,
+    herdr: bool = False,
 ) -> None:
+    # --herdr cockpit (#314): reject combinations that fight the cockpit's
+    # own pane management before any health check or herdr call runs.
+    if herdr and mode in ("shell", "code", "both", "opencode-server"):
+        flag = {
+            "shell": "--shell",
+            "code": "--code-only",
+            "both": "--code",
+            "opencode-server": "--opencode-server",
+        }[mode]
+        typer.echo(
+            f"ERROR: --herdr cannot be combined with {flag} — the cockpit manages its own "
+            "panes (coding agent + sandbox shell)."
+        )
+        raise typer.Exit(1)
+
     # VSCODE-04 Layer 2: Container-death recovery
     report = diagnose(name, auto_recover=True)
     ambiguity = _ssh_alias_ambiguity_detail(report)
@@ -738,6 +754,25 @@ def open_sandbox(
         agent = _resolve_default_mode(name, config)
     if mode is None:
         mode = agent
+
+    # ── Herdr cockpit (#314) ──────────────────────────────────────────────────
+    # The agent was resolved above exactly like the non-cockpit modes: the
+    # recorded agent by default, an explicit --pi-only/--claude-only
+    # override otherwise (opencode needs no flag — it is the profile
+    # default). HERDR_AGENT is derived from that same resolution and set
+    # inline on the agent pane's wrapper command inside the cockpit.
+    if herdr:
+        from sandboxctl.associations import AssociationStoreError
+        from sandboxctl.herdr import HerdrError
+        from sandboxctl.herdr_cockpit import HerdrCockpitError, open_herdr_cockpit
+        from sandboxctl.herdr_workspace import HerdrIdentityError
+
+        try:
+            open_herdr_cockpit(name, config, agent=mode, new_session=new_session)
+        except (HerdrError, HerdrCockpitError, HerdrIdentityError, AssociationStoreError) as exc:
+            typer.echo(f"✗ {exc}")
+            raise typer.Exit(1) from None
+        return
 
     if mode == "shell":
         osh.sandbox_connect(name)

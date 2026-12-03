@@ -374,7 +374,9 @@ Any *on* decision — `--herdr` included — is **inert** when the context is no
 an interactive terminal: **both `stdout` and `stdin` must be TTYs** (the
 cockpit's panes write to stdout and the attached TUI reads stdin), and no CI
 environment may be detected. CI is detected via truthy `CI` / `GITLAB_CI` /
-`GITHUB_ACTIONS` values — an explicit `CI=0` or `CI=false` means *not* CI.
+`GITHUB_ACTIONS` values — an explicit `CI=0` or `CI=false` means *not* CI
+for that variable (each is parsed on its own, so `CI=0` does not veto a
+truthy `GITHUB_ACTIONS` on a GitHub runner).
 When inert, `open` prints a note and continues with the plain (non-cockpit)
 open: sandboxctl never force-spawns a herdr server under CI. The note fires
 only for opens that could have hosted a cockpit (a plain agent open) — a

@@ -554,11 +554,26 @@ class TestResolveHerdrEnabled:
         object.__setattr__(self.config, "herdr", type(self.config.herdr)(enabled=True))
         monkeypatch.setattr(config_module, "_stdout_isatty", lambda: True)
         monkeypatch.setattr(config_module, "_stdin_isatty", lambda: True)
+        # Isolate the CI variable: GitHub runners also export GITHUB_ACTIONS,
+        # which is an independent (truthy) CI signal and must stay out of
+        # this test's way.
+        for name in ("CI", "GITLAB_CI", "GITHUB_ACTIONS"):
+            monkeypatch.delenv(name, raising=False)
 
         for value in ("0", "false", "NO", "off"):
             monkeypatch.setenv("CI", value)
             assert config_module._ci_detected() is False, value
             assert resolve_herdr_enabled(self.config).enabled is True, value
+
+    def test_truthy_sibling_ci_signal_still_counts_as_ci(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """CI=0 does not veto a sibling signal: GITHUB_ACTIONS=true on a
+        GitHub runner still means CI (each variable is parsed on its own)."""
+        import sandboxctl.config as config_module
+
+        monkeypatch.delenv("GITLAB_CI", raising=False)
+        monkeypatch.setenv("CI", "0")
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        assert config_module._ci_detected() is True
 
     def test_unknown_non_empty_ci_value_still_counts_as_ci(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import sandboxctl.config as config_module

@@ -48,6 +48,7 @@ nav:
     - doctor: commands/doctor.md
     - mcp-auth: commands/mcp-auth.md
     - policy: commands/policy.md
+    - herdr: commands/herdr.md
     - config: commands/config.md
     - mlflow: commands/mlflow.md
   - Configuration:

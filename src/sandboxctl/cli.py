@@ -44,6 +44,9 @@ app.add_typer(extensions_app, name="extensions")
 policy_app = typer.Typer(help="Show and reconcile sandbox policies.")
 app.add_typer(policy_app, name="policy")
 
+herdr_app = typer.Typer(help="Inspect and manage a sandbox's Herdr cockpit workspace.")
+app.add_typer(herdr_app, name="herdr")
+
 app.add_typer(mlflow_app, name="mlflow")
 
 
@@ -492,6 +495,17 @@ def delete_cmd(name: str = typer.Argument(help="Sandbox name.", callback=_valida
         typer.echo(f"✗ Could not confirm deletion of sandbox '{name}': {exc}")
         typer.echo("The sandbox may still exist; profile and gateway associations were left intact.")
         raise typer.Exit(1) from None
+    # 315: close the sandbox's herdr cockpit workspace before the gateway
+    # association goes (it scopes the mapping). Best-effort by contract: an
+    # absent herdr never fails the deletion, and the mapping is cleared so
+    # no workspace is left orphaned in the store.
+    from sandboxctl.herdr_workspace import release_herdr_workspace
+
+    try:
+        if release_herdr_workspace(name, cfg, warn=lambda message: typer.echo(f"  warning: {message}")):
+            typer.echo(f"  Herdr cockpit workspace closed for '{name}'")
+    except Exception:  # noqa: BLE001, S110 — the deletion itself must stand
+        pass
     try:
         remove_policy_association(cfg, name)
     except Exception:  # noqa: BLE001, S110
@@ -861,13 +875,146 @@ def restart(
     # 005: drop the gateway association before re-creating — the new sandbox's
     # gateway comes from the (possibly changed) profile, and a stale
     # association would route operations to the wrong gateway (FR-008).
+    # 315: release the herdr cockpit workspace first — its panes died with
+    # the old container, and clearing the mapping makes the next
+    # `open --herdr` rebuild a live cockpit instead of focusing dead panes.
     from sandboxctl.gateways import remove_gateway_association
+    from sandboxctl.herdr_workspace import release_herdr_workspace
 
+    try:
+        if release_herdr_workspace(name, cfg, warn=lambda message: typer.echo(f"  warning: {message}")):
+            typer.echo(f"  Herdr cockpit workspace closed for '{name}' (will be rebuilt on next open)")
+    except Exception:  # noqa: BLE001, S110 — the restart itself must stand
+        pass
     try:
         remove_gateway_association(cfg, name)
     except Exception:  # noqa: BLE001, S110
         pass
     create_sandbox(prof, cfg, sandbox_name=name, open_editor=not no_editor)
+
+
+def _require_configured_gateway_key(config: SandboxctlConfig, gateway: str | None) -> None:
+    """Fail loudly on an unconfigured ``--gateway`` key (mirrors policy sync).
+
+    A typo'd key must never read as "no workspace recorded" — that silent
+    success is exactly how the wrong scope gets inspected or cleared.
+    """
+    if not gateway:
+        return
+    from sandboxctl.gateways import resolve_openshell_name
+    from sandboxctl.openshell import SandboxError
+
+    try:
+        resolve_openshell_name(config, gateway)
+    except SandboxError as exc:
+        typer.echo(f"✗ {exc}")
+        raise typer.Exit(1) from None
+
+
+@herdr_app.command("status")
+def herdr_status_cmd(
+    name: str = typer.Argument(help="Sandbox name.", callback=_validate_name),
+    gateway: str | None = typer.Option(
+        None,
+        "--gateway",
+        help="Gateway key the workspace is scoped to (default: the sandbox's recorded gateway).",
+    ),
+) -> None:
+    """Show the sandbox's Herdr workspace: id, existence, pane liveness, metadata."""
+    from sandboxctl.associations import AssociationStoreError
+    from sandboxctl.herdr_workspace import HerdrIdentityError, describe_herdr_workspace
+
+    cfg = load_config()
+    _require_configured_gateway_key(cfg, gateway)
+    try:
+        status = describe_herdr_workspace(name, cfg, gateway=gateway)
+    except (AssociationStoreError, HerdrIdentityError) as exc:
+        typer.echo(f"✗ {exc}")
+        raise typer.Exit(1) from None
+
+    scope = status.gateway
+    typer.echo(f"Herdr workspace for sandbox '{name}' (gateway: {scope})")
+    if status.token is not None:
+        typer.echo(f"  Identity token: {status.token}")
+    if status.mapping is None:
+        typer.echo("  Workspace:      none recorded")
+        typer.echo("  (a workspace is created when the sandbox opens with its herdr cockpit)")
+        raise typer.Exit(1)
+    typer.echo(f"  Workspace ID:   {status.mapping.workspace_id}")
+    if status.unavailable is not None or status.liveness is None:
+        typer.echo(f"  ✗ Could not verify the workspace: {status.unavailable}")
+        raise typer.Exit(1)
+    liveness = status.liveness
+    typer.echo(f"  Exists:         {'yes' if liveness.exists else 'no'}")
+    alive_count = sum(1 for pane in liveness.panes if pane.alive)
+    typer.echo(f"  Panes:          {alive_count}/{len(liveness.panes)} alive")
+    for pane in liveness.panes:
+        state = "alive" if pane.alive else "dead"
+        typer.echo(f"    {pane.pane}: {state}" + (f" ({pane.detail})" if not pane.alive else ""))
+    typer.echo(f"  Metadata:       source=sandboxctl token={status.mapping.token}")
+    if not liveness.live:
+        typer.echo(f"  ✗ {liveness.reason}")
+        raise typer.Exit(1)
+
+
+@herdr_app.command("close")
+def herdr_close_cmd(
+    name: str = typer.Argument(help="Sandbox name.", callback=_validate_name),
+    gateway: str | None = typer.Option(
+        None,
+        "--gateway",
+        help="Gateway key the workspace is scoped to (default: the sandbox's recorded gateway).",
+    ),
+) -> None:
+    """Close the sandbox's Herdr workspace and forget the mapping."""
+    from sandboxctl.associations import AssociationStoreError
+    from sandboxctl.herdr import HerdrError
+    from sandboxctl.herdr_workspace import (
+        WORKSPACE_NOT_FOUND,
+        HerdrIdentityError,
+        clear_herdr_workspace,
+        default_herdr_client,
+        lookup_herdr_workspace,
+    )
+
+    cfg = load_config()
+    _require_configured_gateway_key(cfg, gateway)
+    try:
+        mapping = lookup_herdr_workspace(cfg, name, gateway=gateway)
+    except (AssociationStoreError, HerdrIdentityError) as exc:
+        typer.echo(f"✗ {exc}")
+        raise typer.Exit(1) from None
+    if mapping is None:
+        typer.echo(f"No herdr workspace recorded for sandbox '{name}'.")
+        return
+
+    # Gate on herdr availability with actionable messaging: closing needs a
+    # live server, and a failed close must keep the mapping (retry-able)
+    # rather than silently orphan the workspace.
+    client = default_herdr_client()
+    try:
+        server = client.server_status()
+    except HerdrError as exc:
+        typer.echo(f"✗ {exc}")
+        raise typer.Exit(1) from None
+    if not server.running:
+        typer.echo(f"✗ herdr server is not running (status: {server.status}) — start it with `herdr server start`")
+        raise typer.Exit(1)
+    try:
+        client.workspace_close(mapping.workspace_id)
+    except HerdrError as exc:
+        if exc.code == WORKSPACE_NOT_FOUND:
+            typer.echo(f"Herdr workspace {mapping.workspace_id} for '{name}' was already gone.")
+        else:
+            typer.echo(f"✗ Could not close workspace {mapping.workspace_id}: {exc.message}")
+            raise typer.Exit(1) from None
+    else:
+        typer.echo(f"Closed herdr workspace {mapping.workspace_id} for '{name}'.")
+    try:
+        clear_herdr_workspace(cfg, name, gateway=gateway)
+    except AssociationStoreError as exc:
+        typer.echo(f"✗ {exc}")
+        raise typer.Exit(1) from None
 
 
 def _kubernetes_gateway_hint() -> str:

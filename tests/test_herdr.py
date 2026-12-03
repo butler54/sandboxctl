@@ -262,11 +262,86 @@ class TestLayoutCommands:
         assert payload["pane"] == "pane-2"
         assert calls == [["herdr", "workspace", "split", "cockpit", "--direction", "down", "--json"]]
 
+    def test_workspace_get(self) -> None:
+        calls: list[list[str]] = []
+        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("workspace-get.json"), calls=calls))
+        payload = client.workspace_get("ws-7f3a2b")
+        assert payload["id"] == "ws-7f3a2b"
+        assert [pane["id"] for pane in payload["panes"]] == ["pane-1", "pane-2"]
+        assert calls == [["herdr", "workspace", "get", "ws-7f3a2b", "--json"]]
+
+    def test_workspace_get_not_found_raises(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stderr=_fixture("error-workspace-not-found.json"), returncode=1))
+        with pytest.raises(herdr.HerdrError) as excinfo:
+            client.workspace_get("ws-7f3a2b")
+        assert excinfo.value.code == "workspace_not_found"
+
     def test_workspace_error_envelope_raises(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stderr=_fixture("error-server-not-running.json"), returncode=1))
         with pytest.raises(herdr.HerdrError) as excinfo:
             client.workspace_create("cockpit")
         assert excinfo.value.code == "server_not_running"
+
+
+class TestWorkspaceLifecycleVerbs:
+    """#315: close / report-metadata are payload-free; process-info is data."""
+
+    def test_workspace_close_never_parses_json(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[list[str]] = []
+        client = CliHerdrClient(runner=_fake_runner(calls=calls))
+
+        def _forbidden(*args: object, **kwargs: object) -> object:
+            raise AssertionError("json.loads must not be called for payload-free verbs")
+
+        monkeypatch.setattr(herdr.json, "loads", _forbidden)
+        assert client.workspace_close("ws-7f3a2b") == 0
+        assert calls == [["herdr", "workspace", "close", "ws-7f3a2b"]]
+
+    def test_workspace_report_metadata_never_parses_json(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[list[str]] = []
+        client = CliHerdrClient(runner=_fake_runner(calls=calls))
+
+        def _forbidden(*args: object, **kwargs: object) -> object:
+            raise AssertionError("json.loads must not be called for payload-free verbs")
+
+        monkeypatch.setattr(herdr.json, "loads", _forbidden)
+        assert client.workspace_report_metadata("ws-7f3a2b", source="sandboxctl", token="sandbox=k8s-prod/mybox") == 0
+        assert calls == [
+            [
+                "herdr",
+                "workspace",
+                "report-metadata",
+                "ws-7f3a2b",
+                "--source",
+                "sandboxctl",
+                "--token",
+                "sandbox=k8s-prod/mybox",
+            ]
+        ]
+
+    def test_pane_process_info_alive(self) -> None:
+        calls: list[list[str]] = []
+        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("pane-process-info.json"), calls=calls))
+        info = client.pane_process_info("pane-1")
+        assert info == herdr.PaneProcessInfo(pane="pane-1", alive=True, pid=4821)
+        assert calls == [["herdr", "pane", "process-info", "pane-1", "--json"]]
+
+    def test_pane_process_info_dead_has_no_pid(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("pane-process-info-dead.json")))
+        info = client.pane_process_info("pane-2")
+        assert info.alive is False
+        assert info.pid is None
+
+    def test_pane_process_info_missing_fields_is_unparsable(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps({"pane": "pane-1"})))
+        with pytest.raises(herdr.HerdrUnparsableOutputError):
+            client.pane_process_info("pane-1")
+
+    def test_pane_process_info_not_found_raises(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stderr=_fixture("error-pane-not-found.json"), returncode=1))
+        with pytest.raises(herdr.HerdrError) as excinfo:
+            client.pane_process_info("pane-9")
+        assert excinfo.value.code == "pane_not_found"
 
 
 class TestPayloadFreeVerbs:
@@ -374,6 +449,55 @@ class TestFakeHerdrScript:
             [str(FAKE_HERDR), "--session", "smoke-1", "pane", "run", "pane-1", "--", "opencode", "run"],
             [str(FAKE_HERDR), "--session", "smoke-1", "send-text", "pane-1", "--text", "make test\n"],
         ]
+
+    def test_stateful_workspace_lifecycle(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """FAKE_HERDR_STATE drives create/get/report-metadata/close/process-info."""
+        _fake_herdr_env(tmp_path, monkeypatch)
+        state_file = tmp_path / "state.json"
+        monkeypatch.setenv("FAKE_HERDR_STATE", str(state_file))
+        client = CliHerdrClient(binary=str(FAKE_HERDR))
+
+        created = client.workspace_create("mybox")
+        workspace_id = created["id"]
+        assert client.workspace_get(workspace_id)["id"] == workspace_id
+        assert client.pane_process_info(created["panes"][0]["id"]).alive is True
+        assert client.workspace_report_metadata(workspace_id, source="sandboxctl", token="sandbox=k8s/mybox") == 0
+        assert client.workspace_close(workspace_id) == 0
+
+        with pytest.raises(herdr.HerdrError) as excinfo:
+            client.workspace_get(workspace_id)
+        assert excinfo.value.code == "workspace_not_found"
+        state = json.loads(state_file.read_text())
+        assert state["metadata"] == {}  # close forgets the metadata too
+        assert state["workspaces"] == {}
+
+    def test_stateful_metadata_and_dead_panes(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        _fake_herdr_env(tmp_path, monkeypatch)
+        state_file = tmp_path / "state.json"
+        monkeypatch.setenv("FAKE_HERDR_STATE", str(state_file))
+        client = CliHerdrClient(binary=str(FAKE_HERDR))
+
+        created = client.workspace_create("mybox")
+        workspace_id = created["id"]
+        pane_id = created["panes"][0]["id"]
+        client.workspace_report_metadata(workspace_id, source="sandboxctl", token="sandbox=k8s/mybox")
+        state = json.loads(state_file.read_text())
+        state["dead_panes"] = [pane_id]
+        state_file.write_text(json.dumps(state))
+
+        assert client.pane_process_info(pane_id).alive is False
+        assert json.loads(state_file.read_text())["metadata"][workspace_id] == {
+            "source": "sandboxctl",
+            "token": "sandbox=k8s/mybox",
+        }
+
+    def test_stateless_mode_keeps_fixture_answers(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Without FAKE_HERDR_STATE the #313 fixture behavior is untouched."""
+        _fake_herdr_env(tmp_path, monkeypatch)
+        monkeypatch.delenv("FAKE_HERDR_STATE", raising=False)
+        client = CliHerdrClient(binary=str(FAKE_HERDR))
+        payload = client.workspace_create("cockpit")
+        assert payload["id"] == "ws-7f3a2b"  # the fixture, not stateful ids
 
     def test_syntax_error_via_script(self) -> None:
         with pytest.raises(herdr.HerdrSyntaxError):

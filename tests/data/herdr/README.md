@@ -20,8 +20,16 @@ contract is exercised on every read.
 | `error-server-not-running.json` | stderr JSON error envelope (exit 1) |
 | `workspace-create.json` | layout envelope for `workspace create` |
 | `workspace-split.json` | layout envelope for `workspace split` |
+| `workspace-get.json` | layout envelope for `workspace get` (#315) |
+| `pane-process-info.json` | liveness payload for a live pane (#315) |
+| `pane-process-info-dead.json` | liveness payload for a dead pane (#315) |
+| `error-workspace-not-found.json` | stderr envelope for a missing workspace (#315) |
+| `error-pane-not-found.json` | stderr envelope for a missing pane (#315) |
 
 `fake-herdr` is a script that emits these fixtures and records its
-invocations; see its docstring. Live validation against a real herdr is
-opt-in via #319 and must use a named session
-(`herdr --session <name>`) for isolation.
+invocations; see its docstring. Setting `FAKE_HERDR_STATE` to a JSON file
+switches the #315 lifecycle verbs (`workspace create/get/close/
+report-metadata`, `pane process-info`) to a stateful simulation backed by
+that file, so lifecycle tests can create, kill, and drop workspaces by
+editing the state. Live validation against a real herdr is opt-in via #319
+and must use a named session (`herdr --session <name>`) for isolation.

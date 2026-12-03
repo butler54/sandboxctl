@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from sandboxctl.herdr import HerdrClient
+    from sandboxctl.herdr import AgentListEntry, HerdrClient
 
 from sandboxctl import openshell as osh
 from sandboxctl.config import SandboxctlConfig, resolved_custom_providers
@@ -1470,7 +1470,7 @@ def detect_herdr_channel(binary_path: str | Path) -> HerdrChannel:
     if "/.mise/" in real or "/mise/installs/" in real or "/mise/shims/" in real:
         return HerdrChannel("mise", True, "mise upgrade herdr")
     if real.startswith("/nix/store/"):
-        return HerdrChannel("nix", True, "nix profile upgrade")
+        return HerdrChannel("nix", True, "nix profile upgrade --all")
     return HerdrChannel("direct", False, None)
 
 
@@ -1504,6 +1504,23 @@ def _resolve_herdr_channel(client: object, binary_path: str | Path | None) -> He
 def _herdr_channel_note(channel: HerdrChannel | None) -> str:
     """The channel suffix for the healthy-binary line."""
     return f" (channel: {channel.name})" if channel is not None else ""
+
+
+def _herdr_upgrade_hint(channel: HerdrChannel | None, install_url: str) -> str:
+    """Channel-tailored upgrade guidance (#316 review).
+
+    Package-manager installs must update through their package manager —
+    never ``herdr update``; a direct install may use herdr's own updater;
+    an unknown channel gets the neutral install page.
+    """
+    if channel is None:
+        return f"Upgrade herdr — see {install_url}"
+    if not channel.managed:
+        return f"Upgrade with `herdr update` or reinstall — see {install_url}"
+    return (
+        f"Upgrade with `{channel.update_command}` — {channel.name} installs update via "
+        f"{channel.name} only, never `herdr update` (see {install_url})"
+    )
 
 
 def check_herdr(
@@ -1546,10 +1563,17 @@ def _check_herdr_lines(
         HerdrSyntaxError,
         HerdrVersionError,
     )
+    from sandboxctl.redaction import redact_text
 
     if client is None:
         client = herdr_workspace.default_herdr_client(config)
     lines: list[HerdrDoctorLine] = []
+
+    # Resolve the install channel BEFORE the version gate (#316 review):
+    # the channel only needs the binary path, and the below-floor guidance
+    # must be tailored to it (brew/mise/nix update via their package
+    # manager; a direct install may use `herdr update`).
+    channel = _resolve_herdr_channel(client, binary_path)
 
     # 1. Binary presence + version floor. An absent binary is the one
     #    informational outcome: herdr is optional and the cockpit simply
@@ -1566,15 +1590,20 @@ def _check_herdr_lines(
             )
         ]
     except HerdrVersionError as exc:
-        # Below the configured floor: actionable upgrade guidance, never
-        # `herdr update` for package-manager installs.
-        lines.append(HerdrDoctorLine("warn", exc.message, fix_hint=f"Upgrade herdr — see {HERDR_INSTALL_URL}"))
+        # Below the configured floor: the structured fields build the
+        # message, and the upgrade hint follows the install channel.
+        detail = (
+            f"herdr {exc.installed} is older than the required floor {exc.floor}"
+            if exc.installed and exc.floor
+            else exc.message
+        )
+        lines.append(HerdrDoctorLine("warn", detail, fix_hint=_herdr_upgrade_hint(channel, HERDR_INSTALL_URL)))
     except HerdrSyntaxError as exc:
         lines.append(
             HerdrDoctorLine(
                 "warn",
                 f"herdr rejected `--version` (exit 2): {exc.message}",
-                fix_hint=f"Upgrade with `brew upgrade herdr` or reinstall — see {HERDR_INSTALL_URL}",
+                fix_hint=_herdr_upgrade_hint(channel, HERDR_INSTALL_URL),
             )
         )
     except HerdrError as exc:
@@ -1585,11 +1614,10 @@ def _check_herdr_lines(
             HerdrDoctorLine(
                 "warn",
                 f"herdr version could not be read ({exc.code}: {exc.message})",
-                fix_hint=f"Upgrade with `brew upgrade herdr` or reinstall — see {HERDR_INSTALL_URL}",
+                fix_hint=_herdr_upgrade_hint(channel, HERDR_INSTALL_URL),
             )
         )
     else:
-        channel = _resolve_herdr_channel(client, binary_path)
         lines.append(HerdrDoctorLine("ok", f"herdr {version} installed{_herdr_channel_note(channel)}"))
         if channel is not None and channel.managed:
             lines.append(
@@ -1607,10 +1635,11 @@ def _check_herdr_lines(
     try:
         status = client.server_status()
     except HerdrError as exc:
+        # Redacted defense in depth: herdr messages may quote CLI output.
         lines.append(
             HerdrDoctorLine(
                 "warn",
-                f"herdr server state could not be read ({exc.code}: {exc.message})",
+                f"herdr server state could not be read ({exc.code}: {redact_text(exc.message)})",
                 fix_hint=f"Upgrade herdr and retry — see {HERDR_INSTALL_URL}",
             )
         )
@@ -1713,25 +1742,38 @@ def herdr_manifests_parity(
     return [HerdrDoctorLine("ok", f"herdr agent manifests present: {', '.join(sorted(expected))}{extra_note}")]
 
 
-def _herdr_agent_details(sandbox_name: str, pane_id: str, agent_id: str, client: HerdrClient) -> list[HerdrDoctorLine]:
+def _herdr_agent_details(
+    sandbox_name: str,
+    pane_id: str,
+    entry: AgentListEntry,
+    client: HerdrClient,
+) -> list[HerdrDoctorLine]:
     """The per-pane agent summary: `agent get` facts + `agent explain` trail.
 
-    Only non-secret detection facts are ever rendered (kind, state,
-    manifest source/version, conclusion, steps) — never a raw envelope.
+    The verbs are pane-keyed per the #314 docs (``agent get|explain
+    <pane>``), so the listing's key — :attr:`AgentListEntry.key`, the pane
+    when the payload carries one — is what gets inspected. Only non-secret
+    detection facts are ever rendered (kind, state, manifest
+    source/version, conclusion, steps), and every herdr-sourced free text
+    passes through :func:`sandboxctl.redaction.redact_text`: the explain
+    trail may echo pane process argv/env.
     """
     from sandboxctl.herdr import AGENT_NOT_FOUND, HerdrError
+    from sandboxctl.redaction import redact_text
 
+    key = entry.key
     try:
-        detection = client.agent_get(agent_id)
+        detection = client.agent_get(key)
     except HerdrError as exc:
         if exc.code == AGENT_NOT_FOUND:
             return [
-                HerdrDoctorLine("info", f"{sandbox_name} pane {pane_id}: agent {agent_id} is gone (agent_not_found)")
+                HerdrDoctorLine("info", f"{sandbox_name} pane {pane_id}: the detected agent is gone (agent_not_found)")
             ]
         return [
             HerdrDoctorLine(
                 "warn",
-                f"{sandbox_name} pane {pane_id}: agent {agent_id} could not be read ({exc.code}: {exc.message})",
+                f"{sandbox_name} pane {pane_id}: the agent detection could not be read "
+                f"({exc.code}: {redact_text(exc.message)})",
             )
         ]
     kind = detection.kind or "unknown kind"
@@ -1740,22 +1782,27 @@ def _herdr_agent_details(sandbox_name: str, pane_id: str, agent_id: str, client:
         " ".join(part for part in (detection.manifest_source, detection.manifest_version) if part) or "manifest unknown"
     )
     lines = [
-        HerdrDoctorLine("ok", f"{sandbox_name} pane {pane_id}: agent {kind} (state: {state}, manifest: {manifest})")
+        HerdrDoctorLine(
+            "ok",
+            redact_text(f"{sandbox_name} pane {pane_id}: agent {kind} (state: {state}, manifest: {manifest})"),
+        )
     ]
     try:
-        explanation = client.agent_explain(agent_id)
+        explanation = client.agent_explain(key)
     except HerdrError as exc:
         lines.append(
             HerdrDoctorLine(
                 "warn",
-                f"{sandbox_name} pane {pane_id}: agent explanation unavailable ({exc.code}: {exc.message})",
+                f"{sandbox_name} pane {pane_id}: agent explanation unavailable "
+                f"({exc.code}: {redact_text(exc.message)})",
             )
         )
         return lines
     summary = explanation.conclusion or "no conclusion reported"
     trail = " → ".join(explanation.steps)
     detail = f"{summary} ({trail})" if trail else summary
-    lines.append(HerdrDoctorLine("info", f"{sandbox_name} pane {pane_id}: detection: {detail}"))
+    # The conclusion/steps may echo pane process argv/env — always redacted.
+    lines.append(HerdrDoctorLine("info", redact_text(f"{sandbox_name} pane {pane_id}: detection: {detail}")))
     return lines
 
 
@@ -1797,7 +1844,9 @@ def herdr_agent_summary(
         client.ensure_available()
         status = client.server_status()
     except HerdrError as exc:
-        return [HerdrDoctorLine("warn", f"{sandbox_name}: herdr is unavailable: {exc.message}")]
+        from sandboxctl.redaction import redact_text
+
+        return [HerdrDoctorLine("warn", f"{sandbox_name}: herdr is unavailable: {redact_text(exc.message)}")]
     if not status.running:
         return [
             HerdrDoctorLine(
@@ -1809,10 +1858,13 @@ def herdr_agent_summary(
     try:
         liveness = inspect_herdr_workspace(client, mapping.workspace_id)
     except HerdrError as exc:
+        from sandboxctl.redaction import redact_text
+
         return [
             HerdrDoctorLine(
                 "warn",
-                f"{sandbox_name}: workspace {mapping.workspace_id} could not be verified ({exc.code}: {exc.message})",
+                f"{sandbox_name}: workspace {mapping.workspace_id} could not be verified "
+                f"({exc.code}: {redact_text(exc.message)})",
             )
         ]
     if not liveness.exists:
@@ -1828,25 +1880,32 @@ def herdr_agent_summary(
             "ok", f"{sandbox_name}: workspace {mapping.workspace_id} ({alive}/{len(liveness.panes)} panes alive)"
         )
     ]
+    # The pane mapping is the point of the listing: when it cannot be read
+    # the per-pane agent state is unknown, so no pane is reported as "no
+    # agent detected" (#316 review) — the warning line above explains why.
     try:
         agents = client.agent_list()
     except HerdrError as exc:
-        agents = ()
         lines.append(
             HerdrDoctorLine(
                 "warn",
-                f"{sandbox_name}: agent detection list unavailable ({exc.code}: {exc.message})",
+                f"{sandbox_name}: agent detection list unavailable ({exc.code}) — per-pane agent state unknown",
             )
         )
-    by_pane = {entry.pane: entry for entry in agents}
+        return lines
+    by_pane = {entry.pane: entry for entry in agents if entry.pane}
     for pane in liveness.panes:
         if not pane.alive:
+            # A dead pane's listed agent is stale knowledge, never a live
+            # "confirmed" detection — report the death and skip the agent
+            # details (#316 review).
             lines.append(HerdrDoctorLine("warn", f"{sandbox_name}: pane {pane.pane} is dead ({pane.detail})"))
+            continue
         entry = by_pane.get(pane.pane)
         if entry is None:
             lines.append(HerdrDoctorLine("info", f"{sandbox_name} pane {pane.pane}: no agent detected"))
             continue
-        lines.extend(_herdr_agent_details(sandbox_name, pane.pane, entry.agent_id, client))
+        lines.extend(_herdr_agent_details(sandbox_name, pane.pane, entry, client))
     return lines
 
 

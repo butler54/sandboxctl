@@ -52,6 +52,13 @@ driven entirely by environment variables:
   that make the #316 agent verbs (``agent get``/``agent explain``) / the
   ``server agent-manifests`` listing fail with an error envelope carrying
   that code — for testing doctor's graceful degradation.
+- ``FAKE_HERDR_AGENT_LIST_ERROR``: error code that makes ``agent list``
+  fail — for testing the "per-pane agent state unknown" branch.
+- ``FAKE_HERDR_AGENT_EXPLAIN_ERROR``: error code that makes only
+  ``agent explain`` fail — for testing the explanation-unavailable line.
+- ``FAKE_HERDR_AGENT_MALFORMED``: make ``agent get`` emit malformed JSON
+  carrying secret-looking keys (``api_key`` / ``OPENAI_API_KEY``) — for
+  testing that unparsable payloads never leak through error messages.
 
 Simulated surface (mirrors the shapes captured in issue #313):
 
@@ -107,6 +114,10 @@ Stateful additions (issue #316, same doc-derived shapes):
 - ``FAKE_HERDR_AGENT_ERROR`` / ``FAKE_HERDR_MANIFESTS_ERROR``: error codes
   that make the agent verbs / the manifests listing fail with an error
   envelope carrying that code — for testing graceful degradation.
+- ``agent get|explain <key>`` answers the agent whose ``pane`` OR ``id``
+  matches the key (pane-keyed per the #314 docs; ``id`` accepted too).
+- ``agent explain`` uses a seeded ``conclusion``/``steps`` from the agent
+  entry when present, so tests can script secret-bearing trails.
 """
 
 from __future__ import annotations
@@ -401,6 +412,9 @@ def _stateful(words: list[str]) -> int | None:
 
     # ── #316: agent detection ─────────────────────────────────────────────
     if words[:2] == ["agent", "list"]:
+        failure = os.environ.get("FAKE_HERDR_AGENT_LIST_ERROR")
+        if failure:
+            return _fail_with(failure)
         agents = state.get("agents")
         if agents is None:
             return None  # stateless fixture answer
@@ -410,31 +424,52 @@ def _stateful(words: list[str]) -> int | None:
         failure = os.environ.get("FAKE_HERDR_AGENT_ERROR")
         if failure:
             return _fail_with(failure)
+        if os.environ.get("FAKE_HERDR_AGENT_MALFORMED"):
+            # Malformed JSON carrying secret-looking keys: the client must
+            # report unparsable output WITHOUT echoing the raw payload.
+            sys.stdout.write(
+                '{"api_key": "sk-live-fake-herdr", "OPENAI_API_KEY": "sk-live-fake-herdr-2", "pane": "p'
+            )
+            return 0
         agents = state.get("agents")
         if agents is None:
             return None  # stateless fixture answer
-        agent_id = words[2] if len(words) > 2 else ""
-        agent = agents.get(agent_id)
+        key = words[2] if len(words) > 2 else ""
+        agent = _find_agent(agents, key)
         if agent is None:
             return _error("error-agent-not-found.json")
         return _emit_json(dict(agent))
 
     if words[:2] == ["agent", "explain"]:
-        failure = os.environ.get("FAKE_HERDR_AGENT_ERROR")
+        failure = os.environ.get("FAKE_HERDR_AGENT_ERROR") or os.environ.get("FAKE_HERDR_AGENT_EXPLAIN_ERROR")
         if failure:
             return _fail_with(failure)
         agents = state.get("agents")
         if agents is None:
             return None  # stateless fixture answer
-        agent_id = words[2] if len(words) > 2 else ""
-        agent = agents.get(agent_id)
+        key = words[2] if len(words) > 2 else ""
+        agent = _find_agent(agents, key)
         if agent is None:
             return _error("error-agent-not-found.json")
         kind = agent.get("kind") or "unknown"
         state_final = agent.get("state") or "unknown"
+        # A seeded conclusion/steps wins, so tests can script trails that
+        # (deliberately) echo pane process environments.
+        if agent.get("conclusion") or agent.get("steps"):
+            return _emit_json(
+                {
+                    "id": agent.get("id"),
+                    "pane": agent.get("pane"),
+                    "kind": kind,
+                    "conclusion": agent.get("conclusion"),
+                    "steps": agent.get("steps", []),
+                    "hint": "extra fields are tolerated",
+                }
+            )
         return _emit_json(
             {
-                "id": agent_id,
+                "id": agent.get("id"),
+                "pane": agent.get("pane"),
                 "kind": kind,
                 "conclusion": f"{state_final}: foreground process matched the {kind} manifest probe",
                 "steps": [
@@ -463,6 +498,18 @@ def _option_value(words: list[str], flag: str) -> str | None:
         index = words.index(flag)
         if index + 1 < len(words):
             return words[index + 1]
+    return None
+
+
+def _find_agent(agents: dict, key: str) -> dict | None:
+    """The agent a pane- or id-keyed verb addresses (#316, #314 docs).
+
+    The doc-derived keying is the pane; an ``id`` key is accepted too so
+    both listing shapes can be inspected.
+    """
+    for agent in agents.values():
+        if agent.get("pane") == key or agent.get("id") == key:
+            return agent
     return None
 
 

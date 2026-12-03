@@ -1280,6 +1280,10 @@ def doctor(
     # like the host-level section: unavailability is reported, never fatal.
     if herdr:
         typer.echo("\n--- Herdr Agents ---")
+        # Manifest parity is host-level: it renders even on a fresh machine
+        # with no recorded workspaces, so a missing detection manifest is
+        # visible before the first cockpit is ever opened (#316 review).
+        render_herdr_doctor_lines(herdr_manifests_parity(cfg), typer.echo)
         from sandboxctl.associations import AssociationStoreError
         from sandboxctl.herdr_workspace import sandboxes_with_herdr_workspaces
 
@@ -1294,7 +1298,6 @@ def doctor(
         if not agent_targets:
             typer.echo("  i No sandboxes with recorded herdr workspaces (open one with --herdr).")
         else:
-            render_herdr_doctor_lines(herdr_manifests_parity(cfg), typer.echo)
             for sname in agent_targets:
                 render_herdr_doctor_lines(herdr_agent_summary(cfg, sname), typer.echo)
 

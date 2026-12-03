@@ -163,7 +163,12 @@ class TestBinaryDiscovery:
             client.ensure_available()
         assert excinfo.value.code == herdr.HERDR_VERSION_BELOW_FLOOR
         assert "0.9.1" in excinfo.value.message
-        assert "brew upgrade" in excinfo.value.message  # never `herdr update`
+        # Channel-neutral (#316 review): the structured fields carry the
+        # versions; upgrade guidance is the caller's, per install channel.
+        assert herdr.HERDR_INSTALL_URL in excinfo.value.message
+        assert "brew" not in excinfo.value.message
+        assert excinfo.value.installed == "0.9.1"
+        assert excinfo.value.floor == "0.9.5"
 
     def test_version_at_floor_passes(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout="herdr 0.9.5 (homebrew)\n"), finder=_fake_finder)
@@ -454,36 +459,70 @@ class TestPayloadFreeVerbs:
 class TestAgentVerbs:
     """The #316 detection verbs: envelope payloads parsed as data, never exit codes."""
 
-    def test_agent_list_parses_entries(self) -> None:
+    def test_agent_list_parses_the_pane_keyed_fixture(self) -> None:
+        """The doc-derived #314 shape: ``kind state <workspace>:<pane>``,
+        no agent ids — the pane IS the key."""
         client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("agent-list.json")))
         entries = client.agent_list()
         assert entries == (
-            herdr.AgentListEntry(agent_id="ag-1", pane="pane-1", kind="pi", state="confirmed"),
-            herdr.AgentListEntry(agent_id="ag-2", pane="pane-2", kind="opencode", state="confirmed"),
+            herdr.AgentListEntry(pane="pane-1", kind="pi", state="confirmed"),
+            herdr.AgentListEntry(pane="pane-2", kind="opencode", state="confirmed"),
         )
+        assert all(entry.key == entry.pane for entry in entries)
+
+    def test_agent_list_accepts_id_keyed_entries(self) -> None:
+        """Schema tolerance: an id+pane listing also parses, and an entry
+        with only an id falls back to it as the key."""
+        client = CliHerdrClient(
+            runner=_fake_runner(
+                stdout=json.dumps(
+                    {
+                        "agents": [
+                            {"id": "ag-1", "pane": "pane-1", "kind": "pi"},
+                            {"id": "ag-2", "kind": "opencode"},
+                        ]
+                    }
+                )
+                + "\n"
+            )
+        )
+        entries = client.agent_list()
+        assert entries[0].key == "pane-1"  # pane wins
+        assert entries[1].key == "ag-2"  # id fallback
+        assert entries[1].pane is None
+
+    def test_agent_list_entry_key_is_required(self) -> None:
+        """An entry with neither a pane nor an id cannot be inspected."""
+        client = CliHerdrClient(runner=_fake_runner(stdout='{"agents": [{"kind": "pi"}]}\n'))
+        with pytest.raises(herdr.HerdrUnparsableOutputError) as excinfo:
+            client.agent_list()
+        assert "'pane' or 'id'" in str(excinfo.value)
 
     def test_agent_list_missing_agents_field_is_unparsable(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout='{"stuff": []}\n'))
-        with pytest.raises(herdr.HerdrUnparsableOutputError):
-            client.agent_list()
-
-    def test_agent_list_entry_missing_pane_is_unparsable(self) -> None:
-        client = CliHerdrClient(runner=_fake_runner(stdout='{"agents": [{"id": "ag-1"}]}\n'))
         with pytest.raises(herdr.HerdrUnparsableOutputError) as excinfo:
             client.agent_list()
-        assert "pane" in str(excinfo.value)
+        # The raw payload never enters the message (secrets, #316 review).
+        assert "stuff" not in excinfo.value.message
 
     def test_agent_get_parses_manifest_and_state(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("agent-get.json")))
-        detection = client.agent_get("ag-1")
+        detection = client.agent_get("pane-1")
         assert detection == herdr.AgentDetection(
-            agent_id="ag-1",
             pane="pane-1",
+            agent_id="ag-1",
             kind="pi",
             state="confirmed",
             manifest_source="builtin",
             manifest_version="2026.10.01.1",
         )
+
+    def test_agent_get_pane_only_key_echo(self) -> None:
+        """The doc-derived shape echoes the pane and no agent id."""
+        client = CliHerdrClient(runner=_fake_runner(stdout='{"pane": "pane-1", "kind": "pi", "state": "confirmed"}\n'))
+        detection = client.agent_get("pane-1")
+        assert detection.pane == "pane-1"
+        assert detection.agent_id is None
 
     def test_agent_get_degrades_missing_fields_to_none(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout='{"id": "ag-1", "new": true}\n'))
@@ -493,10 +532,11 @@ class TestAgentVerbs:
         assert detection.state is None
         assert detection.manifest_source is None
 
-    def test_agent_get_missing_id_is_unparsable(self) -> None:
+    def test_agent_get_missing_key_echo_is_unparsable(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout='{"kind": "pi"}\n'))
-        with pytest.raises(herdr.HerdrUnparsableOutputError):
-            client.agent_get("ag-1")
+        with pytest.raises(herdr.HerdrUnparsableOutputError) as excinfo:
+            client.agent_get("pane-1")
+        assert "kind" not in excinfo.value.message  # no payload contents
 
     def test_agent_get_not_found_raises(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stderr=_fixture("error-agent-not-found.json"), returncode=1))
@@ -504,15 +544,20 @@ class TestAgentVerbs:
             client.agent_get("ag-9")
         assert excinfo.value.code == herdr.AGENT_NOT_FOUND
 
-    def test_agent_get_malformed_json_is_unparsable(self) -> None:
-        client = CliHerdrClient(runner=_fake_runner(stdout="herdr: agent get: not json{\n"))
+    def test_agent_get_malformed_json_is_unparsable_and_leaks_nothing(self) -> None:
+        """A malformed payload carrying secrets must not reach the message."""
+        secret_stdout = 'herdr: {"api_key": "sk-live-abc", "OPENAI_API_KEY": "sk-live-xyz" not json{'
+        client = CliHerdrClient(runner=_fake_runner(stdout=secret_stdout))
         with pytest.raises(herdr.HerdrUnparsableOutputError) as excinfo:
-            client.agent_get("ag-1")
+            client.agent_get("pane-1")
         assert excinfo.value.code == herdr.HERDR_UNPARSABLE_OUTPUT
+        assert "sk-live-abc" not in excinfo.value.message
+        assert "sk-live-xyz" not in excinfo.value.message
+        assert "api_key" not in excinfo.value.message
 
     def test_agent_explain_parses_conclusion_and_steps(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("agent-explain.json")))
-        explanation = client.agent_explain("ag-1")
+        explanation = client.agent_explain("pane-1")
         assert explanation.agent_id == "ag-1"
         assert "confirmed" in (explanation.conclusion or "")
         assert len(explanation.steps) == 3
@@ -520,8 +565,9 @@ class TestAgentVerbs:
 
     def test_agent_explain_non_string_steps_is_unparsable(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout='{"id": "ag-1", "steps": [1, 2]}\n'))
-        with pytest.raises(herdr.HerdrUnparsableOutputError):
-            client.agent_explain("ag-1")
+        with pytest.raises(herdr.HerdrUnparsableOutputError) as excinfo:
+            client.agent_explain("pane-1")
+        assert "[1, 2]" not in excinfo.value.message  # no payload contents
 
     def test_agent_manifests_parses_kinds(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("agent-manifests.json")))
@@ -534,8 +580,9 @@ class TestAgentVerbs:
 
     def test_agent_manifests_missing_kind_is_unparsable(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout='{"agents": [{"version": "1"}]}\n'))
-        with pytest.raises(herdr.HerdrUnparsableOutputError):
+        with pytest.raises(herdr.HerdrUnparsableOutputError) as excinfo:
             client.agent_manifests()
+        assert "version" not in excinfo.value.message  # no payload contents
 
     def test_agent_verbs_argv_carries_the_session(self) -> None:
         calls: list[list[str]] = []
@@ -556,13 +603,13 @@ class TestAgentVerbs:
 
         client = CliHerdrClient(session="sandboxctl", finder=_fake_finder, runner=_dispatching_runner)
         client.agent_list()
-        client.agent_get("ag-1")
-        client.agent_explain("ag-1")
+        client.agent_get("pane-1")
+        client.agent_explain("pane-1")
         client.agent_manifests()
         assert calls == [
             ["herdr", "--session", "sandboxctl", "agent", "list", "--json"],
-            ["herdr", "--session", "sandboxctl", "agent", "get", "ag-1", "--json"],
-            ["herdr", "--session", "sandboxctl", "agent", "explain", "ag-1", "--json"],
+            ["herdr", "--session", "sandboxctl", "agent", "get", "pane-1", "--json"],
+            ["herdr", "--session", "sandboxctl", "agent", "explain", "pane-1", "--json"],
             ["herdr", "--session", "sandboxctl", "server", "agent-manifests", "--json"],
         ]
 
@@ -590,7 +637,8 @@ class TestConfiguredMinVersion:
         with pytest.raises(herdr.HerdrVersionError) as excinfo:
             client.ensure_available()
         assert "1.0.0" in excinfo.value.message
-        assert "brew upgrade" in excinfo.value.message
+        assert excinfo.value.installed == "0.9.5"
+        assert excinfo.value.floor == "1.0.0"
 
     def test_at_configured_floor_passes(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout="herdr 1.0.0\n"), finder=_fake_finder, min_version="1.0.0")

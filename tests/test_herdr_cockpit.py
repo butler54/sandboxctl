@@ -304,7 +304,9 @@ class TestEnsureHerdrServer:
         with pytest.raises(HerdrVersionError) as excinfo:
             ensure_herdr_server(client)
         assert "0.9.5" in str(excinfo.value)
-        assert "brew upgrade herdr" in str(excinfo.value)
+        # Channel-neutral since the #316 review: the message names the
+        # install page; the caller tailors the upgrade to the channel.
+        assert "https://herdr.dev/tui/docs/install/" in str(excinfo.value)
 
 
 class TestOpenHerdrCockpitWorkspace:
@@ -825,7 +827,7 @@ class TestOpenCli:
 
         assert result.exit_code == 1
         assert "0.9.5" in result.output
-        assert "brew upgrade herdr" in result.output
+        assert "https://herdr.dev/tui/docs/install/" in result.output
 
     def test_down_server_is_autostarted(
         self,
@@ -1280,7 +1282,7 @@ class TestHerdrConfigWiring:
 
         assert result.exit_code == 1
         assert "1.0.0" in result.output
-        assert "brew upgrade" in result.output
+        assert "https://herdr.dev/tui/docs/install/" in result.output
 
 
 class TestCockpitReadyMapping:

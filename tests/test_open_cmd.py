@@ -36,6 +36,18 @@ from sandboxctl.openshell import ExecOutcome, SshAliasAmbiguityError, ssh_alias_
 _TEST_SERVER_PASSWORD = "unit-" + "test-" + "only"
 
 
+@pytest.fixture(autouse=True)
+def _clear_herdr_runtime_switches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ambient herdr runtime switches must not flip open-mode tests (#317).
+
+    ``SANDBOXCTL_HERDR_ENABLED`` / ``SANDBOXCTL_NO_HERDR`` exported in the
+    invoking shell would silently change which opens build a cockpit; the
+    resolver reads them straight from the environment, so scrub both.
+    """
+    monkeypatch.delenv("SANDBOXCTL_NO_HERDR", raising=False)
+    monkeypatch.delenv("SANDBOXCTL_HERDR_ENABLED", raising=False)
+
+
 def _probe(status: int | None, *, authenticated: bool = False) -> _OpenCodeProbe:
     """Build a probe result for tests."""
     return _OpenCodeProbe(status=status, authenticated=authenticated)

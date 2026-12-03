@@ -24,9 +24,20 @@ herdr --session sandboxctl
 ```
 
 `sandboxctl open NAME --herdr` auto-starts that session's server when it
-is down. The one exception is an `open --herdr` invoked from *inside* a
-herdr pane (`HERDR_ENV=1`): the pane split goes to the session that owns
-the current pane, not the `sandboxctl` session.
+is down. With `[herdr] enabled = true` a plain `open NAME` (in an agent
+mode) builds the cockpit too — the same resolution and precedence as the
+`--herdr` flag apply (see the
+[configuration reference](../configuration/index.md#herdr-cockpit)). With
+`[herdr] attach_on_open = true` (the default), the open then attaches the
+TUI to the session (`herdr --session sandboxctl attach`) in the current
+terminal and exits with the TUI's exit status. The one exception is an
+`open --herdr` invoked from *inside* a herdr pane (`HERDR_ENV=1`): the
+pane split goes to the session that owns the current pane, not the
+`sandboxctl` session, and no attach runs (the TUI is already up).
+
+Non-TTY or CI contexts never build a cockpit (a note is printed and the
+plain open proceeds), so these commands and the server are never spawned
+there.
 
 ## status
 
@@ -77,6 +88,19 @@ mapped in sandboxctl's association store, gateway-scoped. Two caveats:
   sanitized-away characters (`my.box` vs `my-box`) share one token. The
   local mappings stay distinct, but the server-side stamp cannot tell the
   two apart.
+
+## Configuration
+
+The `[herdr]` section (see the
+[configuration reference](../configuration/index.md#herdr-cockpit)) tunes
+every sandboxctl↔herdr interaction, not just the cockpit: `binary` replaces
+PATH discovery and `min_version` raises the version floor for `herdr
+status` and `herdr close` as well — both commands gate on the same
+availability check as the cockpit, so an absent or below-floor herdr fails
+with the actionable install/upgrade message (and `close` keeps the mapping
+so it can be retried). `right_ratio` and `attach_on_open` only affect the
+cockpit build. `extra_panes` is a deferred future key — it is accepted by
+the schema but ignored with a warning at config load.
 
 ## Status
 

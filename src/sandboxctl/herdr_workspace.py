@@ -88,6 +88,7 @@ __all__ = [
     "default_herdr_client",
     "describe_herdr_workspace",
     "ensure_herdr_workspace",
+    "herdr_client_kwargs",
     "herdr_identity_token",
     "lookup_herdr_workspace",
     "record_herdr_workspace",
@@ -484,7 +485,23 @@ class HerdrWorkspaceState:
     detail: str
 
 
-def default_herdr_client() -> HerdrClient:
+def herdr_client_kwargs(config: SandboxctlConfig | None = None) -> dict[str, str]:
+    """The ``[herdr]`` ``binary``/``min_version`` overrides as CliHerdrClient kwargs (#317).
+
+    One helper so every client-construction seam — the cockpit-session
+    client, the in-pane client, and the #316 flows to come — applies the
+    same config parity. Without a config (or with an empty ``binary``) the
+    client's own defaults apply.
+    """
+    if config is None:
+        return {}
+    kwargs: dict[str, str] = {"min_version": config.herdr.min_version}
+    if config.herdr.binary:
+        kwargs["binary"] = config.herdr.binary
+    return kwargs
+
+
+def default_herdr_client(config: SandboxctlConfig | None = None) -> HerdrClient:
     """Build the herdr client used by CLI-facing flows.
 
     A named factory (not an inline ``CliHerdrClient()``) so tests inject the
@@ -495,8 +512,12 @@ def default_herdr_client() -> HerdrClient:
     the cockpit, ``herdr status``/``close``, and the delete/restart
     lifecycle hooks — talks to the same server, so a workspace the cockpit
     created is always the one status reports and close releases.
+
+    Since #317 the ``[herdr]`` config section rides along when a config is
+    given: ``binary`` replaces PATH discovery and ``min_version`` raises the
+    version floor. Without a config the module defaults apply.
     """
-    return CliHerdrClient(session=HERDR_COCKPIT_SESSION)
+    return CliHerdrClient(session=HERDR_COCKPIT_SESSION, **herdr_client_kwargs(config))
 
 
 def ensure_herdr_workspace(
@@ -543,7 +564,7 @@ def ensure_herdr_workspace(
     association store.
     """
     if client is None:
-        client = default_herdr_client()
+        client = default_herdr_client(config)
     scope = resolve_herdr_scope(config, sandbox_name, gateway)
     token = herdr_identity_token(scope, sandbox_name)
     mapping = lookup_herdr_workspace(config, sandbox_name, gateway=scope)
@@ -648,7 +669,7 @@ def release_herdr_workspace(
     if mapping is None:
         return False
     if client is None:
-        client = default_herdr_client()
+        client = default_herdr_client(config)
     closed = False
     try:
         client.workspace_close(mapping.workspace_id)
@@ -699,7 +720,7 @@ def describe_herdr_workspace(
     association store — a caller-facing failure.
     """
     if client is None:
-        client = default_herdr_client()
+        client = default_herdr_client(config)
     scope = resolve_herdr_scope(config, sandbox_name, gateway)
     mapping = lookup_herdr_workspace(config, sandbox_name, gateway=scope)
     if mapping is None:
@@ -707,6 +728,11 @@ def describe_herdr_workspace(
             sandbox=sandbox_name, gateway=scope, token=None, mapping=None, liveness=None, unavailable=None
         )
     try:
+        # Gate on availability like the cockpit does (#317): the configured
+        # [herdr] binary/min_version apply here too, and a below-floor or
+        # absent herdr is reported as "could not verify" with its
+        # actionable message instead of a traceback.
+        client.ensure_available()
         status = client.server_status()
         if not status.running:
             return HerdrWorkspaceStatus(

@@ -2879,7 +2879,11 @@ class TestCreateSandbox:
         assert mock_policy_set.call_args.args[1].name == "policy.yaml"
 
     def test_auto_open_uses_default_open(self, tmp_path: Path) -> None:
-        """Post-create auto-open invokes open_sandbox with default parameters (003-opencode-open-continue US3)."""
+        """Post-create auto-open invokes open_sandbox with default parameters (003-opencode-open-continue US3).
+
+        The one explicit override is no_herdr=True: the [herdr] enabled
+        default applies to `sandboxctl open` only — create's auto-open must
+        never build (and attach) a cockpit (#317)."""
         profile = Profile(name="test", sandbox=SandboxConfig(image="ghcr.io/org/img:v1"))
         policy_dir = tmp_path / "profiles" / "test"
         policy_dir.mkdir(parents=True)
@@ -2908,7 +2912,7 @@ class TestCreateSandbox:
         ):
             create_sandbox(profile, config, open_editor=True)
 
-        mock_open.assert_called_once_with("test", config)
+        mock_open.assert_called_once_with("test", config, no_herdr=True)
 
     def test_ephemeral_passes_no_keep(self, tmp_path: Path) -> None:
         profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))

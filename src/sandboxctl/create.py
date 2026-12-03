@@ -5486,7 +5486,11 @@ def create_sandbox(
     if open_editor and ssh_config_updated:
         from sandboxctl.open_cmd import open_sandbox
 
-        open_sandbox(name, config)
+        # no_herdr: the [herdr] enabled default applies to `sandboxctl
+        # open` only. Create's auto-open must never build (and attach) a
+        # cockpit — the user gets a plain agent open and can run `open`
+        # afterwards for the cockpit (#317 review decision).
+        open_sandbox(name, config, no_herdr=True)
     elif open_editor:
         typer.echo("Auto-open skipped while the SSH alias is ambiguous; fix the SSH config, then open the sandbox.")
 

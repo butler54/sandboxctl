@@ -32,8 +32,8 @@ sandboxctl open NAME [--new] [--shell | --code-only | --claude-only | --pi-only 
 | `--pi-only` | Open the pi coding agent |
 | `--code` | Open VS Code and the sandbox's recorded coding agent (OpenCode by default; pi for pi sandboxes) |
 | `--opencode-server` | Start the OpenCode server (waits for an authenticated 2xx) and set up an SSH port-forward; requires `OPENCODE_SERVER_PASSWORD` on OpenCode v2 |
-| `--herdr` | Open in a [Herdr](https://herdr.dev/tui/) cockpit: the recorded coding agent in one pane, an interactive sandbox shell in the other |
-| `--no-herdr` | Never open the Herdr cockpit (explicit opt-out; overrides `--herdr`) |
+| `--herdr` | Open in a [Herdr](https://herdr.dev/tui/) cockpit: the recorded coding agent in one pane, an interactive sandbox shell in the other. Beats `[herdr] enabled` and the `SANDBOXCTL_*` env switches |
+| `--no-herdr` | Never open the Herdr cockpit — always wins over `--herdr`, `[herdr] enabled`, and `SANDBOXCTL_HERDR_ENABLED` |
 
 ## Session behavior
 
@@ -131,8 +131,38 @@ sandbox on the right (~38%). The agent is resolved exactly like the default
 `open` — the sandbox's recorded agent (OpenCode or pi), overridable with
 `--pi-only`/`--claude-only`; `--code`, `--code-only`, `--shell`, and
 `--opencode-server` cannot be combined with `--herdr` (the cockpit manages
-its own panes). `--no-herdr` is the explicit opt-out and wins over
-`--herdr` (and over any future config default).
+its own panes).
+
+- **Configuration and precedence.** The `[herdr]` config section
+  ([see the configuration reference](../configuration/index.md#herdr-cockpit))
+  tunes the cockpit (`binary`, `min_version`, `right_ratio`,
+  `attach_on_open`) and can auto-activate it: with
+  `[herdr] enabled = true`, a plain `open NAME` in an agent mode builds the
+  cockpit with no flag. Whether a cockpit is built resolves before any
+  health check or herdr call, with the precedence `--no-herdr` (always
+  wins) > `--herdr` > `SANDBOXCTL_NO_HERDR` > `SANDBOXCTL_HERDR_ENABLED` >
+  `[herdr] enabled`. Auto-activation is agent-mode only — `--shell`,
+  `--code`, `--code-only`, and `--opencode-server` keep their own behavior.
+- **Non-TTY / CI**: the cockpit needs the terminal, so any *on* decision
+  (an explicit `--herdr` included) is inert when `stdout` **or** `stdin` is
+  not a TTY, or a CI environment is detected (truthy `CI`/`GITLAB_CI`/
+  `GITHUB_ACTIONS`; `CI=0`/`CI=false` means *not* CI): `open` prints a note
+  and continues with the plain open. The note fires only for opens that
+  could have hosted a cockpit (a plain agent open) — `--shell`/`--code`
+  print nothing. A herdr server is never force-spawned under CI.
+- **`create` never builds a cockpit**: the `enabled = true` default applies
+  to `sandboxctl open` only — the auto-open after `sandboxctl create` is a
+  plain agent open; run `open` afterwards for the cockpit.
+- **Attach (`attach_on_open`)**: after building (or re-verifying and
+  focusing) the cockpit, `open` runs `herdr --session sandboxctl attach` in
+  the current terminal so the cockpit takes over, and exits with the TUI's
+  exit status. Set `[herdr] attach_on_open = false` to skip it (the
+  cockpit still runs on the `sandboxctl` session — attach manually with
+  `herdr --session sandboxctl`). The attach is skipped when the open
+  already happens inside a herdr pane.
+- **Recursion guard**: both pane commands carry `--no-herdr`, so the opens
+  running inside cockpit panes never re-activate the cockpit even with
+  `[herdr] enabled = true`.
 
 - **Requirements**: the Herdr TUI CLI (`herdr`) >= 0.9.5. When herdr is
   absent or too old the command fails with an actionable message naming the
@@ -179,7 +209,8 @@ its own panes). `--no-herdr` is the explicit opt-out and wins over
 - **Layout**: built with the herdr 0.9.5 primitives (`workspace create
   --no-focus` → `pane split --direction right --ratio 0.38 --no-focus` →
   `pane run`); `layout.apply` does not exist in 0.9.5 and is tracked as a
-  future upgrade path in herdr preview.
+  future upgrade path in herdr preview. The split ratio comes from
+  `[herdr] right_ratio` (default 0.38).
 - **Manual verification**: `herdr --session sandboxctl agent list` shows
   the detected agent on the agent pane; `herdr agent get <pane>` /
   `herdr agent explain <pane>` inspect the detection state.
@@ -213,6 +244,9 @@ sandboxctl open my-project --pi-only
 
 # Open a 2-pane Herdr cockpit: agent left, sandbox shell right
 sandboxctl open my-project --herdr
+
+# Never a cockpit — even with [herdr] enabled = true in config.toml
+sandboxctl open my-project --no-herdr
 ```
 
 ## See also

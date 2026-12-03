@@ -21,9 +21,11 @@ Contract notes (spiked 2026-12-02 against herdr 0.9.5, see issue #313):
 - Layout commands answer with JSON envelopes on stdout; ``pane run`` /
   ``send-text`` (and, since #315, ``workspace close`` /
   ``workspace report-metadata``; since #314 ``workspace focus`` and
-  ``server start``) are payload-free (empty stdout on success) and must
-  never be fed through ``json.loads`` — hence the two explicit helpers
-  instead of a boolean ``expect_json`` flag.
+  ``server start``; since #317 ``attach``) are payload-free (empty stdout
+  on success) and must never be fed through ``json.loads`` — hence the two
+  explicit helpers instead of a boolean ``expect_json`` flag. ``attach``
+  is additionally *interactive*: it inherits the caller's terminal (never
+  captured) and returns the TUI's exit status as data.
 - Herdr's schema may grow: parsers tolerate unknown fields and only
   require the fields this module actually consumes.
 - A stale server binary (``server_binary_stale``) is tolerated — reported
@@ -62,6 +64,8 @@ __all__ = [
 ]
 
 #: Minimum herdr version sandboxctl supports (issue #313: version floor 0.9.5).
+#: The ``[herdr] min_version`` config key (#317) may raise this floor per
+#: client; this constant is the default and the lowest supported value.
 HERDR_MIN_VERSION = (0, 9, 5)
 
 #: Human-readable floor for error messages.
@@ -168,6 +172,16 @@ def _subprocess_runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _subprocess_interactive_runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    """Runner for interactive verbs: the caller's terminal is inherited.
+
+    ``attach`` hands the terminal to the herdr TUI, so streams must never
+    be captured or piped, and no timeout applies — an interactive session
+    is unbounded by design. Non-zero exits are still the caller's data.
+    """
+    return subprocess.run(list(argv), check=False, text=True)
+
+
 def resolve_herdr_binary(name: str = "herdr") -> str:
     """Locate the herdr binary via ``shutil.which``.
 
@@ -181,10 +195,15 @@ def resolve_herdr_binary(name: str = "herdr") -> str:
     return path
 
 
-def _binary_missing_error(name: str) -> HerdrBinaryMissingError:
+def _binary_missing_error(name: str, floor_text: str = MIN_VERSION_TEXT) -> HerdrBinaryMissingError:
+    """The actionable missing-binary error, naming the required floor.
+
+    ``floor_text`` is the client's effective ``[herdr] min_version`` (#317)
+    when known; the module floor is the fallback for floor-less callers.
+    """
     return HerdrBinaryMissingError(
         f"herdr executable {name!r} not found on PATH — install the Herdr TUI "
-        f"(herdrdev/herdr >= {MIN_VERSION_TEXT}) with `brew install herdr` or "
+        f"(herdrdev/herdr >= {floor_text}) with `brew install herdr` or "
         "`curl -fsSL https://herdr.dev/install.sh | sh` "
         "(see https://herdr.dev/tui/docs/install/)"
     )
@@ -325,9 +344,10 @@ class HerdrClient(Protocol):
     def ensure_available(self) -> str:
         """Verify the binary exists and meets the version floor.
 
-        Returns the installed version string; raises
-        :class:`HerdrBinaryMissingError` / :class:`HerdrVersionError` /
-        :class:`HerdrUnparsableOutputError`.
+        The floor is the client's ``min_version`` (the ``[herdr]`` config
+        key, #317) or the module default. Returns the installed version
+        string; raises :class:`HerdrBinaryMissingError` /
+        :class:`HerdrVersionError` / :class:`HerdrUnparsableOutputError`.
         """
         ...
 
@@ -402,6 +422,17 @@ class HerdrClient(Protocol):
         """Liveness of a pane's process from ``pane process-info --json`` (data)."""
         ...
 
+    def attach(self) -> int:
+        """Attach the Herdr TUI to the session — interactive, payload-free.
+
+        Runs ``herdr [--session <name>] attach`` with the caller's terminal
+        inherited (never captured), so the TUI takes over until the user
+        leaves it. The TUI's exit status is *data* the caller propagates —
+        unlike every other verb it is not mapped onto the error taxonomy —
+        while start-up failures (missing binary, OS errors) still raise.
+        """
+        ...
+
 
 class CliHerdrClient:
     """Concrete :class:`HerdrClient` driving the ``herdr`` CLI.
@@ -420,11 +451,20 @@ class CliHerdrClient:
         session: str | None = None,
         runner: Runner = _subprocess_runner,
         finder: Callable[[str], str | None] = shutil.which,
+        min_version: str | None = None,
+        interactive_runner: Runner = _subprocess_interactive_runner,
     ) -> None:
         self._binary = binary
         self._session = session
         self._runner = runner
         self._finder = finder
+        # The [herdr] min_version config key (#317) raises the floor above
+        # the module default; an unparseable value fails loudly here. A
+        # configured floor below the module minimum is clamped up: the
+        # client seam's shapes require at least HERDR_MIN_VERSION.
+        parsed_floor = parse_herdr_version(min_version) if min_version else HERDR_MIN_VERSION
+        self._min_version = max(parsed_floor, HERDR_MIN_VERSION)
+        self._interactive_runner = interactive_runner
 
     def _argv(self, args: Sequence[str]) -> list[str]:
         argv = [self._binary]
@@ -434,18 +474,19 @@ class CliHerdrClient:
         return argv
 
     def ensure_available(self) -> str:
-        """Binary discovery (``shutil.which``) + the 0.9.5 version floor."""
+        """Binary discovery (``shutil.which``) + the configured version floor."""
         path = self._finder(self._binary)
         if path is None:
-            raise _binary_missing_error(self._binary)
+            raise _binary_missing_error(self._binary, ".".join(map(str, self._min_version)))
         result = _invoke([path, "--version"], self._runner)
         if result.returncode != 0:
             _raise_for_exit(result, ["herdr", "--version"])
         version_text = parse_herdr_version(result.stdout)
-        if version_text < HERDR_MIN_VERSION:
+        if version_text < self._min_version:
+            floor_text = ".".join(map(str, self._min_version))
             raise HerdrVersionError(
-                f"herdr {'.'.join(map(str, version_text))} is older than the supported floor "
-                f"{MIN_VERSION_TEXT} — upgrade with `brew upgrade herdr` "
+                f"herdr {'.'.join(map(str, version_text))} is older than the required floor "
+                f"{floor_text} — upgrade with `brew upgrade herdr` "
                 "(brew installs update via brew only — never `herdr update`)"
             )
         return ".".join(map(str, version_text))
@@ -548,7 +589,10 @@ class CliHerdrClient:
         if current == (pane is not None):
             raise ValueError("pane_split takes exactly one of pane or current=True")
         args = ["pane", "split", "--current" if current else str(pane)]
-        args.extend(["--direction", direction, "--ratio", str(ratio)])
+        # ``:g`` keeps the argv stable for any float input (0.38 stays
+        # "0.38", 1/3 becomes "0.333333") — never a repr artifact like
+        # "0.38000000000000001" (#317 review).
+        args.extend(["--direction", direction, "--ratio", f"{ratio:g}"])
         if no_focus:
             args.append("--no-focus")
         args.append("--json")
@@ -580,3 +624,14 @@ class CliHerdrClient:
         process = payload.get("process")
         pid = process.get("pid") if isinstance(process, dict) else None
         return PaneProcessInfo(pane=pane_id, alive=alive, pid=pid if isinstance(pid, int) else None)
+
+    def attach(self) -> int:
+        """Attach the TUI to the client's session — interactive, payload-free (#317).
+
+        ``herdr [--session <name>] attach`` takes over the caller's terminal
+        (streams inherited, never captured, no timeout), so its exit status
+        is returned as data for the caller to propagate — only start-up
+        failures raise, through the same taxonomy as every other verb.
+        """
+        result = _invoke(self._argv(["attach"]), self._interactive_runner)
+        return result.returncode

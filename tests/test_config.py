@@ -330,3 +330,287 @@ class TestFindTerminalApp:
         ):
             result = find_terminal_app()
             assert result is None
+
+
+class TestHerdrConfig:
+    """The ``[herdr]`` section: defaults, loading, and schema validation (#317)."""
+
+    def test_herdr_defaults(self, tmp_path: Path) -> None:
+        """The cockpit never activates without an explicit opt-in."""
+        cfg = load_config(config_dir=tmp_path)
+        assert cfg.herdr.enabled is False
+        assert cfg.herdr.binary == ""
+        assert cfg.herdr.min_version == "0.9.5"
+        assert cfg.herdr.right_ratio == 0.38
+        assert cfg.herdr.attach_on_open is True
+
+    def test_herdr_config_from_toml(self, tmp_path: Path) -> None:
+        (tmp_path / "config.toml").write_text(
+            "[herdr]\n"
+            "enabled = true\n"
+            'binary = "/opt/herdr/bin/herdr"\n'
+            'min_version = "1.0.0"\n'
+            "right_ratio = 0.5\n"
+            "attach_on_open = false\n"
+        )
+        cfg = load_config(config_dir=tmp_path)
+        assert cfg.herdr.enabled is True
+        assert cfg.herdr.binary == "/opt/herdr/bin/herdr"
+        assert cfg.herdr.min_version == "1.0.0"
+        assert cfg.herdr.right_ratio == 0.5
+        assert cfg.herdr.attach_on_open is False
+
+    def test_herdr_nested_env_override(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The generic SANDBOXCTL_<SECTION>__<KEY> mechanism reaches [herdr]."""
+        monkeypatch.setenv("SANDBOXCTL_HERDR__RIGHT_RATIO", "0.25")
+        cfg = load_config(config_dir=tmp_path)
+        assert cfg.herdr.right_ratio == 0.25
+
+    def test_herdr_binary_tilde_expansion(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        (tmp_path / "config.toml").write_text('[herdr]\nbinary = "~/bin/herdr"\n')
+        cfg = load_config(config_dir=tmp_path)
+        assert cfg.herdr.binary == str(tmp_path / "bin" / "herdr")
+
+    @pytest.mark.parametrize("ratio", [0.05, 0.95, 1.0, -0.2])
+    def test_right_ratio_out_of_range_is_rejected(self, ratio: float) -> None:
+        from sandboxctl.config import HerdrConfig
+
+        with pytest.raises(ValueError, match="herdr.right_ratio must be between 0.1 and 0.9"):
+            HerdrConfig(right_ratio=ratio)
+
+    @pytest.mark.parametrize("ratio", [0.1, 0.38, 0.9])
+    def test_right_ratio_bounds_are_inclusive(self, ratio: float) -> None:
+        from sandboxctl.config import HerdrConfig
+
+        assert HerdrConfig(right_ratio=ratio).right_ratio == ratio
+
+    @pytest.mark.parametrize("version", ["latest", "1", "0.9.5-beta", "v0.9.5"])
+    def test_min_version_bad_format_is_rejected(self, version: str) -> None:
+        from sandboxctl.config import HerdrConfig
+
+        with pytest.raises(ValueError, match="herdr.min_version must be a dotted version"):
+            HerdrConfig(min_version=version)
+
+    @pytest.mark.parametrize("version", ["0.9.5", "1.0", "0.10.1"])
+    def test_min_version_dotted_formats_are_accepted(self, version: str) -> None:
+        from sandboxctl.config import HerdrConfig
+
+        assert HerdrConfig(min_version=version).min_version == version
+
+    def test_binary_with_control_characters_is_rejected(self) -> None:
+        from sandboxctl.config import HerdrConfig
+
+        with pytest.raises(ValueError, match="herdr.binary must be a path string"):
+            HerdrConfig(binary="/opt/herdr\necho pwned")
+
+    def test_extra_panes_is_accepted_with_a_warning(self, tmp_path: Path) -> None:
+        """Deferred, not rejected: a config carrying the future key keeps
+        loading (no command fails), and the user is told it does nothing."""
+        (tmp_path / "config.toml").write_text('[herdr]\nextra_panes = ["logs", "watcher"]\n')
+        with pytest.warns(UserWarning, match="herdr.extra_panes is not implemented yet"):
+            cfg = load_config(config_dir=tmp_path)
+        assert cfg.herdr.extra_panes == ["logs", "watcher"]
+        assert cfg.herdr.enabled is False  # the rest of the section still loads
+
+    def test_extra_panes_empty_never_warns(self) -> None:
+        import warnings
+
+        from sandboxctl.config import HerdrConfig
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            HerdrConfig(extra_panes=[])
+
+
+class TestResolveHerdrEnabled:
+    """The tri-state precedence resolver (#317): config < env < CLI.
+
+    ``--no-herdr`` always wins; ``SANDBOXCTL_NO_HERDR`` is the env
+    kill-switch; ``--herdr`` beats every env switch (a human typing it is
+    the strongest signal); non-TTY/CI makes any *on* decision inert.
+    """
+
+    KILL = "SANDBOXCTL_NO_HERDR"
+    ENABLE = "SANDBOXCTL_HERDR_ENABLED"
+
+    @pytest.fixture(autouse=True)
+    def _clean_env(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        """No runtime switches leak in; every test gets a fresh config."""
+        monkeypatch.delenv(self.KILL, raising=False)
+        monkeypatch.delenv(self.ENABLE, raising=False)
+        monkeypatch.delenv("SANDBOXCTL_HERDR__ENABLED", raising=False)
+        self.config = load_config(config_dir=tmp_path)
+
+    # ── The precedence matrix ─────────────────────────────────────────────
+
+    @pytest.mark.parametrize(
+        ("config_enabled", "env", "cli", "expected"),
+        [
+            # Nothing asked for a cockpit.
+            (False, {}, (), (False, "default")),
+            # Config layer.
+            (True, {}, (), (True, "config")),
+            # Env enable-switch beats config (both directions).
+            (False, {ENABLE: "1"}, (), (True, "env")),
+            (True, {ENABLE: "0"}, (), (False, "env")),
+            # Env kill-switch beats config and the env enable-switch.
+            (True, {KILL: "1"}, (), (False, "env-kill-switch")),
+            (True, {ENABLE: "1", KILL: "1"}, (), (False, "env-kill-switch")),
+            # CLI --herdr beats config and every env switch (kill included).
+            (False, {}, ("--herdr",), (True, "cli-herdr")),
+            (True, {KILL: "1"}, ("--herdr",), (True, "cli-herdr")),
+            # CLI --no-herdr ALWAYS wins — even over enabled + env + --herdr.
+            (True, {ENABLE: "1"}, ("--no-herdr",), (False, "cli-no-herdr")),
+            (True, {ENABLE: "1", KILL: "0"}, ("--herdr", "--no-herdr"), (False, "cli-no-herdr")),
+        ],
+    )
+    def test_precedence_matrix(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        config_enabled: bool,
+        env: dict[str, str],
+        cli: tuple[str, ...],
+        expected: tuple[bool, str],
+    ) -> None:
+        from sandboxctl.config import resolve_herdr_enabled
+
+        object.__setattr__(self.config, "herdr", type(self.config.herdr)(enabled=config_enabled))
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+
+        decision = resolve_herdr_enabled(
+            self.config,
+            "--herdr" in cli,
+            "--no-herdr" in cli,
+            is_tty=True,
+            ci=False,
+        )
+
+        assert (decision.enabled, decision.source) == expected
+        assert decision.note is None  # interactive: no suppression note
+
+    # ── The non-TTY/CI gate ───────────────────────────────────────────────
+
+    @pytest.mark.parametrize("cli", [(True, False), (False, False)])
+    def test_non_tty_makes_any_on_decision_inert(self, cli: tuple[bool, bool]) -> None:
+        """A requested cockpit (--herdr, or enabled=true on a plain open) is
+        inert without a TTY: disabled, with a printable note, never an error."""
+        from sandboxctl.config import resolve_herdr_enabled
+
+        object.__setattr__(self.config, "herdr", type(self.config.herdr)(enabled=True))
+        decision = resolve_herdr_enabled(self.config, *cli, is_tty=False, ci=False)
+        assert decision.enabled is False
+        assert decision.note is not None
+        assert "no interactive terminal" in decision.note
+
+    def test_ci_environment_makes_an_on_decision_inert(self) -> None:
+        from sandboxctl.config import resolve_herdr_enabled
+
+        object.__setattr__(self.config, "herdr", type(self.config.herdr)(enabled=True))
+        decision = resolve_herdr_enabled(self.config, is_tty=True, ci=True)
+        assert decision.enabled is False
+        assert decision.note is not None
+
+    def test_off_decisions_never_carry_a_note(self) -> None:
+        from sandboxctl.config import resolve_herdr_enabled
+
+        decision = resolve_herdr_enabled(self.config, is_tty=False, ci=True)
+        assert decision.enabled is False
+        assert decision.note is None  # nothing was suppressed
+
+    def test_tty_detection_requires_both_stdout_and_stdin(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The gate probes both streams: the cockpit's panes write to stdout
+        and the attached TUI reads stdin — either being a pipe makes the
+        context non-interactive (#317 review)."""
+        import sandboxctl.config as config_module
+        from sandboxctl.config import resolve_herdr_enabled
+
+        object.__setattr__(self.config, "herdr", type(self.config.herdr)(enabled=True))
+        monkeypatch.setattr(config_module, "_ci_detected", lambda: False)
+
+        # Both TTYs: interactive.
+        monkeypatch.setattr(config_module, "_stdout_isatty", lambda: True)
+        monkeypatch.setattr(config_module, "_stdin_isatty", lambda: True)
+        assert resolve_herdr_enabled(self.config).enabled is True
+
+        # stdout a TTY but stdin a pipe (herdr pane input, CI, scripts): inert.
+        monkeypatch.setattr(config_module, "_stdin_isatty", lambda: False)
+        decision = resolve_herdr_enabled(self.config)
+        assert decision.enabled is False
+        assert decision.note is not None
+
+        # stdin a TTY but stdout a pipe (piped output): inert too.
+        monkeypatch.setattr(config_module, "_stdout_isatty", lambda: False)
+        monkeypatch.setattr(config_module, "_stdin_isatty", lambda: True)
+        assert resolve_herdr_enabled(self.config).enabled is False
+
+    def test_falsey_ci_values_do_not_count_as_ci(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """CI=0/false explicitly opts out of CI detection — the same boolean
+        parsing as the herdr runtime switches (#317 review)."""
+        import sandboxctl.config as config_module
+        from sandboxctl.config import resolve_herdr_enabled
+
+        object.__setattr__(self.config, "herdr", type(self.config.herdr)(enabled=True))
+        monkeypatch.setattr(config_module, "_stdout_isatty", lambda: True)
+        monkeypatch.setattr(config_module, "_stdin_isatty", lambda: True)
+        # Isolate the CI variable: GitHub runners also export GITHUB_ACTIONS,
+        # which is an independent (truthy) CI signal and must stay out of
+        # this test's way.
+        for name in ("CI", "GITLAB_CI", "GITHUB_ACTIONS"):
+            monkeypatch.delenv(name, raising=False)
+
+        for value in ("0", "false", "NO", "off"):
+            monkeypatch.setenv("CI", value)
+            assert config_module._ci_detected() is False, value
+            assert resolve_herdr_enabled(self.config).enabled is True, value
+
+    def test_truthy_sibling_ci_signal_still_counts_as_ci(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """CI=0 does not veto a sibling signal: GITHUB_ACTIONS=true on a
+        GitHub runner still means CI (each variable is parsed on its own)."""
+        import sandboxctl.config as config_module
+
+        monkeypatch.delenv("GITLAB_CI", raising=False)
+        monkeypatch.setenv("CI", "0")
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        assert config_module._ci_detected() is True
+
+    def test_unknown_non_empty_ci_value_still_counts_as_ci(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import sandboxctl.config as config_module
+
+        monkeypatch.setenv("CI", "some-runner-name")
+        assert config_module._ci_detected() is True
+
+    # ── Runtime switch parsing ────────────────────────────────────────────
+
+    @pytest.mark.parametrize("value", ["1", "true", "YES", "on"])
+    def test_kill_switch_truthy_values(self, value: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        from sandboxctl.config import resolve_herdr_enabled
+
+        object.__setattr__(self.config, "herdr", type(self.config.herdr)(enabled=True))
+        monkeypatch.setenv(self.KILL, value)
+        assert resolve_herdr_enabled(self.config, is_tty=True, ci=False).enabled is False
+
+    @pytest.mark.parametrize("value", ["0", "false", "NO", "off"])
+    def test_kill_switch_falsey_values_do_nothing(self, value: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        from sandboxctl.config import resolve_herdr_enabled
+
+        object.__setattr__(self.config, "herdr", type(self.config.herdr)(enabled=True))
+        monkeypatch.setenv(self.KILL, value)
+        assert resolve_herdr_enabled(self.config, is_tty=True, ci=False).enabled is True
+
+    def test_empty_switch_value_is_unset(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from sandboxctl.config import resolve_herdr_enabled
+
+        object.__setattr__(self.config, "herdr", type(self.config.herdr)(enabled=True))
+        monkeypatch.setenv(self.KILL, "")
+        assert resolve_herdr_enabled(self.config, is_tty=True, ci=False).enabled is True
+
+    @pytest.mark.parametrize("name", [KILL, ENABLE])
+    def test_unparseable_switch_fails_loudly(self, name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A mistyped kill-switch must never silently read as off."""
+        from sandboxctl.config import resolve_herdr_enabled
+
+        monkeypatch.setenv(name, "maybe")
+        with pytest.raises(ValueError, match=name):
+            resolve_herdr_enabled(self.config, is_tty=True, ci=False)

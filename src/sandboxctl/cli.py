@@ -449,13 +449,17 @@ def open_cmd(
     herdr: bool = typer.Option(
         False,
         "--herdr",
+        # `\[herdr]` escapes Rich markup: the app renders help with
+        # rich_markup_mode="rich", where a bare "[herdr]" would be parsed
+        # as a tag and vanish from the output (#317 review).
         help="Open in a Herdr cockpit (preview — herdr interop is doc-derived until live smoke testing): "
-        "the coding agent in one pane, a sandbox shell in the other.",
+        "the coding agent in one pane, a sandbox shell in the other. Beats \\[herdr] enabled and env switches.",
     ),
     no_herdr: bool = typer.Option(
         False,
         "--no-herdr",
-        help="Never open the Herdr cockpit (wins over --herdr and any future config default).",
+        help="Never open the Herdr cockpit — always wins over --herdr, \\[herdr] enabled, and "
+        "SANDBOXCTL_HERDR_ENABLED.",
     ),
 ) -> None:
     """Open a sandbox (default: the recorded coding agent, resuming the most recent session)."""
@@ -481,10 +485,10 @@ def open_cmd(
         # opencode).
         mode = None
 
-    # --no-herdr is the explicit opt-out and wins silently over --herdr
-    # (tri-state plumbing: it will also override any future config
-    # default the same way).
-    open_sandbox(name, cfg, mode=mode, new_session=new_session, herdr=herdr and not no_herdr)
+    # Tri-state plumbing (#317): both flags reach open_sandbox, which
+    # resolves them against [herdr] enabled and the SANDBOXCTL_* env
+    # switches (config < env < CLI, --no-herdr always wins).
+    open_sandbox(name, cfg, mode=mode, new_session=new_session, herdr=herdr, no_herdr=no_herdr)
 
 
 @app.command("delete")
@@ -1004,9 +1008,13 @@ def herdr_close_cmd(
 
     # Gate on herdr availability with actionable messaging: closing needs a
     # live server, and a failed close must keep the mapping (retry-able)
-    # rather than silently orphan the workspace.
-    client = default_herdr_client()
+    # rather than silently orphan the workspace. The availability gate is
+    # the cockpit's: the configured [herdr] binary/min_version apply here
+    # too, so an absent or below-floor herdr fails with its actionable
+    # install/upgrade message (#317).
+    client = default_herdr_client(cfg)
     try:
+        client.ensure_available()
         server = client.server_status()
     except HerdrError as exc:
         typer.echo(f"✗ {exc}")

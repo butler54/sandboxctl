@@ -12,7 +12,7 @@ configured for.
 ## Usage
 
 ```
-sandboxctl open NAME [--new] [--shell | --code-only | --claude-only | --pi-only | --code | --opencode-server]
+sandboxctl open NAME [--new] [--shell | --code-only | --claude-only | --pi-only | --code | --opencode-server | --herdr]
 ```
 
 ## Arguments
@@ -32,6 +32,8 @@ sandboxctl open NAME [--new] [--shell | --code-only | --claude-only | --pi-only 
 | `--pi-only` | Open the pi coding agent |
 | `--code` | Open VS Code and the sandbox's recorded coding agent (OpenCode by default; pi for pi sandboxes) |
 | `--opencode-server` | Start the OpenCode server (waits for an authenticated 2xx) and set up an SSH port-forward; requires `OPENCODE_SERVER_PASSWORD` on OpenCode v2 |
+| `--herdr` | Open in a [Herdr](https://herdr.dev/tui/) cockpit: the recorded coding agent in one pane, an interactive sandbox shell in the other |
+| `--no-herdr` | Never open the Herdr cockpit (explicit opt-out; overrides `--herdr`) |
 
 ## Session behavior
 
@@ -113,6 +115,66 @@ usable server:
 If your OpenShell version provides `openshell forward`, that may be a
 preferable way to expose the port; sandboxctl does not depend on it.
 
+## Herdr cockpit (`--herdr`)
+
+`sandboxctl open NAME --herdr` opens the sandbox in a
+[Herdr TUI](https://herdr.dev/tui/) workspace as a 2-pane cockpit: the
+coding agent TUI on the left (~62%) and an interactive shell into the same
+sandbox on the right (~38%). The agent is resolved exactly like the default
+`open` — the sandbox's recorded agent (OpenCode or pi), overridable with
+`--pi-only`/`--claude-only`; `--code`, `--code-only`, `--shell`, and
+`--opencode-server` cannot be combined with `--herdr` (the cockpit manages
+its own panes).
+
+- **Requirements**: the Herdr TUI CLI (`herdr`) >= 0.9.5. When herdr is
+  absent or too old the command fails with an actionable message naming the
+  [install page](https://herdr.dev/tui/docs/install/) (`brew install herdr`
+  or `curl -fsSL https://herdr.dev/install.sh | sh`); sandboxctl never
+  auto-installs anything. When the server is not running, the command
+  auto-starts it on the dedicated `sandboxctl` session
+  (`herdr --session sandboxctl server start`) — attach to that session with
+  `herdr --session sandboxctl` to view and drive cockpits.
+- **Agent detection**: herdr reads the agent kind from the exec-time
+  environment of the process running in a pane, so sandboxctl prefixes the
+  agent pane's wrapper command with an inline `HERDR_AGENT=<agent>`
+  assignment — for example `HERDR_AGENT=pi sandboxctl open my-project
+  --pi-only`. The hint exists only on that one command: it is never
+  exported, never written to any config, and never staged inside the
+  container. The shell pane (`sandboxctl open NAME --shell`) carries no
+  hint. The mapping is derived from the supported agent list, so newly
+  supported agents inherit the cockpit automatically.
+- **Idempotency**: workspaces are bound to the `(gateway, sandbox)`
+  identity (see `sandboxctl herdr status NAME`). A repeat `open --herdr`
+  re-verifies the recorded workspace and focuses it — it never duplicates
+  one. Deleting or restarting the sandbox closes and forgets the cockpit
+  workspace, so the next `open --herdr` rebuilds a live one.
+- **In-pane behavior**: herdr sets `HERDR_ENV=1` in its panes. Invoking
+  `open --herdr` from inside one splits the *current* pane into the
+  cockpit instead of creating a workspace, records no mapping, and does
+  not move focus.
+- **`--new`**: passed through to the agent pane's wrapper command, so the
+  cockpit starts a fresh agent session instead of resuming the most
+  recent one.
+- **Layout**: built with the herdr 0.9.5 primitives (`workspace create
+  --no-focus` → `pane split --direction right --ratio 0.38 --no-focus` →
+  `pane run`); `layout.apply` does not exist in 0.9.5 and is tracked as a
+  future upgrade path in herdr preview.
+- **Manual verification**: `herdr --session sandboxctl agent list` shows
+  the detected agent on the agent pane; `herdr agent get <pane>` /
+  `herdr agent explain <pane>` inspect the detection state.
+
+### Known upstream interop (documented, not coded around)
+
+- **Kitty Keyboard Protocol backspace quirk** (herdr#3058, closed as
+  spec-compliant; pi-tui#8442 / opencode#51086 have no user-facing
+  opt-out): backspace may misbehave in agent TUIs under the Kitty
+  protocol depending on the terminal. Verify empirically per terminal.
+- **Detection is coarse state, never an approval signal**: herdr's
+  screen-scrape detection reports that an agent appears active or idle —
+  it cannot prove a prompt was answered or a task completed. Never drive
+  approval dialogs (for example pi's codebase-memory trust dialog) from
+  detected state; answer them manually in the pane.
+
 ## Examples
 
 ```bash
@@ -127,12 +189,17 @@ sandboxctl open my-project --shell
 
 # Open the pi coding agent explicitly (the default for agent = "pi" profiles)
 sandboxctl open my-project --pi-only
+
+# Open a 2-pane Herdr cockpit: agent left, sandbox shell right
+sandboxctl open my-project --herdr
 ```
 
 ## See also
 
 - `sandboxctl create` — creating a sandbox auto-opens it with the default
   behavior above
+- `sandboxctl herdr status` — inspect a sandbox's Herdr cockpit workspace
+  (id, pane liveness, identity token)
 - [Egress troubleshooting](doctor.md) — `open` prints a warning when the
   sandbox's policy has drifted from its profile; run
   `sandboxctl policy sync NAME` to reconcile

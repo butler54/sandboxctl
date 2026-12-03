@@ -31,6 +31,15 @@ driven entirely by environment variables:
   codes (stateful mode only) that make ``pane process-info`` /
   ``workspace report-metadata`` fail with an error envelope carrying that
   code — for testing fail-closed handling of unknown states (#350).
+- ``FAKE_HERDR_CURRENT_PANE``: the pane ``pane split --current`` splits
+  (stateful mode; default: the first pane of the first workspace).
+- ``FAKE_HERDR_SERVER_START_ERROR``: error code that makes ``server start``
+  fail with an error envelope — for testing the cockpit's auto-start
+  failure path (#314). ``FAKE_HERDR_SERVER_START_NOOP=1`` makes the start
+  succeed without flipping readiness, for testing the re-check.
+- ``FAKE_HERDR_PANE_RUN_FAILS``: fail the first N ``pane run`` invocations
+  with the ``FAKE_HERDR_PANE_RUN_ERROR`` code (default ``pane_not_ready``)
+  — for testing the cockpit's run-check-retry-once behavior.
 
 Simulated surface (mirrors the shapes captured in issue #313):
 
@@ -38,7 +47,9 @@ Simulated surface (mirrors the shapes captured in issue #313):
 - ``herdr [--session N] status server --json`` -> fixture on stdout, exit 0
 - ``herdr [...] workspace create ... --json``  -> fixture on stdout, exit 0
 - ``herdr [...] workspace split ... --json``   -> fixture on stdout, exit 0
+- ``herdr [...] pane split ... --json``        -> fixture on stdout, exit 0
 - ``herdr [...] pane run ...`` / ``send-text`` -> empty payload, exit 0
+- ``herdr [...] server start`` / ``workspace focus <id>`` -> empty, exit 0
 - anything else                                -> usage error on stderr, exit 2
 
 Stateful additions (issue #315, same doc-derived shapes):
@@ -50,6 +61,20 @@ Stateful additions (issue #315, same doc-derived shapes):
 - ``workspace report-metadata <id> --source S --token T`` -> empty, exit 0
 - ``pane process-info <pane> --json``          -> liveness payload
   (``pane_not_found`` + exit 1 when the pane's workspace is gone)
+
+Stateful additions (issue #314, same doc-derived shapes):
+
+- ``server start``                             -> empty payload, exit 0;
+  flips ``status server`` to running (state key ``server_running``)
+- ``workspace create --label <name> [--no-focus]`` -> envelope (label is an
+  option in 0.9.5); ``--no-focus`` is reflected as ``focused: false``
+- ``pane split [--current|<pane>] --direction D --ratio R [--no-focus] --json``
+  -> envelope with the new pane (``pane``), the split origin (``source``),
+  and the workspace's panes; the new pane joins the state
+- ``workspace focus <id>``                     -> empty payload, exit 0
+  (``workspace_not_found`` + exit 1 when unknown)
+- ``pane run <pane> -- <command...>``          -> empty payload, exit 0;
+  commands are recorded under ``pane_runs`` in the state
 """
 
 from __future__ import annotations
@@ -114,7 +139,7 @@ def _save_state(state: dict) -> None:
         Path(target).write_text(json.dumps(state, indent=2) + "\n")
 
 
-def _workspace_envelope(state: dict, workspace: dict) -> dict:
+def _workspace_envelope(state: dict, workspace: dict, *, focused: bool = True) -> dict:
     """Layout envelope for a stateful workspace (unknown fields included)."""
     return {
         "id": workspace["id"],
@@ -122,8 +147,62 @@ def _workspace_envelope(state: dict, workspace: dict) -> dict:
         "panes": [dict(pane) for pane in workspace["panes"]],
         "socket": "/home/agent/.config/herdr/sessions/default/herdr.sock",
         "created_at": workspace.get("created_at", "2026-12-03T10:00:00Z"),
-        "focused": True,
+        "focused": focused,
     }
+
+
+def _positional(words: list[str], index: int) -> str | None:
+    """The argument at ``index`` when it exists and is not an option."""
+    if len(words) > index and not words[index].startswith("-"):
+        return words[index]
+    return None
+
+
+def _env_count(name: str) -> int:
+    try:
+        return int(os.environ.get(name, "0") or "0")
+    except ValueError:
+        return 0
+
+
+def _stateful_pane_split(words: list[str], state: dict, workspaces: dict) -> int:
+    """``pane split [--current|<pane>] --direction D --ratio R [--no-focus] --json``.
+
+    Doc-derived #314 shape: the envelope answers with the new pane under
+    ``pane``, the split origin under ``source``, and the workspace's panes;
+    the new pane joins the state so ``workspace get`` / ``pane
+    process-info`` see the 2-pane cockpit.
+    """
+    if "--current" in words:
+        source = os.environ.get("FAKE_HERDR_CURRENT_PANE") or state.get("current_pane")
+        if source is None:
+            first = next(iter(workspaces.values()), None)
+            source = first["panes"][0]["id"] if first and first["panes"] else None
+    else:
+        source = _positional(words, 2)
+    owner = None
+    if source is not None:
+        for workspace in workspaces.values():
+            if any(pane.get("id") == source for pane in workspace["panes"]):
+                owner = workspace
+                break
+    if owner is None:
+        return _error("error-pane-not-found.json")
+    state["seq"] = state.get("seq", 0) + 1
+    new_pane = {"id": f"pane-{state['seq']}", "title": owner["name"], "active": False}
+    owner["panes"].append(new_pane)
+    _save_state(state)
+    return _emit_json(
+        {
+            "pane": new_pane["id"],
+            "source": source,
+            "direction": _option_value(words, "--direction") or "right",
+            "ratio": _option_value(words, "--ratio") or "0.38",
+            "workspace": owner["id"],
+            "panes": [dict(pane) for pane in owner["panes"]],
+            "hint": "extra fields are tolerated",
+        }
+    )
 
 
 def _fail_with(code: str) -> int:
@@ -135,7 +214,7 @@ def _fail_with(code: str) -> int:
 
 
 def _stateful(words: list[str]) -> int | None:
-    """Handle the #315 lifecycle verbs against FAKE_HERDR_STATE.
+    """Handle the #315/#314 lifecycle verbs against FAKE_HERDR_STATE.
 
     Returns None when the invocation is not one of those verbs (so the
     stateless fixture dispatch stays authoritative for everything else),
@@ -152,10 +231,49 @@ def _stateful(words: list[str]) -> int | None:
     state = _load_state()
     workspaces: dict = state["workspaces"]
 
+    # ── #314: server lifecycle ────────────────────────────────────────────
+    if words[:2] == ["server", "start"]:
+        failure = os.environ.get("FAKE_HERDR_SERVER_START_ERROR")
+        if failure:
+            return _fail_with(failure)
+        if not os.environ.get("FAKE_HERDR_SERVER_START_NOOP"):
+            state["server_running"] = True
+            _save_state(state)
+        return 0  # payload-free verb
+
+    if words[:3] == ["status", "server", "--json"] and state.get("server_running"):
+        # The auto-started server answers readiness as data.
+        return _emit("status-server-running.json")
+    # ... otherwise fall through to the mode-driven stateless answer.
+
+    # ── #314: pane split / pane run / workspace focus ─────────────────────
+    if words[:2] == ["pane", "split"]:
+        return _stateful_pane_split(words, state, workspaces)
+
+    if words[:2] == ["pane", "run"]:
+        budget = state.setdefault("pane_run_failures_left", _env_count("FAKE_HERDR_PANE_RUN_FAILS"))
+        if budget > 0:
+            state["pane_run_failures_left"] = budget - 1
+            _save_state(state)
+            return _fail_with(os.environ.get("FAKE_HERDR_PANE_RUN_ERROR", "pane_not_ready"))
+        pane_id = words[2] if len(words) > 2 else ""
+        command = words[words.index("--") + 1 :] if "--" in words else []
+        state.setdefault("pane_runs", {}).setdefault(pane_id, []).append(command)
+        _save_state(state)
+        return 0  # payload-free verb
+
+    if words[:2] == ["workspace", "focus"]:
+        workspace_id = words[2] if len(words) > 2 else ""
+        if workspace_id not in workspaces:
+            return _error("error-workspace-not-found.json")
+        state["focused_workspace"] = workspace_id
+        _save_state(state)
+        return 0  # payload-free verb
+
     if words[:2] == ["workspace", "create"]:
         state["seq"] = state.get("seq", 0) + 1
         seq = state["seq"]
-        name = words[2] if len(words) > 2 and not words[2].startswith("-") else "cockpit"
+        name = _option_value(words, "--label") or _positional(words, 2) or "cockpit"
         workspace = {
             "id": f"ws-{seq}",
             "name": name,
@@ -163,7 +281,7 @@ def _stateful(words: list[str]) -> int | None:
         }
         workspaces[workspace["id"]] = workspace
         _save_state(state)
-        return _emit_json(_workspace_envelope(state, workspace))
+        return _emit_json(_workspace_envelope(state, workspace, focused="--no-focus" not in words))
 
     if words[:2] == ["workspace", "get"]:
         workspace_id = words[2] if len(words) > 2 else ""
@@ -281,6 +399,12 @@ def main(argv: list[str]) -> int:
 
     if words[:2] == ["workspace", "split"]:
         return _emit("workspace-split.json")
+
+    if words[:2] == ["pane", "split"]:
+        return _emit("pane-split.json")
+
+    if words[:2] == ["server", "start"] or words[:2] == ["workspace", "focus"]:
+        return 0  # payload-free verbs
 
     if words[:2] == ["pane", "run"] or words[:1] == ["send-text"]:
         return 0  # payload-free verbs: empty stdout, exit 0

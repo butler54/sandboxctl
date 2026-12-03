@@ -253,7 +253,41 @@ class TestLayoutCommands:
         payload = client.workspace_create("cockpit")
         assert payload["name"] == "cockpit"
         assert payload["panes"][0]["id"] == "pane-1"
-        assert calls == [["herdr", "workspace", "create", "cockpit", "--json"]]
+        assert calls == [["herdr", "workspace", "create", "--label", "cockpit", "--json"]]
+
+    def test_workspace_create_no_focus(self) -> None:
+        """#314: the cockpit creates unfocused so both panes exist first."""
+        calls: list[list[str]] = []
+        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("workspace-create.json"), calls=calls))
+        client.workspace_create("cockpit", no_focus=True)
+        assert calls == [["herdr", "workspace", "create", "--label", "cockpit", "--no-focus", "--json"]]
+
+    def test_pane_split(self) -> None:
+        """#314: the cockpit's 2-pane layout primitive."""
+        calls: list[list[str]] = []
+        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("pane-split.json"), calls=calls))
+        payload = client.pane_split("pane-1", direction="right", ratio=0.38, no_focus=True)
+        assert payload["pane"] == "pane-2"
+        assert payload["source"] == "pane-1"
+        assert calls == [
+            ["herdr", "pane", "split", "pane-1", "--direction", "right", "--ratio", "0.38", "--no-focus", "--json"]
+        ]
+
+    def test_pane_split_current(self) -> None:
+        calls: list[list[str]] = []
+        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("pane-split.json"), calls=calls))
+        payload = client.pane_split(current=True)
+        assert payload["pane"] == "pane-2"
+        assert calls == [
+            ["herdr", "pane", "split", "--current", "--direction", "right", "--ratio", "0.38", "--no-focus", "--json"]
+        ]
+
+    def test_pane_split_needs_exactly_one_target(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner())
+        with pytest.raises(ValueError):
+            client.pane_split()
+        with pytest.raises(ValueError):
+            client.pane_split("pane-1", current=True)
 
     def test_workspace_split(self) -> None:
         calls: list[list[str]] = []
@@ -296,6 +330,30 @@ class TestWorkspaceLifecycleVerbs:
         monkeypatch.setattr(herdr.json, "loads", _forbidden)
         assert client.workspace_close("ws-7f3a2b") == 0
         assert calls == [["herdr", "workspace", "close", "ws-7f3a2b"]]
+
+    def test_workspace_focus_never_parses_json(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """#314: focus is payload-free like close — stdout is never parsed."""
+        calls: list[list[str]] = []
+        client = CliHerdrClient(runner=_fake_runner(calls=calls))
+
+        def _forbidden(*args: object, **kwargs: object) -> object:
+            raise AssertionError("json.loads must not be called for payload-free verbs")
+
+        monkeypatch.setattr(herdr.json, "loads", _forbidden)
+        assert client.workspace_focus("ws-7f3a2b") == 0
+        assert calls == [["herdr", "workspace", "focus", "ws-7f3a2b"]]
+
+    def test_server_start_never_parses_json(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """#314: server start is payload-free; readiness is re-read as data."""
+        calls: list[list[str]] = []
+        client = CliHerdrClient(runner=_fake_runner(calls=calls), session="sandboxctl")
+
+        def _forbidden(*args: object, **kwargs: object) -> object:
+            raise AssertionError("json.loads must not be called for payload-free verbs")
+
+        monkeypatch.setattr(herdr.json, "loads", _forbidden)
+        assert client.server_start() == 0
+        assert calls == [["herdr", "--session", "sandboxctl", "server", "start"]]
 
     def test_workspace_report_metadata_never_parses_json(self, monkeypatch: pytest.MonkeyPatch) -> None:
         calls: list[list[str]] = []

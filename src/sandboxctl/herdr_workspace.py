@@ -71,6 +71,7 @@ from sandboxctl.herdr import (
 
 __all__ = [
     "ACTIVE_GATEWAY_SCOPE",
+    "HERDR_COCKPIT_SESSION",
     "HERDR_METADATA_SOURCE",
     "HERDR_TOKEN_MAX_LENGTH",
     "HerdrIdentityError",
@@ -93,6 +94,13 @@ __all__ = [
 
 #: ``--source`` value sandboxctl stamps on every workspace it creates.
 HERDR_METADATA_SOURCE = "sandboxctl"
+
+#: The named herdr session every sandboxctl↔herdr interaction runs on (#314).
+#: A dedicated session keeps cockpits isolated from the user's own herdr
+#: sessions, and it is the session whose server ``open --herdr``
+#: auto-starts (``herdr --session sandboxctl server start``). Attach to it
+#: with ``herdr --session sandboxctl`` to view and drive cockpits.
+HERDR_COCKPIT_SESSION = "sandboxctl"
 
 #: Herdr's documented maximum token value length (issue #315).
 HERDR_TOKEN_MAX_LENGTH = 80
@@ -449,9 +457,14 @@ def default_herdr_client() -> HerdrClient:
 
     A named factory (not an inline ``CliHerdrClient()``) so tests inject the
     fake-herdr script here — herdr is never a test dependency — and so every
-    sandboxctl entry point shares one construction seam.
+    sandboxctl entry point shares one construction seam. Since #314 the
+    client is bound to the cockpit session
+    (:data:`HERDR_COCKPIT_SESSION`): every sandboxctl↔herdr interaction —
+    the cockpit, ``herdr status``/``close``, and the delete/restart
+    lifecycle hooks — talks to the same server, so a workspace the cockpit
+    created is always the one status reports and close releases.
     """
-    return CliHerdrClient()
+    return CliHerdrClient(session=HERDR_COCKPIT_SESSION)
 
 
 def ensure_herdr_workspace(
@@ -460,6 +473,7 @@ def ensure_herdr_workspace(
     *,
     gateway: str | None = None,
     client: HerdrClient | None = None,
+    no_focus: bool = False,
 ) -> HerdrWorkspaceState:
     """Return a live herdr workspace for the sandbox, creating one only when needed.
 
@@ -488,7 +502,9 @@ def ensure_herdr_workspace(
       workspace's own death ever triggers a rebuild.
 
     ``gateway`` is the association-store gateway key; ``None`` resolves the
-    sandbox's recorded association (``_active`` when unscoped). Raises
+    sandbox's recorded association (``_active`` when unscoped).
+    ``no_focus`` passes through to ``workspace create`` so the cockpit can
+    build its panes before the workspace is focused (#314). Raises
     :class:`HerdrIdentityError` when the identity cannot fit herdr's token
     limits, and
     :class:`~sandboxctl.associations.AssociationStoreError` for a damaged
@@ -526,7 +542,7 @@ def ensure_herdr_workspace(
     else:
         detail = "created: no workspace recorded"
 
-    payload = client.workspace_create(sandbox_name)
+    payload = client.workspace_create(sandbox_name, no_focus=no_focus)
     workspace_id = payload.get("id")
     if not isinstance(workspace_id, str) or not workspace_id:
         raise HerdrUnparsableOutputError(
@@ -669,7 +685,7 @@ def describe_herdr_workspace(
                 liveness=None,
                 unavailable=(
                     f"herdr server is not running (status: {status.status}) — "
-                    "start it with `herdr server start` and retry"
+                    f"start it with `herdr --session {HERDR_COCKPIT_SESSION} server start` and retry"
                 ),
             )
         liveness = inspect_herdr_workspace(client, mapping.workspace_id)

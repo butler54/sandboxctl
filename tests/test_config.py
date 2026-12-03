@@ -527,7 +527,7 @@ class TestResolveHerdrEnabled:
 
         object.__setattr__(self.config, "herdr", type(self.config.herdr)(enabled=True))
         monkeypatch.setenv(self.KILL, value)
-        assert resolve_herdr_enabled(self.config, is_tty=True).enabled is False
+        assert resolve_herdr_enabled(self.config, is_tty=True, ci=False).enabled is False
 
     @pytest.mark.parametrize("value", ["0", "false", "NO", "off"])
     def test_kill_switch_falsey_values_do_nothing(self, value: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -535,14 +535,14 @@ class TestResolveHerdrEnabled:
 
         object.__setattr__(self.config, "herdr", type(self.config.herdr)(enabled=True))
         monkeypatch.setenv(self.KILL, value)
-        assert resolve_herdr_enabled(self.config, is_tty=True).enabled is True
+        assert resolve_herdr_enabled(self.config, is_tty=True, ci=False).enabled is True
 
     def test_empty_switch_value_is_unset(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from sandboxctl.config import resolve_herdr_enabled
 
         object.__setattr__(self.config, "herdr", type(self.config.herdr)(enabled=True))
         monkeypatch.setenv(self.KILL, "")
-        assert resolve_herdr_enabled(self.config, is_tty=True).enabled is True
+        assert resolve_herdr_enabled(self.config, is_tty=True, ci=False).enabled is True
 
     @pytest.mark.parametrize("name", [KILL, ENABLE])
     def test_unparseable_switch_fails_loudly(self, name: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -551,4 +551,4 @@ class TestResolveHerdrEnabled:
 
         monkeypatch.setenv(name, "maybe")
         with pytest.raises(ValueError, match=name):
-            resolve_herdr_enabled(self.config, is_tty=True)
+            resolve_herdr_enabled(self.config, is_tty=True, ci=False)

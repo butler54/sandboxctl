@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.9.0 (2026-12-03)
+
+### Features
+
+- **herdr**: Add client seam and error taxonomy for the Herdr TUI
+  ([`75c7377`](https://github.com/butler54/sandboxctl/commit/75c7377e738dd09a6c54faf88e130c8a20c7bf8b))
+
+
 ## v2.8.24 (2026-12-02)
 
 ### Bug Fixes

@@ -37,6 +37,9 @@ driven entirely by environment variables:
   fail with an error envelope — for testing the cockpit's auto-start
   failure path (#314). ``FAKE_HERDR_SERVER_START_NOOP=1`` makes the start
   succeed without flipping readiness, for testing the ready-poll timeout.
+- ``FAKE_HERDR_SERVER_STOP_MISSING``: make ``server stop`` exit 2 with a
+  usage error — simulating a herdr build without the verb, for testing the
+  #319 live-teardown pid-signaling fallback.
 - ``FAKE_HERDR_SERVER_READY_DELAY``: number of ``status server`` reads
   that still answer not-running after a successful ``server start`` — for
   testing the cockpit's bounded readiness poll.
@@ -89,6 +92,11 @@ Stateful additions (issue #314, same doc-derived shapes):
 - ``server start``                             -> empty payload, exit 0;
   flips ``status server`` to running (state key ``server_running``),
   optionally delayed by ``FAKE_HERDR_SERVER_READY_DELAY`` reads
+- ``server stop``                              -> empty payload, exit 0;
+  flips ``status server`` back to not-running (#319 live-teardown
+  rehearsal). ``FAKE_HERDR_SERVER_STOP_MISSING=1`` makes the verb exit 2
+  with a usage error instead, simulating a herdr build without the verb
+  so the pid-signaling fallback can be tested
 - ``workspace create --label <name> [--no-focus]`` -> envelope (label is an
   option in 0.9.5); ``--no-focus`` is reflected as ``focused: false``;
   ``FAKE_HERDR_EMPTY_CREATE=1`` creates a workspace with no panes
@@ -305,16 +313,35 @@ def _stateful(words: list[str]) -> int | None:
             _save_state(state)
         return 0  # payload-free verb
 
-    if words[:3] == ["status", "server", "--json"] and state.get("server_running"):
-        pending = state.get("server_pending_checks", 0)
-        if pending > 0:
-            # The server is binding its socket: still not running, by design.
-            state["server_pending_checks"] = pending - 1
-            _save_state(state)
-            return None  # fall through to the mode-driven stateless answer
-        # The auto-started server answers readiness as data.
-        return _emit("status-server-running.json")
-    # ... otherwise fall through to the mode-driven stateless answer.
+    if words[:2] == ["server", "stop"]:
+        # #319 live-teardown rehearsal: the verb is payload-free and flips
+        # readiness off; FAKE_HERDR_SERVER_STOP_MISSING simulates a herdr
+        # without the verb so the pid-signaling fallback can be exercised.
+        if os.environ.get("FAKE_HERDR_SERVER_STOP_MISSING"):
+            sys.stderr.write("usage: herdr server stop\n")
+            return 2
+        state["server_running"] = False
+        state.pop("server_pending_checks", None)
+        _save_state(state)
+        return 0  # payload-free verb
+
+    if words[:3] == ["status", "server", "--json"]:
+        if state.get("server_running"):
+            pending = state.get("server_pending_checks", 0)
+            if pending > 0:
+                # The server is binding its socket: still not running, by design.
+                state["server_pending_checks"] = pending - 1
+                _save_state(state)
+                return None  # fall through to the mode-driven stateless answer
+            # The auto-started server answers readiness as data.
+            return _emit("status-server-running.json")
+        if state.get("server_running") is False:
+            # A server the simulation explicitly stopped (``server stop``,
+            # or a test flipping the state) reports not running even in
+            # ``ok`` mode: an observed stop must be observable (#319
+            # review — the stop poll must see it, not time out).
+            return _emit("status-server-not-running.json")
+        # ... otherwise fall through to the mode-driven stateless answer.
 
     # ── #314: pane split / pane run / workspace focus ─────────────────────
     if words[:2] == ["pane", "split"]:
@@ -574,6 +601,14 @@ def main(argv: list[str]) -> int:
 
     if words[:2] == ["server", "start"] or words[:2] == ["workspace", "focus"]:
         return 0  # payload-free verbs
+
+    if words[:2] == ["server", "stop"]:
+        # Stateless twin of the stateful handler (#319): payload-free, and
+        # FAKE_HERDR_SERVER_STOP_MISSING simulates a herdr without the verb.
+        if os.environ.get("FAKE_HERDR_SERVER_STOP_MISSING"):
+            sys.stderr.write("usage: herdr server stop\n")
+            return 2
+        return 0  # payload-free verb
 
     if words[:2] == ["pane", "run"] or words[:1] == ["send-text"]:
         return 0  # payload-free verbs: empty stdout, exit 0

@@ -111,6 +111,54 @@ so it can be retried). `right_ratio` and `attach_on_open` only affect the
 cockpit build. `extra_panes` is a deferred future key — it is accepted by
 the schema but ignored with a warning at config load.
 
+## Live smoke tests
+
+The default test suite never needs herdr: every herdr response comes from
+the doc-derived fixtures in `tests/data/herdr/` (see that directory's
+README), and `tests/test_herdr_fixtures.py` parses each fixture through
+the client's real parsers — so a schema-shape drift in herdr fails a test
+instead of a user session.
+
+Live validation against a real herdr is opt-in via the `herdr_live` pytest
+marker, gated by environment variables:
+
+| Variable | Meaning |
+|----------|---------|
+| `SANDBOXCTL_HERDR_LIVE=1` | Opt in to the live smoke tests. Without it they are collected and skipped — the default suite has zero herdr dependency. |
+| `SANDBOXCTL_HERDR_LIVE_SANDBOX` | Name of the *running* sandbox the cockpit is built against (e.g. `pitest`). |
+
+Prerequisites: a real `herdr` >= 0.9.5 on `PATH` (or configured via
+`[herdr] binary`), and the named sandbox healthy. A missing prerequisite
+skips its test with the reason; it never fails the default suite.
+
+Manual run:
+
+```
+SANDBOXCTL_HERDR_LIVE=1 SANDBOXCTL_HERDR_LIVE_SANDBOX=pitest \
+    uv run pytest -m herdr_live -v
+```
+
+The smoke runs entirely on the isolated named session `sandboxctl-test`
+(never your own sessions and never the production `sandboxctl` session)
+and against a **throwaway copy** of your sandboxctl config: the workspace
+mapping the cockpit build records and releases lives in the copy, so the
+real `~/.config/sandboxctl` is only ever read — the smoke is safe to run
+while a real cockpit is in use. It starts that session's server (`herdr
+--session sandboxctl-test server start`, readiness re-read as data),
+verifies `server agent-manifests` covers every agent in
+`SUPPORTED_AGENTS`, then builds the cockpit against the configured
+sandbox with `attach_on_open = false` and the interactive gates forced
+open — directly through the cockpit builder, never via `sandboxctl
+open`, which is inert without a TTY. It asserts the two panes exist and
+that `agent list` reports the sandbox's recorded agent kind as confirmed,
+then tears everything down: the workspace is closed (and verified gone),
+the session's server is stopped — via `server stop` when the installed
+herdr carries the verb, otherwise by terminating the pid the readiness
+payload reports, and only when its socket belongs to the `sandboxctl-test`
+session; only an observed stop (or the verb, or an already-stopped
+server) counts, an unreadable or never-stopping server fails the smoke.
+Nothing is left behind.
+
 ## Status
 
 Implemented.

@@ -77,7 +77,10 @@ python = ["3.12", "3.13", "3.14"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--cov=sandboxctl --cov-report=term-missing"
-markers = ["integration: requires openshell CLI (may be skipped in CI)"]
+markers = [
+    "integration: requires openshell CLI (may be skipped in CI)",
+    "herdr_live: requires a real herdr >= 0.9.5 install and a running sandbox; opt-in via SANDBOXCTL_HERDR_LIVE=1 (skipped by default)",
+]
 
 [tool.semantic_release]
 version_variables = ["src/sandboxctl/__init__.py:__version__"]

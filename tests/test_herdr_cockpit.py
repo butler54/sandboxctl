@@ -254,6 +254,16 @@ class TestEnsureHerdrServer:
         assert _load_state(state)["server_running"] is True
         assert any("starting it" in message for message in messages)
 
+    def test_guidance_names_the_clients_own_session(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A client on another session (the #319 live smoke's) must not be
+        told to start the *cockpit* session's server manually."""
+        client, _ = _fake_herdr(tmp_path, monkeypatch, mode="not_running", session="sandboxctl-test")
+        monkeypatch.setenv("FAKE_HERDR_SERVER_START_ERROR", "server_start_failed")
+        with pytest.raises(HerdrCockpitError) as excinfo:
+            ensure_herdr_server(client)
+        assert "herdr --session sandboxctl-test server start" in str(excinfo.value)
+        assert "herdr --session sandboxctl server start" not in str(excinfo.value)
+
     def test_default_client_is_bound_to_the_cockpit_session(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -310,7 +310,9 @@ def _stateful(words: list[str]) -> int | None:
         workspace = {
             "id": f"ws-{seq}",
             "name": name,
-            "panes": [] if os.environ.get("FAKE_HERDR_EMPTY_CREATE") else [{"id": f"pane-{seq}", "title": name, "active": True}],
+            "panes": []
+            if os.environ.get("FAKE_HERDR_EMPTY_CREATE")
+            else [{"id": f"pane-{seq}", "title": name, "active": True}],
         }
         workspaces[workspace["id"]] = workspace
         _save_state(state)

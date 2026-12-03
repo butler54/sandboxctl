@@ -47,19 +47,6 @@ ERROR_FIXTURE_CODES = {
     "error-agent-not-found.json": "agent_not_found",
 }
 
-#: Layout / payload fixtures the stateless fake-herdr emits verbatim; the
-#: emission-parity test drives each through the client against the script.
-ENVELOPE_VERB_FIXTURES = [
-    ("status", "status-server-running.json"),
-    ("workspace-create", "workspace-create.json"),
-    ("workspace-get", "workspace-get.json"),
-    ("pane-split", "pane-split.json"),
-    ("agent-list", "agent-list.json"),
-    ("agent-get", "agent-get.json"),
-    ("agent-explain", "agent-explain.json"),
-    ("agent-manifests", "agent-manifests.json"),
-]
-
 
 def _fixture_text(name: str) -> str:
     return (FIXTURES_DIR / name).read_text()
@@ -220,11 +207,9 @@ class TestAgentShapes:
             manifest_version="2026.10.01.1",
         )
 
-    def test_agent_explain_fixture_parses_with_id_key_tolerance(self) -> None:
+    def test_agent_explain_fixture_parses(self) -> None:
         client = _client_returning(_fixture_text("agent-explain.json"))
         explanation = client.agent_explain("pane-1")
-        # The shipped fixture echoes only ``id`` — the tolerated key shape.
-        assert explanation.pane is None
         assert explanation.agent_id == "ag-1"
         assert isinstance(explanation.conclusion, str) and explanation.conclusion
         assert len(explanation.steps) == 3
@@ -283,6 +268,13 @@ class TestAgentKeyTolerances:
         assert detection.agent_id == "ag-1"
         assert detection.pane is None
         assert detection.kind == "pi"
+
+    def test_agent_explain_with_id_echo_only_is_tolerated(self) -> None:
+        client = _client_returning(json.dumps({"id": "ag-1", "conclusion": "confirmed", "steps": ["probe matched"]}))
+        explanation = client.agent_explain("ag-1")
+        assert explanation.agent_id == "ag-1"
+        assert explanation.pane is None
+        assert explanation.conclusion == "confirmed"
 
 
 class TestErrorEnvelopeShapes:

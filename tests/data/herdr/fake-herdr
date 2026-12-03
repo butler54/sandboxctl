@@ -325,16 +325,23 @@ def _stateful(words: list[str]) -> int | None:
         _save_state(state)
         return 0  # payload-free verb
 
-    if words[:3] == ["status", "server", "--json"] and state.get("server_running"):
-        pending = state.get("server_pending_checks", 0)
-        if pending > 0:
-            # The server is binding its socket: still not running, by design.
-            state["server_pending_checks"] = pending - 1
-            _save_state(state)
-            return None  # fall through to the mode-driven stateless answer
-        # The auto-started server answers readiness as data.
-        return _emit("status-server-running.json")
-    # ... otherwise fall through to the mode-driven stateless answer.
+    if words[:3] == ["status", "server", "--json"]:
+        if state.get("server_running"):
+            pending = state.get("server_pending_checks", 0)
+            if pending > 0:
+                # The server is binding its socket: still not running, by design.
+                state["server_pending_checks"] = pending - 1
+                _save_state(state)
+                return None  # fall through to the mode-driven stateless answer
+            # The auto-started server answers readiness as data.
+            return _emit("status-server-running.json")
+        if state.get("server_running") is False:
+            # A server the simulation explicitly stopped (``server stop``,
+            # or a test flipping the state) reports not running even in
+            # ``ok`` mode: an observed stop must be observable (#319
+            # review — the stop poll must see it, not time out).
+            return _emit("status-server-not-running.json")
+        # ... otherwise fall through to the mode-driven stateless answer.
 
     # ── #314: pane split / pane run / workspace focus ─────────────────────
     if words[:2] == ["pane", "split"]:

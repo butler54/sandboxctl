@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.11.0 (2026-12-03)
+
+### Features
+
+- **open**: --herdr 2-pane cockpit with agent detection
+  ([`fa073a5`](https://github.com/butler54/sandboxctl/commit/fa073a51342566636eb179ccc547bab988eb850a))
+
+
 ## v2.10.0 (2026-12-03)
 
 ### Continuous Integration

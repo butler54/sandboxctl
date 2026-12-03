@@ -263,26 +263,33 @@ def ensure_herdr_server(client: HerdrClient, *, echo: Callable[[str], None] = ty
 
     An absent binary or a below-floor version propagates as
     :class:`~sandboxctl.herdr.HerdrError` with install/upgrade guidance
-    (never an auto-install). A down server is auto-started on the cockpit
+    (never an auto-install). A down server is auto-started on the client's
     session and readiness is re-read as *data* in a bounded poll — the
     start command returning only proves it was accepted, so a server that
     takes a moment to bind its socket is waited for, and only a server
     that never answers within the window is an error. Exit codes are
     never branched on (#313).
+
+    The session named in the echo and the manual-start guidance is the
+    client's own when it exposes one (``CliHerdrClient.session`` — the
+    live smoke's isolated session, #319), falling back to the cockpit
+    session for clients that do not (protocol fakes, legacy callers).
     """
     from sandboxctl.herdr_workspace import HERDR_COCKPIT_SESSION
 
+    raw_session = getattr(client, "session", None)
+    session = raw_session if isinstance(raw_session, str) and raw_session else HERDR_COCKPIT_SESSION
     version = client.ensure_available()
     status = client.server_status()
     if status.running:
         return version
-    echo(f"herdr server (session '{HERDR_COCKPIT_SESSION}') is not running — starting it...")
+    echo(f"herdr server (session '{session}') is not running — starting it...")
     try:
         client.server_start()
     except HerdrError as exc:
         raise HerdrCockpitError(
             f"could not start the herdr server ({exc.code}: {exc.message}) — "
-            f"start it manually with `herdr --session {HERDR_COCKPIT_SESSION} server start` and retry"
+            f"start it manually with `herdr --session {session} server start` and retry"
         ) from exc
     deadline = time.monotonic() + _SERVER_READY_WAIT_SECONDS
     failure = ""
@@ -299,7 +306,7 @@ def ensure_herdr_server(client: HerdrClient, *, echo: Callable[[str], None] = ty
         if time.monotonic() >= deadline:
             raise HerdrCockpitError(
                 f"the herdr server did not come up within {_SERVER_READY_WAIT_SECONDS:.0f}s after "
-                f"`herdr --session {HERDR_COCKPIT_SESSION} server start` ({failure}) — "
+                f"`herdr --session {session} server start` ({failure}) — "
                 "start it manually and retry"
             )
         time.sleep(_SERVER_READY_POLL_INTERVAL)

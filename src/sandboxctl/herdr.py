@@ -616,6 +616,17 @@ class CliHerdrClient:
         """
         return self._finder(self._binary)
 
+    @property
+    def session(self) -> str | None:
+        """The named herdr session this client talks to (None: the default).
+
+        The session every ``--session``-scoped verb runs on — the cockpit
+        session in production, the live smoke's isolated session in #319.
+        Exposed so callers can name it in guidance messages instead of
+        hardcoding the cockpit session.
+        """
+        return self._session
+
     def ensure_available(self) -> str:
         """Binary discovery (``shutil.which``) + the configured version floor."""
         path = self._finder(self._binary)

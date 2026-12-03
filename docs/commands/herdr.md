@@ -43,7 +43,22 @@ mapping is kept so the close can be retried.
 
 | Option | Description |
 |--------|-------------|
-| `--gateway KEY` | Gateway key the workspace is scoped to (default: the sandbox's recorded gateway). |
+| `--gateway KEY` | Gateway key the workspace is scoped to (default: the sandbox's recorded gateway). Must be a configured `[gateways]` key. |
+
+## Identity and limitations
+
+Workspaces are stamped server-side with an identity token
+(`sandbox=<gateway>/<name>`, values ≤80 chars, `[A-Za-z0-9_-]` per part) and
+mapped in sandboxctl's association store, gateway-scoped. Two caveats:
+
+- If sandboxctl's local store is lost, the previous workspace id cannot be
+  recovered (the herdr CLI surface sandboxctl uses can write metadata but
+  not query it back), so a fresh workspace is created; the old one's
+  stamped token still identifies it for manual cleanup.
+- Token parts are sanitized, so sandbox names differing only in
+  sanitized-away characters (`my.box` vs `my-box`) share one token. The
+  local mappings stay distinct, but the server-side stamp cannot tell the
+  two apart.
 
 ## Status
 

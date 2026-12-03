@@ -194,6 +194,48 @@ class TestMappingStore:
         with pytest.raises(AssociationStoreError):
             record_herdr_workspace(config, "mybox", gateway="k8s", workspace_id="ws-1", token="t")
 
+    def test_unscoped_mapping_migrates_to_the_recorded_gateway_scope(self, tmp_path: Path) -> None:
+        """#350: a mapping recorded before a gateway association existed is
+        adopted under the resolved scope instead of being orphaned by it."""
+        config = _config(tmp_path)
+        record_herdr_workspace(config, "mybox", gateway=None, workspace_id="ws-1", token="sandbox=_active/mybox")
+        record_gateway_association(config, "mybox", "k8s-prod")
+
+        mapping = lookup_herdr_workspace(config, "mybox")  # resolves k8s-prod now
+
+        assert mapping is not None and mapping.workspace_id == "ws-1"
+        entry = json.loads((tmp_path / "sandboxes.json").read_text())["sandboxes"]["mybox"]
+        assert entry["herdr_workspace:k8s-prod"] == "ws-1"
+        assert "herdr_workspace" not in entry  # migrated, not duplicated
+        assert "herdr_token" not in entry
+
+    def test_record_scoped_drops_legacy_unscoped_fields(self, tmp_path: Path) -> None:
+        config = _config(tmp_path)
+        record_herdr_workspace(config, "mybox", gateway=None, workspace_id="ws-old", token="t-old")
+
+        record_herdr_workspace(config, "mybox", gateway="k8s-prod", workspace_id="ws-new", token="t-new")
+
+        entry = json.loads((tmp_path / "sandboxes.json").read_text())["sandboxes"]["mybox"]
+        assert entry["herdr_workspace:k8s-prod"] == "ws-new"
+        assert "herdr_workspace" not in entry and "herdr_token" not in entry
+
+    def test_clear_removes_scoped_and_unscoped_forms(self, tmp_path: Path) -> None:
+        """A close/delete must leave nothing behind, whichever form recorded it."""
+        config = _config(tmp_path)
+        record_herdr_workspace(config, "mybox", gateway="k8s-prod", workspace_id="ws-1", token="t")
+        record_gateway_association(config, "mybox", "k8s-prod")
+        # A legacy unscoped field lingering next to the scoped one (e.g. a
+        # partially migrated store) must not survive a scoped clear.
+        sandboxes = json.loads((tmp_path / "sandboxes.json").read_text())
+        sandboxes["sandboxes"]["mybox"]["herdr_workspace"] = "ws-stale"
+        (tmp_path / "sandboxes.json").write_text(json.dumps(sandboxes))
+
+        assert clear_herdr_workspace(config, "mybox") is True
+
+        # Both herdr forms are gone; the gateway association survives.
+        entry = json.loads((tmp_path / "sandboxes.json").read_text())["sandboxes"]["mybox"]
+        assert entry == {"gateway": "k8s-prod"}
+
 
 class TestEnsureHerdrWorkspace:
     """Reuse live workspaces; rebuild dead ones exactly once; never duplicate."""
@@ -295,6 +337,24 @@ class TestEnsureHerdrWorkspace:
         # The old workspace still exists server-side, stamped for manual cleanup.
         assert first.token == second.token
 
+    def test_ensure_adopts_unscoped_mapping_after_gateway_association_appears(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#350: gaining a gateway association must reuse the existing
+        workspace (migrated), not duplicate it under the new scope."""
+        config = _config(tmp_path)
+        client, _ = _fake_herdr(tmp_path, monkeypatch)
+        first = ensure_herdr_workspace("mybox", config, client=client)  # unscoped
+        record_gateway_association(config, "mybox", "k8s-prod")
+
+        second = ensure_herdr_workspace("mybox", config, client=client)  # resolves k8s-prod
+
+        assert second.created is False
+        assert second.workspace_id == first.workspace_id
+        assert second.gateway == "k8s-prod"
+        create_calls = [c for c in _client_calls(tmp_path) if c[:2] == ["workspace", "create"]]
+        assert len(create_calls) == 1  # no duplicate was created
+
     def test_unavailable_herdr_propagates_never_rebuilds(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """A herdr outage must read as an error, not as a dead workspace."""
         config = _config(tmp_path)
@@ -309,6 +369,86 @@ class TestEnsureHerdrWorkspace:
         assert excinfo.value.code == "server_not_running"
         create_calls = [c for c in _client_calls(tmp_path) if c[:2] == ["workspace", "create"]]
         assert len(create_calls) == 1  # no duplicate was created
+
+    def test_unknown_pane_state_never_closes_or_creates(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """#350: workspace_get succeeds but pane process-info fails with a
+        non-pane_not_found error — the pane state is unknown, so the live
+        workspace must be neither closed nor duplicated."""
+        config = _config(tmp_path)
+        client, state = _fake_herdr(tmp_path, monkeypatch)
+        first = ensure_herdr_workspace("mybox", config, gateway="k8s-prod", client=client)
+        monkeypatch.setenv("FAKE_HERDR_PANE_INFO_ERROR", "server_not_running")
+
+        with pytest.raises(HerdrError) as excinfo:
+            ensure_herdr_workspace("mybox", config, gateway="k8s-prod", client=client)
+        assert excinfo.value.code == "server_not_running"
+
+        calls = _client_calls(tmp_path)
+        assert [c for c in calls if c[:2] == ["workspace", "close"]] == []
+        assert len([c for c in calls if c[:2] == ["workspace", "create"]]) == 1
+        # The workspace is untouched and the mapping still points at it.
+        assert first.workspace_id in _load_state(state)["workspaces"]
+        assert lookup_herdr_workspace(config, "mybox", gateway="k8s-prod").workspace_id == first.workspace_id
+
+    def test_pane_not_found_still_reads_as_dead(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A pane herdr reports gone IS a dead cockpit: rebuild exactly once."""
+        config = _config(tmp_path)
+        client, state = _fake_herdr(tmp_path, monkeypatch)
+        first = ensure_herdr_workspace("mybox", config, gateway="k8s-prod", client=client)
+        payload = _load_state(state)
+        payload["missing_panes"] = [first.panes[0]]  # listed, but herdr says gone
+        _write_state(state, payload)
+
+        second = ensure_herdr_workspace("mybox", config, gateway="k8s-prod", client=client)
+
+        assert second.created is True
+        assert second.workspace_id != first.workspace_id
+        assert "pane is gone" in second.detail
+
+    def test_stamp_failure_is_best_effort_no_orphan_no_duplicate(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#350: a metadata-stamp failure after create keeps the (recorded)
+        workspace instead of orphaning it for the next ensure to duplicate."""
+        config = _config(tmp_path)
+        client, state = _fake_herdr(tmp_path, monkeypatch)
+        monkeypatch.setenv("FAKE_HERDR_METADATA_ERROR", "metadata_store_readonly")
+
+        result = ensure_herdr_workspace("mybox", config, gateway="k8s-prod", client=client)
+
+        assert result.created is True
+        assert "metadata stamp failed" in result.detail
+        assert "metadata_store_readonly" in result.detail
+        # The mapping is durable and the workspace is alive in herdr.
+        assert lookup_herdr_workspace(config, "mybox", gateway="k8s-prod").workspace_id == result.workspace_id
+        assert result.workspace_id in _load_state(state)["workspaces"]
+        # ...and the next ensure reuses it: exactly one create, no close.
+        second = ensure_herdr_workspace("mybox", config, gateway="k8s-prod", client=client)
+        assert second.created is False and second.workspace_id == result.workspace_id
+        calls = _client_calls(tmp_path)
+        assert len([c for c in calls if c[:2] == ["workspace", "create"]]) == 1
+        assert [c for c in calls if c[:2] == ["workspace", "close"]] == []
+
+    def test_record_failure_rolls_back_the_created_workspace(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#350: when the mapping cannot be persisted, the fresh workspace is
+        closed again so nothing unrecorded lingers."""
+        from sandboxctl.associations import AssociationStoreError
+
+        config = _config(tmp_path)
+        client, state = _fake_herdr(tmp_path, monkeypatch)
+
+        def _boom(*args: object, **kwargs: object) -> None:
+            raise AssociationStoreError("simulated damaged store")
+
+        monkeypatch.setattr(herdr_workspace, "record_herdr_workspace", _boom)
+        with pytest.raises(AssociationStoreError):
+            ensure_herdr_workspace("mybox", config, gateway="k8s-prod", client=client)
+
+        # The created workspace was rolled back (closed), not orphaned.
+        assert _load_state(state)["workspaces"] == {}
+        assert lookup_herdr_workspace(config, "mybox", gateway="k8s-prod") is None
 
     def test_missing_binary_propagates(self, tmp_path: Path) -> None:
         config = _config(tmp_path)
@@ -368,6 +508,54 @@ class TestReleaseHerdrWorkspace:
         assert release_herdr_workspace("mybox", config, client=client) is True
         assert lookup_herdr_workspace(config, "mybox") is None
 
+    def test_release_warns_when_close_fails_with_herdr_up(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#350: a close failure while herdr is up must be visible, not silent."""
+        config = _config(tmp_path)
+        client, _ = _fake_herdr(tmp_path, monkeypatch)
+        ensure_herdr_workspace("mybox", config, gateway="k8s-prod", client=client)
+
+        class _CloseFails:
+            def workspace_close(self, workspace: str) -> int:
+                raise HerdrError("internal_error", "simulated close failure")
+
+        warnings: list[str] = []
+        released = release_herdr_workspace(
+            "mybox", config, gateway="k8s-prod", client=_CloseFails(), warn=warnings.append
+        )
+        assert released is False
+        assert len(warnings) == 1
+        assert "internal_error" in warnings[0]
+        assert "manually" in warnings[0]
+        # The mapping is cleared regardless: a stale id must not block a rebuild.
+        assert lookup_herdr_workspace(config, "mybox", gateway="k8s-prod") is None
+
+    def test_release_is_silent_when_herdr_is_down_or_workspace_gone(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Absent herdr and already-gone workspaces are expected no-ops: no warning."""
+        config = _config(tmp_path)
+        client, _ = _fake_herdr(tmp_path, monkeypatch)
+        ensure_herdr_workspace("mybox", config, gateway="k8s-prod", client=client)
+        mapping = lookup_herdr_workspace(config, "mybox", gateway="k8s-prod")
+
+        class _Fails:
+            def __init__(self, code: str) -> None:
+                self._code = code
+
+            def workspace_close(self, workspace: str) -> int:
+                raise HerdrError(self._code, "simulated")
+
+        for code in ("herdr_binary_missing", "server_not_running", "herdr_timeout", "workspace_not_found"):
+            warnings: list[str] = []
+            # Re-record the mapping each round (release clears it).
+            record_herdr_workspace(
+                config, "mybox", gateway="k8s-prod", workspace_id=mapping.workspace_id, token=mapping.token
+            )
+            release_herdr_workspace("mybox", config, gateway="k8s-prod", client=_Fails(code), warn=warnings.append)
+            assert warnings == [], f"{code} should be a silent no-op"
+
 
 class TestDescribeHerdrWorkspace:
     """Read-only status gathering for `sandboxctl herdr status`."""
@@ -403,7 +591,17 @@ class TestDescribeHerdrWorkspace:
         status = describe_herdr_workspace("mybox", config, gateway="k8s-prod", client=client)
         assert status.mapping is None
         assert status.liveness is None
-        assert status.token == "sandbox=k8s-prod/mybox"
+        assert status.token is None  # computed lazily: nothing to stamp yet
+
+    def test_describe_long_name_without_mapping_does_not_raise(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A name too long for a token must not fail a no-workspace status."""
+        config = _config(tmp_path)
+        client, _ = _fake_herdr(tmp_path, monkeypatch)
+        status = describe_herdr_workspace("n" * 100, config, gateway="k8s-prod", client=client)
+        assert status.mapping is None
+        assert status.token is None
 
     def test_describe_server_not_running_is_unavailable_not_dead(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -419,6 +617,22 @@ class TestDescribeHerdrWorkspace:
         assert "herdr server start" in status.unavailable
         assert status.liveness is None
 
+    def test_describe_unknown_pane_state_is_unavailable_not_dead(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#350: a pane state that cannot be determined reads as 'could not
+        verify', never as a dead workspace."""
+        config = _config(tmp_path)
+        client, _ = _fake_herdr(tmp_path, monkeypatch)
+        ensure_herdr_workspace("mybox", config, gateway="k8s-prod", client=client)
+        monkeypatch.setenv("FAKE_HERDR_PANE_INFO_ERROR", "server_not_running")
+
+        status = describe_herdr_workspace("mybox", config, gateway="k8s-prod", client=client)
+
+        assert status.unavailable is not None
+        assert "server_not_running" in status.unavailable
+        assert status.liveness is None
+
 
 class TestHerdrCli:
     """`sandboxctl herdr status|close` behavior (fake-herdr, no binary)."""
@@ -426,10 +640,19 @@ class TestHerdrCli:
     @pytest.fixture()
     def herdr_env(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[SandboxctlConfig, Path]:
         # The CLI's load_config() resolves its dir from XDG_CONFIG_HOME —
-        # point it at the test's tmp dir so both halves share the store.
+        # point it at the test's tmp dir so both halves share the store,
+        # and configure the gateway in TOML: --gateway is validated against
+        # the [gateways] section like every other gateway-key option.
         xdg = tmp_path / "xdg"
         monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
-        config = SandboxctlConfig(config_dir=xdg / "sandboxctl", profiles_dir=xdg / "sandboxctl" / "profiles")
+        config_dir = xdg / "sandboxctl"
+        config_dir.mkdir(parents=True, exist_ok=True)
+        (config_dir / "config.toml").write_text("[gateways.k8s-prod]\n")
+        config = SandboxctlConfig(
+            config_dir=config_dir,
+            profiles_dir=config_dir / "profiles",
+            gateways={"k8s-prod": GatewayEntry()},
+        )
         client, state = _fake_herdr(tmp_path, monkeypatch)
         monkeypatch.setattr(herdr_workspace, "default_herdr_client", lambda: client)
         return config, state
@@ -450,6 +673,26 @@ class TestHerdrCli:
         result = runner.invoke(app, ["herdr", "status", "mybox", "--gateway", "k8s-prod"])
         assert result.exit_code == 1
         assert "none recorded" in result.output
+
+    def test_status_long_name_without_workspace_does_not_raise(self, herdr_env: tuple[SandboxctlConfig, Path]) -> None:
+        """A name too long for a token reads as 'none recorded', not an error."""
+        result = runner.invoke(app, ["herdr", "status", "n" * 100, "--gateway", "k8s-prod"])
+        assert result.exit_code == 1
+        assert "none recorded" in result.output
+        assert "Identity token" not in result.output
+
+    def test_status_rejects_unknown_gateway(self, herdr_env: tuple[SandboxctlConfig, Path]) -> None:
+        """A typo'd --gateway must fail loudly, not read as 'none recorded'."""
+        result = runner.invoke(app, ["herdr", "status", "mybox", "--gateway", "typo-gw"])
+        assert result.exit_code == 1
+        assert "not configured" in result.output
+        assert "typo-gw" in result.output
+
+    def test_close_rejects_unknown_gateway(self, herdr_env: tuple[SandboxctlConfig, Path]) -> None:
+        result = runner.invoke(app, ["herdr", "close", "mybox", "--gateway", "typo-gw"])
+        assert result.exit_code == 1
+        assert "not configured" in result.output
+        assert "typo-gw" in result.output
 
     def test_status_dead_pane_exits_nonzero(self, herdr_env: tuple[SandboxctlConfig, Path]) -> None:
         config, state = herdr_env
@@ -520,6 +763,25 @@ class TestHerdrCli:
         assert "herdr server start" in result.output
         # The mapping is kept so the close can be retried.
         assert lookup_herdr_workspace(config, "mybox", gateway="k8s-prod") is not None
+
+    def test_close_after_gateway_association_added_migrates_and_clears(
+        self, herdr_env: tuple[SandboxctlConfig, Path]
+    ) -> None:
+        """#350: an unscoped mapping gained a gateway association; close must
+        find it (migrated), close it, and clear both forms."""
+        config, state = herdr_env
+        client = herdr_workspace.default_herdr_client()
+        result = ensure_herdr_workspace("mybox", config, client=client)  # unscoped
+        record_gateway_association(config, "mybox", "k8s-prod")
+
+        close_result = runner.invoke(app, ["herdr", "close", "mybox"])  # scope from association
+
+        assert close_result.exit_code == 0
+        assert result.workspace_id in close_result.output
+        assert _load_state(state)["workspaces"] == {}
+        assert lookup_herdr_workspace(config, "mybox") is None
+        entry = json.loads((config.config_dir / "sandboxes.json").read_text())["sandboxes"]["mybox"]
+        assert "herdr_workspace" not in entry and "herdr_workspace:k8s-prod" not in entry
 
 
 class TestLifecycleHooks:

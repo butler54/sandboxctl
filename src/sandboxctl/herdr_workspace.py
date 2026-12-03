@@ -14,14 +14,18 @@ deterministic by binding it to ``(gateway, sandbox name)``:
 - **Server-side stamp**: every created workspace is stamped with
   ``workspace report-metadata <id> --source sandboxctl --token
   sandbox=<gateway>/<name>`` so the workspace is attributable even outside
-  sandboxctl. Token values are ≤80 chars and every name part is restricted
-  to ``[A-Za-z0-9_-]`` (see :func:`herdr_identity_token`).
+  sandboxctl (best-effort — the identity is also persisted in the
+  association store). Token values are ≤80 chars and every name part is
+  restricted to ``[A-Za-z0-9_-]`` (see :func:`herdr_identity_token`).
 - **Lifecycle**: :func:`ensure_herdr_workspace` never duplicates a
   workspace — it reuses a recorded workspace whose panes are all alive and
   rebuilds (close + create + re-stamp) when the workspace or any pane
-  process is gone. :func:`release_herdr_workspace` is the best-effort hook
-  behind ``delete``/``restart``: close the workspace, clear the mapping,
-  and never fail the sandbox operation when herdr is absent.
+  process is gone; a pane state that cannot be *determined* re-raises
+  instead of reading as dead. The mapping is recorded before anything else
+  can fail after create, so an unrecorded workspace is never left behind.
+  :func:`release_herdr_workspace` is the best-effort hook behind
+  ``delete``/``restart``: close the workspace, clear the mapping, and
+  never fail the sandbox operation when herdr is absent.
 
 The gateway scope is the sandbox's *gateway key* — the same identifier the
 association store records (``gateways.lookup_gateway_association``). Callers
@@ -37,6 +41,12 @@ one may linger until the herdr server restarts (its stamped token still
 identifies it for manual cleanup). The stamp is the recovery hook a future
 herdr metadata query (#319 live validation) can build on.
 
+A second, smaller caveat: token parts are sanitized to ``[A-Za-z0-9_-]``,
+so two sandbox names that differ only in sanitized-away characters
+(``my.box`` and ``my-box``) share one identity token. The association-store
+mapping stays distinct (it is keyed by the raw sandbox name), but the
+server-side stamp cannot tell the two apart.
+
 This module is the primitive layer for the ``--herdr`` cockpit (#314);
 nothing here focuses or layouts panes.
 """
@@ -44,12 +54,15 @@ nothing here focuses or layouts panes.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from sandboxctl import associations
 from sandboxctl.config import SandboxctlConfig
 from sandboxctl.gateways import lookup_gateway_association
 from sandboxctl.herdr import (
+    HERDR_BINARY_MISSING,
+    HERDR_TIMEOUT,
     CliHerdrClient,
     HerdrClient,
     HerdrError,
@@ -91,6 +104,16 @@ ACTIVE_GATEWAY_SCOPE = "_active"
 
 #: Herdr error code for a workspace that no longer exists (doc-derived).
 WORKSPACE_NOT_FOUND = "workspace_not_found"
+
+#: Herdr error code for a pane that no longer exists (doc-derived). The only
+#: pane failure that reads as *dead*: every other error leaves the pane's
+#: state unknown, and unknown must never destroy a live cockpit (#350).
+PANE_NOT_FOUND = "pane_not_found"
+
+#: Error codes that mean "herdr is not usable right now" (absent binary,
+#: server down, hung): close attempts failing with these are expected
+#: no-ops for the lifecycle hooks, not warnings.
+_HERDR_DOWN_CODES = frozenset({HERDR_BINARY_MISSING, "server_not_running", HERDR_TIMEOUT})
 
 #: Association-store field prefixes. The gateway key is the suffix, so the
 #: same sandbox name on two gateways keeps distinct fields; the unscoped
@@ -181,7 +204,8 @@ def record_herdr_workspace(
 
     Existing fields (gateway, profile, ...) are preserved; a damaged store
     raises :class:`~sandboxctl.associations.AssociationStoreError` rather
-    than being overwritten.
+    than being overwritten. Writing a scoped mapping also drops any legacy
+    unscoped fields for the sandbox, so only one form ever lingers.
     """
     scope = resolve_herdr_scope(config, sandbox_name, gateway)
     workspace_field, token_field = _mapping_fields(scope)
@@ -190,6 +214,11 @@ def record_herdr_workspace(
     entry = dict(entry) if isinstance(entry, dict) else {}
     entry[workspace_field] = workspace_id
     entry[token_field] = token
+    if scope != ACTIVE_GATEWAY_SCOPE:
+        # Migration-on-write: a legacy unscoped mapping must not linger
+        # next to the scoped one and be re-adopted later.
+        entry.pop(_WORKSPACE_FIELD, None)
+        entry.pop(_TOKEN_FIELD, None)
     sandboxes[sandbox_name] = entry
     associations.store(config, sandboxes)
 
@@ -205,21 +234,41 @@ def lookup_herdr_workspace(
     ``None`` means "no workspace yet" (a sandbox created before #315, or
     one whose cockpit was never opened). A damaged store raises
     :class:`~sandboxctl.associations.AssociationStoreError`.
+
+    A legacy *unscoped* mapping (recorded before the sandbox had a gateway
+    association) is adopted and migrated to the resolved scope on read, so
+    gaining a gateway association reuses the existing workspace instead of
+    duplicating it under a second scope.
     """
     scope = resolve_herdr_scope(config, sandbox_name, gateway)
     workspace_field, token_field = _mapping_fields(scope)
-    entry = associations.load(config).get(sandbox_name)
+    sandboxes = associations.load(config)
+    entry = sandboxes.get(sandbox_name)
     if not isinstance(entry, dict):
         return None
     workspace_id = entry.get(workspace_field)
-    if not isinstance(workspace_id, str) or not workspace_id:
+    if isinstance(workspace_id, str) and workspace_id:
+        token = entry.get(token_field)
+        if not isinstance(token, str) or not token:
+            # The token is deterministic; recompute it rather than treating
+            # a partially written record as "no workspace".
+            token = herdr_identity_token(scope, sandbox_name)
+        return HerdrWorkspaceMapping(workspace_id=workspace_id, token=token)
+    if scope == ACTIVE_GATEWAY_SCOPE:
+        return None  # unscoped fields are the scoped fields here
+    legacy_id = entry.get(_WORKSPACE_FIELD)
+    if not isinstance(legacy_id, str) or not legacy_id:
         return None
-    token = entry.get(token_field)
+    # Migrate the legacy unscoped mapping to the resolved scope.
+    token = entry.get(_TOKEN_FIELD)
     if not isinstance(token, str) or not token:
-        # The token is deterministic; recompute it rather than treating a
-        # partially written record as "no workspace".
         token = herdr_identity_token(scope, sandbox_name)
-    return HerdrWorkspaceMapping(workspace_id=workspace_id, token=token)
+    entry.pop(_WORKSPACE_FIELD, None)
+    entry.pop(_TOKEN_FIELD, None)
+    entry[workspace_field] = legacy_id
+    entry[token_field] = token
+    associations.store(config, sandboxes)
+    return HerdrWorkspaceMapping(workspace_id=legacy_id, token=token)
 
 
 def clear_herdr_workspace(
@@ -230,18 +279,23 @@ def clear_herdr_workspace(
 ) -> bool:
     """Drop the sandbox's herdr mapping fields; returns whether anything changed.
 
-    Other associations (gateway, profile, ...) are preserved, and an entry
-    left empty is removed entirely — the same discipline as
-    :func:`sandboxctl.gateways.remove_gateway_association`.
+    Both the scoped and the legacy unscoped forms are removed, so a
+    close/delete leaves nothing behind regardless of which form recorded
+    the workspace. Other associations (gateway, profile, ...) are
+    preserved, and an entry left empty is removed entirely — the same
+    discipline as :func:`sandboxctl.gateways.remove_gateway_association`.
     """
     scope = resolve_herdr_scope(config, sandbox_name, gateway)
     workspace_field, token_field = _mapping_fields(scope)
+    fields = [workspace_field, token_field]
+    if scope != ACTIVE_GATEWAY_SCOPE:
+        fields.extend((_WORKSPACE_FIELD, _TOKEN_FIELD))
     sandboxes = associations.load(config)
     entry = sandboxes.get(sandbox_name)
     if not isinstance(entry, dict):
         return False
     changed = False
-    for field in (workspace_field, token_field):
+    for field in fields:
         if field in entry:
             del entry[field]
             changed = True
@@ -262,10 +316,17 @@ def clear_herdr_workspace(
 
 @dataclass(frozen=True)
 class PaneLiveness:
-    """One pane's process state; ``alive=None`` means "could not determine"."""
+    """One pane's process state.
+
+    ``alive=False`` covers both a dead process and a pane herdr reports as
+    gone (``pane_not_found``). Any *unknown* state — a server error, a
+    timeout, an unparsable payload — never reaches this dataclass:
+    :func:`inspect_herdr_workspace` re-raises instead of guessing, because
+    "could not check" must never be mistaken for "dead" (#350).
+    """
 
     pane: str
-    alive: bool | None
+    alive: bool
     detail: str = ""
 
 
@@ -281,11 +342,15 @@ class WorkspaceLiveness:
 
 
 def _pane_ids(payload: object) -> list[str] | None:
-    """Pane ids from a workspace envelope, or None when the shape is unusable."""
+    """Pane ids from a workspace envelope, or None when the shape is unusable.
+
+    An empty pane list is valid (and returned as ``[]``): a workspace with
+    no panes is a useless cockpit but not an unreadable one.
+    """
     if not isinstance(payload, dict):
         return None
     panes = payload.get("panes")
-    if not isinstance(panes, list) or not panes:
+    if not isinstance(panes, list):
         return None
     ids: list[str] = []
     for pane in panes:
@@ -299,11 +364,17 @@ def _pane_ids(payload: object) -> list[str] | None:
 def inspect_herdr_workspace(client: HerdrClient, workspace_id: str) -> WorkspaceLiveness:
     """Verify a workspace exists and its panes' processes are alive.
 
-    Fail-closed by design: only a herdr-reported ``workspace_not_found``
-    reads as "gone". Any other failure (server not running, binary missing,
-    opaque error, unparsable envelope) *raises* :class:`HerdrError` so
-    callers never mistake "herdr is unusable right now" for "the workspace
-    is dead" — that confusion is what used to duplicate workspaces.
+    Fail-closed by design, on both verbs (#350 review):
+
+    - ``workspace get``: only a herdr-reported ``workspace_not_found``
+      reads as "gone"; any other failure re-raises.
+    - ``pane process-info``: only ``pane_not_found`` reads as a dead pane
+      (the pane is gone, the cockpit is broken); any other failure —
+      server error, timeout, unparsable payload — re-raises as *unknown*.
+
+    Callers must therefore never see "live is False" for a workspace whose
+    state they could not actually determine: that confusion is what used
+    to close live workspaces and duplicate them.
     """
     try:
         payload = client.workspace_get(workspace_id)
@@ -319,29 +390,32 @@ def inspect_herdr_workspace(client: HerdrClient, workspace_id: str) -> Workspace
         raise
     pane_ids = _pane_ids(payload)
     if pane_ids is None:
-        return WorkspaceLiveness(
-            workspace_id=workspace_id,
-            exists=True,
-            live=False,
-            panes=(),
-            reason=f"workspace {workspace_id} has no usable panes",
+        raise HerdrUnparsableOutputError(
+            f"herdr workspace get payload for {workspace_id} lacks a usable 'panes' list: {payload!r}"
         )
     panes: list[PaneLiveness] = []
     for pane_id in pane_ids:
         try:
             info = client.pane_process_info(pane_id)
         except HerdrError as exc:
-            panes.append(PaneLiveness(pane=pane_id, alive=None, detail=f"{exc.code}: {exc.message}"))
+            if exc.code != PANE_NOT_FOUND:
+                raise
+            panes.append(PaneLiveness(pane=pane_id, alive=False, detail="pane is gone (pane_not_found)"))
             continue
         panes.append(
-            PaneLiveness(pane=pane_id, alive=info.alive, detail="process running" if info.alive else "process dead")
+            PaneLiveness(pane=pane_id, alive=info.alive, detail="process running" if info.alive else "process is dead")
         )
-    dead = [pane for pane in panes if pane.alive is not True]
-    reason = "all pane processes are alive" if not dead else _dead_reason(dead)
+    dead = [pane for pane in panes if not pane.alive]
+    if not panes:
+        reason = f"workspace {workspace_id} has no panes"
+        live = False
+    else:
+        reason = "all pane processes are alive" if not dead else _dead_reason(dead)
+        live = not dead
     return WorkspaceLiveness(
         workspace_id=workspace_id,
         exists=True,
-        live=not dead,
+        live=live,
         panes=tuple(panes),
         reason=reason,
     )
@@ -349,9 +423,7 @@ def inspect_herdr_workspace(client: HerdrClient, workspace_id: str) -> Workspace
 
 def _dead_reason(dead: list[PaneLiveness]) -> str:
     first = dead[0]
-    if first.alive is None:
-        return f"pane {first.pane} process is gone ({first.detail})"
-    return f"pane {first.pane} process is dead"
+    return f"pane {first.pane} {first.detail}"
 
 
 # ---------------------------------------------------------------------------
@@ -392,14 +464,25 @@ def ensure_herdr_workspace(
     """Return a live herdr workspace for the sandbox, creating one only when needed.
 
     The deterministic-identity primitive #314's ``open --herdr`` calls
-    (focus/layout stays there). Contract, per issue #315:
+    (focus/layout stays there). Contract, per issue #315 and the #350
+    review:
 
     - A recorded workspace that still exists (``workspace get``) whose
       panes' processes are all alive (``pane process-info``) is **reused**
-      — repeat opens never duplicate a workspace.
+      — repeat opens never duplicate a workspace. A pane state that cannot
+      be determined re-raises instead of reading as dead: an unknown
+      workspace is never destroyed.
     - A dead or missing workspace is **rebuilt once**: closed when still
       present, re-created, re-stamped with the identity token, and the
       mapping updated.
+    - The mapping is recorded **immediately after create**; if that store
+      write fails, the fresh workspace is closed again (rollback) and the
+      store failure propagates — an unrecorded workspace must never be
+      left behind for the next ensure to duplicate.
+    - The metadata stamp is **best-effort**: a stamp failure is reported in
+      ``detail`` but keeps the (recorded, usable) workspace, because the
+      identity also lives in the association store and failing here would
+      trade a working cockpit for a duplicate on the next open.
     - Herdr being absent or unusable *propagates* as :class:`HerdrError`
       (callers gate availability with actionable messaging); only the
       workspace's own death ever triggers a rebuild.
@@ -450,8 +533,28 @@ def ensure_herdr_workspace(
             f"herdr workspace create payload lacks the required 'id' (str) field: {payload!r}"
         )
     pane_ids = _pane_ids(payload) or []
-    client.workspace_report_metadata(workspace_id, source=HERDR_METADATA_SOURCE, token=token)
-    record_herdr_workspace(config, sandbox_name, gateway=scope, workspace_id=workspace_id, token=token)
+    # Record before stamping (#350 review): the mapping must exist the
+    # moment the workspace does, or any later failure would orphan an
+    # unrecorded workspace and the next ensure would duplicate it.
+    try:
+        record_herdr_workspace(config, sandbox_name, gateway=scope, workspace_id=workspace_id, token=token)
+    except associations.AssociationStoreError:
+        # Roll the creation back so nothing unrecorded lingers. Closing is
+        # best-effort: a server that just failed the store write's sibling
+        # call may be gone too, and the workspace goes with it.
+        try:
+            client.workspace_close(workspace_id)
+        except HerdrError:
+            pass
+        raise
+    stamp_detail = ""
+    try:
+        client.workspace_report_metadata(workspace_id, source=HERDR_METADATA_SOURCE, token=token)
+    except HerdrError as exc:
+        # Best-effort: the identity is also persisted in the association
+        # store, and failing the cockpit over a metadata hiccup would
+        # create a duplicate on the next open.
+        stamp_detail = f"; metadata stamp failed ({exc.code}: {exc.message})"
     return HerdrWorkspaceState(
         sandbox=sandbox_name,
         gateway=scope,
@@ -459,7 +562,7 @@ def ensure_herdr_workspace(
         token=token,
         panes=tuple(pane_ids),
         created=True,
-        detail=detail,
+        detail=detail + stamp_detail,
     )
 
 
@@ -469,15 +572,26 @@ def release_herdr_workspace(
     *,
     gateway: str | None = None,
     client: HerdrClient | None = None,
+    warn: Callable[[str], None] | None = None,
 ) -> bool:
-    """Close the sandbox's herdr workspace and clear its mapping. Never raises.
+    """Close the sandbox's herdr workspace and clear its mapping.
 
     The lifecycle hook behind ``delete`` (no orphan) and ``restart``
-    (invalidate so the next open rebuilds): best-effort by contract — when
-    herdr is absent or not running the close is skipped, the mapping is
-    cleared anyway (it can no longer be verified), and the sandbox
-    operation must never fail. Returns True only when a workspace was
-    actually closed.
+    (invalidate so the next open rebuilds). Best-effort by contract:
+
+    - Herdr being absent (binary missing, server down, timeout) is a
+      silent no-op, and a damaged association store is swallowed — the
+      sandbox operation must never fail because of a cockpit.
+    - The mapping is cleared regardless: it names something sandboxctl can
+      no longer verify, and a stale id must never block a rebuild.
+    - When the close fails *while herdr is up* — an error other than the
+      absent kinds or ``workspace_not_found`` — ``warn`` (when given)
+      receives a human-readable message so the user can clean up manually.
+
+    It does not raise for herdr or association-store failures; callers
+    that must never fail still wrap it defensively, because a filesystem
+    error while writing the store can propagate. Returns True only when a
+    workspace was actually closed.
     """
     try:
         mapping = lookup_herdr_workspace(config, sandbox_name, gateway=gateway)
@@ -491,11 +605,13 @@ def release_herdr_workspace(
     try:
         client.workspace_close(mapping.workspace_id)
         closed = True
-    except HerdrError:
-        # Absent binary/server, or the workspace already went with it. The
-        # mapping is cleared regardless: it names something sandboxctl can
-        # no longer manage, and a stale id must never block a rebuild.
-        closed = False
+    except HerdrError as exc:
+        if exc.code not in _HERDR_DOWN_CODES and exc.code != WORKSPACE_NOT_FOUND and warn is not None:
+            warn(
+                f"herdr workspace {mapping.workspace_id} for sandbox '{sandbox_name}' could not be "
+                f"closed ({exc.code}: {exc.message}); the mapping was cleared — close the "
+                "workspace manually if it lingers"
+            )
     try:
         clear_herdr_workspace(config, sandbox_name, gateway=gateway)
     except associations.AssociationStoreError:
@@ -509,7 +625,7 @@ class HerdrWorkspaceStatus:
 
     sandbox: str
     gateway: str
-    token: str
+    token: str | None
     mapping: HerdrWorkspaceMapping | None
     liveness: WorkspaceLiveness | None
     unavailable: str | None
@@ -525,20 +641,22 @@ def describe_herdr_workspace(
     """Gather the sandbox's herdr workspace status for reporting.
 
     Never rebuilds anything. ``mapping=None`` means no workspace is
-    recorded; ``unavailable`` carries herdr's actionable error when the
-    workspace could not be verified (binary missing, server not running).
-    Raises :class:`~sandboxctl.associations.AssociationStoreError` for a
-    damaged association store and :class:`HerdrIdentityError` for an
-    unrepresentable identity — both are caller-facing failures.
+    recorded — and ``token`` is None with it, computed lazily so a sandbox
+    whose name cannot fit herdr's token limits (and has no workspace
+    anyway) still gets a readable status instead of an identity error.
+    ``unavailable`` carries herdr's actionable error when the workspace
+    could not be verified (binary missing, server not running, or a pane
+    state that could not be determined). Raises
+    :class:`~sandboxctl.associations.AssociationStoreError` for a damaged
+    association store — a caller-facing failure.
     """
     if client is None:
         client = default_herdr_client()
     scope = resolve_herdr_scope(config, sandbox_name, gateway)
-    token = herdr_identity_token(scope, sandbox_name)
     mapping = lookup_herdr_workspace(config, sandbox_name, gateway=scope)
     if mapping is None:
         return HerdrWorkspaceStatus(
-            sandbox=sandbox_name, gateway=scope, token=token, mapping=None, liveness=None, unavailable=None
+            sandbox=sandbox_name, gateway=scope, token=None, mapping=None, liveness=None, unavailable=None
         )
     try:
         status = client.server_status()
@@ -546,7 +664,7 @@ def describe_herdr_workspace(
             return HerdrWorkspaceStatus(
                 sandbox=sandbox_name,
                 gateway=scope,
-                token=token,
+                token=mapping.token,
                 mapping=mapping,
                 liveness=None,
                 unavailable=(
@@ -557,8 +675,13 @@ def describe_herdr_workspace(
         liveness = inspect_herdr_workspace(client, mapping.workspace_id)
     except HerdrError as exc:
         return HerdrWorkspaceStatus(
-            sandbox=sandbox_name, gateway=scope, token=token, mapping=mapping, liveness=None, unavailable=exc.message
+            sandbox=sandbox_name,
+            gateway=scope,
+            token=mapping.token,
+            mapping=mapping,
+            liveness=None,
+            unavailable=exc.message,
         )
     return HerdrWorkspaceStatus(
-        sandbox=sandbox_name, gateway=scope, token=token, mapping=mapping, liveness=liveness, unavailable=None
+        sandbox=sandbox_name, gateway=scope, token=mapping.token, mapping=mapping, liveness=liveness, unavailable=None
     )

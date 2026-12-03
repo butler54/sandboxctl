@@ -502,7 +502,7 @@ def delete_cmd(name: str = typer.Argument(help="Sandbox name.", callback=_valida
     from sandboxctl.herdr_workspace import release_herdr_workspace
 
     try:
-        if release_herdr_workspace(name, cfg):
+        if release_herdr_workspace(name, cfg, warn=lambda message: typer.echo(f"  warning: {message}")):
             typer.echo(f"  Herdr cockpit workspace closed for '{name}'")
     except Exception:  # noqa: BLE001, S110 — the deletion itself must stand
         pass
@@ -882,7 +882,7 @@ def restart(
     from sandboxctl.herdr_workspace import release_herdr_workspace
 
     try:
-        if release_herdr_workspace(name, cfg):
+        if release_herdr_workspace(name, cfg, warn=lambda message: typer.echo(f"  warning: {message}")):
             typer.echo(f"  Herdr cockpit workspace closed for '{name}' (will be rebuilt on next open)")
     except Exception:  # noqa: BLE001, S110 — the restart itself must stand
         pass
@@ -891,6 +891,24 @@ def restart(
     except Exception:  # noqa: BLE001, S110
         pass
     create_sandbox(prof, cfg, sandbox_name=name, open_editor=not no_editor)
+
+
+def _require_configured_gateway_key(config: SandboxctlConfig, gateway: str | None) -> None:
+    """Fail loudly on an unconfigured ``--gateway`` key (mirrors policy sync).
+
+    A typo'd key must never read as "no workspace recorded" — that silent
+    success is exactly how the wrong scope gets inspected or cleared.
+    """
+    if not gateway:
+        return
+    from sandboxctl.gateways import resolve_openshell_name
+    from sandboxctl.openshell import SandboxError
+
+    try:
+        resolve_openshell_name(config, gateway)
+    except SandboxError as exc:
+        typer.echo(f"✗ {exc}")
+        raise typer.Exit(1) from None
 
 
 @herdr_app.command("status")
@@ -907,6 +925,7 @@ def herdr_status_cmd(
     from sandboxctl.herdr_workspace import HerdrIdentityError, describe_herdr_workspace
 
     cfg = load_config()
+    _require_configured_gateway_key(cfg, gateway)
     try:
         status = describe_herdr_workspace(name, cfg, gateway=gateway)
     except (AssociationStoreError, HerdrIdentityError) as exc:
@@ -915,7 +934,8 @@ def herdr_status_cmd(
 
     scope = status.gateway
     typer.echo(f"Herdr workspace for sandbox '{name}' (gateway: {scope})")
-    typer.echo(f"  Identity token: {status.token}")
+    if status.token is not None:
+        typer.echo(f"  Identity token: {status.token}")
     if status.mapping is None:
         typer.echo("  Workspace:      none recorded")
         typer.echo("  (a workspace is created when the sandbox opens with its herdr cockpit)")
@@ -926,13 +946,11 @@ def herdr_status_cmd(
         raise typer.Exit(1)
     liveness = status.liveness
     typer.echo(f"  Exists:         {'yes' if liveness.exists else 'no'}")
-    alive_count = sum(1 for pane in liveness.panes if pane.alive is True)
+    alive_count = sum(1 for pane in liveness.panes if pane.alive)
     typer.echo(f"  Panes:          {alive_count}/{len(liveness.panes)} alive")
     for pane in liveness.panes:
-        state = "alive" if pane.alive is True else ("dead" if pane.alive is False else "unknown")
-        typer.echo(
-            f"    {pane.pane}: {state}" + (f" ({pane.detail})" if pane.detail and pane.alive is not True else "")
-        )
+        state = "alive" if pane.alive else "dead"
+        typer.echo(f"    {pane.pane}: {state}" + (f" ({pane.detail})" if not pane.alive else ""))
     typer.echo(f"  Metadata:       source=sandboxctl token={status.mapping.token}")
     if not liveness.live:
         typer.echo(f"  ✗ {liveness.reason}")
@@ -960,6 +978,7 @@ def herdr_close_cmd(
     )
 
     cfg = load_config()
+    _require_configured_gateway_key(cfg, gateway)
     try:
         mapping = lookup_herdr_workspace(cfg, name, gateway=gateway)
     except (AssociationStoreError, HerdrIdentityError) as exc:

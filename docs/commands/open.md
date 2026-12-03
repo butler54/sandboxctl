@@ -144,9 +144,15 @@ its own panes).
   `[herdr] enabled`. Auto-activation is agent-mode only — `--shell`,
   `--code`, `--code-only`, and `--opencode-server` keep their own behavior.
 - **Non-TTY / CI**: the cockpit needs the terminal, so any *on* decision
-  (an explicit `--herdr` included) is inert when `stdout` is not a TTY or a
-  CI environment is detected: `open` prints a note and continues with the
-  plain open. A herdr server is never force-spawned under CI.
+  (an explicit `--herdr` included) is inert when `stdout` **or** `stdin` is
+  not a TTY, or a CI environment is detected (truthy `CI`/`GITLAB_CI`/
+  `GITHUB_ACTIONS`; `CI=0`/`CI=false` means *not* CI): `open` prints a note
+  and continues with the plain open. The note fires only for opens that
+  could have hosted a cockpit (a plain agent open) — `--shell`/`--code`
+  print nothing. A herdr server is never force-spawned under CI.
+- **`create` never builds a cockpit**: the `enabled = true` default applies
+  to `sandboxctl open` only — the auto-open after `sandboxctl create` is a
+  plain agent open; run `open` afterwards for the cockpit.
 - **Attach (`attach_on_open`)**: after building (or re-verifying and
   focusing) the cockpit, `open` runs `herdr --session sandboxctl attach` in
   the current terminal so the cockpit takes over, and exits with the TUI's

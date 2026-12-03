@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import sys
+import warnings
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, ClassVar
@@ -161,22 +162,10 @@ class HerdrConfig(_SubConfig):
     # Attach the herdr TUI (`herdr --session sandboxctl attach`) in the
     # current terminal after building/focusing the cockpit.
     attach_on_open: bool = True
-
-    @model_validator(mode="before")
-    @classmethod
-    def _reject_unimplemented_keys(cls, values: object) -> object:
-        """Fail loudly on `extra_panes`: it is deferred, not silently ignored.
-
-        A configured-but-ignored key would read as "worked"; the cockpit is
-        a fixed 2-pane layout until extra panes are actually implemented.
-        """
-        if isinstance(values, dict) and "extra_panes" in values:
-            raise ValueError(
-                "herdr.extra_panes is not implemented yet — the cockpit is a fixed "
-                "2-pane layout (coding agent left, sandbox shell right); remove the "
-                "key (extra panes are tracked as a future [herdr] key)"
-            )
-        return values
+    # Deferred future key (#317 review): extra panes beyond the cockpit's
+    # fixed agent/shell pair. Accepted by the schema so a config carrying
+    # it keeps working, and warned about — never silently honored.
+    extra_panes: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_and_expand(self) -> HerdrConfig:
@@ -195,6 +184,16 @@ class HerdrConfig(_SubConfig):
                 raise ValueError(f"herdr.binary must be a path string without control characters, got {self.binary!r}")
             if self.binary.startswith("~"):
                 object.__setattr__(self, "binary", str(Path(self.binary).expanduser()))
+        if self.extra_panes:
+            # Deferred, not rejected: a config carrying the future key must
+            # keep loading on every sandboxctl version — but the user must
+            # also learn it does nothing yet (#317 review).
+            warnings.warn(
+                "herdr.extra_panes is not implemented yet; ignoring the configured panes — "
+                "the cockpit is a fixed 2-pane layout (coding agent left, sandbox shell right)",
+                UserWarning,
+                stacklevel=2,
+            )
         return self
 
 
@@ -618,25 +617,43 @@ def _stdout_isatty() -> bool:
     return bool(sys.stdout.isatty())
 
 
+def _stdin_isatty() -> bool:
+    """Whether stdin is an interactive terminal (injectable for tests)."""
+    return bool(sys.stdin.isatty())
+
+
 #: CI environments export these; any truthy one means "never spawn a cockpit".
 _CI_ENV_VARS = ("CI", "GITLAB_CI", "GITHUB_ACTIONS")
 
 
 def _ci_detected() -> bool:
-    """Whether a CI environment is detected (injectable for tests)."""
-    return any(os.environ.get(name) for name in _CI_ENV_VARS)
+    """Whether a CI environment is detected (injectable for tests).
+
+    A falsey value (``CI=0``, ``CI=false``, ...) explicitly means *not* CI —
+    the same boolean parsing as the herdr runtime switches — while any other
+    non-empty value (``true``, a runner name, ...) counts as CI.
+    """
+    for name in _CI_ENV_VARS:
+        raw = os.environ.get(name)
+        if raw is None or raw.strip() == "":
+            continue
+        if raw.strip().lower() in _FALSEY_ENV_VALUES:
+            continue
+        return True
+    return False
 
 
 def _gate_herdr_interactive(is_tty: bool | None, ci: bool | None, source: str) -> HerdrOpenDecision:
     """Gate an *on* decision on an interactive context.
 
-    A cockpit needs the terminal (its panes and — with ``attach_on_open`` —
-    the TUI itself), and a non-interactive context must never end up
-    auto-starting a herdr server. Any layer that resolves *on* — an explicit
-    ``--herdr`` included — is therefore inert with a printable note instead.
+    A cockpit needs the terminal — its panes write to stdout and the
+    attached TUI reads stdin — so **both** must be TTYs, and a
+    non-interactive context must never end up auto-starting a herdr server.
+    Any layer that resolves *on* — an explicit ``--herdr`` included — is
+    therefore inert with a printable note instead.
     """
     if is_tty is None:
-        is_tty = _stdout_isatty()
+        is_tty = _stdout_isatty() and _stdin_isatty()
     if ci is None:
         ci = _ci_detected()
     if not is_tty or ci:
@@ -662,10 +679,11 @@ def resolve_herdr_enabled(
     4. ``SANDBOXCTL_HERDR_ENABLED`` — the env enable-switch;
     5. ``[herdr] enabled`` — the config default.
 
-    Any layer that resolves *on* is then gated on an interactive context:
-    non-TTY or CI stays inert (``enabled=False`` plus a printable ``note``)
-    and never spawns a herdr server. Raises ``ValueError`` for an
-    unparseable runtime env value so a mistyped switch fails loudly.
+    Any layer that resolves *on* is then gated on an interactive context
+    (stdout **and** stdin must both be TTYs): non-TTY or CI stays inert
+    (``enabled=False`` plus a printable ``note``) and never spawns a herdr
+    server. Raises ``ValueError`` for an unparseable runtime env value so a
+    mistyped switch fails loudly.
     """
     if cli_no_herdr:
         return HerdrOpenDecision(False, "cli-no-herdr")

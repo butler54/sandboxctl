@@ -764,6 +764,69 @@ class TestHerdrCli:
         # The mapping is kept so the close can be retried.
         assert lookup_herdr_workspace(config, "mybox", gateway="k8s-prod") is not None
 
+    def test_status_uses_configured_binary_and_min_version(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`herdr status` builds its client from the [herdr] section through
+        the real default_herdr_client factory: the configured binary is
+        driven (no PATH discovery), and a below-floor herdr reports the same
+        actionable upgrade error as the cockpit's (#317)."""
+        xdg = tmp_path / "xdg"
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+        config_dir = xdg / "sandboxctl"
+        config_dir.mkdir(parents=True)
+        (config_dir / "config.toml").write_text(
+            f"[gateways.k8s-prod]\n\n[herdr]\nbinary = {str(FAKE_HERDR)!r}\nmin_version = '1.0.0'\n"
+        )
+        config = SandboxctlConfig(
+            config_dir=config_dir,
+            profiles_dir=config_dir / "profiles",
+            gateways={"k8s-prod": GatewayEntry()},
+        )
+        _fake_herdr(tmp_path, monkeypatch)  # reports version 0.9.5
+        record_herdr_workspace(config, "mybox", gateway="k8s-prod", workspace_id="ws-1", token="t")
+
+        result = runner.invoke(app, ["herdr", "status", "mybox", "--gateway", "k8s-prod"])
+
+        assert result.exit_code == 1
+        assert "Could not verify the workspace" in result.output
+        assert "1.0.0" in result.output
+        assert "brew upgrade" in result.output
+        # Every recorded invocation drove the configured binary, and the
+        # availability gate (a `--version` read) ran before anything else.
+        raw = _invocations(tmp_path)
+        assert raw and all(call[0] == str(FAKE_HERDR) for call in raw)
+        assert raw[0] == [str(FAKE_HERDR), "--version"]
+
+    def test_close_uses_configured_binary_and_min_version(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`herdr close` gates on the same availability as the cockpit: the
+        configured [herdr] binary/min_version apply, and a below-floor
+        herdr keeps the mapping (retryable) instead of closing blind."""
+        xdg = tmp_path / "xdg"
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+        config_dir = xdg / "sandboxctl"
+        config_dir.mkdir(parents=True)
+        (config_dir / "config.toml").write_text(
+            f"[gateways.k8s-prod]\n\n[herdr]\nbinary = {str(FAKE_HERDR)!r}\nmin_version = '1.0.0'\n"
+        )
+        config = SandboxctlConfig(
+            config_dir=config_dir,
+            profiles_dir=config_dir / "profiles",
+            gateways={"k8s-prod": GatewayEntry()},
+        )
+        _fake_herdr(tmp_path, monkeypatch)  # reports version 0.9.5
+        record_herdr_workspace(config, "mybox", gateway="k8s-prod", workspace_id="ws-1", token="t")
+
+        result = runner.invoke(app, ["herdr", "close", "mybox", "--gateway", "k8s-prod"])
+
+        assert result.exit_code == 1
+        assert "1.0.0" in result.output
+        assert "brew upgrade" in result.output
+        # The mapping is kept so the close can be retried after an upgrade.
+        assert lookup_herdr_workspace(config, "mybox", gateway="k8s-prod") is not None
+
     def test_close_after_gateway_association_added_migrates_and_clears(
         self, herdr_env: tuple[SandboxctlConfig, Path]
     ) -> None:

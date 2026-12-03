@@ -316,16 +316,15 @@ def inpane_herdr_client(config: SandboxctlConfig | None = None) -> HerdrClient:
     that session is used. The server is necessarily up — sandboxctl is
     running inside one of its panes — so no availability gating runs.
     The ``[herdr]`` ``binary``/``min_version`` overrides (#317) still
-    apply when a config is given.
+    apply when a config is given, through the same shared helper as the
+    cockpit-session client.
     """
     from sandboxctl.herdr import CliHerdrClient
+    from sandboxctl.herdr_workspace import herdr_client_kwargs
 
-    binary = config.herdr.binary if config is not None and config.herdr.binary else "herdr"
-    min_version = config.herdr.min_version if config is not None else None
     return CliHerdrClient(
         session=os.environ.get(HERDR_SESSION_VAR) or None,
-        binary=binary,
-        min_version=min_version,
+        **herdr_client_kwargs(config),
     )
 
 

@@ -404,12 +404,23 @@ class TestHerdrConfig:
         with pytest.raises(ValueError, match="herdr.binary must be a path string"):
             HerdrConfig(binary="/opt/herdr\necho pwned")
 
-    def test_extra_panes_is_rejected_as_unimplemented(self) -> None:
-        """Deferred key: configured-but-ignored would read as 'worked'."""
+    def test_extra_panes_is_accepted_with_a_warning(self, tmp_path: Path) -> None:
+        """Deferred, not rejected: a config carrying the future key keeps
+        loading (no command fails), and the user is told it does nothing."""
+        (tmp_path / "config.toml").write_text('[herdr]\nextra_panes = ["logs", "watcher"]\n')
+        with pytest.warns(UserWarning, match="herdr.extra_panes is not implemented yet"):
+            cfg = load_config(config_dir=tmp_path)
+        assert cfg.herdr.extra_panes == ["logs", "watcher"]
+        assert cfg.herdr.enabled is False  # the rest of the section still loads
+
+    def test_extra_panes_empty_never_warns(self) -> None:
+        import warnings
+
         from sandboxctl.config import HerdrConfig
 
-        with pytest.raises(ValueError, match="herdr.extra_panes is not implemented yet"):
-            HerdrConfig(extra_panes=["logs"])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            HerdrConfig(extra_panes=[])
 
 
 class TestResolveHerdrEnabled:
@@ -508,16 +519,52 @@ class TestResolveHerdrEnabled:
         assert decision.enabled is False
         assert decision.note is None  # nothing was suppressed
 
-    def test_tty_detection_defaults_to_stdout(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_tty_detection_requires_both_stdout_and_stdin(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The gate probes both streams: the cockpit's panes write to stdout
+        and the attached TUI reads stdin — either being a pipe makes the
+        context non-interactive (#317 review)."""
         import sandboxctl.config as config_module
         from sandboxctl.config import resolve_herdr_enabled
 
-        calls: list[bool] = []
-        monkeypatch.setattr(config_module, "_stdout_isatty", lambda: calls.append(True) or True)
-        monkeypatch.setattr(config_module, "_ci_detected", lambda: False)
         object.__setattr__(self.config, "herdr", type(self.config.herdr)(enabled=True))
+        monkeypatch.setattr(config_module, "_ci_detected", lambda: False)
+
+        # Both TTYs: interactive.
+        monkeypatch.setattr(config_module, "_stdout_isatty", lambda: True)
+        monkeypatch.setattr(config_module, "_stdin_isatty", lambda: True)
         assert resolve_herdr_enabled(self.config).enabled is True
-        assert calls == [True]
+
+        # stdout a TTY but stdin a pipe (herdr pane input, CI, scripts): inert.
+        monkeypatch.setattr(config_module, "_stdin_isatty", lambda: False)
+        decision = resolve_herdr_enabled(self.config)
+        assert decision.enabled is False
+        assert decision.note is not None
+
+        # stdin a TTY but stdout a pipe (piped output): inert too.
+        monkeypatch.setattr(config_module, "_stdout_isatty", lambda: False)
+        monkeypatch.setattr(config_module, "_stdin_isatty", lambda: True)
+        assert resolve_herdr_enabled(self.config).enabled is False
+
+    def test_falsey_ci_values_do_not_count_as_ci(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """CI=0/false explicitly opts out of CI detection — the same boolean
+        parsing as the herdr runtime switches (#317 review)."""
+        import sandboxctl.config as config_module
+        from sandboxctl.config import resolve_herdr_enabled
+
+        object.__setattr__(self.config, "herdr", type(self.config.herdr)(enabled=True))
+        monkeypatch.setattr(config_module, "_stdout_isatty", lambda: True)
+        monkeypatch.setattr(config_module, "_stdin_isatty", lambda: True)
+
+        for value in ("0", "false", "NO", "off"):
+            monkeypatch.setenv("CI", value)
+            assert config_module._ci_detected() is False, value
+            assert resolve_herdr_enabled(self.config).enabled is True, value
+
+    def test_unknown_non_empty_ci_value_still_counts_as_ci(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import sandboxctl.config as config_module
+
+        monkeypatch.setenv("CI", "some-runner-name")
+        assert config_module._ci_detected() is True
 
     # ── Runtime switch parsing ────────────────────────────────────────────
 

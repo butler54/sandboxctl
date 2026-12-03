@@ -93,11 +93,14 @@ mapped in sandboxctl's association store, gateway-scoped. Two caveats:
 
 The `[herdr]` section (see the
 [configuration reference](../configuration/index.md#herdr-cockpit)) tunes
-every sandboxctl↔herdr interaction, not just the cockpit: `binary`
-replaces PATH discovery and `min_version` raises the version floor for
-`herdr status` and `herdr close` as well. `right_ratio` and
-`attach_on_open` only affect the cockpit build. `extra_panes` is a
-deferred future key — configuring it is rejected with a clear error.
+every sandboxctl↔herdr interaction, not just the cockpit: `binary` replaces
+PATH discovery and `min_version` raises the version floor for `herdr
+status` and `herdr close` as well — both commands gate on the same
+availability check as the cockpit, so an absent or below-floor herdr fails
+with the actionable install/upgrade message (and `close` keeps the mapping
+so it can be retried). `right_ratio` and `attach_on_open` only affect the
+cockpit build. `extra_panes` is a deferred future key — it is accepted by
+the schema but ignored with a warning at config load.
 
 ## Status
 

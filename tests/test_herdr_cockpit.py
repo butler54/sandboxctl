@@ -21,6 +21,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+import typer
 from typer.testing import CliRunner
 
 from sandboxctl import herdr_cockpit, herdr_workspace
@@ -72,9 +73,11 @@ def _force_interactive(monkeypatch: pytest.MonkeyPatch) -> None:
 
     CLI tests run under CliRunner, whose stdout is never a tty (and CI
     exports ``CI``), so an *on* cockpit decision would be inert without
-    this. Tests of the non-TTY/CI gate itself simply skip the helper.
+    this. The gate requires both stdout and stdin to be TTYs (#317
+    review). Tests of the non-TTY/CI gate itself simply skip the helper.
     """
     monkeypatch.setattr("sandboxctl.config._stdout_isatty", lambda: True)
+    monkeypatch.setattr("sandboxctl.config._stdin_isatty", lambda: True)
     monkeypatch.setattr("sandboxctl.config._ci_detected", lambda: False)
     monkeypatch.delenv("SANDBOXCTL_NO_HERDR", raising=False)
     monkeypatch.delenv("SANDBOXCTL_HERDR_ENABLED", raising=False)
@@ -1077,6 +1080,7 @@ class TestHerdrNonInteractiveGate:
     def test_ci_environment_is_inert_even_on_a_tty(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """CI beats a real terminal: never force-spawn a server under CI."""
         monkeypatch.setattr("sandboxctl.config._stdout_isatty", lambda: True)
+        monkeypatch.setattr("sandboxctl.config._stdin_isatty", lambda: True)
         monkeypatch.delenv("SANDBOXCTL_NO_HERDR", raising=False)
         monkeypatch.delenv("SANDBOXCTL_HERDR_ENABLED", raising=False)
         monkeypatch.setenv("CI", "true")
@@ -1109,6 +1113,59 @@ class TestHerdrNonInteractiveGate:
         assert result.exit_code == 1
         assert "SANDBOXCTL_NO_HERDR" in result.output
         assert "must be a boolean" in result.output
+
+    def test_shell_open_in_non_tty_prints_no_cockpit_note(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The inert note fires only for opens that could have hosted a
+        cockpit: a --shell open was never going to build one, so a cockpit
+        note there would be misleading (#317 review)."""
+        monkeypatch.delenv("CI", raising=False)
+        env = _CliEnv(tmp_path, monkeypatch, herdr_config=HerdrConfig(enabled=True), interactive=False)
+        connect = MagicMock()
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.sandbox_connect", connect)
+
+        result = runner.invoke(app, ["open", "mybox", "--shell"])
+
+        assert result.exit_code == 0, result.output
+        assert "no interactive terminal" not in result.output
+        connect.assert_called_once()
+        assert env.verbs() == []
+
+
+class TestHerdrModeGuard:
+    """An explicit --herdr with a mode the cockpit cannot host is a loud error (#317 review)."""
+
+    def test_future_non_agent_mode_errors_before_any_side_effect(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A mode a later release adds (and the cockpit cannot host) must be
+        rejected like --shell/--code today — never silently downgraded to a
+        plain open. The check runs before any health check."""
+        from sandboxctl.open_cmd import open_sandbox
+
+        config = _config(tmp_path)
+        _force_interactive(monkeypatch)
+        diagnose = MagicMock()
+        monkeypatch.setattr("sandboxctl.open_cmd.diagnose", diagnose)
+
+        with pytest.raises(typer.Exit) as excinfo:
+            open_sandbox("mybox", config, mode="future-mode", herdr=True)
+
+        assert excinfo.value.exit_code == 1
+        output = capsys.readouterr().out
+        assert "--herdr cannot be combined with open mode 'future-mode'" in output
+        diagnose.assert_not_called()  # rejected before any health check
+
+    def test_help_renders_the_herdr_flags_literally(self) -> None:
+        """Rich renders `open --help` (rich_markup_mode="rich"); a bare
+        `[herdr]` in the help text would be parsed as markup and vanish.
+        The literal section name must survive (#317 review)."""
+        result = runner.invoke(app, ["open", "--help"])
+
+        assert result.exit_code == 0, result.output
+        assert "[herdr]" in result.output
+        assert "SANDBOXCTL_HERDR_ENABLED" in result.output
 
 
 class TestAttachOnOpen:

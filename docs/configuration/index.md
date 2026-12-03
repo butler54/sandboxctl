@@ -337,7 +337,7 @@ attach_on_open = true    # attach `herdr --session sandboxctl` after building/fo
 
 | Key | Default | Description |
 |---|---|---|
-| `enabled` | `false` | Auto-activate the cockpit for a plain `open <name>` in an agent mode (OpenCode, pi, Claude Code). `--shell`, `--code`, `--code-only`, and `--opencode-server` never auto-activate |
+| `enabled` | `false` | Auto-activate the cockpit for a plain `open <name>` in an agent mode (OpenCode, pi, Claude Code). `--shell`, `--code`, `--code-only`, and `--opencode-server` never auto-activate; applies to `sandboxctl open` only — `create`'s auto-open never builds a cockpit |
 | `binary` | `""` | Explicit herdr binary — an absolute path or a `PATH` name; `~` is expanded. Empty discovers `herdr` on `PATH` at call time |
 | `min_version` | `"0.9.5"` | Required herdr version floor (dotted, at least two components). Only ever raises the built-in 0.9.5 minimum — a lower value is clamped |
 | `right_ratio` | `0.38` | Fraction of the terminal width given to the right-hand (shell) pane. Must be between 0.1 and 0.9 (inclusive) |
@@ -371,18 +371,28 @@ actionable error instead of silently reading as off.
 ### Non-TTY and CI contexts
 
 Any *on* decision — `--herdr` included — is **inert** when the context is not
-an interactive terminal (`stdout` is not a TTY, or a CI environment is
-detected via `CI`/`GITLAB_CI`/`GITHUB_ACTIONS`): `open` prints a note and
-continues with the plain (non-cockpit) open. A cockpit needs the terminal,
-and sandboxctl never force-spawns a herdr server under CI. The cockpit's own
+an interactive terminal: **both `stdout` and `stdin` must be TTYs** (the
+cockpit's panes write to stdout and the attached TUI reads stdin), and no CI
+environment may be detected. CI is detected via truthy `CI` / `GITLAB_CI` /
+`GITHUB_ACTIONS` values — an explicit `CI=0` or `CI=false` means *not* CI.
+When inert, `open` prints a note and continues with the plain (non-cockpit)
+open: sandboxctl never force-spawns a herdr server under CI. The note fires
+only for opens that could have hosted a cockpit (a plain agent open) — a
+`--shell`/`--code` open prints nothing. The cockpit's own
 pane commands carry `--no-herdr`, so the opens running inside cockpit panes
 never re-activate the cockpit even with `enabled = true`.
+
+Note that `enabled = true` applies to `sandboxctl open` only: `create`'s
+auto-open after a successful create never builds (or attaches) a cockpit —
+run `sandboxctl open <name>` afterwards to get one.
 
 ### Future keys
 
 `extra_panes` (additional panes beyond the agent/shell pair) is **deferred**:
-the cockpit is a fixed 2-pane layout today. Configuring the key is rejected
-with a clear error rather than silently ignored.
+the cockpit is a fixed 2-pane layout today. The key is accepted by the schema
+(a list of pane names) so a config carrying it keeps loading on every
+sandboxctl version, and loading such a config emits a clear warning that the
+configured panes are ignored — the feature is not implemented yet.
 
 ## Config Commands
 

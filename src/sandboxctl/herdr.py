@@ -195,10 +195,15 @@ def resolve_herdr_binary(name: str = "herdr") -> str:
     return path
 
 
-def _binary_missing_error(name: str) -> HerdrBinaryMissingError:
+def _binary_missing_error(name: str, floor_text: str = MIN_VERSION_TEXT) -> HerdrBinaryMissingError:
+    """The actionable missing-binary error, naming the required floor.
+
+    ``floor_text`` is the client's effective ``[herdr] min_version`` (#317)
+    when known; the module floor is the fallback for floor-less callers.
+    """
     return HerdrBinaryMissingError(
         f"herdr executable {name!r} not found on PATH — install the Herdr TUI "
-        f"(herdrdev/herdr >= {MIN_VERSION_TEXT}) with `brew install herdr` or "
+        f"(herdrdev/herdr >= {floor_text}) with `brew install herdr` or "
         "`curl -fsSL https://herdr.dev/install.sh | sh` "
         "(see https://herdr.dev/tui/docs/install/)"
     )
@@ -472,7 +477,7 @@ class CliHerdrClient:
         """Binary discovery (``shutil.which``) + the configured version floor."""
         path = self._finder(self._binary)
         if path is None:
-            raise _binary_missing_error(self._binary)
+            raise _binary_missing_error(self._binary, ".".join(map(str, self._min_version)))
         result = _invoke([path, "--version"], self._runner)
         if result.returncode != 0:
             _raise_for_exit(result, ["herdr", "--version"])
@@ -584,7 +589,10 @@ class CliHerdrClient:
         if current == (pane is not None):
             raise ValueError("pane_split takes exactly one of pane or current=True")
         args = ["pane", "split", "--current" if current else str(pane)]
-        args.extend(["--direction", direction, "--ratio", str(ratio)])
+        # ``:g`` keeps the argv stable for any float input (0.38 stays
+        # "0.38", 1/3 becomes "0.333333") — never a repr artifact like
+        # "0.38000000000000001" (#317 review).
+        args.extend(["--direction", direction, "--ratio", f"{ratio:g}"])
         if no_focus:
             args.append("--no-focus")
         args.append("--json")

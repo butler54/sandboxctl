@@ -289,6 +289,18 @@ class TestLayoutCommands:
         with pytest.raises(ValueError):
             client.pane_split("pane-1", current=True)
 
+    def test_pane_split_ratio_uses_shortest_float_form(self) -> None:
+        """``:g`` formatting: any float input renders without repr artifacts
+        (0.38 stays "0.38", 1/3 becomes "0.333333") — never
+        "0.38000000000000001" (#317 review)."""
+        calls: list[list[str]] = []
+        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("pane-split.json"), calls=calls))
+        client.pane_split("pane-1", direction="right", ratio=1 / 3, no_focus=True)
+        client.pane_split("pane-1", direction="right", ratio=0.5, no_focus=True)
+        client.pane_split("pane-1", direction="right", ratio=0.38, no_focus=True)
+        ratios = [call[call.index("--ratio") + 1] for call in calls]
+        assert ratios == ["0.333333", "0.5", "0.38"]
+
     def test_workspace_split(self) -> None:
         calls: list[list[str]] = []
         client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("workspace-split.json"), calls=calls))
@@ -463,6 +475,20 @@ class TestConfiguredMinVersion:
     def test_unparsable_configured_floor_fails_loudly(self) -> None:
         with pytest.raises(herdr.HerdrUnparsableOutputError):
             CliHerdrClient(min_version="not-a-version")
+
+    def test_missing_binary_error_names_the_configured_floor(self) -> None:
+        """The install guidance asks for the client's effective floor, not
+        always the module default (#317 review)."""
+        client = CliHerdrClient(finder=lambda name: None, min_version="1.0.0")
+        with pytest.raises(herdr.HerdrBinaryMissingError) as excinfo:
+            client.ensure_available()
+        assert ">= 1.0.0" in excinfo.value.message
+
+    def test_missing_binary_error_keeps_the_module_floor_by_default(self) -> None:
+        client = CliHerdrClient(finder=lambda name: None)
+        with pytest.raises(herdr.HerdrBinaryMissingError) as excinfo:
+            client.ensure_available()
+        assert ">= 0.9.5" in excinfo.value.message
 
 
 class TestAttachVerb:

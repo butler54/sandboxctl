@@ -11,8 +11,13 @@ import shutil
 import subprocess
 import tempfile
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sandboxctl.herdr import HerdrClient
 
 from sandboxctl import openshell as osh
 from sandboxctl.config import SandboxctlConfig, resolved_custom_providers
@@ -1403,6 +1408,446 @@ def fix_inbound_ssh(sandbox_name: str) -> FixResult:
             "the sandbox may be unreachable over SSH; see docs/troubleshooting-ssh.md"
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# Herdr cockpit diagnostics (#316)
+# ---------------------------------------------------------------------------
+
+#: Symbols for the advisory herdr lines. herdr is optional, so the section
+#: reports states instead of pass/fail: ``ok`` (healthy), ``info``
+#: (informational — e.g. herdr not installed), ``warn`` (actionable, but
+#: never a doctor failure).
+_HERDR_SYMBOLS = {"ok": "✓", "info": "i", "warn": "!"}
+
+
+@dataclass(frozen=True)
+class HerdrDoctorLine:
+    """One advisory line of the doctor herdr section (#316).
+
+    herdr is optional: every line is advisory and the section never
+    changes the doctor exit status. ``severity`` (``ok``/``info``/``warn``)
+    picks the rendered symbol; ``fix_hint`` renders as an indented
+    ``Fix:`` line, like :attr:`CheckResult.fix_hint`.
+    """
+
+    severity: str
+    message: str
+    fix_hint: str | None = None
+
+
+@dataclass(frozen=True)
+class HerdrChannel:
+    """The install channel a resolved herdr binary path came from (#316).
+
+    ``managed`` marks package-manager channels (Homebrew/mise/nix): their
+    binaries must be updated through the package manager, never
+    ``herdr update`` — the update discipline doctor reports.
+    """
+
+    name: str
+    managed: bool
+    update_command: str | None = None
+
+
+def detect_herdr_channel(binary_path: str | Path) -> HerdrChannel:
+    """Classify a resolved herdr binary path by its install channel (#316).
+
+    Symlinks are resolved first (``realpath``): a Homebrew install appears
+    on PATH as ``/opt/homebrew/bin/herdr``, and only the resolved Cellar
+    path identifies the channel. Doc-derived channels:
+
+    - Homebrew Cellar (``.../Cellar/herdr/...``, covering
+      ``/opt/homebrew``, ``/usr/local``, and linuxbrew prefixes)
+    - mise (``.../.mise/...`` or ``.../mise/installs|shims/...``)
+    - nix store (``/nix/store/...``)
+    - anything else reads as a direct install (install script, manual
+      binary) — the one channel where herdr's own updater applies.
+    """
+    real = os.path.realpath(str(binary_path))
+    if "/Cellar/" in real:
+        return HerdrChannel("homebrew", True, "brew upgrade herdr")
+    if "/.mise/" in real or "/mise/installs/" in real or "/mise/shims/" in real:
+        return HerdrChannel("mise", True, "mise upgrade herdr")
+    if real.startswith("/nix/store/"):
+        return HerdrChannel("nix", True, "nix profile upgrade")
+    return HerdrChannel("direct", False, None)
+
+
+def render_herdr_doctor_lines(lines: list[HerdrDoctorLine], echo: Callable[..., object]) -> None:
+    """Render advisory herdr lines with the doctor section symbols."""
+    for line in lines:
+        symbol = _HERDR_SYMBOLS.get(line.severity, "!")
+        echo(f"  {symbol} {line.message}")
+        if line.fix_hint:
+            echo(f"    Fix: {line.fix_hint}")
+
+
+def _resolve_herdr_channel(client: object, binary_path: str | Path | None) -> HerdrChannel | None:
+    """The client binary's install channel, when the path can be resolved.
+
+    Prefers an explicit ``binary_path`` (tests); otherwise asks a
+    ``CliHerdrClient`` for its resolved binary (``resolve_binary``), which
+    honors the configured ``[herdr] binary`` the same way the version gate
+    does. ``None`` means the channel is unknown — never guessed.
+    """
+    path: str | Path | None = binary_path
+    if path is None:
+        resolver = getattr(client, "resolve_binary", None)
+        if callable(resolver):
+            path = resolver()
+    if not path:
+        return None
+    return detect_herdr_channel(path)
+
+
+def _herdr_channel_note(channel: HerdrChannel | None) -> str:
+    """The channel suffix for the healthy-binary line."""
+    return f" (channel: {channel.name})" if channel is not None else ""
+
+
+def check_herdr(
+    config: SandboxctlConfig,
+    *,
+    client: HerdrClient | None = None,
+    binary_path: str | Path | None = None,
+) -> list[HerdrDoctorLine]:
+    """Host-level herdr check for the default doctor run (#316).
+
+    Advisory by contract — herdr is optional, so the lines never change
+    the doctor exit status and an absent binary is *informational*, not a
+    failure. The check talks only to the local binary and its local
+    session socket (``--version`` and ``status server --json``): no
+    network calls. Server readiness is parsed as data (the payload's
+    ``running``/``version``/``server_binary_stale``), never exit codes
+    (#313), and "binary/version unavailable" is reported separately from
+    "server not running". The version floor is the configured
+    ``[herdr] min_version`` (via :func:`default_herdr_client` /
+    :func:`herdr_client_kwargs`) — never a hardcoded constant.
+    """
+    try:
+        return _check_herdr_lines(config, client=client, binary_path=binary_path)
+    except Exception as exc:  # noqa: BLE001 — advisory: doctor must never crash
+        logger.warning("herdr doctor check failed: %s", exc)
+        return [HerdrDoctorLine("warn", f"herdr check could not run: {exc}")]
+
+
+def _check_herdr_lines(
+    config: SandboxctlConfig,
+    *,
+    client: HerdrClient | None,
+    binary_path: str | Path | None,
+) -> list[HerdrDoctorLine]:
+    from sandboxctl import herdr_workspace
+    from sandboxctl.herdr import (
+        HERDR_INSTALL_URL,
+        HerdrBinaryMissingError,
+        HerdrError,
+        HerdrSyntaxError,
+        HerdrVersionError,
+    )
+
+    if client is None:
+        client = herdr_workspace.default_herdr_client(config)
+    lines: list[HerdrDoctorLine] = []
+
+    # 1. Binary presence + version floor. An absent binary is the one
+    #    informational outcome: herdr is optional and the cockpit simply
+    #    cannot be used until it is installed.
+    version: str | None = None
+    try:
+        version = client.ensure_available()
+    except HerdrBinaryMissingError as exc:
+        return [
+            HerdrDoctorLine(
+                "info",
+                "herdr is not installed (optional — the --herdr cockpit needs it)",
+                fix_hint=exc.message,
+            )
+        ]
+    except HerdrVersionError as exc:
+        # Below the configured floor: actionable upgrade guidance, never
+        # `herdr update` for package-manager installs.
+        lines.append(HerdrDoctorLine("warn", exc.message, fix_hint=f"Upgrade herdr — see {HERDR_INSTALL_URL}"))
+    except HerdrSyntaxError as exc:
+        lines.append(
+            HerdrDoctorLine(
+                "warn",
+                f"herdr rejected `--version` (exit 2): {exc.message}",
+                fix_hint=f"Upgrade with `brew upgrade herdr` or reinstall — see {HERDR_INSTALL_URL}",
+            )
+        )
+    except HerdrError as exc:
+        # Version output unreadable (e.g. unparsable `--version` output):
+        # a binary/version problem, reported before — and separately from —
+        # any server state.
+        lines.append(
+            HerdrDoctorLine(
+                "warn",
+                f"herdr version could not be read ({exc.code}: {exc.message})",
+                fix_hint=f"Upgrade with `brew upgrade herdr` or reinstall — see {HERDR_INSTALL_URL}",
+            )
+        )
+    else:
+        channel = _resolve_herdr_channel(client, binary_path)
+        lines.append(HerdrDoctorLine("ok", f"herdr {version} installed{_herdr_channel_note(channel)}"))
+        if channel is not None and channel.managed:
+            lines.append(
+                HerdrDoctorLine(
+                    "info",
+                    f"herdr is a {channel.name} install — update it with "
+                    f"`{channel.update_command}` (package-manager installs never use `herdr update`)",
+                )
+            )
+
+    # 2. Server state — data, never exit codes. Still attempted when the
+    #    version check failed: a below-floor binary may answer `status
+    #    server`, and whatever happens is reported as its own line.
+    stale = False
+    try:
+        status = client.server_status()
+    except HerdrError as exc:
+        lines.append(
+            HerdrDoctorLine(
+                "warn",
+                f"herdr server state could not be read ({exc.code}: {exc.message})",
+                fix_hint=f"Upgrade herdr and retry — see {HERDR_INSTALL_URL}",
+            )
+        )
+    else:
+        if status.running:
+            version_note = f", server {status.version}" if status.version else ""
+            lines.append(
+                HerdrDoctorLine(
+                    "ok",
+                    f"herdr server running on session '{herdr_workspace.HERDR_COCKPIT_SESSION}'{version_note}",
+                )
+            )
+            if status.binary_stale:
+                stale = True
+                lines.append(
+                    HerdrDoctorLine(
+                        "warn",
+                        "herdr server binary is stale (server_binary_stale: the running "
+                        "server predates the CLI binary)",
+                        fix_hint=(
+                            "Update herdr, then restart the server so it runs the current "
+                            f"binary — see {HERDR_INSTALL_URL}"
+                        ),
+                    )
+                )
+        else:
+            lines.append(
+                HerdrDoctorLine(
+                    "warn",
+                    f"herdr server is not running (status: {status.status})",
+                    fix_hint=(
+                        "Start it: "
+                        f"herdr --session {herdr_workspace.HERDR_COCKPIT_SESSION} server start "
+                        f"(see {HERDR_INSTALL_URL})"
+                    ),
+                )
+            )
+
+    # 3. Update discipline (#316): a package-manager install, or a stale
+    #    server binary, must be updated through the channel — never
+    #    `herdr update`.
+    if stale:
+        channel = _resolve_herdr_channel(client, binary_path)
+        if channel is not None and channel.managed:
+            lines[-1] = replace(
+                lines[-1],
+                fix_hint=(
+                    f"Update with `{channel.update_command}` (never `herdr update`), then restart "
+                    "the server so it runs the current binary"
+                ),
+            )
+    return lines
+
+
+def herdr_manifests_parity(
+    config: SandboxctlConfig,
+    *,
+    client: HerdrClient | None = None,
+    expected: Sequence[str] | None = None,
+) -> list[HerdrDoctorLine]:
+    """Report which agent kinds the herdr server can detect (#316).
+
+    The server's detection manifests are compared against the agent kinds
+    sandboxctl cockpits launch (:data:`SUPPORTED_AGENTS` — ``pi`` and
+    ``opencode``): a missing manifest means detection for that kind's
+    panes cannot work, which is exactly the failure that bites silently
+    at cockpit time. Advisory, like every herdr line.
+    """
+    from sandboxctl import herdr_workspace
+    from sandboxctl.herdr import HERDR_INSTALL_URL, HerdrError
+    from sandboxctl.models import SUPPORTED_AGENTS
+
+    if client is None:
+        client = herdr_workspace.default_herdr_client(config)
+    if expected is None:
+        expected = SUPPORTED_AGENTS
+    try:
+        manifests = client.agent_manifests()
+    except HerdrError as exc:
+        return [
+            HerdrDoctorLine(
+                "warn",
+                f"herdr agent manifests could not be read ({exc.code}: {exc.message})",
+                fix_hint=f"Upgrade herdr so the server carries every manifest — see {HERDR_INSTALL_URL}",
+            )
+        ]
+    kinds = sorted({manifest.kind for manifest in manifests})
+    missing = [kind for kind in expected if kind not in kinds]
+    if missing:
+        return [
+            HerdrDoctorLine(
+                "warn",
+                f"herdr agent manifests missing: {', '.join(missing)} — agent detection for those panes cannot work",
+                fix_hint=f"Update herdr (see {HERDR_INSTALL_URL}) so the server carries every manifest",
+            ),
+            HerdrDoctorLine("info", f"available agent kinds: {', '.join(kinds) if kinds else 'none'}"),
+        ]
+    extra = len(kinds) - len(set(expected))
+    extra_note = f" (+{extra} more kind{'s' if extra != 1 else ''})" if extra > 0 else ""
+    return [HerdrDoctorLine("ok", f"herdr agent manifests present: {', '.join(sorted(expected))}{extra_note}")]
+
+
+def _herdr_agent_details(sandbox_name: str, pane_id: str, agent_id: str, client: HerdrClient) -> list[HerdrDoctorLine]:
+    """The per-pane agent summary: `agent get` facts + `agent explain` trail.
+
+    Only non-secret detection facts are ever rendered (kind, state,
+    manifest source/version, conclusion, steps) — never a raw envelope.
+    """
+    from sandboxctl.herdr import AGENT_NOT_FOUND, HerdrError
+
+    try:
+        detection = client.agent_get(agent_id)
+    except HerdrError as exc:
+        if exc.code == AGENT_NOT_FOUND:
+            return [
+                HerdrDoctorLine("info", f"{sandbox_name} pane {pane_id}: agent {agent_id} is gone (agent_not_found)")
+            ]
+        return [
+            HerdrDoctorLine(
+                "warn",
+                f"{sandbox_name} pane {pane_id}: agent {agent_id} could not be read ({exc.code}: {exc.message})",
+            )
+        ]
+    kind = detection.kind or "unknown kind"
+    state = detection.state or "unknown state"
+    manifest = (
+        " ".join(part for part in (detection.manifest_source, detection.manifest_version) if part) or "manifest unknown"
+    )
+    lines = [
+        HerdrDoctorLine("ok", f"{sandbox_name} pane {pane_id}: agent {kind} (state: {state}, manifest: {manifest})")
+    ]
+    try:
+        explanation = client.agent_explain(agent_id)
+    except HerdrError as exc:
+        lines.append(
+            HerdrDoctorLine(
+                "warn",
+                f"{sandbox_name} pane {pane_id}: agent explanation unavailable ({exc.code}: {exc.message})",
+            )
+        )
+        return lines
+    summary = explanation.conclusion or "no conclusion reported"
+    trail = " → ".join(explanation.steps)
+    detail = f"{summary} ({trail})" if trail else summary
+    lines.append(HerdrDoctorLine("info", f"{sandbox_name} pane {pane_id}: detection: {detail}"))
+    return lines
+
+
+def herdr_agent_summary(
+    config: SandboxctlConfig,
+    sandbox_name: str,
+    *,
+    client: HerdrClient | None = None,
+) -> list[HerdrDoctorLine]:
+    """Per-cockpit-pane agent detection summary for one sandbox (#316).
+
+    The ``doctor --herdr`` flow: map the sandbox's recorded workspace,
+    verify it (liveness as data), then report each pane's detected agent —
+    manifest source/version and final state from ``agent get``, plus the
+    detection trail from ``agent explain``. Every unavailability is an
+    actionable advisory line: no workspace recorded, herdr absent, server
+    down, dead panes, or an unreadable agent state. Never raises for
+    herdr or association-store failures, and never renders secrets.
+    """
+    from sandboxctl import herdr_workspace
+    from sandboxctl.associations import AssociationStoreError
+    from sandboxctl.herdr import HerdrError
+    from sandboxctl.herdr_workspace import inspect_herdr_workspace, lookup_herdr_workspace
+
+    if client is None:
+        client = herdr_workspace.default_herdr_client(config)
+    try:
+        mapping = lookup_herdr_workspace(config, sandbox_name)
+    except AssociationStoreError as exc:
+        return [HerdrDoctorLine("warn", f"{sandbox_name}: the association store is damaged: {exc}")]
+    if mapping is None:
+        return [
+            HerdrDoctorLine(
+                "info",
+                f"{sandbox_name}: no herdr workspace recorded (open the sandbox with --herdr to create one)",
+            )
+        ]
+    try:
+        client.ensure_available()
+        status = client.server_status()
+    except HerdrError as exc:
+        return [HerdrDoctorLine("warn", f"{sandbox_name}: herdr is unavailable: {exc.message}")]
+    if not status.running:
+        return [
+            HerdrDoctorLine(
+                "warn",
+                f"{sandbox_name}: herdr server is not running (status: {status.status})",
+                fix_hint=(f"Start it: herdr --session {herdr_workspace.HERDR_COCKPIT_SESSION} server start"),
+            )
+        ]
+    try:
+        liveness = inspect_herdr_workspace(client, mapping.workspace_id)
+    except HerdrError as exc:
+        return [
+            HerdrDoctorLine(
+                "warn",
+                f"{sandbox_name}: workspace {mapping.workspace_id} could not be verified ({exc.code}: {exc.message})",
+            )
+        ]
+    if not liveness.exists:
+        return [
+            HerdrDoctorLine(
+                "info",
+                f"{sandbox_name}: workspace {mapping.workspace_id} is gone — it is rebuilt on the next `open --herdr`",
+            )
+        ]
+    alive = sum(1 for pane in liveness.panes if pane.alive)
+    lines = [
+        HerdrDoctorLine(
+            "ok", f"{sandbox_name}: workspace {mapping.workspace_id} ({alive}/{len(liveness.panes)} panes alive)"
+        )
+    ]
+    try:
+        agents = client.agent_list()
+    except HerdrError as exc:
+        agents = ()
+        lines.append(
+            HerdrDoctorLine(
+                "warn",
+                f"{sandbox_name}: agent detection list unavailable ({exc.code}: {exc.message})",
+            )
+        )
+    by_pane = {entry.pane: entry for entry in agents}
+    for pane in liveness.panes:
+        if not pane.alive:
+            lines.append(HerdrDoctorLine("warn", f"{sandbox_name}: pane {pane.pane} is dead ({pane.detail})"))
+        entry = by_pane.get(pane.pane)
+        if entry is None:
+            lines.append(HerdrDoctorLine("info", f"{sandbox_name} pane {pane.pane}: no agent detected"))
+            continue
+        lines.extend(_herdr_agent_details(sandbox_name, pane.pane, entry.agent_id, client))
+    return lines
 
 
 def check_host_credentials(config: SandboxctlConfig) -> list[CheckResult]:

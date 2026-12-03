@@ -451,6 +451,137 @@ class TestPayloadFreeVerbs:
             client.pane_run("pane-1", [])
 
 
+class TestAgentVerbs:
+    """The #316 detection verbs: envelope payloads parsed as data, never exit codes."""
+
+    def test_agent_list_parses_entries(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("agent-list.json")))
+        entries = client.agent_list()
+        assert entries == (
+            herdr.AgentListEntry(agent_id="ag-1", pane="pane-1", kind="pi", state="confirmed"),
+            herdr.AgentListEntry(agent_id="ag-2", pane="pane-2", kind="opencode", state="confirmed"),
+        )
+
+    def test_agent_list_missing_agents_field_is_unparsable(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout='{"stuff": []}\n'))
+        with pytest.raises(herdr.HerdrUnparsableOutputError):
+            client.agent_list()
+
+    def test_agent_list_entry_missing_pane_is_unparsable(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout='{"agents": [{"id": "ag-1"}]}\n'))
+        with pytest.raises(herdr.HerdrUnparsableOutputError) as excinfo:
+            client.agent_list()
+        assert "pane" in str(excinfo.value)
+
+    def test_agent_get_parses_manifest_and_state(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("agent-get.json")))
+        detection = client.agent_get("ag-1")
+        assert detection == herdr.AgentDetection(
+            agent_id="ag-1",
+            pane="pane-1",
+            kind="pi",
+            state="confirmed",
+            manifest_source="builtin",
+            manifest_version="2026.10.01.1",
+        )
+
+    def test_agent_get_degrades_missing_fields_to_none(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout='{"id": "ag-1", "new": true}\n'))
+        detection = client.agent_get("ag-1")
+        assert detection.agent_id == "ag-1"
+        assert detection.kind is None
+        assert detection.state is None
+        assert detection.manifest_source is None
+
+    def test_agent_get_missing_id_is_unparsable(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout='{"kind": "pi"}\n'))
+        with pytest.raises(herdr.HerdrUnparsableOutputError):
+            client.agent_get("ag-1")
+
+    def test_agent_get_not_found_raises(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stderr=_fixture("error-agent-not-found.json"), returncode=1))
+        with pytest.raises(herdr.HerdrError) as excinfo:
+            client.agent_get("ag-9")
+        assert excinfo.value.code == herdr.AGENT_NOT_FOUND
+
+    def test_agent_get_malformed_json_is_unparsable(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout="herdr: agent get: not json{\n"))
+        with pytest.raises(herdr.HerdrUnparsableOutputError) as excinfo:
+            client.agent_get("ag-1")
+        assert excinfo.value.code == herdr.HERDR_UNPARSABLE_OUTPUT
+
+    def test_agent_explain_parses_conclusion_and_steps(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("agent-explain.json")))
+        explanation = client.agent_explain("ag-1")
+        assert explanation.agent_id == "ag-1"
+        assert "confirmed" in (explanation.conclusion or "")
+        assert len(explanation.steps) == 3
+        assert all(isinstance(step, str) for step in explanation.steps)
+
+    def test_agent_explain_non_string_steps_is_unparsable(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout='{"id": "ag-1", "steps": [1, 2]}\n'))
+        with pytest.raises(herdr.HerdrUnparsableOutputError):
+            client.agent_explain("ag-1")
+
+    def test_agent_manifests_parses_kinds(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("agent-manifests.json")))
+        manifests = client.agent_manifests()
+        kinds = {manifest.kind for manifest in manifests}
+        assert {"pi", "opencode"} <= kinds
+        pi = next(manifest for manifest in manifests if manifest.kind == "pi")
+        assert pi.version == "2026.10.01.1"
+        assert pi.source == "builtin"
+
+    def test_agent_manifests_missing_kind_is_unparsable(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout='{"agents": [{"version": "1"}]}\n'))
+        with pytest.raises(herdr.HerdrUnparsableOutputError):
+            client.agent_manifests()
+
+    def test_agent_verbs_argv_carries_the_session(self) -> None:
+        calls: list[list[str]] = []
+        payloads = {
+            ("agent", "list"): _fixture("agent-list.json"),
+            ("agent", "get"): _fixture("agent-get.json"),
+            ("agent", "explain"): _fixture("agent-explain.json"),
+            ("server", "agent-manifests"): _fixture("agent-manifests.json"),
+        }
+
+        def _dispatching_runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            calls.append(list(argv))
+            # argv: [herdr, --session, NAME, <verb...>, --json]
+            for prefix, stdout in payloads.items():
+                if list(argv[3 : 3 + len(prefix)]) == list(prefix):
+                    return subprocess.CompletedProcess(list(argv), 0, stdout, "")
+            raise AssertionError(f"unexpected argv: {argv}")
+
+        client = CliHerdrClient(session="sandboxctl", finder=_fake_finder, runner=_dispatching_runner)
+        client.agent_list()
+        client.agent_get("ag-1")
+        client.agent_explain("ag-1")
+        client.agent_manifests()
+        assert calls == [
+            ["herdr", "--session", "sandboxctl", "agent", "list", "--json"],
+            ["herdr", "--session", "sandboxctl", "agent", "get", "ag-1", "--json"],
+            ["herdr", "--session", "sandboxctl", "agent", "explain", "ag-1", "--json"],
+            ["herdr", "--session", "sandboxctl", "server", "agent-manifests", "--json"],
+        ]
+
+    def test_agent_verbs_via_fake_herdr_script(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """End to end against the stateless fake-herdr fixtures."""
+        record = _fake_herdr_env(tmp_path, monkeypatch)
+        client = CliHerdrClient(binary=str(FAKE_HERDR), session="sandboxctl")
+        assert len(client.agent_list()) == 2
+        assert client.agent_get("ag-1").kind == "pi"
+        assert client.agent_explain("ag-1").agent_id == "ag-1"
+        assert {m.kind for m in client.agent_manifests()} >= {"pi", "opencode"}
+        assert _invocations(record) == [
+            [str(FAKE_HERDR), "--session", "sandboxctl", "agent", "list", "--json"],
+            [str(FAKE_HERDR), "--session", "sandboxctl", "agent", "get", "ag-1", "--json"],
+            [str(FAKE_HERDR), "--session", "sandboxctl", "agent", "explain", "ag-1", "--json"],
+            [str(FAKE_HERDR), "--session", "sandboxctl", "server", "agent-manifests", "--json"],
+        ]
+
+
 class TestConfiguredMinVersion:
     """The [herdr] min_version config key raises the version floor (#317)."""
 

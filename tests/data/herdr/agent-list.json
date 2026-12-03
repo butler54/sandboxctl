@@ -1,0 +1,17 @@
+{
+  "agents": [
+    {
+      "id": "ag-1",
+      "pane": "pane-1",
+      "kind": "pi",
+      "state": "confirmed"
+    },
+    {
+      "id": "ag-2",
+      "pane": "pane-2",
+      "kind": "opencode",
+      "state": "confirmed"
+    }
+  ],
+  "hint": "extra fields are tolerated"
+}

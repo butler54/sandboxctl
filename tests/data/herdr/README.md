@@ -26,6 +26,11 @@ contract is exercised on every read.
 | `pane-process-info-dead.json` | liveness payload for a dead pane (#315) |
 | `error-workspace-not-found.json` | stderr envelope for a missing workspace (#315) |
 | `error-pane-not-found.json` | stderr envelope for a missing pane (#315) |
+| `agent-list.json` | detection listing for `agent list` (#316) |
+| `agent-get.json` | detection facts for `agent get` (#316) |
+| `agent-explain.json` | detection trail for `agent explain` (#316) |
+| `agent-manifests.json` | the server's detection-manifest kinds (#316) |
+| `error-agent-not-found.json` | stderr envelope for a missing agent (#316) |
 
 `fake-herdr` is a script that emits these fixtures and records its
 invocations; see its docstring. Setting `FAKE_HERDR_STATE` to a JSON file
@@ -36,6 +41,9 @@ editing the state. The #314 cockpit verbs (`server start`, `pane split`,
 `pane run`, `workspace focus`, and `status server` after a start) join the
 stateful simulation on the same file. `attach` (#317) is payload-free and
 stateless — it exits 0, or `FAKE_HERDR_ATTACH_EXIT` when set, so tests can
-assert that `open` propagates the attached TUI's exit status. Live
+assert that `open` propagates the attached TUI's exit status. The #316
+agent verbs (`agent list/get/explain`, `server agent-manifests`) join the
+stateful simulation too: seed `agents` / `agent_manifests` in the state
+file to script detections and manifest parity. Live
 validation against a real herdr is opt-in via #319 and must use a named
 session (`herdr --session <name>`) for isolation.

@@ -1,0 +1,52 @@
+name: Commitlint PR Title (Local Reusable)
+
+# Local copy of butler54/sandboxctl-cicd's commitlint.yml. Kept in-repo so the
+# PR-title gate has no cross-repository resolution dependency (a
+# pull_request_target run of the remote reusable workflow failed to start on
+# 2026-12-03 with no jobs and no referenced workflows).
+
+on:
+  workflow_call:
+    inputs:
+      config_file:
+        description: 'Path to commitlint config in this repo'
+        required: false
+        type: string
+        default: 'commitlint.config.js'
+      node_version:
+        description: 'Node.js version'
+        required: false
+        type: string
+        default: '20'
+
+permissions: read-all
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Install commitlint
+        run: npm install @commitlint/cli @commitlint/config-conventional
+
+      - name: Validate PR title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: echo "$PR_TITLE" | npx commitlint --config ${{ inputs.config_file }}

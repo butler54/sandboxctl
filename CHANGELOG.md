@@ -2,6 +2,29 @@
 
 <!-- version list -->
 
+## v2.13.5 (2026-12-04)
+
+### Bug Fixes
+
+- **herdr**: Name the live 0.9.5 verbs in user-facing guidance
+  ([#355](https://github.com/butler54/sandboxctl/pull/355),
+  [`7dae73c`](https://github.com/butler54/sandboxctl/commit/7dae73ce528a387583c8feee3db796e5f5f3ca9b))
+
+### Documentation
+
+- **herdr**: Add the integration guide and known limitations
+  ([#355](https://github.com/butler54/sandboxctl/pull/355),
+  [`7dae73c`](https://github.com/butler54/sandboxctl/commit/7dae73ce528a387583c8feee3db796e5f5f3ca9b))
+
+- **herdr**: Drop the doc-derived preview caveat after live validation
+  ([#355](https://github.com/butler54/sandboxctl/pull/355),
+  [`7dae73c`](https://github.com/butler54/sandboxctl/commit/7dae73ce528a387583c8feee3db796e5f5f3ca9b))
+
+- **herdr**: Rework guide against live-verified 0.9.5 contracts
+  ([#355](https://github.com/butler54/sandboxctl/pull/355),
+  [`7dae73c`](https://github.com/butler54/sandboxctl/commit/7dae73ce528a387583c8feee3db796e5f5f3ca9b))
+
+
 ## v2.13.4 (2026-12-04)
 
 ### Bug Fixes

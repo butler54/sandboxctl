@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v2.13.4 (2026-12-04)
+
+### Bug Fixes
+
+- **herdr**: Drop unsupported -- separator from pane run invocations
+  ([#364](https://github.com/butler54/sandboxctl/pull/364),
+  [`e843403`](https://github.com/butler54/sandboxctl/commit/e843403d2d9eb3dfb4980dc50928e352489ae8e4))
+
+
 ## v2.13.3 (2026-12-04)
 
 ### Bug Fixes

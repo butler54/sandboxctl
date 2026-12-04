@@ -186,15 +186,15 @@ class TestProcessInfoShapes:
 class TestAgentShapes:
     """The #316 agent-detection payloads carry the fields doctor reports."""
 
-    def test_agent_list_fixture_is_pane_keyed(self) -> None:
+    def test_agent_list_fixture_is_live_shaped(self) -> None:
         client = _client_returning(_fixture_text("agent-list.json"))
         entries = client.agent_list()
         assert [(entry.pane, entry.kind, entry.state) for entry in entries] == [
             ("w1:p1", "pi", "idle"),
             ("w2:p1", "opencode", "confirmed"),
         ]
-        # The doc-derived keying is the pane (``kind state <ws>:<pane>``):
-        # every shipped entry carries one, and the key prefers it.
+        # Live 0.9.5 keying is ``pane_id`` (``result.agents[]``): every
+        # shipped entry carries a pane, and the key prefers it.
         assert all(entry.pane for entry in entries)
         assert all(entry.key == entry.pane for entry in entries)
 
@@ -381,6 +381,11 @@ class TestJsonFlagAcceptance:
     def test_pane_commands_may_contain_json(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # Words after ``--`` belong to the pane command, not herdr's parser.
         result = self._run(monkeypatch, "pane", "run", "pane-1", "--", "echo", "--json")
+        assert result.returncode == 0
+
+    def test_json_as_an_option_value_is_not_a_flag(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # ``--text --json`` is one option/value pair, not an unknown flag.
+        result = self._run(monkeypatch, "send-text", "pane-1", "--text", "--json")
         assert result.returncode == 0
 
 

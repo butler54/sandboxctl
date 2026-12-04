@@ -568,6 +568,38 @@ def _stateful(words: list[str]) -> int | None:
     return None
 
 
+#: Options that take a value; a following ``--json`` is that value, not a flag.
+_JSON_VALUE_OPTIONS = frozenset(
+    {
+        "--agent",
+        "--clear-token",
+        "--cwd",
+        "--direction",
+        "--env",
+        "--file",
+        "--format",
+        "--label",
+        "--ratio",
+        "--seq",
+        "--source",
+        "--text",
+        "--token",
+        "--ttl-ms",
+    }
+)
+
+
+def _has_json_flag(words: list[str]) -> bool:
+    """Whether ``--json`` is a flag here, not the value of a preceding option."""
+    for index, word in enumerate(words):
+        if word != "--json":
+            continue
+        if index > 0 and words[index - 1] in _JSON_VALUE_OPTIONS:
+            continue
+        return True
+    return False
+
+
 def _option_value(words: list[str], flag: str) -> str | None:
     if flag in words:
         index = words.index(flag)
@@ -615,11 +647,12 @@ def main(argv: list[str]) -> int:
     # Mirror that here so the fixture catches this class of drift. Words
     # after ``--`` belong to a pane command, not herdr's option parser.
     option_words = words[: words.index("--")] if "--" in words else words
-    accepted_json = option_words[:3] in (
-        ["status", "server", "--json"],
-        ["server", "agent-manifests", "--json"],
-    ) or option_words[:2] == ["agent", "explain"]
-    if "--json" in option_words and not accepted_json:
+    accepted_json = option_words[:2] in (
+        ["status", "server"],
+        ["server", "agent-manifests"],
+        ["agent", "explain"],
+    )
+    if _has_json_flag(option_words) and not accepted_json:
         sys.stderr.write("herdr: unknown option: --json\n")
         return 2
 

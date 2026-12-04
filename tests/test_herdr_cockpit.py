@@ -345,7 +345,7 @@ class TestOpenHerdrCockpitWorkspace:
 
         calls = _verbs(tmp_path)
         # Launch primitive: workspace create --no-focus --label <name> ...
-        assert ["workspace", "create", "--label", "mybox", "--no-focus", "--json"] in calls
+        assert ["workspace", "create", "--label", "mybox", "--no-focus"] in calls
         # ... pane split --direction right --ratio 0.38 --no-focus ...
         assert ["pane", "split", "pane-1", "--direction", "right", "--ratio", "0.38", "--no-focus", "--json"] in calls
         # ... pane run the two commands, agent first, shell second.
@@ -598,7 +598,7 @@ class TestOpenHerdrCockpitInPane:
 
         open_herdr_cockpit("mybox", config, agent="opencode", client=client, inpane=False, echo=lambda message: None)
 
-        assert ["workspace", "create", "--label", "mybox", "--no-focus", "--json"] in _verbs(tmp_path)
+        assert ["workspace", "create", "--label", "mybox", "--no-focus"] in _verbs(tmp_path)
 
     def test_explicit_inpane_override_beats_the_environment(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -691,7 +691,7 @@ class TestOpenCli:
         assert result.exit_code == 0, result.output
         assert "Herdr cockpit for 'mybox' ready" in result.output
         calls = _verbs(tmp_path)
-        assert ["workspace", "create", "--label", "mybox", "--no-focus", "--json"] in calls
+        assert ["workspace", "create", "--label", "mybox", "--no-focus"] in calls
         assert ["pane", "split", "pane-1", "--direction", "right", "--ratio", "0.38", "--no-focus", "--json"] in calls
         agent_command = [
             "pane",
@@ -1283,7 +1283,7 @@ class TestHerdrConfigWiring:
         raw = [json.loads(line)["argv"] for line in record.read_text().splitlines()]
         assert raw
         assert all(call[0] == str(FAKE_HERDR) for call in raw)
-        assert ["workspace", "create", "--label", "mybox", "--no-focus", "--json"] in _verbs(tmp_path)
+        assert ["workspace", "create", "--label", "mybox", "--no-focus"] in _verbs(tmp_path)
 
     def test_min_version_from_config_gates_availability(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """A raised floor rejects an installed 0.9.5 with the configured value —

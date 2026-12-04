@@ -185,22 +185,24 @@ class ServerStatus:
 
 @dataclass(frozen=True)
 class PaneProcessInfo:
-    """Parsed ``herdr pane process-info <pane> --json`` payload.
+    """Parsed ``herdr pane process-info --pane <pane>`` payload.
 
-    ``alive`` is the pane's foreground process state (data, never the exit
-    code). ``pid`` comes from the nested ``process`` object and is optional:
-    herdr reports it for a running process and nulls the whole ``process``
-    field for a dead one, so only ``pane`` and ``alive`` are required.
+    Live 0.9.5 answers ``result.process_info`` (``pane_id``, ``shell_pid``,
+    ``foreground_process_group_id``, ``foreground_processes[]``). ``alive``
+    is derived from the foreground process list (data, never the exit
+    code): a non-empty list means the pane has a process running, an
+    absent/empty one means it does not.
     """
 
     pane: str
     alive: bool
-    pid: int | None = None
+    shell_pid: int | None = None
+    foreground_processes: tuple[tuple[str, ...], ...] = ()
 
 
 @dataclass(frozen=True)
 class AgentListEntry:
-    """One detected agent from ``herdr agent list --json`` (#316).
+    """One detected agent from ``herdr agent list`` (#316).
 
     Live 0.9.5 keys the listing as ``agent`` / ``agent_status`` /
     ``pane_id`` (#356); the inspection verbs address a pane
@@ -228,7 +230,7 @@ class AgentListEntry:
 
 @dataclass(frozen=True)
 class AgentDetection:
-    """Parsed ``herdr agent get <pane> --json`` payload (#316).
+    """Parsed ``herdr agent get <pane>`` payload (#316).
 
     Manifest source/version and the detection state machine's final state
     are the detection-health facts doctor reports per pane. At least one
@@ -410,7 +412,11 @@ def _raise_for_exit(result: subprocess.CompletedProcess[str], args: Sequence[str
 def _herdr_json(args: Sequence[str], runner: Runner = _subprocess_runner) -> dict[str, Any]:
     """Run a herdr verb that answers with a JSON envelope on stdout.
 
-    For envelope verbs (``status server --json``, ``workspace create``, ...).
+    For envelope verbs (``status server --json``, ``workspace create``, ...)
+    and only those: several live 0.9.5 envelope verbs reject ``--json``
+    (``workspace create|get``, ``agent list|get``, ``pane process-info``)
+    while others accept it (``status server``, ``server agent-manifests``,
+    ``agent explain``) — see #360.
     Never use for payload-free verbs (``pane run``, ``send-text``): their
     empty success payloads must not go through ``json.loads`` — that
     ambiguity is exactly why this function exists separately from
@@ -525,10 +531,6 @@ class HerdrClient(Protocol):
         """Stamp metadata server-side — payload-free verb (issue #315)."""
         ...
 
-    def workspace_split(self, workspace: str, *, direction: str = "right") -> dict[str, Any]:
-        """Split a workspace; returns the JSON envelope (unknown fields kept)."""
-        ...
-
     def server_start(self) -> int:
         """Start the session's server — payload-free verb (#314).
 
@@ -564,11 +566,11 @@ class HerdrClient(Protocol):
         ...
 
     def pane_process_info(self, pane: str) -> PaneProcessInfo:
-        """Liveness of a pane's process from ``pane process-info --json`` (data)."""
+        """Liveness of a pane's process from ``pane process-info --pane <id>`` (data)."""
         ...
 
     def agent_list(self) -> tuple[AgentListEntry, ...]:
-        """Detected agents from ``agent list --json`` (live ``result.agents[]``)."""
+        """Detected agents from ``agent list`` (live ``result.agents[]``)."""
         ...
 
     def agent_get(self, pane: str) -> AgentDetection:
@@ -708,21 +710,22 @@ class CliHerdrClient:
         )
 
     def workspace_create(self, name: str, *, no_focus: bool = False) -> dict[str, Any]:
-        """Create a workspace (doc-derived argv; live validation in #319).
+        """Create a workspace; returns the JSON envelope (unknown fields kept).
 
-        0.9.5 shapes the label as an option — ``workspace create --label
-        <name>`` — and ``no_focus`` appends ``--no-focus`` so the cockpit
-        (#314) can build both panes before the workspace is focused.
+        0.9.5 shapes the label as an option (``workspace create --label
+        <name>``) and answers with the JSON envelope by default — it has no
+        ``--json`` flag (#360), so none is passed. ``no_focus`` adds
+        ``--no-focus`` so the cockpit (#314) can build both panes before the
+        workspace is focused.
         """
         args = ["workspace", "create", "--label", name]
         if no_focus:
             args.append("--no-focus")
-        args.append("--json")
         return _herdr_json(self._argv(args), runner=self._runner)
 
     def workspace_get(self, workspace: str) -> dict[str, Any]:
-        """Fetch a workspace by id (doc-derived argv; live validation in #319)."""
-        return _herdr_json(self._argv(["workspace", "get", workspace, "--json"]), runner=self._runner)
+        """Fetch a workspace by id; the JSON envelope is the default output (#360)."""
+        return _herdr_json(self._argv(["workspace", "get", workspace]), runner=self._runner)
 
     def workspace_close(self, workspace: str) -> int:
         """Close a workspace — payload-free; stdout is never parsed."""
@@ -755,13 +758,6 @@ class CliHerdrClient:
             runner=self._runner,
         )
 
-    def workspace_split(self, workspace: str, *, direction: str = "right") -> dict[str, Any]:
-        """Split a workspace (doc-derived argv; live validation in #319)."""
-        return _herdr_json(
-            self._argv(["workspace", "split", workspace, "--direction", direction, "--json"]),
-            runner=self._runner,
-        )
-
     def pane_split(
         self,
         pane: str | None = None,
@@ -778,6 +774,11 @@ class CliHerdrClient:
         or ``pane split --current ...`` from inside a herdr pane. The
         envelope answers with the new pane under ``pane`` and the split
         origin under ``source``; unknown fields are kept.
+
+        shortcut: live 0.9.5 rejects ``--json`` here too and answers
+        ``result.pane`` only (no ``source``/``panes``); this stays
+        doc-derived until the cockpit's live-envelope work lands (#360
+        follow-up — the live smoke is blocked before it reaches this call).
         """
         if current == (pane is not None):
             raise ValueError("pane_split takes exactly one of pane or current=True")
@@ -800,36 +801,52 @@ class CliHerdrClient:
         return _herdr_run(self._argv(["send-text", pane, "--text", text]), runner=self._runner)
 
     def pane_process_info(self, pane: str) -> PaneProcessInfo:
-        """Parse ``pane`` / ``alive`` (and optional ``pid``); never the exit code.
+        """Parse ``result.process_info``; liveness is data, never the exit code.
 
-        Like ``status server``, liveness is *data*: the payload is the only
-        truth, and a missing ``pane`` (str) or ``alive`` (bool) field is
-        unparsable output rather than a guess.
+        Live 0.9.5 answers ``{"result": {"process_info": {...}}}`` with the
+        pane's ``foreground_processes[]``; a payload without
+        ``result.process_info`` is unparsable, while a present-but-empty
+        process list means the pane's process is dead. Payload contents
+        never enter error messages.
         """
-        payload = _herdr_json(self._argv(["pane", "process-info", pane, "--json"]), runner=self._runner)
-        pane_id = payload.get("pane")
-        alive = payload.get("alive")
-        if not isinstance(pane_id, str) or not isinstance(alive, bool):
-            raise HerdrUnparsableOutputError(
-                "herdr pane process-info payload lacks the required 'pane' (str) "
-                f"and 'alive' (bool) fields: {payload!r}"
-            )
-        process = payload.get("process")
-        pid = process.get("pid") if isinstance(process, dict) else None
-        return PaneProcessInfo(pane=pane_id, alive=alive, pid=pid if isinstance(pid, int) else None)
+        payload = _herdr_json(self._argv(["pane", "process-info", "--pane", pane]), runner=self._runner)
+        process_info = payload.get("process_info")
+        if not isinstance(process_info, dict):
+            logger.debug("herdr pane process-info payload: %r", payload)
+            raise HerdrUnparsableOutputError("herdr pane process-info payload lacks the required 'process_info' object")
+        processes = process_info.get("foreground_processes")
+        if processes is None:
+            processes = []
+        if not isinstance(processes, list):
+            logger.debug("herdr pane process-info processes: %r", processes)
+            raise HerdrUnparsableOutputError("herdr pane process-info 'foreground_processes' is not a list")
+        argvs: list[tuple[str, ...]] = []
+        for process in processes:
+            argv = process.get("argv") if isinstance(process, dict) else None
+            if isinstance(argv, list) and all(isinstance(part, str) for part in argv):
+                argvs.append(tuple(argv))
+        pane_id = process_info.get("pane_id")
+        shell_pid = process_info.get("shell_pid")
+        return PaneProcessInfo(
+            pane=pane_id if isinstance(pane_id, str) and pane_id else pane,
+            alive=bool(processes),
+            shell_pid=shell_pid if isinstance(shell_pid, int) else None,
+            foreground_processes=tuple(argvs),
+        )
 
     def agent_list(self) -> tuple[AgentListEntry, ...]:
-        """Parse ``agent list --json``; the pane mapping is data, never exit codes.
+        """Parse ``agent list``; the pane mapping is data, never exit codes.
 
-        Live 0.9.5 envelope verb: ``result.agents[]`` keyed ``agent`` /
-        ``agent_status`` / ``pane_id`` (#356); the older ``kind`` / ``state``
-        / ``pane`` spellings remain accepted. Each entry must carry a pane
-        (``pane_id`` or ``pane``) or an ``id`` key (both str) — the pane is
-        what doctor maps panes onto, and :attr:`AgentListEntry.key` prefers it. Payload
-        contents never enter error messages: agent payloads may echo pane
-        process environments, so raw entries are debug-logged only.
+        Live 0.9.5 envelope verb, no ``--json`` flag (#360):
+        ``result.agents[]`` keyed ``agent`` / ``agent_status`` / ``pane_id``
+        (#356); the older ``kind`` / ``state`` / ``pane`` spellings remain
+        accepted. Each entry must carry a pane (``pane_id`` or ``pane``) or
+        an ``id`` key (both str) — the pane is what doctor maps panes onto,
+        and :attr:`AgentListEntry.key` prefers it. Payload contents never
+        enter error messages: agent payloads may echo pane process
+        environments, so raw entries are debug-logged only.
         """
-        payload = _herdr_json(self._argv(["agent", "list", "--json"]), runner=self._runner)
+        payload = _herdr_json(self._argv(["agent", "list"]), runner=self._runner)
         agents = payload.get("agents")
         if not isinstance(agents, list):
             logger.debug("herdr agent list payload: %r", payload)
@@ -864,14 +881,14 @@ class CliHerdrClient:
     def agent_get(self, pane: str) -> AgentDetection:
         """Parse manifest source/version and the final state; never exit codes.
 
-        Doc-derived argv (envelope verb), pane-keyed (#314 docs):
-        ``agent get <pane> --json`` — callers pass the listing's key
+        Live 0.9.5 envelope verb, no ``--json`` flag (#360), pane-keyed
+        (#314 docs): ``agent get <pane>`` — callers pass the listing's key
         (:attr:`AgentListEntry.key`). At least one key echo
         (``pane``/``id``) is required; the manifest facts doctor reports
         degrade to ``None`` rather than being guessed, and payload
         contents never enter error messages.
         """
-        payload = _herdr_json(self._argv(["agent", "get", pane, "--json"]), runner=self._runner)
+        payload = _herdr_json(self._argv(["agent", "get", pane]), runner=self._runner)
         # Live 0.9.5 uses pane_id/agent/agent_status (#356); accept the
         # older spellings too.
         pane_echo = payload.get("pane_id", payload.get("pane"))
@@ -898,11 +915,12 @@ class CliHerdrClient:
     def agent_explain(self, pane: str) -> AgentExplanation:
         """Parse the detection trail; never exit codes.
 
-        Doc-derived argv (envelope verb), pane-keyed (#314 docs):
-        ``agent explain <pane> --json``. ``steps`` must be a list of
-        strings when present; a non-string step is unparsable output
-        rather than a silently dropped trail. The conclusion/steps may
-        echo pane process argv/env — callers render them through
+        Pane-keyed (#314 docs): ``agent explain <pane> --json`` — unlike
+        the other agent/workspace envelope verbs, live 0.9.5 *accepts*
+        ``--json`` here (#360 review: kept deliberately). ``steps`` must
+        be a list of strings when present; a non-string step is unparsable
+        output rather than a silently dropped trail. The conclusion/steps
+        may echo pane process argv/env — callers render them through
         :func:`sandboxctl.redaction.redact_text`.
         """
         payload = _herdr_json(self._argv(["agent", "explain", pane, "--json"]), runner=self._runner)

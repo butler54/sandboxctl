@@ -67,25 +67,35 @@ Simulated surface (mirrors the shapes captured in issue #313):
 
 - ``herdr --version``                          -> ``herdr 0.9.5``
 - ``herdr [--session N] status server --json`` -> fixture on stdout, exit 0
-- ``herdr [...] workspace create ... --json``  -> fixture on stdout, exit 0
-- ``herdr [...] workspace split ... --json``   -> fixture on stdout, exit 0
-- ``herdr [...] pane split ... --json``        -> fixture on stdout, exit 0
+- ``herdr [...] workspace create ...``          -> fixture on stdout, exit 0
+  (no ``--json``: live 0.9.5 rejects it, #360)
+- ``herdr [...] pane split ... --json``         -> fixture on stdout, exit 0
 - ``herdr [...] pane run ...`` / ``send-text`` -> empty payload, exit 0
 - ``herdr [...] server start`` / ``workspace focus <id>`` -> empty, exit 0
 - ``herdr [...] attach``                        -> empty, exit 0 (or
   ``FAKE_HERDR_ATTACH_EXIT``) — payload-free and interactive in the real
   CLI; the fake never touches the terminal (#317)
+- ``herdr [...] workspace split ...``           -> usage error, exit 2: the
+  subcommand does not exist in 0.9.5 (#360; splitting is ``pane split``)
 - anything else                                -> usage error on stderr, exit 2
 
-Stateful additions (issue #315, same doc-derived shapes):
+The fake rejects ``--json`` exactly like the live binary on the four
+envelope verbs that do not take it (``workspace create``, ``workspace
+get``, ``agent list``, ``agent get``) and on ``pane process-info``, while
+accepting it on ``status server``, ``server agent-manifests``, and
+``agent explain`` (#360, invocation-verified).
 
-- ``workspace get <id> --json``                -> envelope, or
+Stateful additions (issue #315, live 0.9.5 shapes for #360):
+
+- ``workspace get <id>``                        -> envelope, or
   ``workspace_not_found`` error envelope + exit 1
 - ``workspace close <id>``                     -> empty payload, exit 0
   (``workspace_not_found`` + exit 1 when unknown)
 - ``workspace report-metadata <id> --source S --token T`` -> empty, exit 0
-- ``pane process-info <pane> --json``          -> liveness payload
-  (``pane_not_found`` + exit 1 when the pane's workspace is gone)
+- ``pane process-info --pane <id>``            -> ``result.process_info``
+  with ``foreground_processes[]`` (``pane_not_found`` + exit 1 when the
+  pane's workspace is gone); a positional pane id is rejected exactly like
+  live 0.9.5 (``unknown option: <pane>``, exit 2)
 
 Stateful additions (issue #314, same doc-derived shapes):
 
@@ -110,12 +120,13 @@ Stateful additions (issue #314, same doc-derived shapes):
 
 Stateful additions (issue #316, same doc-derived shapes):
 
-- ``agent list --json``                        -> envelope listing
+- ``agent list``                               -> envelope listing
   ``state["agents"]`` (default: the ``agent-list.json`` fixture)
-- ``agent get <id> --json``                    -> the agent's envelope, or
+- ``agent get <id>``                           -> the agent's envelope, or
   ``agent_not_found`` + exit 1 when unknown
 - ``agent explain <id> --json``                -> synthesized detection
-  trail for the agent, or ``agent_not_found`` + exit 1
+  trail for the agent, or ``agent_not_found`` + exit 1 (``--json`` *is*
+  accepted here, #360)
 - ``server agent-manifests --json``            -> envelope listing
   ``state["agent_manifests"]`` (default: the ``agent-manifests.json``
   fixture) — seed a reduced list to test manifest parity
@@ -414,7 +425,7 @@ def _stateful(words: list[str]) -> int | None:
         failure = os.environ.get("FAKE_HERDR_PANE_INFO_ERROR")
         if failure:
             return _fail_with(failure)
-        pane_id = words[2] if len(words) > 2 else ""
+        pane_id = _option_value(words, "--pane") or ""
         owner = None
         for workspace in workspaces.values():
             if any(pane.get("id") == pane_id for pane in workspace["panes"]):
@@ -426,13 +437,30 @@ def _stateful(words: list[str]) -> int | None:
             # Listed by the workspace envelope but unknown to herdr's pane
             # registry: process-info answers pane_not_found.
             return _error("error-pane-not-found.json")
-        if pane_id in state.get("dead_panes", []):
-            return _emit_json({"pane": pane_id, "alive": False, "process": None, "exit_code": 137})
+        # Live 0.9.5 shape (#360): liveness is derived from the foreground
+        # process list; a dead pane answers an empty one.
+        processes = [] if pane_id in state.get("dead_panes", []) else [
+            {
+                "argv": ["/bin/zsh"],
+                "argv0": "zsh",
+                "cmdline": "/bin/zsh",
+                "cwd": "/home/agent",
+                "name": "zsh",
+                "pid": 4800 + int(pane_id.rsplit("-", 1)[-1]),
+            }
+        ]
         return _emit_json(
             {
-                "pane": pane_id,
-                "alive": True,
-                "process": {"pid": 4800 + int(pane_id.rsplit("-", 1)[-1]), "state": "running"},
+                "id": "cli:pane:process_info",
+                "result": {
+                    "process_info": {
+                        "foreground_process_group_id": processes[0]["pid"] if processes else None,
+                        "foreground_processes": processes,
+                        "pane_id": pane_id,
+                        "shell_pid": 4800 + int(pane_id.rsplit("-", 1)[-1]) if processes else None,
+                    },
+                    "type": "pane_process_info",
+                },
                 "hint": "extra fields are tolerated",
             }
         )
@@ -569,6 +597,40 @@ def _option_value(words: list[str], flag: str) -> str | None:
     return None
 
 
+#: Envelope verbs whose output is JSON by default and which reject ``--json``
+#: in live 0.9.5 (#360, invocation-verified).
+_JSON_REJECTING_VERBS = (
+    ("workspace", "create"),
+    ("workspace", "get"),
+    ("agent", "list"),
+    ("agent", "get"),
+)
+
+
+def _usage_error(message: str) -> int:
+    sys.stderr.write(f"{message}\n")
+    return 2
+
+
+def _reject_invalid_argv(words: list[str]) -> int | None:
+    """Mirror live 0.9.5's argv validation for the verbs this fake serves (#360).
+
+    ``workspace create|get`` and ``agent list|get`` reject ``--json`` (their
+    output is already the JSON envelope). ``pane process-info`` is
+    option-style only: a positional pane id is an unknown option. Both are
+    exit 2 usage errors in the real binary.
+    """
+    for verb in _JSON_REJECTING_VERBS:
+        if tuple(words[: len(verb)]) == verb and "--json" in words[len(verb) :]:
+            return _usage_error("unknown option: --json")
+    if words[:2] == ["pane", "process-info"] and "--json" in words[2:]:
+        return _usage_error("unknown option: --json")
+    if words[:2] == ["pane", "process-info"] and "--pane" not in words[2:]:
+        positional = next((word for word in words[2:] if not word.startswith("-")), None)
+        return _usage_error(f"unknown option: {positional or '--pane'}")
+    return None
+
+
 def _find_agent(agents: dict, key: str) -> dict | None:
     """The agent a pane- or id-keyed verb addresses (#316, #314 docs).
 
@@ -601,6 +663,10 @@ def main(argv: list[str]) -> int:
         sys.stdout.write(f"herdr {os.environ.get('FAKE_HERDR_VERSION', '0.9.5')}\n")
         return 0
 
+    invalid = _reject_invalid_argv(words)
+    if invalid is not None:
+        return invalid
+
     # Stateful #315 verbs first (opt-in via FAKE_HERDR_STATE, see
     # _stateful): the #313 verbs keep their stateless fixture answers.
     stateful = _stateful(words)
@@ -627,9 +693,6 @@ def main(argv: list[str]) -> int:
 
     if words[:2] == ["workspace", "create"]:
         return _emit("workspace-create.json")
-
-    if words[:2] == ["workspace", "split"]:
-        return _emit("workspace-split.json")
 
     if words[:2] == ["pane", "split"]:
         return _emit("pane-split.json")

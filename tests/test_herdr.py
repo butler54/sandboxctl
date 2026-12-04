@@ -258,14 +258,14 @@ class TestLayoutCommands:
         payload = client.workspace_create("cockpit")
         assert payload["name"] == "cockpit"
         assert payload["panes"][0]["id"] == "pane-1"
-        assert calls == [["herdr", "workspace", "create", "--label", "cockpit", "--json"]]
+        assert calls == [["herdr", "workspace", "create", "--label", "cockpit"]]
 
     def test_workspace_create_no_focus(self) -> None:
         """#314: the cockpit creates unfocused so both panes exist first."""
         calls: list[list[str]] = []
         client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("workspace-create.json"), calls=calls))
         client.workspace_create("cockpit", no_focus=True)
-        assert calls == [["herdr", "workspace", "create", "--label", "cockpit", "--no-focus", "--json"]]
+        assert calls == [["herdr", "workspace", "create", "--label", "cockpit", "--no-focus"]]
 
     def test_pane_split(self) -> None:
         """#314: the cockpit's 2-pane layout primitive."""
@@ -306,20 +306,13 @@ class TestLayoutCommands:
         ratios = [call[call.index("--ratio") + 1] for call in calls]
         assert ratios == ["0.333333", "0.5", "0.38"]
 
-    def test_workspace_split(self) -> None:
-        calls: list[list[str]] = []
-        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("workspace-split.json"), calls=calls))
-        payload = client.workspace_split("cockpit", direction="down")
-        assert payload["pane"] == "pane-2"
-        assert calls == [["herdr", "workspace", "split", "cockpit", "--direction", "down", "--json"]]
-
     def test_workspace_get(self) -> None:
         calls: list[list[str]] = []
         client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("workspace-get.json"), calls=calls))
         payload = client.workspace_get("ws-7f3a2b")
         assert payload["id"] == "ws-7f3a2b"
         assert [pane["id"] for pane in payload["panes"]] == ["pane-1", "pane-2"]
-        assert calls == [["herdr", "workspace", "get", "ws-7f3a2b", "--json"]]
+        assert calls == [["herdr", "workspace", "get", "ws-7f3a2b"]]
 
     def test_workspace_get_not_found_raises(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stderr=_fixture("error-workspace-not-found.json"), returncode=1))
@@ -400,19 +393,31 @@ class TestWorkspaceLifecycleVerbs:
         calls: list[list[str]] = []
         client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("pane-process-info.json"), calls=calls))
         info = client.pane_process_info("pane-1")
-        assert info == herdr.PaneProcessInfo(pane="pane-1", alive=True, pid=4821)
-        assert calls == [["herdr", "pane", "process-info", "pane-1", "--json"]]
+        assert info == herdr.PaneProcessInfo(
+            pane="pane-1",
+            alive=True,
+            shell_pid=4820,
+            foreground_processes=(("/usr/local/bin/opencode",),),
+        )
+        # Live 0.9.5 is option-style and takes no --json (#360).
+        assert calls == [["herdr", "pane", "process-info", "--pane", "pane-1"]]
 
-    def test_pane_process_info_dead_has_no_pid(self) -> None:
+    def test_pane_process_info_dead_has_no_processes(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("pane-process-info-dead.json")))
         info = client.pane_process_info("pane-2")
         assert info.alive is False
-        assert info.pid is None
+        assert info.foreground_processes == ()
 
-    def test_pane_process_info_missing_fields_is_unparsable(self) -> None:
-        client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps({"pane": "pane-1"})))
+    def test_pane_process_info_missing_process_info_is_unparsable(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps({"id": "cli:pane:process_info", "result": {}})))
         with pytest.raises(herdr.HerdrUnparsableOutputError):
             client.pane_process_info("pane-1")
+
+    def test_pane_process_info_empty_process_list_is_dead(self) -> None:
+        payload = json.loads(_fixture("pane-process-info.json"))
+        payload["result"]["process_info"]["foreground_processes"] = []
+        client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps(payload)))
+        assert client.pane_process_info("pane-1").alive is False
 
     def test_pane_process_info_not_found_raises(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stderr=_fixture("error-pane-not-found.json"), returncode=1))
@@ -609,8 +614,9 @@ class TestAgentVerbs:
         client.agent_explain("pane-1")
         client.agent_manifests()
         assert calls == [
-            ["herdr", "--session", "sandboxctl", "agent", "list", "--json"],
-            ["herdr", "--session", "sandboxctl", "agent", "get", "pane-1", "--json"],
+            ["herdr", "--session", "sandboxctl", "agent", "list"],
+            ["herdr", "--session", "sandboxctl", "agent", "get", "pane-1"],
+            # ``agent explain`` is the one agent verb that accepts --json.
             ["herdr", "--session", "sandboxctl", "agent", "explain", "pane-1", "--json"],
             ["herdr", "--session", "sandboxctl", "server", "agent-manifests", "--json"],
         ]
@@ -624,8 +630,8 @@ class TestAgentVerbs:
         assert client.agent_explain("ag-1").agent_id == "ag-1"
         assert {m.kind for m in client.agent_manifests()} >= {"pi", "opencode"}
         assert _invocations(record) == [
-            [str(FAKE_HERDR), "--session", "sandboxctl", "agent", "list", "--json"],
-            [str(FAKE_HERDR), "--session", "sandboxctl", "agent", "get", "ag-1", "--json"],
+            [str(FAKE_HERDR), "--session", "sandboxctl", "agent", "list"],
+            [str(FAKE_HERDR), "--session", "sandboxctl", "agent", "get", "ag-1"],
             [str(FAKE_HERDR), "--session", "sandboxctl", "agent", "explain", "ag-1", "--json"],
             [str(FAKE_HERDR), "--session", "sandboxctl", "server", "agent-manifests", "--json"],
         ]

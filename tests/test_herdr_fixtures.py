@@ -134,12 +134,6 @@ class TestWorkspaceShapes:
         assert payload["id"] == "ws-7f3a2b"
         assert herdr_workspace._pane_ids(payload) == ["pane-1", "pane-2"]
 
-    def test_workspace_split_envelope(self) -> None:
-        client = _client_returning(_fixture_text("workspace-split.json"))
-        payload = client.workspace_split("ws-7f3a2b")
-        assert isinstance(payload["pane"], str) and payload["pane"]
-        assert herdr_workspace._pane_ids(payload) == ["pane-1", "pane-2"]
-
     def test_pane_split_envelope_feeds_the_cockpit_split(self) -> None:
         from sandboxctl import herdr_cockpit
 
@@ -170,15 +164,22 @@ class TestWorkspaceShapes:
 
 
 class TestProcessInfoShapes:
-    """Liveness payloads carry ``pane``/``alive`` (and the optional nested ``pid``)."""
+    """Liveness comes from live 0.9.5's ``result.process_info`` (#360)."""
 
     def test_alive_fixture_parses(self) -> None:
         client = _client_returning(_fixture_text("pane-process-info.json"))
-        assert client.pane_process_info("pane-1") == PaneProcessInfo(pane="pane-1", alive=True, pid=4821)
+        assert client.pane_process_info("pane-1") == PaneProcessInfo(
+            pane="pane-1",
+            alive=True,
+            shell_pid=4820,
+            foreground_processes=(("/usr/local/bin/opencode",),),
+        )
 
-    def test_dead_fixture_parses_with_null_process(self) -> None:
+    def test_dead_fixture_parses_with_empty_process_list(self) -> None:
         client = _client_returning(_fixture_text("pane-process-info-dead.json"))
-        assert client.pane_process_info("pane-2") == PaneProcessInfo(pane="pane-2", alive=False, pid=None)
+        assert client.pane_process_info("pane-2") == PaneProcessInfo(
+            pane="pane-2", alive=False, shell_pid=4819, foreground_processes=()
+        )
 
 
 class TestAgentShapes:
@@ -323,6 +324,48 @@ class TestFakeHerdrEmission:
         assert client.workspace_focus("ws-7f3a2b") == 0
         assert client.pane_run("pane-1", ["env", "HERDR_AGENT=pi", "sandboxctl", "open", "mybox"]) == 0
         assert client.attach() == 0
+
+
+class TestFakeHerdrArgvParity:
+    """fake-herdr rejects arguments exactly where live 0.9.5 does (#360).
+
+    This is the guard against the whole drift class: a client that starts
+    appending ``--json`` to an envelope verb (or addresses
+    ``pane process-info`` positionally) fails here, not in a live smoke.
+    """
+
+    @staticmethod
+    def _run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([str(FAKE_HERDR), *args], capture_output=True, text=True)
+
+    @pytest.mark.parametrize(
+        "verb",
+        [
+            ("workspace", "create", "--label", "mybox"),
+            ("workspace", "get", "ws-1"),
+            ("agent", "list"),
+            ("agent", "get", "pane-1"),
+            ("pane", "process-info", "--pane", "pane-1"),
+        ],
+    )
+    def test_json_is_rejected(self, verb: tuple[str, ...]) -> None:
+        result = self._run(*verb, "--json")
+        assert result.returncode == 2
+        assert "unknown option: --json" in result.stderr
+
+    def test_positional_process_info_is_rejected(self) -> None:
+        result = self._run("pane", "process-info", "pane-1")
+        assert result.returncode == 2
+        assert "unknown option: pane-1" in result.stderr
+
+    def test_agent_explain_accepts_json(self) -> None:
+        result = self._run("agent", "explain", "pane-1", "--json")
+        assert result.returncode == 0
+        assert json.loads(result.stdout)["id"] == "ag-1"
+
+    def test_workspace_split_is_not_a_verb(self) -> None:
+        result = self._run("workspace", "split", "ws-1")
+        assert result.returncode == 2
 
 
 class TestBedOfFixtures:

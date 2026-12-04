@@ -1,10 +1,22 @@
 {
-  "pane": "pane-1",
-  "alive": true,
-  "process": {
-    "pid": 4821,
-    "command": ["/usr/local/bin/opencode"],
-    "state": "running"
+  "id": "cli:pane:process_info",
+  "result": {
+    "process_info": {
+      "foreground_process_group_id": 4821,
+      "foreground_processes": [
+        {
+          "argv": ["/usr/local/bin/opencode"],
+          "argv0": "opencode",
+          "cmdline": "/usr/local/bin/opencode",
+          "cwd": "/home/agent",
+          "name": "opencode",
+          "pid": 4821
+        }
+      ],
+      "pane_id": "pane-1",
+      "shell_pid": 4820
+    },
+    "type": "pane_process_info"
   },
   "hint": "extra fields are tolerated"
 }

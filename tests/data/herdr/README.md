@@ -19,11 +19,10 @@ contract is exercised on every read.
 | `status-server-binary-stale.json` | tolerated `server_binary_stale` state |
 | `error-server-not-running.json` | stderr JSON error envelope (exit 1) |
 | `workspace-create.json` | layout envelope for `workspace create` |
-| `workspace-split.json` | layout envelope for `workspace split` |
 | `pane-split.json` | layout envelope for `pane split` (#314) |
 | `workspace-get.json` | layout envelope for `workspace get` (#315) |
-| `pane-process-info.json` | liveness payload for a live pane (#315) |
-| `pane-process-info-dead.json` | liveness payload for a dead pane (#315) |
+| `pane-process-info.json` | live 0.9.5 `pane process-info --pane <id>` payload (`result.process_info.foreground_processes[]`, #360) |
+| `pane-process-info-dead.json` | same shape with an empty foreground process list, for a dead pane (#315/#360) |
 | `error-workspace-not-found.json` | stderr envelope for a missing workspace (#315) |
 | `error-pane-not-found.json` | stderr envelope for a missing pane (#315) |
 | `agent-list.json` | live 0.9.5 `agent list` envelope (`result.agents[]` with `agent`/`agent_status`/`pane_id`, #356) |
@@ -49,6 +48,16 @@ joins the stateful simulation as well (`FAKE_HERDR_SERVER_STOP_MISSING=1`
 simulates a herdr without the verb, for the live-teardown fallback).
 Live validation against a real herdr is opt-in via #319 and must use a
 named session (`herdr --session <name>`) for isolation.
+
+**`--json` matrix (#360, invocation-verified against live 0.9.5).**
+`fake-herdr` rejects `--json` exactly like the real binary on the verbs
+that do not take it (`workspace create`, `workspace get`, `agent list`,
+`agent get` → exit 2 `unknown option: --json`) and accepts it on the three
+that do (`status server`, `server agent-manifests`, `agent explain`). It
+also rejects a positional `pane process-info <pane>` (`unknown option`)
+and only answers the real option-style `pane process-info --pane <id>`.
+`workspace split` does not exist in 0.9.5, so the fake no longer simulates
+it.
 
 **Shape guard (#319).** `tests/test_herdr_fixtures.py` parses every
 fixture here through the client's real parsers (`CliHerdrClient` and its

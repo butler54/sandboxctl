@@ -303,7 +303,7 @@ def _stateful(words: list[str]) -> int | None:
     workspaces: dict = state["workspaces"]
 
     # ── #314: server lifecycle ────────────────────────────────────────────
-    if words[:2] == ["server", "start"]:
+    if words == ["server"]:
         failure = os.environ.get("FAKE_HERDR_SERVER_START_ERROR")
         if failure:
             return _fail_with(failure)
@@ -445,7 +445,24 @@ def _stateful(words: list[str]) -> int | None:
         agents = state.get("agents")
         if agents is None:
             return None  # stateless fixture answer
-        return _emit_json({"agents": list(agents.values()), "hint": "extra fields are tolerated"})
+        return _emit_json(
+            {
+                "id": "cli:agent:list",
+                "result": {
+                    "agents": [
+                        {
+                            "agent": a.get("kind") or a.get("agent"),
+                            "agent_status": a.get("state") or a.get("agent_status"),
+                            "pane_id": a.get("pane") or a.get("pane_id"),
+                            **({k: v for k, v in a.items() if k not in ("kind", "agent", "state", "agent_status", "pane", "pane_id")}),
+                        }
+                        for a in agents.values()
+                    ],
+                    "type": "agent_list",
+                },
+                "hint": "extra fields are tolerated",
+            }
+        )
 
     if words[:2] == ["agent", "get"]:
         failure = os.environ.get("FAKE_HERDR_AGENT_ERROR")
@@ -513,7 +530,24 @@ def _stateful(words: list[str]) -> int | None:
         manifests = state.get("agent_manifests")
         if manifests is None:
             return None  # stateless fixture answer
-        return _emit_json({"agents": list(manifests), "hint": "extra fields are tolerated"})
+        return _emit_json(
+            {
+                "id": "cli:server:agent-manifests",
+                "result": {
+                    "manifests": [
+                        {
+                            "agent": m.get("kind") or m.get("agent"),
+                            "active_version": m.get("version") or m.get("active_version"),
+                            "source": m.get("source"),
+                            "source_kind": m.get("source_kind", "remote" if str(m.get("source", "")).startswith("remote") else "builtin"),
+                        }
+                        for m in manifests
+                    ],
+                    "type": "agent_manifest_status",
+                },
+                "hint": "extra fields are tolerated",
+            }
+        )
 
     return None
 
@@ -591,7 +625,7 @@ def main(argv: list[str]) -> int:
     if words[:2] == ["pane", "split"]:
         return _emit("pane-split.json")
 
-    if words[:1] == ["attach"]:
+    if not words:
         # Payload-free interactive verb (#317): the real TUI takes over the
         # terminal; the fake only reports the scripted exit status.
         try:
@@ -599,7 +633,7 @@ def main(argv: list[str]) -> int:
         except ValueError:
             return 0
 
-    if words[:2] == ["server", "start"] or words[:2] == ["workspace", "focus"]:
+    if words == ["server"] or words[:2] == ["workspace", "focus"]:
         return 0  # payload-free verbs
 
     if words[:2] == ["server", "stop"]:

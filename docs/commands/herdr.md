@@ -29,7 +29,7 @@ mode) builds the cockpit too — the same resolution and precedence as the
 `--herdr` flag apply (see the
 [configuration reference](../configuration/index.md#herdr-cockpit)). With
 `[herdr] attach_on_open = true` (the default), the open then attaches the
-TUI to the session (`herdr --session sandboxctl attach`) in the current
+TUI to the session (`herdr --session sandboxctl`, the bare TUI) in the current
 terminal and exits with the TUI's exit status. The one exception is an
 `open --herdr` invoked from *inside* a herdr pane (`HERDR_ENV=1`): the
 pane split goes to the session that owns the current pane, not the
@@ -144,13 +144,14 @@ and against a **throwaway copy** of your sandboxctl config: the workspace
 mapping the cockpit build records and releases lives in the copy, so the
 real `~/.config/sandboxctl` is only ever read — the smoke is safe to run
 while a real cockpit is in use. It starts that session's server (`herdr
---session sandboxctl-test server start`, readiness re-read as data),
+--session sandboxctl-test server`, readiness re-read as data),
 verifies `server agent-manifests` covers every agent in
 `SUPPORTED_AGENTS`, then builds the cockpit against the configured
 sandbox with `attach_on_open = false` and the interactive gates forced
 open — directly through the cockpit builder, never via `sandboxctl
 open`, which is inert without a TTY. It asserts the two panes exist and
-that `agent list` reports the sandbox's recorded agent kind as confirmed,
+that `agent list` reports the sandbox's recorded agent kind (`agent`; the
+`agent_status` field is coarse activity state, not a completion signal),
 then tears everything down: the workspace is closed (and verified gone),
 the session's server is stopped — via `server stop` when the installed
 herdr carries the verb, otherwise by terminating the pid the readiness

@@ -2,7 +2,7 @@
   "id": "req-01HV2K9W3ZQ4M5N6P7R8S9T",
   "error": {
     "code": "server_not_running",
-    "message": "the herdr server is not running; start it with 'herdr server start'",
+    "message": "the herdr server is not running; start it with 'herdr server' (foreground)",
     "retryable": true
   }
 }

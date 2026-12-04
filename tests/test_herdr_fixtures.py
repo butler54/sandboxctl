@@ -188,8 +188,8 @@ class TestAgentShapes:
         client = _client_returning(_fixture_text("agent-list.json"))
         entries = client.agent_list()
         assert [(entry.pane, entry.kind, entry.state) for entry in entries] == [
-            ("pane-1", "pi", "confirmed"),
-            ("pane-2", "opencode", "confirmed"),
+            ("w1:p1", "pi", "idle"),
+            ("w2:p1", "opencode", "confirmed"),
         ]
         # The doc-derived keying is the pane (``kind state <ws>:<pane>``):
         # every shipped entry carries one, and the key prefers it.
@@ -310,7 +310,7 @@ class TestFakeHerdrEmission:
     def test_agent_verbs_match_the_fixtures(self, monkeypatch: pytest.MonkeyPatch) -> None:
         client = _fake_client(monkeypatch)
         entries = client.agent_list()
-        assert [(entry.pane, entry.kind) for entry in entries] == [("pane-1", "pi"), ("pane-2", "opencode")]
+        assert [(entry.pane, entry.kind) for entry in entries] == [("w1:p1", "pi"), ("w2:p1", "opencode")]
         assert client.agent_get("pane-1").kind == "pi"
         assert client.agent_explain("pane-1").agent_id == "ag-1"
         assert {manifest.kind for manifest in client.agent_manifests()} >= set(SUPPORTED_AGENTS)

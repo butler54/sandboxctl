@@ -1672,7 +1672,7 @@ def _check_herdr_lines(
                     f"herdr server is not running (status: {status.status})",
                     fix_hint=(
                         "Start it: "
-                        f"herdr --session {herdr_workspace.HERDR_COCKPIT_SESSION} server start "
+                        f"herdr --session {herdr_workspace.HERDR_COCKPIT_SESSION} server "
                         f"(see {HERDR_INSTALL_URL})"
                     ),
                 )
@@ -1852,7 +1852,9 @@ def herdr_agent_summary(
             HerdrDoctorLine(
                 "warn",
                 f"{sandbox_name}: herdr server is not running (status: {status.status})",
-                fix_hint=(f"Start it: herdr --session {herdr_workspace.HERDR_COCKPIT_SESSION} server start"),
+                fix_hint=(
+                    f"Start it (second terminal): herdr --session {herdr_workspace.HERDR_COCKPIT_SESSION} server"
+                ),
             )
         ]
     try:

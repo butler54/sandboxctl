@@ -68,11 +68,6 @@ SANDBOX_ENV = "SANDBOXCTL_HERDR_LIVE_SANDBOX"
 #: own sessions and never the production cockpit session (``sandboxctl``).
 LIVE_SESSION = "sandboxctl-test"
 
-#: The doc-derived terminal detection state (#316): only a *confirmed*
-#: detection proves the agent pane's process matched the manifest probe,
-#: so a bare kind (coarse state, #314) is never enough.
-CONFIRMED_DETECTION_STATE = "confirmed"
-
 #: How long to wait for herdr's agent detection to confirm the agent
 #: pane's kind: detection reads the pane process's exec-time environment,
 #: so it lands a moment after the pane command runs.
@@ -268,19 +263,19 @@ def _await_agent_kind(
     *,
     wait_seconds: float = DETECTION_WAIT_SECONDS,
 ) -> str | None:
-    """Poll ``agent list`` until the pane's detection is confirmed (or the wait ends).
+    """Poll ``agent list`` until the pane reports an agent kind (or the wait ends).
 
-    A bare kind is coarse state (#314): only the documented terminal state
-    ``confirmed`` proves the pane's process matched the manifest probe, so
-    any other state keeps waiting. The pane key may be the bare pane id or
-    the doc-rendered ``<workspace>:<pane>`` composite, so both are matched.
-    Returns the confirmed kind for the pane, or None when the wait ends.
+    Live 0.9.5 reports ``agent``/``agent_status``/``pane_id`` (#356); the
+    status is coarse activity state, not a completion signal, so matching
+    the pane's kind is the assertion. The pane key may be the bare pane id
+    or the ``<workspace>:<pane>`` composite, so both are matched.
+    Returns the kind for the pane, or None when the wait ends.
     """
     deadline = time.monotonic() + wait_seconds
     while True:
         for entry in client.agent_list():
             keyed = entry.pane is not None and (entry.pane == pane or entry.pane.endswith(f":{pane}"))
-            if keyed and entry.state == CONFIRMED_DETECTION_STATE and entry.kind:
+            if keyed and entry.kind:
                 return entry.kind
         if time.monotonic() >= deadline:
             return None

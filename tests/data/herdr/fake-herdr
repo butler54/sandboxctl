@@ -67,29 +67,35 @@ Simulated surface (mirrors the shapes captured in issue #313):
 
 - ``herdr --version``                          -> ``herdr 0.9.5``
 - ``herdr [--session N] status server --json`` -> fixture on stdout, exit 0
-- ``herdr [...] workspace create ... --json``  -> fixture on stdout, exit 0
-- ``herdr [...] workspace split ... --json``   -> fixture on stdout, exit 0
-- ``herdr [...] pane split ... --json``        -> fixture on stdout, exit 0
+- ``herdr [...] workspace create ...``        -> fixture on stdout, exit 0
+- ``herdr [...] workspace split ...``         -> fixture on stdout, exit 0
+- ``herdr [...] pane split ...``              -> fixture on stdout, exit 0
+- ``--json`` is accepted only on ``status server`` and
+  ``server agent-manifests``; every other verb rejects it with exit 2
+  (``unknown option: --json``), exactly like 0.9.5 (#360)
 - ``herdr [...] pane run ...`` / ``send-text`` -> empty payload, exit 0
-- ``herdr [...] server start`` / ``workspace focus <id>`` -> empty, exit 0
-- ``herdr [...] attach``                        -> empty, exit 0 (or
+- ``herdr [...] workspace focus <id>``         -> empty, exit 0
+- ``herdr [--session N] server`` (bare)         -> empty, exit 0; in the real
+  CLI this is a foreground long-running process the client spawns detached
+  (#356)
+- ``herdr [--session N]`` (bare TUI)            -> empty, exit 0 (or
   ``FAKE_HERDR_ATTACH_EXIT``) — payload-free and interactive in the real
-  CLI; the fake never touches the terminal (#317)
+  CLI; the fake never touches the terminal (#317, #356)
 - anything else                                -> usage error on stderr, exit 2
 
 Stateful additions (issue #315, same doc-derived shapes):
 
-- ``workspace get <id> --json``                -> envelope, or
+- ``workspace get <id>``                       -> envelope, or
   ``workspace_not_found`` error envelope + exit 1
 - ``workspace close <id>``                     -> empty payload, exit 0
   (``workspace_not_found`` + exit 1 when unknown)
 - ``workspace report-metadata <id> --source S --token T`` -> empty, exit 0
-- ``pane process-info <pane> --json``          -> liveness payload
+- ``pane process-info <pane>``                 -> liveness payload
   (``pane_not_found`` + exit 1 when the pane's workspace is gone)
 
 Stateful additions (issue #314, same doc-derived shapes):
 
-- ``server start``                             -> empty payload, exit 0;
+- ``server`` (bare)                            -> empty payload, exit 0;
   flips ``status server`` to running (state key ``server_running``),
   optionally delayed by ``FAKE_HERDR_SERVER_READY_DELAY`` reads
 - ``server stop``                              -> empty payload, exit 0;
@@ -100,7 +106,7 @@ Stateful additions (issue #314, same doc-derived shapes):
 - ``workspace create --label <name> [--no-focus]`` -> envelope (label is an
   option in 0.9.5); ``--no-focus`` is reflected as ``focused: false``;
   ``FAKE_HERDR_EMPTY_CREATE=1`` creates a workspace with no panes
-- ``pane split [--current|<pane>] --direction D --ratio R [--no-focus] --json``
+- ``pane split [--current|<pane>] --direction D --ratio R [--no-focus]``
   -> envelope with the new pane (``pane``), the split origin (``source``),
   and the workspace's panes; the new pane joins the state
 - ``workspace focus <id>``                     -> empty payload, exit 0
@@ -110,11 +116,11 @@ Stateful additions (issue #314, same doc-derived shapes):
 
 Stateful additions (issue #316, same doc-derived shapes):
 
-- ``agent list --json``                        -> envelope listing
+- ``agent list``                               -> envelope listing
   ``state["agents"]`` (default: the ``agent-list.json`` fixture)
-- ``agent get <id> --json``                    -> the agent's envelope, or
+- ``agent get <id>``                           -> the agent's envelope, or
   ``agent_not_found`` + exit 1 when unknown
-- ``agent explain <id> --json``                -> synthesized detection
+- ``agent explain <id>``                       -> synthesized detection
   trail for the agent, or ``agent_not_found`` + exit 1
 - ``server agent-manifests --json``            -> envelope listing
   ``state["agent_manifests"]`` (default: the ``agent-manifests.json``
@@ -238,7 +244,7 @@ def _next_seq(state: dict) -> int:
 
 
 def _stateful_pane_split(words: list[str], state: dict, workspaces: dict) -> int:
-    """``pane split [--current|<pane>] --direction D --ratio R [--no-focus] --json``.
+    """``pane split [--current|<pane>] --direction D --ratio R [--no-focus]``.
 
     Doc-derived #314 shape: the envelope answers with the new pane under
     ``pane``, the split origin under ``source``, and the workspace's panes;
@@ -600,6 +606,19 @@ def main(argv: list[str]) -> int:
     if "--version" in words:
         sys.stdout.write(f"herdr {os.environ.get('FAKE_HERDR_VERSION', '0.9.5')}\n")
         return 0
+
+    # 0.9.5 accepts --json only on ``status server`` and
+    # ``server agent-manifests``; every other verb emits the JSON envelope by
+    # default and rejects the flag (#360). Mirror that here so the fixture
+    # catches this class of drift. Words after ``--`` belong to a pane
+    # command, not herdr's option parser.
+    option_words = words[: words.index("--")] if "--" in words else words
+    if "--json" in option_words and option_words[:3] not in (
+        ["status", "server", "--json"],
+        ["server", "agent-manifests", "--json"],
+    ):
+        sys.stderr.write("herdr: unknown option: --json\n")
+        return 2
 
     # Stateful #315 verbs first (opt-in via FAKE_HERDR_STATE, see
     # _stateful): the #313 verbs keep their stateless fixture answers.

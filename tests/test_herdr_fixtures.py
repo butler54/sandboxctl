@@ -5,10 +5,12 @@ parsers** — :class:`~sandboxctl.herdr.CliHerdrClient` methods and their
 consumers in ``herdr_workspace`` / ``herdr_cockpit`` — with a runner that
 answers the fixture text, so a schema-shape drift in herdr (or an edit to
 a fixture) fails *here* instead of in a user session. The guard also pins
-the pane-keyed ``agent list`` shape (the #314 docs render the listing as
-``kind state <workspace>:<pane>``) with both the ``id`` and ``pane``
-tolerances, and checks the fake-herdr script still emits payloads those
-same parsers accept (script ↔ fixture parity).
+the live ``agent list`` shape (``result.agents[]`` keyed ``agent`` /
+``agent_status`` / ``pane_id``) with the older ``kind`` / ``state`` /
+``pane`` and ``id`` tolerances, and checks the fake-herdr script still
+emits payloads those same parsers accept (script ↔ fixture parity). It
+also pins the 0.9.5 ``--json`` acceptance surface: only ``status server``
+and ``server agent-manifests`` accept the flag (#360).
 
 Nothing here needs a real herdr binary: the default ``uv run pytest``
 stays herdr-free; live validation is the opt-in ``herdr_live`` marker in
@@ -323,6 +325,59 @@ class TestFakeHerdrEmission:
         assert client.workspace_focus("ws-7f3a2b") == 0
         assert client.pane_run("pane-1", ["env", "HERDR_AGENT=pi", "sandboxctl", "open", "mybox"]) == 0
         assert client.attach() == 0
+
+
+class TestJsonFlagAcceptance:
+    """0.9.5 accepts ``--json`` only on ``status server`` / ``agent-manifests``.
+
+    #360: every other envelope verb prints JSON by default and exits 2 with
+    ``unknown option: --json``. The fixture must reject the same flags so a
+    re-introduced ``--json`` fails the default suite instead of a live run.
+    """
+
+    #: Verbs whose envelopes are printed without ``--json`` in 0.9.5.
+    REJECTED = [
+        ["workspace", "create", "--label", "cockpit", "--no-focus"],
+        ["workspace", "get", "ws-1"],
+        ["workspace", "split", "ws-1", "--direction", "down"],
+        ["pane", "split", "pane-1", "--direction", "right", "--ratio", "0.38", "--no-focus"],
+        ["pane", "process-info", "pane-1"],
+        ["agent", "list"],
+        ["agent", "get", "pane-1"],
+        ["agent", "explain", "pane-1"],
+    ]
+
+    @staticmethod
+    def _run(monkeypatch: pytest.MonkeyPatch, *words: str) -> subprocess.CompletedProcess[str]:
+        monkeypatch.delenv("FAKE_HERDR_STATE", raising=False)
+        monkeypatch.setenv("FAKE_HERDR_VERSION", "0.9.5")
+        return subprocess.run(
+            [str(FAKE_HERDR), *words],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    @pytest.mark.parametrize("words", REJECTED)
+    def test_rejected_verbs_fail_on_json(self, monkeypatch: pytest.MonkeyPatch, words: list[str]) -> None:
+        result = self._run(monkeypatch, *words, "--json")
+        assert result.returncode == 2
+        assert "unknown option: --json" in result.stderr
+
+    @pytest.mark.parametrize(
+        "words",
+        [
+            ["status", "server", "--json"],
+            ["server", "agent-manifests", "--json"],
+        ],
+    )
+    def test_accepted_verbs_still_take_json(self, monkeypatch: pytest.MonkeyPatch, words: list[str]) -> None:
+        assert self._run(monkeypatch, *words).returncode == 0
+
+    def test_pane_commands_may_contain_json(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Words after ``--`` belong to the pane command, not herdr's parser.
+        result = self._run(monkeypatch, "pane", "run", "pane-1", "--", "echo", "--json")
+        assert result.returncode == 0
 
 
 class TestBedOfFixtures:

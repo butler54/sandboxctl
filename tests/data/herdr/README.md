@@ -12,6 +12,11 @@ Deliberately include unknown/extra fields (`pid`, `hint`, `retryable`, ...)
 so the client's "tolerate schema growth, require only consumed fields"
 contract is exercised on every read.
 
+herdr 0.9.5 accepts `--json` only on `status server` and
+`server agent-manifests`; every other verb prints its JSON envelope by
+default and rejects the flag (exit 2, `unknown option: --json`). The fake
+mirrors that rejection so the fixture catches a re-introduced flag (#360).
+
 | Fixture | Shape |
 | --- | --- |
 | `status-server-running.json` | `status server --json` with the server up |
@@ -54,9 +59,9 @@ named session (`herdr --session <name>`) for isolation.
 fixture here through the client's real parsers (`CliHerdrClient` and its
 consumers), so an edit that drifts a fixture's shape — or a herdr schema
 change once fixtures are recaptured from a live binary — fails that test
-instead of a user session. It also pins the pane-keyed `agent list` shape
-(the #314 docs render the listing as `kind state <ws>:<pane>`) with both
-the `id` and `pane` tolerances, and checks this script's emissions still
-parse (script ↔ fixture parity). The opt-in live smoke itself lives in
-`tests/test_herdr_live.py` behind `SANDBOXCTL_HERDR_LIVE=1` (see
-docs/commands/herdr.md#live-smoke-tests).
+instead of a user session. It also pins the live `agent list` shape
+(`result.agents[]` keyed `agent`/`agent_status`/`pane_id`) with the older
+`kind`/`state`/`pane` and `id` tolerances, and checks this script's
+emissions still parse (script ↔ fixture parity). The opt-in live smoke
+itself lives in `tests/test_herdr_live.py` behind
+`SANDBOXCTL_HERDR_LIVE=1` (see docs/commands/herdr.md#live-smoke-tests).

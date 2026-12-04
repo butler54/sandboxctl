@@ -117,14 +117,14 @@ preferable way to expose the port; sandboxctl does not depend on it.
 
 ## Herdr cockpit (`--herdr`)
 
-> **Preview / experimental.** The herdr CLI shapes sandboxctl drives are
-> doc-derived (captured in #313) and have not been validated against a
-> live herdr binary yet — live smoke testing is tracked in #319 and may
-> change the interop. **Release gate:** the cockpit must not be announced
-> as generally available (or enabled by any config default) until #319's
-> live smoke test passes against herdr 0.9.5. For a from-zero walkthrough
-> (install checklist, verification, known limitations) see the
-> [Herdr cockpit guide](../herdr.md).
+> **Live-validated against herdr 0.9.5.** The herdr CLI shapes sandboxctl
+> drives were checked against a real herdr 0.9.5 and the opt-in live smoke
+> (manifest parity plus a cockpit build with real detection) passes 2/2.
+> 0.9.5 is the validated floor and the cockpit stays opt-in
+> (`[herdr] enabled` defaults to `false`). The
+> [Herdr cockpit guide](../herdr.md) is the canonical page: installing and
+> validating the right herdr product, the end-to-end walkthrough, the
+> agent-detection mechanics, the tmux guard, and the known limitations.
 
 `sandboxctl open NAME --herdr` opens the sandbox in a
 [Herdr TUI](https://herdr.dev/tui/) workspace as a 2-pane cockpit: the
@@ -135,6 +135,13 @@ sandbox on the right (~38%). The agent is resolved exactly like the default
 `--opencode-server` cannot be combined with `--herdr` (the cockpit manages
 its own panes).
 
+- **Requirements**: the Herdr TUI CLI (`herdr`) >= 0.9.5. When herdr is
+  absent or too old the command fails with an actionable message naming the
+  [install page](https://herdr.dev/tui/docs/install/) (`brew install herdr`
+  or `curl -fsSL https://herdr.dev/install.sh | sh`); sandboxctl never
+  auto-installs anything. When the `sandboxctl` session's server is down,
+  the command starts it (the bare foreground verb `herdr --session
+  sandboxctl server`, spawned detached) and re-reads readiness as data.
 - **Configuration and precedence.** The `[herdr]` config section
   ([see the configuration reference](../configuration/index.md#herdr-cockpit))
   tunes the cockpit (`binary`, `min_version`, `right_ratio`,
@@ -145,6 +152,13 @@ its own panes).
   wins) > `--herdr` > `SANDBOXCTL_NO_HERDR` > `SANDBOXCTL_HERDR_ENABLED` >
   `[herdr] enabled`. Auto-activation is agent-mode only — `--shell`,
   `--code`, `--code-only`, and `--opencode-server` keep their own behavior.
+- **Attach (`attach_on_open`)**: after building (or re-verifying and
+  focusing) the cockpit, `open` attaches the TUI in the current terminal
+  (the bare `herdr --session sandboxctl`) and exits with the TUI's exit
+  status. Set `[herdr] attach_on_open = false` to skip it (the cockpit
+  still runs on the `sandboxctl` session — attach manually with
+  `herdr --session sandboxctl`). The attach is skipped when the open
+  already happens inside a herdr pane.
 - **Non-TTY / CI**: the cockpit needs the terminal, so any *on* decision
   (an explicit `--herdr` included) is inert when `stdout` **or** `stdin` is
   not a TTY, or a CI environment is detected (truthy `CI`/`GITLAB_CI`/
@@ -155,81 +169,40 @@ its own panes).
 - **`create` never builds a cockpit**: the `enabled = true` default applies
   to `sandboxctl open` only — the auto-open after `sandboxctl create` is a
   plain agent open; run `open` afterwards for the cockpit.
-- **Attach (`attach_on_open`)**: after building (or re-verifying and
-  focusing) the cockpit, `open` runs `herdr --session sandboxctl` (the bare TUI) in
-  the current terminal so the cockpit takes over, and exits with the TUI's
-  exit status. Set `[herdr] attach_on_open = false` to skip it (the
-  cockpit still runs on the `sandboxctl` session — attach manually with
-  `herdr --session sandboxctl`). The attach is skipped when the open
-  already happens inside a herdr pane.
-- **Recursion guard**: both pane commands carry `--no-herdr`, so the opens
-  running inside cockpit panes never re-activate the cockpit even with
-  `[herdr] enabled = true`.
-
-- **Requirements**: the Herdr TUI CLI (`herdr`) >= 0.9.5. When herdr is
-  absent or too old the command fails with an actionable message naming the
-  [install page](https://herdr.dev/tui/docs/install/) (`brew install herdr`
-  or `curl -fsSL https://herdr.dev/install.sh | sh`); sandboxctl never
-  auto-installs anything. When the server is not running, the command
-  auto-starts it on the dedicated `sandboxctl` session
-  (`herdr --session sandboxctl server`, foreground, normally auto-started detached) and polls readiness —
-  attach to that session with `herdr --session sandboxctl` to view and
-  drive cockpits.
-- **Agent detection**: herdr reads the agent kind from the exec-time
-  environment of the process running in a pane, so sandboxctl prefixes the
-  agent pane's wrapper command with `env` and an inline
-  `HERDR_AGENT=<agent>` assignment — for example
-  `env HERDR_AGENT=pi sandboxctl open my-project --pi-only`. The `env`
-  prefix works whether herdr types the line into the pane's shell or
-  execs the argv directly, and the hint exists only on that one command:
-  it is never exported, never written to any config, and never staged
-  inside the container. The shell pane (`sandboxctl open NAME --shell`)
-  carries no hint. The mapping is derived from the supported agent list,
-  so newly supported agents inherit the cockpit automatically.
-- **Idempotency and build completion**: workspaces are bound to the
-  `(gateway, sandbox)` identity (see `sandboxctl herdr status NAME`). A
-  repeat `open --herdr` re-verifies the recorded workspace and focuses it —
-  it never duplicates one. A cockpit is only reported ready after both
-  pane commands were confirmed launched (a readiness flag in the mapping):
-  a build that fails releases the half-built workspace and errors, so the
-  next open rebuilds instead of focusing a cockpit whose panes never
-  started. Deleting or restarting the sandbox closes and forgets the
-  cockpit workspace the same way.
+- **Recursion guard**: both pane commands carry `--no-herdr`, so the
+  opens running inside cockpit panes never re-activate the cockpit even
+  with `[herdr] enabled = true`.
 - **In-pane behavior**: herdr sets `HERDR_ENV=1` in its panes. Invoking
   `open --herdr` from inside one splits the *current* pane into the
   cockpit instead of creating a workspace, records no mapping, and does
   not move focus. The split goes to the session that owns the current pane
   (herdr's default socket, or the session herdr exposes as
   `HERDR_SESSION`) — never the `sandboxctl` cockpit session — and no
-  server gating runs (the server is necessarily up). The busy current
-  pane's command is typed last, after the fresh shell pane's: its shell
-  only consumes the line once sandboxctl exits (unverified against a live
-  herdr — on #319's smoke checklist).
+  server gating runs (the server is necessarily up).
 - **`--new`**: passed through to the agent pane's wrapper command, so the
   cockpit starts a fresh agent session instead of resuming the most
   recent one.
-- **Layout**: built with the herdr 0.9.5 primitives (`workspace create
-  --no-focus` → `pane split --direction right --ratio 0.38 --no-focus` →
-  `pane run`); `layout.apply` does not exist in 0.9.5 and is tracked as a
-  future upgrade path in herdr preview. The split ratio comes from
-  `[herdr] right_ratio` (default 0.38).
-- **Manual verification**: `herdr --session sandboxctl agent list` shows
-  the detected agent on the agent pane (live 0.9.5: `result.agents[]` with
-  `agent`, `agent_status`, and `pane_id`); `herdr agent get <pane>` /
-  `herdr agent explain <pane>` inspect the detection state — the same
-  verbs `sandboxctl doctor --herdr` summarizes per pane.
-
-### Known upstream interop (documented, not coded around)
-
-- **Kitty Keyboard Protocol backspace quirk** (herdr#3058, closed as
-  spec-compliant; pi-tui#8442 / opencode#51086 have no user-facing
-  opt-out): backspace may misbehave in agent TUIs under the Kitty
-  protocol depending on the terminal. Verify empirically per terminal.
-- **Detection is coarse state, never an approval signal**: herdr's
-  screen-scrape detection reports that an agent appears active or idle —
-  it cannot prove a prompt was answered or a task completed. Never drive
-  approval dialogs (for example pi's codebase-memory trust dialog) from
-  detected state; answer them manually in the pane.
+- **Layout and idempotency**: built with the herdr 0.9.5 primitives
+  (`workspace create --no-focus` → `pane split --direction right --ratio
+  0.38 --no-focus` → `pane run`; `layout.apply` does not exist in 0.9.5).
+  Workspaces are bound to the `(gateway, sandbox)` identity (see
+  `sandboxctl herdr status NAME`): a repeat `open --herdr` re-verifies the
+  recorded workspace and focuses it, never duplicating one. A build that
+  fails releases the half-built workspace and errors, so the next open
+  rebuilds instead of focusing a cockpit whose panes never started;
+  `delete`/`restart` close and forget it.
+- **Agent detection** is inline-only (`env HERDR_AGENT=<kind> sandboxctl
+  open … --no-herdr`) so herdr's exec-time detection sees it — why, and
+  what breaks otherwise, is in the
+  [guide](../herdr.md#how-agent-detection-works-and-why-herdr_agent-is-inline-only).
+- **Manual verification**: `herdr --session sandboxctl agent list` prints
+  the JSON envelope (`result.agents[]` keyed `agent`, `agent_status`,
+  `pane_id`); `herdr --session sandboxctl agent get <pane>` and `herdr
+  --session sandboxctl agent explain <pane>` inspect the detection state —
+  the same verbs `sandboxctl doctor --herdr` summarizes per pane. The
+  [guide](../herdr.md#detection-guarantees) covers the packaging of that
+  state and the known upstream interop (Kitty Keyboard Protocol
+  backspace).
 
 ## Examples
 

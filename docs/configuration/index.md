@@ -64,7 +64,7 @@ Full template with all available options:
 # gitlab_service = "sandboxctl-gitlab-token"
 
 [herdr]
-# Herdr cockpit (preview): 2-pane herdr workspace per sandbox
+# Herdr cockpit: 2-pane herdr workspace per sandbox (live-validated against herdr 0.9.5)
 # enabled = false          # auto-activate for a plain `open` in an agent mode
 # binary = ""              # explicit herdr binary path
 # min_version = "0.9.5"    # required herdr version floor
@@ -341,7 +341,7 @@ attach_on_open = true    # attach `herdr --session sandboxctl` after building/fo
 |---|---|---|
 | `enabled` | `false` | Auto-activate the cockpit for a plain `open <name>` in an agent mode (OpenCode, pi, Claude Code). `--shell`, `--code`, `--code-only`, and `--opencode-server` never auto-activate; applies to `sandboxctl open` only — `create`'s auto-open never builds a cockpit |
 | `binary` | `""` | Explicit herdr binary — an absolute path or a `PATH` name; `~` is expanded. Empty discovers `herdr` on `PATH` at call time |
-| `min_version` | `"0.9.5"` | Required herdr version floor (dotted, at least two components). Only ever raises the built-in 0.9.5 minimum — a lower value is clamped. Applies to every herdr consumer, including the `doctor` Herdr section |
+| `min_version` | `"0.9.5"` | Required herdr version floor (dotted, at least two components). Only ever raises the built-in 0.9.5 minimum — a lower value is clamped. Applies to every herdr consumer that talks to herdr: `open --herdr`, `herdr status`/`herdr close` once a workspace is recorded, and the `doctor` Herdr section |
 | `right_ratio` | `0.38` | Fraction of the terminal width given to the right-hand (shell) pane. Must be between 0.1 and 0.9 (inclusive) |
 | `attach_on_open` | `true` | After building (or re-verifying and focusing) the cockpit, run the bare TUI `herdr --session sandboxctl` in the current terminal; `open` exits with the TUI's exit status. Skipped when already inside a herdr pane |
 

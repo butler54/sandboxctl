@@ -454,7 +454,13 @@ def _stateful(words: list[str]) -> int | None:
                             "agent": a.get("kind") or a.get("agent"),
                             "agent_status": a.get("state") or a.get("agent_status"),
                             "pane_id": a.get("pane") or a.get("pane_id"),
-                            **({k: v for k, v in a.items() if k not in ("kind", "agent", "state", "agent_status", "pane", "pane_id")}),
+                            **(
+                                {
+                                    k: v
+                                    for k, v in a.items()
+                                    if k not in ("kind", "agent", "state", "agent_status", "pane", "pane_id")
+                                }
+                            ),
                         }
                         for a in agents.values()
                     ],
@@ -539,7 +545,10 @@ def _stateful(words: list[str]) -> int | None:
                             "agent": m.get("kind") or m.get("agent"),
                             "active_version": m.get("version") or m.get("active_version"),
                             "source": m.get("source"),
-                            "source_kind": m.get("source_kind", "remote" if str(m.get("source", "")).startswith("remote") else "builtin"),
+                            "source_kind": m.get(
+                                "source_kind",
+                                "remote" if str(m.get("source", "")).startswith("remote") else "builtin",
+                            ),
                         }
                         for m in manifests
                     ],

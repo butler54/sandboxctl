@@ -262,8 +262,8 @@ The default section checks, in order:
 - **Server state, as data.** `herdr status server --json` is parsed for
   `running` / `version` / `server_binary_stale` — never exit codes, which
   say nothing about readiness. A server that is not running is reported
-  with the exact start command (`herdr --session sandboxctl server
-  start`); a stale server binary (the running server predates the CLI) is
+  with the exact start command (bare `herdr --session sandboxctl server`, foreground in a
+  second terminal); a stale server binary (the running server predates the CLI) is
   a separate warning. "Binary/version unavailable" and "server not
   running" are always distinct lines.
 - **Install-channel awareness.** The *resolved* binary path (symlinks

@@ -89,7 +89,7 @@ usable server:
   instead of silently succeeding. If host port 4096 is already in use, the
   next free host port is selected automatically (the sandbox-side port
   stays 4096); the printed URL always matches the forwarded port.
-- **Cleanup on every failure path**: the server start, readiness poll,
+- **Cleanup on every failure path**: the server spawn, readiness poll,
   tunnel setup, and connect hint all run inside a `try/finally`. Any
   exception or non-zero exit stops the `opencode serve` process this
   launch started and kills any tunnel it established — no daemon or
@@ -154,7 +154,7 @@ its own panes).
   to `sandboxctl open` only — the auto-open after `sandboxctl create` is a
   plain agent open; run `open` afterwards for the cockpit.
 - **Attach (`attach_on_open`)**: after building (or re-verifying and
-  focusing) the cockpit, `open` runs `herdr --session sandboxctl attach` in
+  focusing) the cockpit, `open` runs `herdr --session sandboxctl` (the bare TUI) in
   the current terminal so the cockpit takes over, and exits with the TUI's
   exit status. Set `[herdr] attach_on_open = false` to skip it (the
   cockpit still runs on the `sandboxctl` session — attach manually with
@@ -170,7 +170,7 @@ its own panes).
   or `curl -fsSL https://herdr.dev/install.sh | sh`); sandboxctl never
   auto-installs anything. When the server is not running, the command
   auto-starts it on the dedicated `sandboxctl` session
-  (`herdr --session sandboxctl server start`) and polls readiness —
+  (`herdr --session sandboxctl server`, foreground, normally auto-started detached) and polls readiness —
   attach to that session with `herdr --session sandboxctl` to view and
   drive cockpits.
 - **Agent detection**: herdr reads the agent kind from the exec-time
@@ -212,8 +212,8 @@ its own panes).
   future upgrade path in herdr preview. The split ratio comes from
   `[herdr] right_ratio` (default 0.38).
 - **Manual verification**: `herdr --session sandboxctl agent list` shows
-  the detected agent on the agent pane (pane-keyed: `kind state
-  <workspace>:<pane>`); `herdr agent get <pane>` /
+  the detected agent on the agent pane (live 0.9.5: `result.agents[]` with
+  `agent`, `agent_status`, and `pane_id`); `herdr agent get <pane>` /
   `herdr agent explain <pane>` inspect the detection state — the same
   verbs `sandboxctl doctor --herdr` summarizes per pane.
 

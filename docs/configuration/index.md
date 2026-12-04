@@ -341,7 +341,7 @@ attach_on_open = true    # attach `herdr --session sandboxctl` after building/fo
 | `binary` | `""` | Explicit herdr binary — an absolute path or a `PATH` name; `~` is expanded. Empty discovers `herdr` on `PATH` at call time |
 | `min_version` | `"0.9.5"` | Required herdr version floor (dotted, at least two components). Only ever raises the built-in 0.9.5 minimum — a lower value is clamped. Applies to every herdr consumer, including the `doctor` Herdr section |
 | `right_ratio` | `0.38` | Fraction of the terminal width given to the right-hand (shell) pane. Must be between 0.1 and 0.9 (inclusive) |
-| `attach_on_open` | `true` | After building (or re-verifying and focusing) the cockpit, run `herdr --session sandboxctl attach` in the current terminal; `open` exits with the TUI's exit status. Skipped when already inside a herdr pane |
+| `attach_on_open` | `true` | After building (or re-verifying and focusing) the cockpit, run the bare TUI `herdr --session sandboxctl` in the current terminal; `open` exits with the TUI's exit status. Skipped when already inside a herdr pane |
 
 ### Precedence
 

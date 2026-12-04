@@ -21,16 +21,17 @@ Contract notes (spiked 2026-12-02 against herdr 0.9.5, see issue #313):
 - Layout commands answer with JSON envelopes on stdout; ``pane run`` /
   ``send-text`` (and, since #315, ``workspace close`` /
   ``workspace report-metadata``; since #314 ``workspace focus`` and
-  ``server start``; since #317 ``attach``) are payload-free (empty stdout
+  bare ``server``; since #317 the bare TUI) are payload-free (empty stdout
   on success) and must never be fed through ``json.loads`` — hence the two
-  explicit helpers instead of a boolean ``expect_json`` flag. ``attach``
-  is additionally *interactive*: it inherits the caller's terminal (never
+  explicit helpers instead of a boolean ``expect_json`` flag. the bare TUI
+  (``attach``) is additionally *interactive*: it inherits the caller's terminal (never
   captured) and returns the TUI's exit status as data. Since #316 the
   agent-detection verbs (``agent list`` / ``agent get`` /
   ``agent explain`` / ``server agent-manifests``) are envelope verbs on
-  stdout, parsed with the same discipline and keyed by *pane* (the #314
-  docs render the listing as ``kind state <workspace>:<pane>`` and the
-  inspection verbs take ``agent get|explain <pane>``).
+  stdout, parsed with the same discipline. Live 0.9.5 wraps them under
+  ``result``; ``agent list`` is ``result.agents[]`` keyed ``agent`` /
+  ``agent_status`` / ``pane_id`` and the inspection verbs take
+  ``agent get|explain <pane>`` (#356).
 - Agent payloads may echo pane process environments: unparsable-output
   messages therefore never embed the raw payload or stdout (both are
   debug-logged instead), so a secret inside a malformed payload cannot
@@ -201,13 +202,13 @@ class PaneProcessInfo:
 class AgentListEntry:
     """One detected agent from ``herdr agent list --json`` (#316).
 
-    Doc-derived keying is the *pane*: the #314 docs render the listing as
-    ``kind state <workspace>:<pane>`` and the inspection verbs address a
-    pane (``agent get <pane>`` / ``agent explain <pane>``, see
-    docs/commands/open.md). An ``id`` field is accepted alongside for
-    schema growth; an entry must carry at least one of the two keys, and
-    :attr:`key` prefers the pane — the field herdr's verbs actually key
-    on.
+    Live 0.9.5 keys the listing as ``agent`` / ``agent_status`` /
+    ``pane_id`` (#356); the inspection verbs address a pane
+    (``agent get <pane>`` / ``agent explain <pane>``). The older
+    ``kind`` / ``state`` / ``pane`` spellings and an ``id`` field are
+    accepted alongside for fixtures and schema growth; an entry must carry
+    a pane (``pane_id`` or ``pane``) or an ``id``, and :attr:`key` prefers
+    the pane.
     """
 
     pane: str | None = None
@@ -434,7 +435,11 @@ def _herdr_json(args: Sequence[str], runner: Runner = _subprocess_runner) -> dic
     if not isinstance(payload, dict):
         logger.debug("herdr non-object JSON payload for %s: %r", _describe(args), result.stdout)
         raise HerdrUnparsableOutputError(f"herdr returned a non-object JSON payload for {_describe(args)}")
-    return payload
+    # Live 0.9.5 envelope verbs wrap the payload under ``result`` (e.g.
+    # ``agent list``, ``server agent-manifests``); flat fixtures remain
+    # accepted for compatibility (#356).
+    nested = payload.get("result")
+    return nested if isinstance(nested, dict) else payload
 
 
 def _herdr_run(args: Sequence[str], runner: Runner = _subprocess_runner) -> int:
@@ -449,6 +454,28 @@ def _herdr_run(args: Sequence[str], runner: Runner = _subprocess_runner) -> int:
     if result.returncode != 0:
         _raise_for_exit(result, args)
     return result.returncode
+
+
+def _spawn_detached(argv: Sequence[str]) -> None:
+    """Spawn a long-running herdr process (the bare ``server`` verb) detached.
+
+    ``herdr [--session X] server`` runs the server in the foreground, so it
+    must never be run through the blocking runner (#356: the old
+    ``server start`` subcommand does not exist and a synchronous call would
+    hang). The process is fully detached with stdio to devnull; readiness is
+    re-read as data afterwards.
+    """
+    try:
+        subprocess.Popen(  # noqa: S603 - fixed argv list, no shell
+            list(argv),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError as exc:
+        raise HerdrError(HERDR_UNEXPECTED_FAILURE, f"failed to start herdr server: {exc}") from exc
 
 
 @runtime_checkable
@@ -541,7 +568,7 @@ class HerdrClient(Protocol):
         ...
 
     def agent_list(self) -> tuple[AgentListEntry, ...]:
-        """Detected agents from ``agent list --json`` (pane-keyed mapping)."""
+        """Detected agents from ``agent list --json`` (live ``result.agents[]``)."""
         ...
 
     def agent_get(self, pane: str) -> AgentDetection:
@@ -587,6 +614,7 @@ class CliHerdrClient:
         finder: Callable[[str], str | None] = shutil.which,
         min_version: str | None = None,
         interactive_runner: Runner = _subprocess_interactive_runner,
+        server_spawner: Callable[[Sequence[str]], None] | None = None,
     ) -> None:
         self._binary = binary
         self._session = session
@@ -599,6 +627,10 @@ class CliHerdrClient:
         parsed_floor = parse_herdr_version(min_version) if min_version else HERDR_MIN_VERSION
         self._min_version = max(parsed_floor, HERDR_MIN_VERSION)
         self._interactive_runner = interactive_runner
+        # The bare ``server`` verb is long-running; it is spawned detached
+        # rather than run through the blocking runner (#356). Injectable so
+        # tests never spawn a real daemon.
+        self._server_spawner: Callable[[Sequence[str]], None] = server_spawner or _spawn_detached
 
     def _argv(self, args: Sequence[str]) -> list[str]:
         argv = [self._binary]
@@ -701,14 +733,15 @@ class CliHerdrClient:
         return _herdr_run(self._argv(["workspace", "focus", workspace]), runner=self._runner)
 
     def server_start(self) -> int:
-        """Start the session's server — payload-free; stdout is never parsed.
+        """Start the session's server detached — see ``_spawn_detached`` (#356).
 
-        Doc-derived argv (no ``--json``): ``server start``, scoped to the
-        client's ``--session`` when one is set. Readiness afterwards is
-        re-read as data via :meth:`server_status` — a zero exit never
-        proves the server came up (#313: no exit-code branching).
+        Live 0.9.5 has no ``server start`` subcommand: the verb is the bare
+        ``server``, which runs in the foreground and must be detached.
+        Readiness afterwards is re-read as data via :meth:`server_status` —
+        a successful spawn never proves the server came up.
         """
-        return _herdr_run(self._argv(["server", "start"]), runner=self._runner)
+        self._server_spawner(self._argv(["server"]))
+        return 0
 
     def workspace_report_metadata(self, workspace: str, *, source: str, token: str) -> int:
         """Stamp workspace metadata server-side — payload-free (issue #315).
@@ -788,10 +821,11 @@ class CliHerdrClient:
     def agent_list(self) -> tuple[AgentListEntry, ...]:
         """Parse ``agent list --json``; the pane mapping is data, never exit codes.
 
-        Doc-derived argv (envelope verb), pane-keyed per the #314 docs
-        (``kind state <workspace>:<pane>``). Each entry must carry a
-        ``pane`` or an ``id`` key (both str) — ``pane`` is what doctor maps
-        panes onto, and :attr:`AgentListEntry.key` prefers it. Payload
+        Live 0.9.5 envelope verb: ``result.agents[]`` keyed ``agent`` /
+        ``agent_status`` / ``pane_id`` (#356); the older ``kind`` / ``state``
+        / ``pane`` spellings remain accepted. Each entry must carry a pane
+        (``pane_id`` or ``pane``) or an ``id`` key (both str) — the pane is
+        what doctor maps panes onto, and :attr:`AgentListEntry.key` prefers it. Payload
         contents never enter error messages: agent payloads may echo pane
         process environments, so raw entries are debug-logged only.
         """
@@ -805,15 +839,18 @@ class CliHerdrClient:
             if not isinstance(entry, dict):
                 logger.debug("herdr agent list entry %d: %r", index, entry)
                 raise HerdrUnparsableOutputError(f"herdr agent list entry {index} is not an object")
-            pane = entry.get("pane")
+            # Live 0.9.5 keys the listing as agent/agent_status/pane_id
+            # (#356); the older pane/kind/state/id spellings stay accepted
+            # for fixtures and schema growth.
+            pane = entry.get("pane_id", entry.get("pane"))
             agent_id = entry.get("id")
             has_pane = isinstance(pane, str) and bool(pane)
             has_id = isinstance(agent_id, str) and bool(agent_id)
             if not has_pane and not has_id:
                 logger.debug("herdr agent list entry %d: %r", index, entry)
-                raise HerdrUnparsableOutputError(f"herdr agent list entry {index} lacks a 'pane' or 'id' (str) key")
-            kind = entry.get("kind")
-            state = entry.get("state")
+                raise HerdrUnparsableOutputError(f"herdr agent list entry {index} lacks a 'pane_id' or 'id' (str) key")
+            kind = entry.get("agent", entry.get("kind"))
+            state = entry.get("agent_status", entry.get("state"))
             entries.append(
                 AgentListEntry(
                     pane=pane if has_pane else None,
@@ -835,15 +872,17 @@ class CliHerdrClient:
         contents never enter error messages.
         """
         payload = _herdr_json(self._argv(["agent", "get", pane, "--json"]), runner=self._runner)
-        pane_echo = payload.get("pane")
+        # Live 0.9.5 uses pane_id/agent/agent_status (#356); accept the
+        # older spellings too.
+        pane_echo = payload.get("pane_id", payload.get("pane"))
         agent_id = payload.get("id")
         has_pane = isinstance(pane_echo, str) and bool(pane_echo)
         has_id = isinstance(agent_id, str) and bool(agent_id)
         if not has_pane and not has_id:
             logger.debug("herdr agent get payload: %r", payload)
-            raise HerdrUnparsableOutputError("herdr agent get payload lacks a 'pane' or 'id' (str) key echo")
-        kind = payload.get("kind")
-        state = payload.get("state")
+            raise HerdrUnparsableOutputError("herdr agent get payload lacks a 'pane_id' or 'id' (str) key echo")
+        kind = payload.get("agent", payload.get("kind"))
+        state = payload.get("agent_status", payload.get("state"))
         manifest = payload.get("manifest")
         manifest_source = manifest.get("source") if isinstance(manifest, dict) else None
         manifest_version = manifest.get("version") if isinstance(manifest, dict) else None
@@ -867,13 +906,13 @@ class CliHerdrClient:
         :func:`sandboxctl.redaction.redact_text`.
         """
         payload = _herdr_json(self._argv(["agent", "explain", pane, "--json"]), runner=self._runner)
-        pane_echo = payload.get("pane")
+        pane_echo = payload.get("pane_id", payload.get("pane"))
         agent_id = payload.get("id")
         has_pane = isinstance(pane_echo, str) and bool(pane_echo)
         has_id = isinstance(agent_id, str) and bool(agent_id)
         if not has_pane and not has_id:
             logger.debug("herdr agent explain payload: %r", payload)
-            raise HerdrUnparsableOutputError("herdr agent explain payload lacks a 'pane' or 'id' (str) key echo")
+            raise HerdrUnparsableOutputError("herdr agent explain payload lacks a 'pane_id' or 'id' (str) key echo")
         conclusion = payload.get("conclusion")
         steps = payload.get("steps")
         if steps is not None:
@@ -896,24 +935,27 @@ class CliHerdrClient:
         messages (raw entries are debug-logged only).
         """
         payload = _herdr_json(self._argv(["server", "agent-manifests", "--json"]), runner=self._runner)
-        agents = payload.get("agents")
+        # Live 0.9.5: ``result.manifests[]`` keyed ``agent`` with
+        # ``active_version``/``source`` (#356). The older agents/kind/version
+        # spellings stay accepted for fixtures and schema growth.
+        agents = payload.get("manifests", payload.get("agents"))
         if not isinstance(agents, list):
             logger.debug("herdr agent-manifests payload: %r", payload)
             raise HerdrUnparsableOutputError(
-                "herdr server agent-manifests payload lacks the required 'agents' (list) field"
+                "herdr server agent-manifests payload lacks the required 'manifests' (list) field"
             )
         manifests: list[AgentManifest] = []
         for index, entry in enumerate(agents):
             if not isinstance(entry, dict):
                 logger.debug("herdr agent manifest entry %d: %r", index, entry)
                 raise HerdrUnparsableOutputError(f"herdr agent manifest entry {index} is not an object")
-            kind = entry.get("kind")
+            kind = entry.get("agent", entry.get("kind"))
             if not isinstance(kind, str) or not kind:
                 logger.debug("herdr agent manifest entry %d: %r", index, entry)
                 raise HerdrUnparsableOutputError(
-                    f"herdr agent manifest entry {index} lacks the required 'kind' (str) field"
+                    f"herdr agent manifest entry {index} lacks the required 'agent' (str) field"
                 )
-            version = entry.get("version")
+            version = entry.get("active_version", entry.get("version"))
             source = entry.get("source")
             manifests.append(
                 AgentManifest(
@@ -927,10 +969,12 @@ class CliHerdrClient:
     def attach(self) -> int:
         """Attach the TUI to the client's session — interactive, payload-free (#317).
 
-        ``herdr [--session <name>] attach`` takes over the caller's terminal
-        (streams inherited, never captured, no timeout), so its exit status
-        is returned as data for the caller to propagate — only start-up
-        failures raise, through the same taxonomy as every other verb.
+        Live 0.9.5 has no ``attach`` subcommand: the bare
+        ``herdr [--session <name>]`` launches/attaches the TUI (#356). It
+        takes over the caller's terminal (streams inherited, never captured,
+        no timeout), so its exit status is returned as data for the caller
+        to propagate — only start-up failures raise, through the same
+        taxonomy as every other verb.
         """
-        result = _invoke(self._argv(["attach"]), self._interactive_runner)
+        result = _invoke(self._argv([]), self._interactive_runner)
         return result.returncode

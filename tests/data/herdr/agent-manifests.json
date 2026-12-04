@@ -1,25 +1,29 @@
 {
-  "agents": [
-    {
-      "kind": "pi",
-      "version": "2026.10.01.1",
-      "source": "builtin"
-    },
-    {
-      "kind": "opencode",
-      "version": "2026.06.10.1",
-      "source": "builtin"
-    },
-    {
-      "kind": "claude",
-      "version": "2026.04.02.1",
-      "source": "builtin"
-    },
-    {
-      "kind": "gemini",
-      "version": "2026.03.11.2",
-      "source": "builtin"
-    }
-  ],
-  "hint": "extra fields are tolerated"
+  "id": "cli:server:agent-manifests",
+  "result": {
+    "last_check_unix": 1764742800,
+    "last_result": "checked",
+    "manifests": [
+      {
+        "agent": "pi",
+        "active_version": "2026.10.01.1",
+        "source": "remote:https://herdr.dev/manifests/pi.json",
+        "source_kind": "remote"
+      },
+      {
+        "agent": "opencode",
+        "active_version": "2026.06.10.1",
+        "source": "remote:https://herdr.dev/manifests/opencode.json",
+        "source_kind": "remote"
+      },
+      {
+        "agent": "claude",
+        "active_version": "2026.04.02.1",
+        "source": "builtin",
+        "source_kind": "builtin"
+      }
+    ],
+    "type": "agent_manifest_status"
+  },
+  "hint": "captured from herdr 0.9.5 (#356); extra fields are tolerated"
 }

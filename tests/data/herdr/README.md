@@ -26,7 +26,7 @@ contract is exercised on every read.
 | `pane-process-info-dead.json` | liveness payload for a dead pane (#315) |
 | `error-workspace-not-found.json` | stderr envelope for a missing workspace (#315) |
 | `error-pane-not-found.json` | stderr envelope for a missing pane (#315) |
-| `agent-list.json` | pane-keyed detection listing for `agent list` (#316, the #314 doc shape `kind state <ws>:<pane>`) |
+| `agent-list.json` | live 0.9.5 `agent list` envelope (`result.agents[]` with `agent`/`agent_status`/`pane_id`, #356) |
 | `agent-get.json` | detection facts for `agent get <pane>` (#316; `id` echo tolerated) |
 | `agent-explain.json` | detection trail for `agent explain <pane>` (#316) |
 | `agent-manifests.json` | the server's detection-manifest kinds (#316) |
@@ -37,7 +37,7 @@ invocations; see its docstring. Setting `FAKE_HERDR_STATE` to a JSON file
 switches the #315 lifecycle verbs (`workspace create/get/close/
 report-metadata`, `pane process-info`) to a stateful simulation backed by
 that file, so lifecycle tests can create, kill, and drop workspaces by
-editing the state. The #314 cockpit verbs (`server start`, `pane split`,
+editing the state. The #314 cockpit verbs (bare `server`, `pane split`,
 `pane run`, `workspace focus`, and `status server` after a start) join the
 stateful simulation on the same file. `attach` (#317) is payload-free and
 stateless — it exits 0, or `FAKE_HERDR_ATTACH_EXIT` when set, so tests can

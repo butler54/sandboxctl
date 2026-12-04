@@ -347,7 +347,7 @@ class TestCheckHerdrDefault:
         matching = [line for line in lines if "not running" in line.message]
         assert matching and matching[0].severity == "warn"
         fix = matching[0].fix_hint or ""
-        assert "herdr --session sandboxctl server start" in fix
+        assert "herdr --session sandboxctl server" in fix
         assert INSTALL_URL in fix
 
     def test_stale_server_binary_is_a_warning(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -520,7 +520,7 @@ class TestHerdrAgentSummary:
 
         assert lines[0].severity == "warn"
         assert "not running" in lines[0].message
-        assert "herdr --session sandboxctl server start" in (lines[0].fix_hint or "")
+        assert "herdr --session sandboxctl server" in (lines[0].fix_hint or "")
 
     def test_summary_when_herdr_is_absent(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("PATH", "/nonexistent-herdr-path")

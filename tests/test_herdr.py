@@ -363,14 +363,16 @@ class TestWorkspaceLifecycleVerbs:
     def test_server_start_never_parses_json(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """#314: server start is payload-free; readiness is re-read as data."""
         calls: list[list[str]] = []
-        client = CliHerdrClient(runner=_fake_runner(calls=calls), session="sandboxctl")
+        spawned: list[list[str]] = []
+        client = CliHerdrClient(runner=_fake_runner(calls=calls), session="sandboxctl", server_spawner=spawned.append)
 
         def _forbidden(*args: object, **kwargs: object) -> object:
             raise AssertionError("json.loads must not be called for payload-free verbs")
 
         monkeypatch.setattr(herdr.json, "loads", _forbidden)
         assert client.server_start() == 0
-        assert calls == [["herdr", "--session", "sandboxctl", "server", "start"]]
+        assert spawned == [["herdr", "--session", "sandboxctl", "server"]]
+        assert calls == []  # the blocking runner is never used for the long-running server
 
     def test_workspace_report_metadata_never_parses_json(self, monkeypatch: pytest.MonkeyPatch) -> None:
         calls: list[list[str]] = []
@@ -465,8 +467,8 @@ class TestAgentVerbs:
         client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("agent-list.json")))
         entries = client.agent_list()
         assert entries == (
-            herdr.AgentListEntry(pane="pane-1", kind="pi", state="confirmed"),
-            herdr.AgentListEntry(pane="pane-2", kind="opencode", state="confirmed"),
+            herdr.AgentListEntry(pane="w1:p1", kind="pi", state="idle"),
+            herdr.AgentListEntry(pane="w2:p1", kind="opencode", state="confirmed"),
         )
         assert all(entry.key == entry.pane for entry in entries)
 
@@ -496,7 +498,7 @@ class TestAgentVerbs:
         client = CliHerdrClient(runner=_fake_runner(stdout='{"agents": [{"kind": "pi"}]}\n'))
         with pytest.raises(herdr.HerdrUnparsableOutputError) as excinfo:
             client.agent_list()
-        assert "'pane' or 'id'" in str(excinfo.value)
+        assert "'pane_id' or 'id'" in str(excinfo.value)
 
     def test_agent_list_missing_agents_field_is_unparsable(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout='{"stuff": []}\n'))
@@ -576,7 +578,7 @@ class TestAgentVerbs:
         assert {"pi", "opencode"} <= kinds
         pi = next(manifest for manifest in manifests if manifest.kind == "pi")
         assert pi.version == "2026.10.01.1"
-        assert pi.source == "builtin"
+        assert pi.source == "remote:https://herdr.dev/manifests/pi.json"
 
     def test_agent_manifests_missing_kind_is_unparsable(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout='{"agents": [{"version": "1"}]}\n'))
@@ -681,7 +683,7 @@ class TestAttachVerb:
             interactive_runner=_fake_runner(returncode=3, calls=calls),
         )
         assert client.attach() == 3
-        assert calls == [["herdr", "attach"]]
+        assert calls == [["herdr"]]
 
     def test_attach_argv_carries_the_session(self) -> None:
         calls: list[list[str]] = []
@@ -691,7 +693,7 @@ class TestAttachVerb:
             interactive_runner=_fake_runner(calls=calls),
         )
         assert client.attach() == 0
-        assert calls == [["herdr", "--session", "sandboxctl", "attach"]]
+        assert calls == [["herdr", "--session", "sandboxctl"]]
 
     def test_attach_never_parses_output(self, monkeypatch: pytest.MonkeyPatch) -> None:
         client = CliHerdrClient(finder=_fake_finder, interactive_runner=_fake_runner(stdout="stray output\n"))
@@ -715,7 +717,7 @@ class TestAttachVerb:
         record = _fake_herdr_env(tmp_path, monkeypatch)
         client = CliHerdrClient(binary=str(FAKE_HERDR), session="sandboxctl")
         assert client.attach() == 0
-        assert _invocations(record) == [[str(FAKE_HERDR), "--session", "sandboxctl", "attach"]]
+        assert _invocations(record) == [[str(FAKE_HERDR), "--session", "sandboxctl"]]
 
     def test_attach_exit_status_via_fake_herdr_script(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("FAKE_HERDR_ATTACH_EXIT", "7")
@@ -763,7 +765,7 @@ class TestFakeHerdrScript:
         with pytest.raises(herdr.HerdrError) as excinfo:
             client.server_status()
         assert excinfo.value.code == "server_not_running"
-        assert "herdr server start" in excinfo.value.message
+        assert "herdr server" in excinfo.value.message
 
     def test_malformed_output_from_script(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         _fake_herdr_env(tmp_path, monkeypatch, mode="malformed")

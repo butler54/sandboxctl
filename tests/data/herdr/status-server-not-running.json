@@ -1,5 +1,5 @@
 {
   "status": "not_running",
   "running": false,
-  "hint": "run 'herdr server start' to start the server"
+  "hint": "run 'herdr server' (foreground) to start the server"
 }

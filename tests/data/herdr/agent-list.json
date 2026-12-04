@@ -1,15 +1,21 @@
 {
-  "agents": [
-    {
-      "pane": "pane-1",
-      "kind": "pi",
-      "state": "confirmed"
-    },
-    {
-      "pane": "pane-2",
-      "kind": "opencode",
-      "state": "confirmed"
-    }
-  ],
-  "hint": "extra fields are tolerated"
+  "id": "cli:agent:list",
+  "result": {
+    "agents": [
+      {
+        "agent": "pi",
+        "agent_status": "idle",
+        "pane_id": "w1:p1",
+        "workspace_id": "w1"
+      },
+      {
+        "agent": "opencode",
+        "agent_status": "confirmed",
+        "pane_id": "w2:p1",
+        "workspace_id": "w2"
+      }
+    ],
+    "type": "agent_list"
+  },
+  "hint": "captured from herdr 0.9.5 (#356); extra fields are tolerated"
 }

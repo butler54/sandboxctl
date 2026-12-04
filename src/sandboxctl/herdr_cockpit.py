@@ -39,8 +39,8 @@ here. Shell, opencode-server, and VS Code modes carry no hint.
 **Server lifecycle.** All sandboxctl↔herdr traffic runs on the named
 session ``sandboxctl`` (:data:`~sandboxctl.herdr_workspace.HERDR_COCKPIT_SESSION`),
 so a cockpit never touches the user's own herdr sessions. When that
-session's server is down, ``open --herdr`` auto-starts it (``herdr
---session sandboxctl server start``) and re-reads readiness as data —
+session's server is down, ``open --herdr`` auto-starts it (detached bare ``herdr
+--session sandboxctl server``, #356) and re-reads readiness as data —
 never exit codes (#313). An absent or below-floor binary is an actionable
 error naming https://herdr.dev/tui/docs/install/ (never an auto-install).
 
@@ -289,7 +289,7 @@ def ensure_herdr_server(client: HerdrClient, *, echo: Callable[[str], None] = ty
     except HerdrError as exc:
         raise HerdrCockpitError(
             f"could not start the herdr server ({exc.code}: {exc.message}) — "
-            f"start it manually with `herdr --session {session} server start` and retry"
+            f"start it manually with `herdr --session {session} server` in a second terminal (foreground) and retry"
         ) from exc
     deadline = time.monotonic() + _SERVER_READY_WAIT_SECONDS
     failure = ""
@@ -306,7 +306,7 @@ def ensure_herdr_server(client: HerdrClient, *, echo: Callable[[str], None] = ty
         if time.monotonic() >= deadline:
             raise HerdrCockpitError(
                 f"the herdr server did not come up within {_SERVER_READY_WAIT_SECONDS:.0f}s after "
-                f"`herdr --session {session} server start` ({failure}) — "
+                f"`herdr --session {session} server` ({failure}) — "
                 "start it manually and retry"
             )
         time.sleep(_SERVER_READY_POLL_INTERVAL)
@@ -541,7 +541,7 @@ def open_herdr_cockpit(
         # is the caller's exit status (#317).
         from sandboxctl.herdr_workspace import HERDR_COCKPIT_SESSION
 
-        echo(f"Attaching to the cockpit: herdr --session {HERDR_COCKPIT_SESSION} attach")
+        echo(f"Attaching to the cockpit: herdr --session {HERDR_COCKPIT_SESSION}")
         return client.attach()
     return 0
 

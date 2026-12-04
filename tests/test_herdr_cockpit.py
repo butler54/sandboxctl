@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -24,7 +25,7 @@ import pytest
 import typer
 from typer.testing import CliRunner
 
-from sandboxctl import herdr_cockpit, herdr_workspace
+from sandboxctl import herdr, herdr_cockpit, herdr_workspace
 from sandboxctl.cli import app
 from sandboxctl.config import HerdrConfig, SandboxctlConfig
 from sandboxctl.herdr import (
@@ -103,7 +104,11 @@ def _fake_herdr(
     monkeypatch.setenv("FAKE_HERDR_MODE", mode)
     monkeypatch.setenv("FAKE_HERDR_VERSION", version)
     monkeypatch.setenv("FAKE_HERDR_STATE", str(state))
-    return CliHerdrClient(binary=str(FAKE_HERDR), session=session), state
+
+    def _run_fake_server(argv: list[str]) -> None:
+        subprocess.run(argv, check=False, capture_output=True, text=True)
+
+    return CliHerdrClient(binary=str(FAKE_HERDR), session=session, server_spawner=_run_fake_server), state
 
 
 def _client_calls(tmp_path: Path) -> list[list[str]]:
@@ -241,7 +246,7 @@ class TestEnsureHerdrServer:
     def test_running_server_is_not_started_again(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         client, _ = _fake_herdr(tmp_path, monkeypatch)
         assert ensure_herdr_server(client) == "0.9.5"
-        assert ["server", "start"] not in [call[:2] for call in _verbs(tmp_path)]
+        assert ["server"] not in [call[:1] for call in _verbs(tmp_path)]
 
     def test_down_server_is_autostarted_on_the_cockpit_session(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -250,7 +255,7 @@ class TestEnsureHerdrServer:
         messages: list[str] = []
         assert ensure_herdr_server(client, echo=messages.append) == "0.9.5"
         # The exact 0.9.5 auto-start argv, on the named cockpit session.
-        assert ["--session", "sandboxctl", "server", "start"] in _client_calls(tmp_path)
+        assert ["--session", "sandboxctl", "server"] in _client_calls(tmp_path)
         assert _load_state(state)["server_running"] is True
         assert any("starting it" in message for message in messages)
 
@@ -259,10 +264,11 @@ class TestEnsureHerdrServer:
         told to start the *cockpit* session's server manually."""
         client, _ = _fake_herdr(tmp_path, monkeypatch, mode="not_running", session="sandboxctl-test")
         monkeypatch.setenv("FAKE_HERDR_SERVER_START_ERROR", "server_start_failed")
+        monkeypatch.setattr(herdr_cockpit, "_SERVER_READY_WAIT_SECONDS", 0.3)
         with pytest.raises(HerdrCockpitError) as excinfo:
             ensure_herdr_server(client)
-        assert "herdr --session sandboxctl-test server start" in str(excinfo.value)
-        assert "herdr --session sandboxctl server start" not in str(excinfo.value)
+        assert "herdr --session sandboxctl-test server" in str(excinfo.value)
+        assert "herdr --session sandboxctl server" not in str(excinfo.value)
 
     def test_default_client_is_bound_to_the_cockpit_session(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -275,15 +281,21 @@ class TestEnsureHerdrServer:
         (bin_dir / "herdr").symlink_to(FAKE_HERDR)
         (bin_dir / "herdr").chmod(0o755)
         monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+        monkeypatch.setattr(
+            herdr,
+            "_spawn_detached",
+            lambda argv: subprocess.run(argv, check=False, capture_output=True),
+        )
         herdr_workspace.default_herdr_client().server_start()
-        assert ["--session", "sandboxctl", "server", "start"] in _client_calls(tmp_path)
+        assert ["--session", "sandboxctl", "server"] in _client_calls(tmp_path)
 
     def test_autostart_failure_is_actionable(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         client, _ = _fake_herdr(tmp_path, monkeypatch, mode="not_running")
         monkeypatch.setenv("FAKE_HERDR_SERVER_START_ERROR", "server_start_failed")
+        monkeypatch.setattr(herdr_cockpit, "_SERVER_READY_WAIT_SECONDS", 0.3)
         with pytest.raises(HerdrCockpitError) as excinfo:
             ensure_herdr_server(client)
-        assert "server_start_failed" in str(excinfo.value)
+        assert "did not come up" in str(excinfo.value)
         assert "start it manually" in str(excinfo.value)
 
     def test_server_that_never_comes_up_is_actionable(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -851,7 +863,7 @@ class TestOpenCli:
 
         assert result.exit_code == 0, result.output
         assert "starting it" in result.output
-        assert ["--session", "sandboxctl", "server", "start"] in _client_calls(tmp_path)
+        assert ["--session", "sandboxctl", "server"] in _client_calls(tmp_path)
 
     def test_failed_autostart_is_an_actionable_error(
         self,
@@ -1191,9 +1203,9 @@ class TestAttachOnOpen:
         assert result.exit_code == 0, result.output
         calls = env.verbs()
         assert ["workspace", "focus", "ws-1"] in calls
-        assert ["attach"] in calls
+        assert [] in calls
         # Attach is the last verb, strictly after the focus.
-        assert calls.index(["workspace", "focus", "ws-1"]) < calls.index(["attach"])
+        assert calls.index(["workspace", "focus", "ws-1"]) < calls.index([])
         assert "Attaching to the cockpit" in result.output
 
     def test_attach_on_open_false_never_attaches(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -345,9 +345,9 @@ class TestOpenHerdrCockpitWorkspace:
 
         calls = _verbs(tmp_path)
         # Launch primitive: workspace create --no-focus --label <name> ...
-        assert ["workspace", "create", "--label", "mybox", "--no-focus", "--json"] in calls
+        assert ["workspace", "create", "--label", "mybox", "--no-focus"] in calls
         # ... pane split --direction right --ratio 0.38 --no-focus ...
-        assert ["pane", "split", "pane-1", "--direction", "right", "--ratio", "0.38", "--no-focus", "--json"] in calls
+        assert ["pane", "split", "pane-1", "--direction", "right", "--ratio", "0.38", "--no-focus"] in calls
         # ... pane run the two commands, agent first, shell second.
         agent_command = ["env", f"{HERDR_AGENT_VAR}={agent}", "sandboxctl", "open", "mybox"]
         flag = AGENT_OPEN_FLAGS[agent]
@@ -505,7 +505,6 @@ class TestOpenHerdrCockpitInPane:
             "--ratio",
             "0.38",
             "--no-focus",
-            "--json",
         ] in calls
         # The busy current pane's command is typed LAST (after the fresh
         # shell pane's): its shell only consumes the line once sandboxctl
@@ -598,7 +597,7 @@ class TestOpenHerdrCockpitInPane:
 
         open_herdr_cockpit("mybox", config, agent="opencode", client=client, inpane=False, echo=lambda message: None)
 
-        assert ["workspace", "create", "--label", "mybox", "--no-focus", "--json"] in _verbs(tmp_path)
+        assert ["workspace", "create", "--label", "mybox", "--no-focus"] in _verbs(tmp_path)
 
     def test_explicit_inpane_override_beats_the_environment(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -691,8 +690,8 @@ class TestOpenCli:
         assert result.exit_code == 0, result.output
         assert "Herdr cockpit for 'mybox' ready" in result.output
         calls = _verbs(tmp_path)
-        assert ["workspace", "create", "--label", "mybox", "--no-focus", "--json"] in calls
-        assert ["pane", "split", "pane-1", "--direction", "right", "--ratio", "0.38", "--no-focus", "--json"] in calls
+        assert ["workspace", "create", "--label", "mybox", "--no-focus"] in calls
+        assert ["pane", "split", "pane-1", "--direction", "right", "--ratio", "0.38", "--no-focus"] in calls
         agent_command = [
             "pane",
             "run",
@@ -932,7 +931,6 @@ class TestOpenCli:
             "--ratio",
             "0.38",
             "--no-focus",
-            "--json",
         ] in calls
         # In-pane: no server gating, no cockpit session, no workspace verbs.
         assert ["--version"] not in raw
@@ -1255,9 +1253,7 @@ class TestHerdrConfigWiring:
         result = runner.invoke(app, ["open", "mybox"])
 
         assert result.exit_code == 0, result.output
-        assert ["pane", "split", "pane-1", "--direction", "right", "--ratio", "0.5", "--no-focus", "--json"] in (
-            env.verbs()
-        )
+        assert ["pane", "split", "pane-1", "--direction", "right", "--ratio", "0.5", "--no-focus"] in (env.verbs())
 
     def test_binary_override_replaces_path_discovery(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """config.herdr.binary points the real default client at fake-herdr —
@@ -1283,7 +1279,7 @@ class TestHerdrConfigWiring:
         raw = [json.loads(line)["argv"] for line in record.read_text().splitlines()]
         assert raw
         assert all(call[0] == str(FAKE_HERDR) for call in raw)
-        assert ["workspace", "create", "--label", "mybox", "--no-focus", "--json"] in _verbs(tmp_path)
+        assert ["workspace", "create", "--label", "mybox", "--no-focus"] in _verbs(tmp_path)
 
     def test_min_version_from_config_gates_availability(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """A raised floor rejects an installed 0.9.5 with the configured value —

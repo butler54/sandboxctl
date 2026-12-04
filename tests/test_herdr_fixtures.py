@@ -5,10 +5,12 @@ parsers** — :class:`~sandboxctl.herdr.CliHerdrClient` methods and their
 consumers in ``herdr_workspace`` / ``herdr_cockpit`` — with a runner that
 answers the fixture text, so a schema-shape drift in herdr (or an edit to
 a fixture) fails *here* instead of in a user session. The guard also pins
-the pane-keyed ``agent list`` shape (the #314 docs render the listing as
-``kind state <workspace>:<pane>``) with both the ``id`` and ``pane``
-tolerances, and checks the fake-herdr script still emits payloads those
-same parsers accept (script ↔ fixture parity).
+the live ``agent list`` shape (``result.agents[]`` keyed ``agent`` /
+``agent_status`` / ``pane_id``) with the older ``kind`` / ``state`` /
+``pane`` and ``id`` tolerances, and checks the fake-herdr script still
+emits payloads those same parsers accept (script ↔ fixture parity). It
+also pins the 0.9.5 ``--json`` acceptance surface: only ``status server``,
+``server agent-manifests``, and ``agent explain`` accept the flag (#360).
 
 Nothing here needs a real herdr binary: the default ``uv run pytest``
 stays herdr-free; live validation is the opt-in ``herdr_live`` marker in
@@ -129,15 +131,14 @@ class TestWorkspaceShapes:
         assert herdr_workspace._pane_ids(payload) == ["pane-1"]
 
     def test_workspace_get_envelope(self) -> None:
-        client = _client_returning(_fixture_text("workspace-get.json"))
+        client = _routing_client(
+            {
+                ("workspace", "get", "ws-7f3a2b"): (_fixture_text("workspace-get.json"), 0, ""),
+                ("pane", "list", "ws-7f3a2b"): (_fixture_text("pane-list.json"), 0, ""),
+            }
+        )
         payload = client.workspace_get("ws-7f3a2b")
         assert payload["id"] == "ws-7f3a2b"
-        assert herdr_workspace._pane_ids(payload) == ["pane-1", "pane-2"]
-
-    def test_workspace_split_envelope(self) -> None:
-        client = _client_returning(_fixture_text("workspace-split.json"))
-        payload = client.workspace_split("ws-7f3a2b")
-        assert isinstance(payload["pane"], str) and payload["pane"]
         assert herdr_workspace._pane_ids(payload) == ["pane-1", "pane-2"]
 
     def test_pane_split_envelope_feeds_the_cockpit_split(self) -> None:
@@ -151,6 +152,7 @@ class TestWorkspaceShapes:
         client = _routing_client(
             {
                 ("workspace", "get", "ws-7f3a2b"): (_fixture_text("workspace-get.json"), 0, ""),
+                ("pane", "list", "ws-7f3a2b"): (_fixture_text("pane-list.json"), 0, ""),
                 ("pane", "process-info", "pane-1"): (_fixture_text("pane-process-info.json"), 0, ""),
                 ("pane", "process-info", "pane-2"): (_fixture_text("pane-process-info-dead.json"), 0, ""),
             }
@@ -176,7 +178,7 @@ class TestProcessInfoShapes:
         client = _client_returning(_fixture_text("pane-process-info.json"))
         assert client.pane_process_info("pane-1") == PaneProcessInfo(pane="pane-1", alive=True, pid=4821)
 
-    def test_dead_fixture_parses_with_null_process(self) -> None:
+    def test_dead_fixture_parses_without_foreground_processes(self) -> None:
         client = _client_returning(_fixture_text("pane-process-info-dead.json"))
         assert client.pane_process_info("pane-2") == PaneProcessInfo(pane="pane-2", alive=False, pid=None)
 
@@ -184,35 +186,35 @@ class TestProcessInfoShapes:
 class TestAgentShapes:
     """The #316 agent-detection payloads carry the fields doctor reports."""
 
-    def test_agent_list_fixture_is_pane_keyed(self) -> None:
+    def test_agent_list_fixture_is_live_shaped(self) -> None:
         client = _client_returning(_fixture_text("agent-list.json"))
         entries = client.agent_list()
         assert [(entry.pane, entry.kind, entry.state) for entry in entries] == [
             ("w1:p1", "pi", "idle"),
             ("w2:p1", "opencode", "confirmed"),
         ]
-        # The doc-derived keying is the pane (``kind state <ws>:<pane>``):
-        # every shipped entry carries one, and the key prefers it.
+        # Live 0.9.5 keying is ``pane_id`` (``result.agents[]``): every
+        # shipped entry carries a pane, and the key prefers it.
         assert all(entry.pane for entry in entries)
         assert all(entry.key == entry.pane for entry in entries)
 
     def test_agent_get_fixture_parses(self) -> None:
         client = _client_returning(_fixture_text("agent-get.json"))
-        assert client.agent_get("pane-1") == AgentDetection(
-            pane="pane-1",
-            agent_id="ag-1",
+        assert client.agent_get("w1:p1") == AgentDetection(
+            pane="w1:p1",
+            agent_id=None,
             kind="pi",
-            state="confirmed",
-            manifest_source="builtin",
-            manifest_version="2026.10.01.1",
+            state="idle",
+            manifest_source=None,
+            manifest_version=None,
         )
 
     def test_agent_explain_fixture_parses(self) -> None:
         client = _client_returning(_fixture_text("agent-explain.json"))
         explanation = client.agent_explain("pane-1")
-        assert explanation.agent_id == "ag-1"
-        assert isinstance(explanation.conclusion, str) and explanation.conclusion
-        assert len(explanation.steps) == 3
+        assert explanation.agent_id is None
+        assert "state idle" in (explanation.conclusion or "")
+        assert explanation.steps == ("rule pi-idle matched",)
         assert all(isinstance(step, str) for step in explanation.steps)
 
     def test_agent_manifests_fixture_covers_supported_agents(self) -> None:
@@ -312,7 +314,7 @@ class TestFakeHerdrEmission:
         entries = client.agent_list()
         assert [(entry.pane, entry.kind) for entry in entries] == [("w1:p1", "pi"), ("w2:p1", "opencode")]
         assert client.agent_get("pane-1").kind == "pi"
-        assert client.agent_explain("pane-1").agent_id == "ag-1"
+        assert "state idle" in (client.agent_explain("pane-1").conclusion or "")
         assert {manifest.kind for manifest in client.agent_manifests()} >= set(SUPPORTED_AGENTS)
 
     def test_payload_free_verbs_answer_empty_payloads(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -323,6 +325,78 @@ class TestFakeHerdrEmission:
         assert client.workspace_focus("ws-7f3a2b") == 0
         assert client.pane_run("pane-1", ["env", "HERDR_AGENT=pi", "sandboxctl", "open", "mybox"]) == 0
         assert client.attach() == 0
+
+
+class TestJsonFlagAcceptance:
+    """0.9.5 accepts ``--json`` only on three verbs.
+
+    #360: ``status server``, ``server agent-manifests``, and ``agent
+    explain`` take the flag (``agent explain`` needs it for JSON — its
+    default output is human-readable text). Every other envelope verb
+    prints JSON by default and exits 2 with ``unknown option: --json``.
+    The fixture must reject the same flags so a re-introduced ``--json``
+    fails the default suite instead of a live run.
+    """
+
+    #: Verbs whose envelopes are printed without ``--json`` in 0.9.5.
+    REJECTED = [
+        ["workspace", "create", "--label", "cockpit", "--no-focus"],
+        ["workspace", "get", "ws-1"],
+        ["pane", "split", "pane-1", "--direction", "right", "--ratio", "0.38", "--no-focus"],
+        ["pane", "process-info", "pane-1"],
+        ["agent", "list"],
+        ["agent", "get", "pane-1"],
+    ]
+
+    @staticmethod
+    def _run(monkeypatch: pytest.MonkeyPatch, *words: str) -> subprocess.CompletedProcess[str]:
+        monkeypatch.delenv("FAKE_HERDR_STATE", raising=False)
+        monkeypatch.setenv("FAKE_HERDR_VERSION", "0.9.5")
+        return subprocess.run(
+            [str(FAKE_HERDR), *words],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    @pytest.mark.parametrize("words", REJECTED)
+    def test_rejected_verbs_fail_on_json(self, monkeypatch: pytest.MonkeyPatch, words: list[str]) -> None:
+        result = self._run(monkeypatch, *words, "--json")
+        assert result.returncode == 2
+        assert "unknown option: --json" in result.stderr
+
+    @pytest.mark.parametrize(
+        "words",
+        [
+            ["status", "server", "--json"],
+            ["server", "agent-manifests", "--json"],
+            ["agent", "explain", "pane-1", "--json"],
+        ],
+    )
+    def test_accepted_verbs_still_take_json(self, monkeypatch: pytest.MonkeyPatch, words: list[str]) -> None:
+        assert self._run(monkeypatch, *words).returncode == 0
+
+    def test_pane_commands_may_contain_json(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Words after ``--`` belong to the pane command, not herdr's parser.
+        result = self._run(monkeypatch, "pane", "run", "pane-1", "--", "echo", "--json")
+        assert result.returncode == 0
+
+    def test_json_as_an_option_value_is_not_a_flag(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # ``--text --json`` is one option/value pair, not an unknown flag.
+        result = self._run(monkeypatch, "send-text", "pane-1", "--text", "--json")
+        assert result.returncode == 0
+
+    def test_absent_workspace_split_is_unrecognized(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # 0.9.5 has no `workspace split`; the fake must not pretend otherwise.
+        result = self._run(monkeypatch, "workspace", "split", "ws-1", "--direction", "down")
+        assert result.returncode == 2
+        assert "unrecognized invocation" in result.stderr
+
+    def test_positional_process_info_is_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # 0.9.5 requires `--pane <id>`; a positional target is an unknown option.
+        result = self._run(monkeypatch, "pane", "process-info", "pane-1")
+        assert result.returncode == 2
+        assert "unknown option: pane-1" in result.stderr
 
 
 class TestBedOfFixtures:

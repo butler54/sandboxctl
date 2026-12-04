@@ -654,6 +654,7 @@ class TestLiveHerdrSmoke:
                 live_sandbox,
                 config,
                 agent=agent,
+                inpane=False,
                 attach_on_open=False,
                 client=live_server,
                 echo=print,

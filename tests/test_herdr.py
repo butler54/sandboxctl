@@ -258,14 +258,14 @@ class TestLayoutCommands:
         payload = client.workspace_create("cockpit")
         assert payload["name"] == "cockpit"
         assert payload["panes"][0]["id"] == "pane-1"
-        assert calls == [["herdr", "workspace", "create", "--label", "cockpit", "--json"]]
+        assert calls == [["herdr", "workspace", "create", "--label", "cockpit"]]
 
     def test_workspace_create_no_focus(self) -> None:
         """#314: the cockpit creates unfocused so both panes exist first."""
         calls: list[list[str]] = []
         client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("workspace-create.json"), calls=calls))
         client.workspace_create("cockpit", no_focus=True)
-        assert calls == [["herdr", "workspace", "create", "--label", "cockpit", "--no-focus", "--json"]]
+        assert calls == [["herdr", "workspace", "create", "--label", "cockpit", "--no-focus"]]
 
     def test_pane_split(self) -> None:
         """#314: the cockpit's 2-pane layout primitive."""
@@ -274,17 +274,41 @@ class TestLayoutCommands:
         payload = client.pane_split("pane-1", direction="right", ratio=0.38, no_focus=True)
         assert payload["pane"] == "pane-2"
         assert payload["source"] == "pane-1"
-        assert calls == [
-            ["herdr", "pane", "split", "pane-1", "--direction", "right", "--ratio", "0.38", "--no-focus", "--json"]
-        ]
+        assert calls == [["herdr", "pane", "split", "pane-1", "--direction", "right", "--ratio", "0.38", "--no-focus"]]
 
     def test_pane_split_current(self) -> None:
         calls: list[list[str]] = []
-        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("pane-split.json"), calls=calls))
+
+        def run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            calls.append(list(argv))
+            stdout = (
+                _fixture("pane-current.json") if list(argv[1:3]) == ["pane", "current"] else _fixture("pane-split.json")
+            )
+            return subprocess.CompletedProcess(list(argv), 0, stdout, "")
+
+        client = CliHerdrClient(runner=run)
         payload = client.pane_split(current=True)
         assert payload["pane"] == "pane-2"
+        assert payload["source"] == "pane-1"
         assert calls == [
-            ["herdr", "pane", "split", "--current", "--direction", "right", "--ratio", "0.38", "--no-focus", "--json"]
+            ["herdr", "pane", "current"],
+            ["herdr", "pane", "split", "--current", "--direction", "right", "--ratio", "0.38", "--no-focus"],
+        ]
+
+    def test_pane_split_current_prefers_herdr_pane_id(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The in-pane flow has HERDR_PANE_ID; use it instead of a TOCTOU lookup."""
+        monkeypatch.setenv("HERDR_PANE_ID", "pane-9")
+        calls: list[list[str]] = []
+
+        def run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(list(argv), 0, _fixture("pane-split.json"), "")
+
+        client = CliHerdrClient(runner=run)
+        payload = client.pane_split(current=True)
+        assert payload["source"] == "pane-9"
+        assert calls == [
+            ["herdr", "pane", "split", "--current", "--direction", "right", "--ratio", "0.38", "--no-focus"]
         ]
 
     def test_pane_split_needs_exactly_one_target(self) -> None:
@@ -306,26 +330,74 @@ class TestLayoutCommands:
         ratios = [call[call.index("--ratio") + 1] for call in calls]
         assert ratios == ["0.333333", "0.5", "0.38"]
 
-    def test_workspace_split(self) -> None:
-        calls: list[list[str]] = []
-        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("workspace-split.json"), calls=calls))
-        payload = client.workspace_split("cockpit", direction="down")
-        assert payload["pane"] == "pane-2"
-        assert calls == [["herdr", "workspace", "split", "cockpit", "--direction", "down", "--json"]]
-
     def test_workspace_get(self) -> None:
         calls: list[list[str]] = []
-        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("workspace-get.json"), calls=calls))
+
+        def run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            calls.append(list(argv))
+            stdout = (
+                _fixture("workspace-get.json")
+                if list(argv[1:3]) == ["workspace", "get"]
+                else _fixture("pane-list.json")
+            )
+            return subprocess.CompletedProcess(list(argv), 0, stdout, "")
+
+        client = CliHerdrClient(runner=run)
         payload = client.workspace_get("ws-7f3a2b")
         assert payload["id"] == "ws-7f3a2b"
         assert [pane["id"] for pane in payload["panes"]] == ["pane-1", "pane-2"]
-        assert calls == [["herdr", "workspace", "get", "ws-7f3a2b", "--json"]]
+        assert calls == [
+            ["herdr", "workspace", "get", "ws-7f3a2b"],
+            ["herdr", "pane", "list", "--workspace", "ws-7f3a2b"],
+        ]
 
     def test_workspace_get_not_found_raises(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stderr=_fixture("error-workspace-not-found.json"), returncode=1))
         with pytest.raises(herdr.HerdrError) as excinfo:
             client.workspace_get("ws-7f3a2b")
         assert excinfo.value.code == "workspace_not_found"
+
+    def test_workspace_get_pane_list_workspace_not_found_raises(self) -> None:
+        def run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            if list(argv[1:3]) == ["workspace", "get"]:
+                return subprocess.CompletedProcess(list(argv), 0, _fixture("workspace-get.json"), "")
+            return subprocess.CompletedProcess(list(argv), 1, "", _fixture("error-workspace-not-found.json"))
+
+        client = CliHerdrClient(runner=run)
+        with pytest.raises(herdr.HerdrError) as excinfo:
+            client.workspace_get("ws-7f3a2b")
+        assert excinfo.value.code == "workspace_not_found"
+
+    def test_workspace_get_empty_pane_list_with_positive_count_is_unparsable(self) -> None:
+        def run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            if list(argv[1:3]) == ["workspace", "get"]:
+                return subprocess.CompletedProcess(list(argv), 0, _fixture("workspace-get.json"), "")
+            return subprocess.CompletedProcess(list(argv), 0, json.dumps({"panes": []}), "")
+
+        client = CliHerdrClient(runner=run)
+        with pytest.raises(herdr.HerdrUnparsableOutputError):
+            client.workspace_get("ws-7f3a2b")
+
+    def test_workspace_get_non_object_pane_is_unparsable(self) -> None:
+        def run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            if list(argv[1:3]) == ["workspace", "get"]:
+                return subprocess.CompletedProcess(list(argv), 0, _fixture("workspace-get.json"), "")
+            return subprocess.CompletedProcess(list(argv), 0, json.dumps({"panes": ["pane-1"]}), "")
+
+        client = CliHerdrClient(runner=run)
+        with pytest.raises(herdr.HerdrUnparsableOutputError):
+            client.workspace_get("ws-7f3a2b")
+
+    def test_workspace_create_missing_root_pane_is_unparsable(self) -> None:
+        payload = {
+            "result": {
+                "type": "workspace_created",
+                "workspace": {"workspace_id": "ws-1", "label": "x", "pane_count": 1},
+            }
+        }
+        client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps(payload)))
+        with pytest.raises(herdr.HerdrUnparsableOutputError):
+            client.workspace_create("x")
 
     def test_workspace_error_envelope_raises(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stderr=_fixture("error-server-not-running.json"), returncode=1))
@@ -401,13 +473,26 @@ class TestWorkspaceLifecycleVerbs:
         client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("pane-process-info.json"), calls=calls))
         info = client.pane_process_info("pane-1")
         assert info == herdr.PaneProcessInfo(pane="pane-1", alive=True, pid=4821)
-        assert calls == [["herdr", "pane", "process-info", "pane-1", "--json"]]
+        assert calls == [["herdr", "pane", "process-info", "--pane", "pane-1"]]
 
     def test_pane_process_info_dead_has_no_pid(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("pane-process-info-dead.json")))
         info = client.pane_process_info("pane-2")
         assert info.alive is False
         assert info.pid is None
+
+    def test_pane_process_info_pid_falls_back_to_shell_pid(self) -> None:
+        payload = {
+            "process_info": {
+                "pane_id": "pane-1",
+                "shell_pid": 99,
+                "foreground_processes": [{"name": "sh"}],
+            }
+        }
+        client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps(payload)))
+        info = client.pane_process_info("pane-1")
+        assert info.alive is True
+        assert info.pid == 99
 
     def test_pane_process_info_missing_fields_is_unparsable(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps({"pane": "pane-1"})))
@@ -507,17 +592,32 @@ class TestAgentVerbs:
         # The raw payload never enters the message (secrets, #316 review).
         assert "stuff" not in excinfo.value.message
 
-    def test_agent_get_parses_manifest_and_state(self) -> None:
+    def test_agent_get_parses_the_live_wrapped_shape(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("agent-get.json")))
         detection = client.agent_get("pane-1")
         assert detection == herdr.AgentDetection(
-            pane="pane-1",
-            agent_id="ag-1",
+            pane="w1:p1",
+            agent_id=None,
             kind="pi",
-            state="confirmed",
-            manifest_source="builtin",
-            manifest_version="2026.10.01.1",
+            state="idle",
+            manifest_source=None,
+            manifest_version=None,
         )
+
+    def test_agent_get_parses_a_flat_manifest_shape(self) -> None:
+        payload = {
+            "id": "ag-1",
+            "pane": "pane-1",
+            "kind": "pi",
+            "state": "confirmed",
+            "manifest": {"source": "builtin", "version": "2026.10.01.1"},
+        }
+        client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps(payload)))
+        detection = client.agent_get("pane-1")
+        assert detection.agent_id == "ag-1"
+        assert detection.state == "confirmed"
+        assert detection.manifest_source == "builtin"
+        assert detection.manifest_version == "2026.10.01.1"
 
     def test_agent_get_pane_only_key_echo(self) -> None:
         """The doc-derived shape echoes the pane and no agent id."""
@@ -557,13 +657,46 @@ class TestAgentVerbs:
         assert "sk-live-xyz" not in excinfo.value.message
         assert "api_key" not in excinfo.value.message
 
-    def test_agent_explain_parses_conclusion_and_steps(self) -> None:
+    def test_agent_explain_parses_the_live_shape(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("agent-explain.json")))
         explanation = client.agent_explain("pane-1")
+        assert explanation.agent_id is None
+        assert "state idle" in (explanation.conclusion or "")
+        assert "manifest builtin 2026.10.01.1" in (explanation.conclusion or "")
+        assert explanation.steps == ("rule pi-idle matched",)
+
+    def test_agent_explain_without_recognizable_fields_is_unparsable(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps({"foo": "bar"})))
+        with pytest.raises(herdr.HerdrUnparsableOutputError) as excinfo:
+            client.agent_explain("pane-1")
+        assert "foo" not in excinfo.value.message
+
+    def test_agent_explain_only_evaluated_rules(self) -> None:
+        payload = {"evaluated_rules": [{"id": "r1", "matched": True}, {"id": "r2", "matched": False}]}
+        client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps(payload)))
+        explanation = client.agent_explain("pane-1")
+        assert explanation.conclusion is None
+        assert explanation.steps == ("rule r1 matched",)
+
+    def test_agent_explain_only_steps(self) -> None:
+        payload = {"id": "ag-1", "steps": ["a", "b"]}
+        client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps(payload)))
+        explanation = client.agent_explain("pane-1")
         assert explanation.agent_id == "ag-1"
-        assert "confirmed" in (explanation.conclusion or "")
-        assert len(explanation.steps) == 3
-        assert all(isinstance(step, str) for step in explanation.steps)
+        assert explanation.conclusion is None
+        assert explanation.steps == ("a", "b")
+
+    def test_agent_explain_parses_a_flat_conclusion_and_steps(self) -> None:
+        payload = {
+            "id": "ag-1",
+            "conclusion": "confirmed: foreground process matched the pi manifest probe",
+            "steps": ["started", "matched"],
+        }
+        client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps(payload)))
+        explanation = client.agent_explain("pane-1")
+        assert explanation.agent_id == "ag-1"
+        assert "manifest probe" in (explanation.conclusion or "")
+        assert explanation.steps == ("started", "matched")
 
     def test_agent_explain_non_string_steps_is_unparsable(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout='{"id": "ag-1", "steps": [1, 2]}\n'))
@@ -597,7 +730,8 @@ class TestAgentVerbs:
 
         def _dispatching_runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
             calls.append(list(argv))
-            # argv: [herdr, --session, NAME, <verb...>, --json]
+            # argv: [herdr, --session, NAME, <verb...>]; --json only on
+            # status server / server agent-manifests / agent explain (#360)
             for prefix, stdout in payloads.items():
                 if list(argv[3 : 3 + len(prefix)]) == list(prefix):
                     return subprocess.CompletedProcess(list(argv), 0, stdout, "")
@@ -609,8 +743,8 @@ class TestAgentVerbs:
         client.agent_explain("pane-1")
         client.agent_manifests()
         assert calls == [
-            ["herdr", "--session", "sandboxctl", "agent", "list", "--json"],
-            ["herdr", "--session", "sandboxctl", "agent", "get", "pane-1", "--json"],
+            ["herdr", "--session", "sandboxctl", "agent", "list"],
+            ["herdr", "--session", "sandboxctl", "agent", "get", "pane-1"],
             ["herdr", "--session", "sandboxctl", "agent", "explain", "pane-1", "--json"],
             ["herdr", "--session", "sandboxctl", "server", "agent-manifests", "--json"],
         ]
@@ -621,11 +755,11 @@ class TestAgentVerbs:
         client = CliHerdrClient(binary=str(FAKE_HERDR), session="sandboxctl")
         assert len(client.agent_list()) == 2
         assert client.agent_get("ag-1").kind == "pi"
-        assert client.agent_explain("ag-1").agent_id == "ag-1"
+        assert "state idle" in (client.agent_explain("ag-1").conclusion or "")
         assert {m.kind for m in client.agent_manifests()} >= {"pi", "opencode"}
         assert _invocations(record) == [
-            [str(FAKE_HERDR), "--session", "sandboxctl", "agent", "list", "--json"],
-            [str(FAKE_HERDR), "--session", "sandboxctl", "agent", "get", "ag-1", "--json"],
+            [str(FAKE_HERDR), "--session", "sandboxctl", "agent", "list"],
+            [str(FAKE_HERDR), "--session", "sandboxctl", "agent", "get", "ag-1"],
             [str(FAKE_HERDR), "--session", "sandboxctl", "agent", "explain", "ag-1", "--json"],
             [str(FAKE_HERDR), "--session", "sandboxctl", "server", "agent-manifests", "--json"],
         ]

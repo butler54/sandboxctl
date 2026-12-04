@@ -1758,7 +1758,7 @@ def _herdr_agent_details(
     passes through :func:`sandboxctl.redaction.redact_text`: the explain
     trail may echo pane process argv/env.
     """
-    from sandboxctl.herdr import AGENT_NOT_FOUND, HerdrError
+    from sandboxctl.herdr import AGENT_NOT_FOUND, HERDR_UNEXPECTED_FAILURE, HerdrError
     from sandboxctl.redaction import redact_text
 
     key = entry.key
@@ -1776,25 +1776,32 @@ def _herdr_agent_details(
                 f"({exc.code}: {redact_text(exc.message)})",
             )
         ]
+    explanation = None
+    explain_error = None
+    try:
+        explanation = client.agent_explain(key)
+    except HerdrError as exc:
+        explain_error = exc
     kind = detection.kind or "unknown kind"
     state = detection.state or "unknown state"
-    manifest = (
-        " ".join(part for part in (detection.manifest_source, detection.manifest_version) if part) or "manifest unknown"
-    )
+    # Live `agent get` (AgentInfo) carries no manifest; the explain object
+    # does, so use it as the fallback instead of reporting "unknown".
+    manifest_source = detection.manifest_source or (explanation.manifest_source if explanation is not None else None)
+    manifest_version = detection.manifest_version or (explanation.manifest_version if explanation is not None else None)
+    manifest = " ".join(part for part in (manifest_source, manifest_version) if part) or "manifest unknown"
     lines = [
         HerdrDoctorLine(
             "ok",
             redact_text(f"{sandbox_name} pane {pane_id}: agent {kind} (state: {state}, manifest: {manifest})"),
         )
     ]
-    try:
-        explanation = client.agent_explain(key)
-    except HerdrError as exc:
+    if explanation is None:
+        code = explain_error.code if explain_error is not None else HERDR_UNEXPECTED_FAILURE
+        message = explain_error.message if explain_error is not None else "no explanation"
         lines.append(
             HerdrDoctorLine(
                 "warn",
-                f"{sandbox_name} pane {pane_id}: agent explanation unavailable "
-                f"({exc.code}: {redact_text(exc.message)})",
+                f"{sandbox_name} pane {pane_id}: agent explanation unavailable ({code}: {redact_text(message)})",
             )
         )
         return lines

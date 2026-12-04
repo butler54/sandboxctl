@@ -17,3 +17,8 @@ def _default_cli_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     ``monkeypatch`` — which overrides this fixture's value.
     """
     monkeypatch.setenv("SANDBOXCTL_OPENSHELL_BACKEND", "cli")
+    # Running the suite from inside a herdr pane must not change behavior:
+    # the in-pane flow is opt-in via HERDR_ENV, and its HERDR_PANE_ID must
+    # not leak into pane_split(current=True) tests (#360 review).
+    monkeypatch.delenv("HERDR_ENV", raising=False)
+    monkeypatch.delenv("HERDR_PANE_ID", raising=False)

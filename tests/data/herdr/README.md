@@ -8,9 +8,20 @@ the documented envelope/payload-free split between layout and pane verbs)
 plus the Herdr TUI docs. They exist so the default `uv run pytest` never
 needs the `herdr` binary installed.
 
+The #360 tagged-response fixtures (`workspace-create/get`, `pane-*`,
+`agent-get/explain`) are derived from the herdr v0.9.5 **source**
+(`src/api/schema/*.rs`, `src/app/api/*.rs`) because the test server was
+down during capture; the opt-in live smoke is the final confirmation.
+
 Deliberately include unknown/extra fields (`pid`, `hint`, `retryable`, ...)
 so the client's "tolerate schema growth, require only consumed fields"
 contract is exercised on every read.
+
+herdr 0.9.5 accepts `--json` only on `status server`,
+`server agent-manifests`, and `agent explain` (whose default output is
+human-readable text). Every other verb prints its JSON envelope by default
+and rejects the flag (exit 2, `unknown option: --json`). The fake mirrors
+that surface so the fixture catches a re-introduced flag (#360).
 
 | Fixture | Shape |
 | --- | --- |
@@ -18,17 +29,18 @@ contract is exercised on every read.
 | `status-server-not-running.json` | `status server --json` on a cold machine (exit 0) |
 | `status-server-binary-stale.json` | tolerated `server_binary_stale` state |
 | `error-server-not-running.json` | stderr JSON error envelope (exit 1) |
-| `workspace-create.json` | layout envelope for `workspace create` |
-| `workspace-split.json` | layout envelope for `workspace split` |
-| `pane-split.json` | layout envelope for `pane split` (#314) |
-| `workspace-get.json` | layout envelope for `workspace get` (#315) |
-| `pane-process-info.json` | liveness payload for a live pane (#315) |
-| `pane-process-info-dead.json` | liveness payload for a dead pane (#315) |
+| `workspace-create.json` | 0.9.5-source `workspace create` envelope (`result.workspace_created` + `root_pane`, #360) |
+| `pane-split.json` | 0.9.5-source `pane split` envelope (`result.pane_info`, #360) |
+| `workspace-get.json` | 0.9.5-source `workspace get` envelope (`result.workspace_info`, #360) |
+| `pane-list.json` | 0.9.5-source `pane list --workspace` envelope (`result.pane_list`, #360) |
+| `pane-current.json` | 0.9.5-source `pane current` envelope (`result.pane_current`, #360) |
+| `pane-process-info.json` | 0.9.5-source `pane process-info --pane <id>` envelope (`result.process_info.foreground_processes`, #360) |
+| `pane-process-info-dead.json` | dead pane: `result.process_info` with no `foreground_processes` (#360) |
 | `error-workspace-not-found.json` | stderr envelope for a missing workspace (#315) |
 | `error-pane-not-found.json` | stderr envelope for a missing pane (#315) |
 | `agent-list.json` | live 0.9.5 `agent list` envelope (`result.agents[]` with `agent`/`agent_status`/`pane_id`, #356) |
-| `agent-get.json` | detection facts for `agent get <pane>` (#316; `id` echo tolerated) |
-| `agent-explain.json` | detection trail for `agent explain <pane>` (#316) |
+| `agent-get.json` | 0.9.5-source `agent get` envelope (`result.agent` with `agent`/`agent_status`/`pane_id`, #360) |
+| `agent-explain.json` | 0.9.5-source `agent explain --json` explain object (no envelope, #360) |
 | `agent-manifests.json` | the server's detection-manifest kinds (#316) |
 | `error-agent-not-found.json` | stderr envelope for a pane with no detected agent (#316) |
 
@@ -54,9 +66,9 @@ named session (`herdr --session <name>`) for isolation.
 fixture here through the client's real parsers (`CliHerdrClient` and its
 consumers), so an edit that drifts a fixture's shape — or a herdr schema
 change once fixtures are recaptured from a live binary — fails that test
-instead of a user session. It also pins the pane-keyed `agent list` shape
-(the #314 docs render the listing as `kind state <ws>:<pane>`) with both
-the `id` and `pane` tolerances, and checks this script's emissions still
-parse (script ↔ fixture parity). The opt-in live smoke itself lives in
-`tests/test_herdr_live.py` behind `SANDBOXCTL_HERDR_LIVE=1` (see
-docs/commands/herdr.md#live-smoke-tests).
+instead of a user session. It also pins the live `agent list` shape
+(`result.agents[]` keyed `agent`/`agent_status`/`pane_id`) with the older
+`kind`/`state`/`pane` and `id` tolerances, and checks this script's
+emissions still parse (script ↔ fixture parity). The opt-in live smoke
+itself lives in `tests/test_herdr_live.py` behind
+`SANDBOXCTL_HERDR_LIVE=1` (see docs/commands/herdr.md#live-smoke-tests).

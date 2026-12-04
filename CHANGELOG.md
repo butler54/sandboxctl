@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v2.13.1 (2026-12-04)
+
+### Bug Fixes
+
+- **provider**: Non-destructive adoption for pre-record sandboxes
+  ([`59ddf68`](https://github.com/butler54/sandboxctl/commit/59ddf684e0ca364a2b2c4ea91a6a29ec9b2e8f00))
+
+### Testing
+
+- **herdr**: Fixtures guard and opt-in live smoke marker
+  ([`bb73dce`](https://github.com/butler54/sandboxctl/commit/bb73dcecc21fbb65af504d17ed25aeb385177b50))
+
+
 ## v2.13.0 (2026-12-03)
 
 ### Features

@@ -1,0 +1,1 @@
+Error: provider 'github' is attached to sandbox(es): aicoe, coco, docs, fw, osac, sandboxctl

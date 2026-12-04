@@ -1,0 +1,7 @@
+{
+  "sandboxes": [
+    {"name": "fw", "phase": "Ready"},
+    {"name": "sandboxctl", "phase": "Ready"}
+  ],
+  "next_page_token": ""
+}

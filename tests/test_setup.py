@@ -11,7 +11,9 @@ from typer.testing import CliRunner
 
 from sandboxctl.bundled_profiles import PROFILES
 from sandboxctl.cli import app
-from sandboxctl.openshell import SandboxError
+from sandboxctl.openshell import PROVIDER_IDENTITY_LABEL, ProviderPinnedError, SandboxError
+from sandboxctl.provider_adoption import trusted_digest
+from sandboxctl.provider_profiles import GITHUB_PROFILE
 from sandboxctl.setup_cmd import (
     _check_prerequisites,
     _install_bundled_skills,
@@ -243,11 +245,13 @@ class TestRestartCommand:
     def test_restart_confirmation_abort(self) -> None:
         cfg = MagicMock()
         prof = MagicMock()
+        prof.gateway = None
 
         with (
             patch("sandboxctl.cli.load_config", return_value=cfg),
             patch("sandboxctl.profile.load_profile", return_value=prof),
             patch("sandboxctl.create.osh.ssh_alias_ambiguity", return_value=None),
+            patch("sandboxctl.create.preflight_providers"),
             patch("sandboxctl.openshell.sandbox_delete") as mock_delete,
         ):
             result = runner.invoke(app, ["restart", "mybox"], input="n\n")
@@ -257,11 +261,13 @@ class TestRestartCommand:
     def test_restart_yes_flag(self) -> None:
         cfg = MagicMock()
         prof = MagicMock()
+        prof.gateway = None
 
         with (
             patch("sandboxctl.cli.load_config", return_value=cfg),
             patch("sandboxctl.profile.load_profile", return_value=prof),
             patch("sandboxctl.create.osh.ssh_alias_ambiguity", return_value=None),
+            patch("sandboxctl.create.preflight_providers"),
             patch("sandboxctl.openshell.sandbox_delete") as mock_delete,
             patch("sandboxctl.openshell.sandbox_wait_deleted"),
             patch("sandboxctl.create.create_sandbox") as mock_create,
@@ -301,11 +307,13 @@ class TestRestartCommand:
     def test_restart_failed_delete_does_not_recreate(self) -> None:
         cfg = MagicMock()
         prof = MagicMock()
+        prof.gateway = None
 
         with (
             patch("sandboxctl.cli.load_config", return_value=cfg),
             patch("sandboxctl.profile.load_profile", return_value=prof),
             patch("sandboxctl.create.osh.ssh_alias_ambiguity", return_value=None),
+            patch("sandboxctl.create.preflight_providers"),
             patch(
                 "sandboxctl.openshell.sandbox_delete",
                 side_effect=SandboxError("sandbox delete failed (exit 1): gateway unavailable"),
@@ -400,7 +408,6 @@ class TestSetupProviders:
             patch("sandboxctl.setup_cmd.settings_set"),
             patch("sandboxctl.setup_cmd.verify_provider_reuse", return_value=False),
             patch("sandboxctl.setup_cmd.provider_create") as mock_create,
-            patch("sandboxctl.setup_cmd.provider_delete"),
             patch("sandboxctl.setup_cmd.provider_profile_import") as mock_import,
         ):
             _setup_providers(config, "token")
@@ -408,4 +415,124 @@ class TestSetupProviders:
         profile_path = mock_import.call_args[0][0]
         assert mock_import.call_args[0][1] == "github"
         assert "id: github" in profile_path.read_text()
-        mock_create.assert_called_once_with("github", "github", "GITHUB_TOKEN=token", identity=ANY)
+        mock_create.assert_called_once_with("github", "github", "GITHUB_TOKEN=token", identity=ANY, adoption=ANY)
+
+
+class TestSetupProviderAdoption:
+    """#357 review: plain `sandboxctl setup` adopts pre-label providers too.
+
+    The adoption context must be wired through ``verify_provider_reuse`` and
+    ``provider_create``, and a verified provider must be reused in place
+    (credential update, no delete/recreate) exactly like the create path.
+    """
+
+    def _github_config(self, tmp_path: Path) -> MagicMock:
+        return MagicMock(config_dir=tmp_path, providers=MagicMock(vertex_project_id=""))
+
+    def _pre_label_provider(self) -> dict:
+        """A pre-2.x github provider: correct fields, no identity label."""
+        return {
+            "name": "github",
+            "type": "github",
+            "credential_keys": ["GITHUB_TOKEN"],
+            "config_keys": [],
+        }
+
+    def test_pre_label_provider_is_adopted_and_reused_in_place(self, tmp_path: Path) -> None:
+        """A matching pre-2.x provider is adopted by plain setup, not deleted."""
+        from sandboxctl.openshell import provider_identity_from_profile
+
+        config = self._github_config(tmp_path)
+        identity = provider_identity_from_profile("github", ("GITHUB_TOKEN",), GITHUB_PROFILE)
+        with (
+            patch("sandboxctl.setup_cmd.settings_set"),
+            patch(
+                "sandboxctl.openshell._lookup_existing_provider",
+                return_value=self._pre_label_provider(),
+            ),
+            # The live profile export verifies the endpoints.
+            patch(
+                "sandboxctl.openshell._run",
+                return_value=MagicMock(returncode=0, stdout=GITHUB_PROFILE, stderr=""),
+            ) as mock_run,
+            patch("sandboxctl.setup_cmd.provider_profile_import"),
+            patch("sandboxctl.setup_cmd.provider_create") as mock_create,
+            patch("sandboxctl.setup_cmd.provider_update_credential") as mock_update,
+        ):
+            _setup_providers(config, "token")
+
+        # Reused in place: no delete/recreate, the current token is pushed.
+        mock_create.assert_not_called()
+        mock_update.assert_called_once_with("github", "GITHUB_TOKEN=token")
+        assert not any("delete" in call.args[0] for call in mock_run.call_args_list)
+        # The verified identity was recorded locally as adoption evidence.
+        assert trusted_digest(config, None, "github") == identity.digest()
+
+    def test_adoption_context_is_passed_to_verification_and_create(self, tmp_path: Path) -> None:
+        """Removing the adoption wiring must fail this test, not silently #357."""
+        config = self._github_config(tmp_path)
+        with (
+            patch("sandboxctl.setup_cmd.settings_set"),
+            patch("sandboxctl.setup_cmd.verify_provider_reuse", return_value=False) as mock_verify,
+            patch("sandboxctl.setup_cmd.provider_profile_import"),
+            patch("sandboxctl.setup_cmd.provider_create") as mock_create,
+        ):
+            _setup_providers(config, "token")
+
+        assert mock_verify.call_count >= 1
+        for call in mock_verify.call_args_list:
+            assert call.kwargs.get("adoption") is not None
+        # The create path also carries the context (already-exists race).
+        assert mock_create.call_args.kwargs.get("adoption") is not None
+
+    def test_labelled_mismatch_in_setup_is_replaced_not_blind_deleted(self, tmp_path: Path) -> None:
+        """An unattached mismatched provider keeps the replace behavior."""
+        config = self._github_config(tmp_path)
+        stale = {
+            "name": "github",
+            "type": "github",
+            "credential_keys": ["GITHUB_TOKEN"],
+            "config_keys": [],
+            "labels": {PROVIDER_IDENTITY_LABEL: "obsolete-digest"},
+        }
+        with (
+            patch("sandboxctl.setup_cmd.settings_set"),
+            patch("sandboxctl.openshell._lookup_existing_provider", side_effect=[stale, None]),
+            patch("sandboxctl.openshell.provider_attached_sandboxes", return_value=[]),
+            patch("sandboxctl.openshell._run", return_value=MagicMock(returncode=0, stdout="", stderr="")),
+            patch("sandboxctl.setup_cmd.provider_profile_import"),
+            patch("sandboxctl.setup_cmd.provider_create") as mock_create,
+        ):
+            _setup_providers(config, "token")
+
+        mock_create.assert_called_once()
+
+    def test_pinned_mismatch_in_setup_fails_closed_without_deletion(self, tmp_path: Path) -> None:
+        """A pinned, unverifiable provider aborts setup with guidance — no blind delete."""
+        config = self._github_config(tmp_path)
+        with (
+            patch("sandboxctl.setup_cmd.settings_set"),
+            patch(
+                "sandboxctl.openshell._lookup_existing_provider",
+                return_value=self._pre_label_provider(),
+            ),
+            patch(
+                "sandboxctl.openshell._run",
+                # Live profile serves different endpoints: adoption impossible.
+                return_value=MagicMock(
+                    returncode=0, stdout="endpoints:\n  - host: other.example.com\n    port: 443\n", stderr=""
+                ),
+            ) as mock_run,
+            patch(
+                "sandboxctl.openshell.provider_attached_sandboxes",
+                return_value=["aicoe", "fw"],
+            ),
+            patch("sandboxctl.setup_cmd.provider_profile_import"),
+            patch("sandboxctl.setup_cmd.provider_create") as mock_create,
+            pytest.raises(ProviderPinnedError, match="aicoe, fw"),
+        ):
+            _setup_providers(config, "token")
+
+        mock_create.assert_not_called()
+        delete_calls = [call for call in mock_run.call_args_list if "delete" in call.args[0]]
+        assert delete_calls == []

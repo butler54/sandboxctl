@@ -225,6 +225,69 @@ provider add/remove on a running sandbox with explicit "recreate the sandbox"
 guidance, before publishing any config. Same-endpoint key rotation keeps the
 provider id, endpoint, and variable name, so it still applies live.
 
+**A provider attached to any sandbox is never deleted or replaced (#357).**
+Provider reconciliation checks attachment before touching a gateway provider:
+only unattached, unpinned providers are delete/recreate candidates. A pinned
+provider takes one of two non-destructive paths instead:
+
+- **Adoption (identity matches).** A provider created before the versioned
+  identity-label scheme has no `sandboxctl-provider-identity` label, so
+  label-based verification alone would fail closed. At create time — and via
+  `sandboxctl setup --adopt-providers` — sandboxctl verifies the provider's
+  *live* identity instead: the provider type, credential/config references
+  from the gateway's provider read API, and the endpoints of the gateway's
+  live provider profile compared against the desired plan. When everything
+  matches, the provider is reused in place (nothing is deleted) and the
+  verified identity digest is recorded locally under
+  `~/.config/sandboxctl/provider_adoption.json`, scoped per resolved
+  gateway. The record is evidence, not a trust shortcut: unlike the gateway
+  label it is not written by the gateway, so every verification re-reads the
+  live state and only then (re-)records the digest. The current credential
+  value is still pushed so a rotation applies live.
+- **Versioned fallback (identity cannot be verified).** A custom provider
+  whose canonical gateway name is pinned registers a new, deterministically
+  versioned identity (`<id>-pin-v<n>-<digest>`) for the new sandbox — the
+  same naming discipline as pi's agent-scoped ids — so the sandboxes pinning
+  the old provider keep it while new sandboxes attach the current identity.
+  Repeated creates converge on the same fallback name. Built-in provider
+  identities (`github`, `vertex-claude`, `anthropic-direct`) are reserved and
+  cannot be renamed: a pinned built-in that cannot be adopted fails closed
+  with guidance (correct the configuration, or remove the sandboxes pinning
+  it) rather than silently replacing a provider other sandboxes depend on.
+
+`sandboxctl setup --adopt-providers [--gateway KEY]` is the explicit
+migration command: it verifies every configured provider identity (canonical
+plus each profile's agent-scoped spelling) against the live gateway, records
+trust for the ones that match, and reports the ones that still mismatch with
+their reasons — without deleting anything. Providers whose live profile has
+drifted from the current configuration are reported as mismatches: the drift
+is a genuine identity change, and the pinned provider keeps serving the
+sandboxes it was created for.
+
+**Adoption scope — what it does not do.** Adoption records trust in the
+*provider* so new creates can reuse it; it does not backfill per-sandbox
+state. Sandboxes created before the versioned attachment-record scheme keep
+an *unknown* attachment record: `doctor --fix`/re-push operations that
+declare a gateway-attached custom provider still fail closed for them until
+they are recreated (`sandboxctl restart <name>` — which now runs a provider
+preflight first), because their real attached identities cannot be proven.
+Operators migrating a pre-2.x gateway should expect to recreate those
+sandboxes to gain trusted attachment records; the alternative — trusting
+declared config as attachment evidence — is exactly the failure mode the
+versioned records exist to prevent.
+
+**Hand-authored provider stanzas in profile policies are redundant, not
+fatal, when semantically identical (#357).** A `network_policies` rule that
+overlaps a composed `_provider_*` rule still fails closed when any compared
+metadata differs (protocol, enforcement, TLS, path, ... — the #218
+L4-vs-REST and absent-vs-present shapes). But a stanza that matches the
+composed rule exactly — same endpoints, protocol, and enforcement — is now
+reported as a redundant warning recommending removal instead of aborting the
+create/restart, so profiles written before composed provider rules (for
+example a hand-authored `enmaas` stanza) keep working while they are cleaned
+up. Remove the redundant stanza from the profile policy; the composed
+`_provider_*` rules are authoritative for provider egress.
+
 OpenCode keeps `api_key_env` verbatim, but its custom-provider *identity* has
 the same recreation rule: changing a provider's id, `base_url`, or
 `api_key_env` on a running sandbox requires recreation because the gateway

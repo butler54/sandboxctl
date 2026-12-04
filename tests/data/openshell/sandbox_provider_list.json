@@ -1,0 +1,6 @@
+{
+  "providers": [
+    {"name": "github", "type": "github", "credential_keys": ["GITHUB_TOKEN"], "config_keys": []}
+  ],
+  "next_page_token": ""
+}

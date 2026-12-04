@@ -1,0 +1,12 @@
+# Doc-derived fixture (#357): the shape of a hand-authored provider stanza in
+# the settings-mirror profiles (aicoe, network) written before composed
+# _provider_* rules existed. Modeled on the issue's rejection message
+# ("rule 'enmaas' overlaps composed provider rule '_provider_enmaas-pi-v3-…'
+# on api.enmaas.devshift.net:443") — not a live-captured profile.
+network_policies:
+  enmaas:
+    endpoints:
+      - host: api.enmaas.devshift.net
+        port: 443
+        protocol: rest
+        enforcement: enforce

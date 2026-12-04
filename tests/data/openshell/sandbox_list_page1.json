@@ -1,0 +1,8 @@
+{
+  "sandboxes": [
+    {"name": "aicoe", "phase": "Ready"},
+    {"name": "coco", "phase": "Ready"},
+    {"name": "docs", "phase": "Ready"}
+  ],
+  "next_page_token": "page-2"
+}

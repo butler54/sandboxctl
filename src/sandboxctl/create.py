@@ -48,16 +48,22 @@ from sandboxctl.pi_catalog import (
     supported_pi_versions,
 )
 from sandboxctl.policy import (
+    EndpointIdentity,
     ProviderAttachmentStateError,
-    find_provider_overlap,
+    ProviderRuleSpec,
+    evaluate_provider_overlap,
     lookup_opencode_provider_attachments,
     prepare_policy_for_apply,
     record_policy_association,
+    rule_endpoint_specs,
 )
+from sandboxctl.provider_adoption import adoption_context
 from sandboxctl.provider_profiles import (
     GITHUB_PROFILE,
     GOOGLE_VERTEX_AI_PROFILE,
     PROVIDER_GATEWAY_ID_VERSION,
+    RESERVED_GATEWAY_PROVIDER_NAMES,
+    RESERVED_PROVIDER_PROFILE_IDS,
     bounded_provider_id,
     custom_provider_profile,
     kebab_provider_id,
@@ -2935,6 +2941,12 @@ class ProviderPlan:
     # github/anthropic are optional and skipped instead.
     credential_required: bool = False
     skip_message: str | None = None
+    # Gateway name this plan was originally planned under before a pinned
+    # provider forced a versioned fallback (#357). ``None`` unless setup
+    # registered a new identity because the canonical name is pinned by
+    # pre-record sandboxes; attachment records stay keyed by the configured
+    # provider id, so the rename must be mapped back when they are written.
+    fallback_from: str | None = None
 
 
 def _plan_credential(service: object, account: str) -> str | None:
@@ -3002,6 +3014,37 @@ def composed_provider_rules_from_plans(
             continue
         rules[f"_provider_{plan.name}"] = _profile_endpoint_identities(profile)
     return rules
+
+
+def composed_provider_rule_specs_from_plans(
+    plans: list[ProviderPlan],
+) -> dict[str, ProviderRuleSpec]:
+    """Full composed ``_provider_<name>`` rule specs from a plan (#357).
+
+    Same source as :func:`composed_provider_rules_from_plans` — the in-memory
+    rendered profiles — but carries endpoint metadata (protocol,
+    enforcement, ...) and the profile's rule-level ``binaries`` so the
+    overlap evaluation can tell a semantically identical hand-authored
+    stanza (redundant, warning) from a conflicting one (#218, error).
+    """
+    specs: dict[str, ProviderRuleSpec] = {}
+    for plan in plans:
+        if plan.skip_message or plan.name in _UNMANAGED_PROVIDER_NAMES or plan.rendered is None:
+            continue
+        try:
+            profile = yaml.safe_load(plan.rendered)
+        except yaml.YAMLError:
+            continue
+        endpoints = profile.get("endpoints") if isinstance(profile, dict) else None
+        endpoint_specs: dict[EndpointIdentity, dict] = (
+            rule_endpoint_specs({"endpoints": endpoints}) if isinstance(endpoints, list) else {}
+        )
+        rule_metadata: dict = {}
+        binaries = profile.get("binaries") if isinstance(profile, dict) else None
+        if isinstance(binaries, list):
+            rule_metadata["binaries"] = binaries
+        specs[f"_provider_{plan.name}"] = ProviderRuleSpec(endpoints=endpoint_specs, rule_metadata=rule_metadata)
+    return specs
 
 
 def composed_provider_rules(config: SandboxctlConfig, providers: list[str]) -> dict[str, set[tuple[str, int | str]]]:
@@ -3201,6 +3244,82 @@ def plan_providers(
     return plans
 
 
+def _versioned_pinned_provider_name(plan: ProviderPlan, identity: osh.ProviderIdentity) -> str:
+    """Deterministic versioned gateway name for a pinned provider (#357).
+
+    Derived from the canonical name and the *desired* identity, so every
+    create that cannot reuse the pinned provider converges on the same
+    fallback name and reuses it (it carries the identity label like any
+    current provider). The naming-scheme version keeps the fallback distinct
+    from both the pinned original and older fallback generations.
+    """
+    payload = f"{PROVIDER_GATEWAY_ID_VERSION}\0pinned\0{plan.name}\0{identity.digest()}".encode()
+    digest = f"{zlib.crc32(payload):08x}{zlib.crc32(payload[::-1]):08x}"
+    return bounded_provider_id(plan.name, suffix=f"-pin-v{PROVIDER_GATEWAY_ID_VERSION}-{digest}")
+
+
+def _pinned_provider_fallback_plan(
+    config: SandboxctlConfig,
+    plan: ProviderPlan,
+    identity: osh.ProviderIdentity | None,
+) -> ProviderPlan | None:
+    """Plan a new versioned identity when the canonical provider is pinned (#357).
+
+    A custom provider whose canonical gateway name is pinned by pre-record
+    sandboxes cannot be deleted or replaced, but the new sandbox still needs
+    the provider. Registering a new versioned identity (name, profile id, and
+    type move together, exactly like the agent-scoped naming scheme) lets old
+    sandboxes keep the pinned provider while new sandboxes attach the current
+    identity. Built-in/managed provider identities (``github``,
+    ``vertex-claude``, ``anthropic-direct``) are reserved and cannot be
+    renamed, so no fallback exists for them.
+    """
+    if (
+        plan.profile_id is None
+        or plan.create_type != plan.profile_id
+        or plan.name != plan.profile_id
+        or plan.name in RESERVED_GATEWAY_PROVIDER_NAMES
+        or plan.create_type in RESERVED_PROVIDER_PROFILE_IDS
+        or plan.rendered is None
+        or identity is None
+        or plan.fallback_from is not None
+    ):
+        return None
+    try:
+        profile = yaml.safe_load(plan.rendered)
+    except yaml.YAMLError:
+        return None
+    if not isinstance(profile, dict):
+        return None
+    new_name = _versioned_pinned_provider_name(plan, identity)
+    profile["id"] = new_name
+    rendered = yaml.safe_dump(profile, sort_keys=False)
+    yaml_path = Path(config.config_dir) / "providers" / f"{new_name}.yaml"
+    return dataclasses.replace(
+        plan,
+        name=new_name,
+        create_type=new_name,
+        profile_id=new_name,
+        yaml_path=yaml_path,
+        rendered=rendered,
+        fallback_from=plan.name,
+    )
+
+
+def _pinned_provider_guidance(plan: ProviderPlan, exc: Exception) -> str:
+    """Non-destructive failure guidance for a pinned provider (#357)."""
+    return (
+        f"provider '{plan.name}' is pinned by running sandboxes and its identity could not be "
+        f"verified or adopted for this create: {exc} The existing provider was left untouched — "
+        "nothing was deleted. Built-in provider identities (github, vertex-claude, "
+        "anthropic-direct) cannot be renamed to a versioned fallback: either correct the "
+        "configuration so the provider identity matches the pinned provider, or remove the "
+        "sandboxes pinning it (each must be recreated), then retry. Providers whose live "
+        "identity already matches can be recorded as trusted with 'sandboxctl setup "
+        "--adopt-providers'."
+    )
+
+
 def setup_providers(
     config: SandboxctlConfig,
     policy_path: Path | None = None,
@@ -3221,6 +3340,12 @@ def setup_providers(
 
     ``plans`` lets the create path commit a set of profiles it already
     validated; otherwise the plan is computed here.
+
+    #357: a provider pinned by pre-record sandboxes is never deleted. When
+    its live identity matches the request it is adopted (verified and
+    recorded) and reused in place; when it does not, a custom provider gets a
+    new versioned identity for the new sandbox so the pinned original keeps
+    serving the sandboxes that still depend on it.
     """
     if plans is None:
         plans = plan_providers(config, policy_path, profile=profile)
@@ -3231,8 +3356,9 @@ def setup_providers(
         # not mutate shared profiles.
         _validate_provider_plan_names(plans, in_scope_custom_provider_gateway_names(config, profile))
 
+    adoption = adoption_context(config, gateway)
     providers: list[str] = []
-    for plan in plans:
+    for index, plan in enumerate(plans):
         if plan.skip_message:
             typer.echo(plan.skip_message)
             continue
@@ -3251,7 +3377,26 @@ def setup_providers(
         # the request. Verify before enabling settings, writing the profile, or
         # importing/updating it: a rejected endpoint change must leave the
         # running sandbox's gateway profile exactly as it was.
-        osh.verify_provider_reuse(plan.name, identity, gateway=gateway)
+        try:
+            reused = osh.verify_provider_reuse(plan.name, identity, gateway=gateway, adoption=adoption)
+        except osh.ProviderPinnedError as exc:
+            # The pinned provider was NOT deleted. Register a new versioned
+            # identity for this sandbox when the plan allows it; built-ins
+            # fail closed with guidance instead.
+            fallback = _pinned_provider_fallback_plan(config, plan, identity)
+            if fallback is None:
+                raise SandboxError(_pinned_provider_guidance(plan, exc)) from exc
+            plans[index] = fallback
+            plan = fallback
+            identity = _provider_plan_identity(plan)
+            # The renamed plan must satisfy the same reserved/unique-name
+            # rules as the original before any profile import or create.
+            _validate_provider_plan_names(plans, in_scope_custom_provider_gateway_names(config, profile))
+            typer.echo(
+                f"  {fallback.fallback_from}: pinned by running sandboxes; using a new "
+                f"versioned identity '{fallback.name}' instead (the pinned provider is untouched)"
+            )
+            reused = osh.verify_provider_reuse(plan.name, identity, gateway=gateway, adoption=adoption)
         if plan.enable_providers_v2:
             # OpenShell 0.1 requires the managed profile to exist before a
             # provider can be created from it.
@@ -3259,6 +3404,25 @@ def setup_providers(
         if plan.yaml_path is not None and plan.rendered is not None and plan.profile_id is not None:
             _write_provider_yaml(plan.yaml_path, plan.rendered)
             osh.provider_profile_import(plan.yaml_path, plan.profile_id, gateway=gateway)
+        if reused:
+            # Verified (labelled, or adopted after live verification) reuse:
+            # never delete/recreate the provider. Push the current secret
+            # value under the still-valid reference so a rotation is applied
+            # in place — the same guarantee the pinned-reuse path in
+            # provider_create gives, without attempting a delete first.
+            if plan.from_gcloud_adc:
+                if identity is None or len(identity.credential_keys) != 1:
+                    raise osh.SandboxError(
+                        f"provider '{plan.name}' is pinned and its ADC credential reference could "
+                        "not be determined, so the current gcloud refresh material cannot be rotated"
+                    )
+                osh.provider_refresh_adc(plan.name, identity.credential_keys[0], gateway=gateway)
+            elif plan.credential_service is not None and plan.env_assignment:
+                if credential is None:  # pragma: no cover - resolved above before any state change
+                    raise RuntimeError(_missing_credential_message(plan.name, plan.credential_service))
+                osh.provider_update_credential(plan.name, f"{plan.env_assignment}={credential}", gateway=gateway)
+            providers.append(plan.name)
+            continue
         if plan.from_gcloud_adc:
             osh.provider_create(plan.name, plan.create_type, from_gcloud_adc=True, gateway=gateway, identity=identity)
         elif plan.credential_service is not None:
@@ -5207,6 +5371,83 @@ def preflight_ssh_alias(name: str, profile_name: str, *, retry_command: str | No
     )
 
 
+def preflight_providers(
+    profile: Profile,
+    config: SandboxctlConfig,
+    *,
+    gateway: str | None = None,
+    retry_command: str | None = None,
+) -> None:
+    """Fail before a restart destroys the sandbox if providers cannot be set up.
+
+    ``restart`` deletes the sandbox and re-creates it from the profile; a
+    provider failure during the re-create (a pinned provider that cannot be
+    adopted and has no versioned fallback, or a missing required credential)
+    would leave no replacement. This preflight mirrors the create path's
+    provider reconciliation decision without mutating anything: plans are
+    rendered in memory, credentials resolved read-only, and each existing
+    gateway provider verified live. Only outcomes that would abort the
+    re-create are fatal — an unattached mismatched provider is legitimately
+    replaced at create, and a pinned custom provider takes the versioned
+    fallback, so neither fails here.
+
+    ``gateway`` is the resolved openshell gateway name (as ``create_sandbox``
+    resolves it); ``None`` means the CLI-active gateway.
+    """
+    retry = retry_command or f"sandboxctl create --profile {profile.name}"
+    plans = plan_providers(config, profile=profile)
+    adoption = adoption_context(config, gateway)
+    for plan in plans:
+        if plan.skip_message:
+            continue
+        if plan.credential_service is not None:
+            credential = get_credential(plan.credential_service, plan.credential_account or "")
+            if not credential:
+                if plan.credential_required:
+                    raise SandboxError(
+                        f"restart would fail after deleting the sandbox: "
+                        f"{_missing_credential_message(plan.name, plan.credential_service)} "
+                        f"(retry after fixing it, or with '{retry}')"
+                    )
+                continue
+        identity = _provider_plan_identity(plan)
+        if identity is None:
+            continue
+        try:
+            existing = osh.provider_read(plan.name, gateway=gateway)
+        except osh.SandboxError as exc:
+            raise SandboxError(
+                f"restart would fail after deleting the sandbox: the gateway providers could not "
+                f"be read ({exc}). Retry, or use '{retry}' after the gateway is reachable."
+            ) from exc
+        if existing is None:
+            continue  # created fresh at re-create time
+        verified, _problems = osh.verify_provider_identity(plan.name, identity, gateway=gateway, adoption=adoption)
+        if verified:
+            continue
+        # Not verifiable: fatal only when the provider is pinned (the gateway
+        # refuses deletion) AND no versioned fallback exists (built-ins).
+        try:
+            attached = osh.provider_attached_sandboxes(plan.name, gateway=gateway)
+        except osh.SandboxError as exc:
+            raise SandboxError(
+                f"restart would fail after deleting the sandbox: provider attachment could not "
+                f"be checked for '{plan.name}' ({exc}). Retry, or use '{retry}'."
+            ) from exc
+        if not attached:
+            continue  # create replaces the unpinned provider as before
+        if _pinned_provider_fallback_plan(config, plan, identity) is not None:
+            continue  # create registers the versioned fallback
+        raise SandboxError(
+            f"restart would fail after deleting the sandbox: provider '{plan.name}' is pinned by "
+            f"running sandboxes ({', '.join(attached)}) and its identity could not be verified or "
+            "adopted for this profile. The sandbox was NOT deleted. Record a matching provider "
+            "with 'sandboxctl setup --adopt-providers', correct the provider configuration, or "
+            f"remove the sandboxes pinning it — then retry. Or recreate directly with '{retry}' "
+            "once resolved."
+        )
+
+
 def create_sandbox(
     profile: Profile,
     config: SandboxctlConfig,
@@ -5366,9 +5607,18 @@ def create_sandbox(
             policy_data = yaml.safe_load(policy_path.read_text()) if policy_path.exists() else {}
         except (OSError, yaml.YAMLError):
             policy_data = {}
-        overlap = find_provider_overlap(policy_data, composed_provider_rules_from_plans(plans))
-        if overlap:
-            raise SandboxError(f"policy rejected: {overlap}")
+        overlap = evaluate_provider_overlap(
+            policy_data,
+            composed_provider_rules_from_plans(plans),
+            composed_provider_rule_specs_from_plans(plans),
+        )
+        if overlap.error:
+            raise SandboxError(f"policy rejected: {overlap.error}")
+        if overlap.warning:
+            # #357 migration friction: a hand-authored stanza that matches the
+            # composed rule exactly is redundant, not conflicting. Surface it
+            # so the profile gets cleaned up instead of blocking the create.
+            typer.echo(f"  Warning: {overlap.warning}")
 
         providers = setup_providers(config, policy_path, gateway=gateway_name, profile=profile, plans=plans)
         typer.echo(f"  Providers: {', '.join(providers)}")
@@ -5428,6 +5678,16 @@ def create_sandbox(
     # scoping). Map through the same naming helper setup_providers used so an
     # attachment is not silently lost for a valid-but-non-kebab config id.
     gateway_names = custom_provider_gateway_names(config, profile)
+    # #357: setup_providers may register a versioned fallback name when the
+    # canonical provider is pinned by pre-record sandboxes. Map the recorded
+    # fallback back onto the configured provider id so the attachment record
+    # reflects what the gateway actually attached for this provider.
+    fallback_renames = {plan.fallback_from: plan.name for plan in plans if plan.fallback_from is not None}
+    if fallback_renames:
+        gateway_names = {
+            provider_id: fallback_renames.get(gateway_name, gateway_name)
+            for provider_id, gateway_name in gateway_names.items()
+        }
     attached_providers = (
         {
             provider_id: identity

@@ -15,11 +15,14 @@ from sandboxctl.config import SandboxctlConfig, ensure_config_dir, find_vscode_b
 from sandboxctl.credentials import get_credential, store_credential
 from sandboxctl.openshell import (
     PROVIDER_IDENTITY_LABEL,
+    SandboxError,
     gateway_status,
     provider_create,
     provider_identity_from_adc_profile,
     provider_identity_from_profile,
     provider_profile_import,
+    provider_refresh_adc,
+    provider_update_credential,
     settings_set,
     verify_provider_identity,
     verify_provider_reuse,
@@ -345,7 +348,9 @@ def _setup_providers(config: SandboxctlConfig, github_token: str | None) -> None
     reserved_custom_ids = _reserved_setup_provider_ids(config)
     # #357: setup adopts pre-label providers whose live identity matches
     # instead of demanding their deletion, and never deletes a provider a
-    # running sandbox pins.
+    # running sandbox pins. A verified (labelled or adopted) provider is
+    # reused in place — the current credential is pushed under the unchanged
+    # reference and provider_create is skipped — mirroring the create path.
     adoption = adoption_context(config, None)
 
     settings_set("providers_v2_enabled", "true")
@@ -361,19 +366,43 @@ def _setup_providers(config: SandboxctlConfig, github_token: str | None) -> None
         # (GOOGLE_VERTEX_AI_TOKEN), not the service-account token key. A
         # pinned provider created here must be verifiable by create.
         vertex_identity = provider_identity_from_adc_profile("google-vertex-ai", GOOGLE_VERTEX_AI_PROFILE)
-        verify_provider_reuse("vertex-claude", vertex_identity, adoption=adoption)
+        reused = verify_provider_reuse("vertex-claude", vertex_identity, adoption=adoption)
         yaml_path = _write_vertex_provider_yaml(config.config_dir)
         provider_profile_import(yaml_path, "google-vertex-ai")
-        provider_create("vertex-claude", "google-vertex-ai", from_gcloud_adc=True, identity=vertex_identity)
+        if reused:
+            # Verified reuse: rotate the ADC refresh material in place instead
+            # of delete/recreate (the gateway would refuse the delete anyway
+            # while a sandbox pins the provider).
+            if len(vertex_identity.credential_keys) != 1:
+                raise SandboxError(
+                    "provider 'vertex-claude' is pinned and its ADC credential reference could "
+                    "not be determined, so the current gcloud refresh material cannot be rotated"
+                )
+            provider_refresh_adc("vertex-claude", vertex_identity.credential_keys[0])
+        else:
+            provider_create(
+                "vertex-claude",
+                "google-vertex-ai",
+                from_gcloud_adc=True,
+                identity=vertex_identity,
+                adoption=adoption,
+            )
         typer.echo(f"  vertex-claude: configured (project: {config.providers.vertex_project_id})")
         typer.echo("  google-vertex-ai: provider profile installed")
 
     if github_token:
         github_identity = provider_identity_from_profile("github", ("GITHUB_TOKEN",), GITHUB_PROFILE)
-        verify_provider_reuse("github", github_identity, adoption=adoption)
+        reused = verify_provider_reuse("github", github_identity, adoption=adoption)
         yaml_path = _write_github_provider_yaml(config.config_dir)
         provider_profile_import(yaml_path, "github")
-        provider_create("github", "github", f"GITHUB_TOKEN={github_token}", identity=github_identity)
+        if reused:
+            # Verified reuse: push the current token under the unchanged
+            # reference; never delete/recreate the provider.
+            provider_update_credential("github", f"GITHUB_TOKEN={github_token}")
+        else:
+            provider_create(
+                "github", "github", f"GITHUB_TOKEN={github_token}", identity=github_identity, adoption=adoption
+            )
         typer.echo("  github: configured")
 
     # Custom OpenAI-compatible providers (#178, #205): register each resolved
@@ -401,54 +430,60 @@ def _setup_providers(config: SandboxctlConfig, github_token: str | None) -> None
                 gateway_id, provider.display_name, provider.base_url, provider.api_key_env
             )
             custom_identity = provider_identity_from_profile(gateway_id, (provider.api_key_env,), content)
-            verify_provider_reuse(gateway_id, custom_identity, adoption=adoption)
+            reused = verify_provider_reuse(gateway_id, custom_identity, adoption=adoption)
             yaml_path = _write_custom_provider_yaml(config.config_dir, gateway_id, content)
             provider_profile_import(yaml_path, gateway_id)
-            provider_create(
-                gateway_id,
-                gateway_id,
-                f"{provider.api_key_env}={credential}",
-                identity=custom_identity,
-            )
+            if reused:
+                provider_update_credential(gateway_id, f"{provider.api_key_env}={credential}")
+            else:
+                provider_create(
+                    gateway_id,
+                    gateway_id,
+                    f"{provider.api_key_env}={credential}",
+                    identity=custom_identity,
+                    adoption=adoption,
+                )
             typer.echo(f"  {provider_id}: configured (provider: {gateway_id})")
 
 
 def _adoption_candidate_plans(config: SandboxctlConfig) -> list[ProviderPlan]:
-    """Provider plans whose gateway identities adoption should verify.
+    """Provider plans (and profile errors) whose identities adoption verifies.
 
     The canonical plan (no profile/agent context) plus every profile's plan —
     agent-scoped names (pi's versioned ids) name distinct gateway providers,
     so each spelling must be adopted on its own. Duplicated names (the same
     provider planned by several profiles) are collapsed to the first plan.
+
+    Returns ``(plans, errors)``: a profile that cannot be loaded or planned is
+    reported instead of silently shrinking the adoption scope — an operator
+    must not see "Adoption complete" while a broken profile's providers were
+    never checked.
     """
     from sandboxctl.create import plan_providers
 
     candidates: list[ProviderPlan] = []
+    errors: list[str] = []
     seen: set[str] = set()
-    profiles: list[Profile | None] = [None]
-    profiles.extend(
-        profile
-        for profile in (_load_profile_quietly(name, config) for name in list_profiles(config))
-        if profile is not None
-    )
-    for profile in profiles:
+    profile_names = ["(canonical)", *list_profiles(config)]
+    for index, profile_name in enumerate(profile_names):
+        profile: Profile | None = None
+        if index > 0:
+            try:
+                profile = load_profile(profile_name, config)
+            except Exception as exc:  # noqa: BLE001 — reported, not raised
+                errors.append(f"profile '{profile_name}' could not be loaded ({exc})")
+                continue
         try:
             plans = plan_providers(config, profile=profile)
-        except Exception:  # noqa: BLE001, S112 — a broken profile must not block adoption
+        except Exception as exc:  # noqa: BLE001 — reported, not raised
+            errors.append(f"provider plan for '{profile_name}' could not be built ({exc})")
             continue
         for plan in plans:
             if plan.skip_message or plan.name in seen:
                 continue
             seen.add(plan.name)
             candidates.append(plan)
-    return candidates
-
-
-def _load_profile_quietly(name: str, config: SandboxctlConfig) -> Profile | None:
-    try:
-        return load_profile(name, config)
-    except Exception:  # noqa: BLE001 — unreadable profiles are skipped
-        return None
+    return candidates, errors
 
 
 def run_provider_adoption(config: SandboxctlConfig, gateway_key: str | None = None) -> int:
@@ -461,7 +496,9 @@ def run_provider_adoption(config: SandboxctlConfig, gateway_key: str | None = No
     ever deleted: providers that cannot be verified are reported with the
     mismatch reasons for the operator to fix.
 
-    Returns the number of providers that still mismatch.
+    Returns the failure count: providers that still mismatch plus profiles
+    whose plan could not be built (a broken profile must not read as a
+    complete adoption).
     """
     from sandboxctl.create import _provider_plan_identity
 
@@ -479,13 +516,18 @@ def run_provider_adoption(config: SandboxctlConfig, gateway_key: str | None = No
         "trusted identities for pre-2.x providers. Nothing is deleted or replaced."
     )
 
-    plans = _adoption_candidate_plans(config)
-    if not plans:
+    plans, plan_errors = _adoption_candidate_plans(config)
+    if not plans and not plan_errors:
         typer.echo("\nNo provider identities are configured; nothing to adopt.")
         return 0
 
+    # Broken profiles shrink the adoption scope: report them as failures so
+    # the summary never claims a complete adoption that did not happen.
+    failures = len(plan_errors)
+    for error in plan_errors:
+        typer.echo(f"  {error}")
+
     adoption = adoption_context(config, gateway)
-    failures = 0
     for plan in plans:
         identity = _provider_plan_identity(plan)
         if identity is None:
@@ -510,6 +552,10 @@ def run_provider_adoption(config: SandboxctlConfig, gateway_key: str | None = No
             # gateway's live provider profile endpoints) records the trusted
             # identity on success; it never deletes or replaces anything.
             verified, problems = verify_provider_identity(plan.name, identity, gateway=gateway, adoption=adoption)
+        except AdoptionRecordError:
+            # Damaged local trust state is not a provider mismatch: surface
+            # it at the command boundary with its fix guidance.
+            raise
         except osh.SandboxError as exc:
             typer.echo(f"  {plan.name}: could not be verified against the live gateway ({exc}); NOT modified")
             failures += 1
@@ -546,8 +592,8 @@ def run_provider_adoption(config: SandboxctlConfig, gateway_key: str | None = No
 
     typer.echo("\n" + "=" * 40)
     if failures:
-        typer.echo(f"{failures} provider(s) could not be adopted; nothing was deleted or replaced.")
-        typer.echo("Fix the reported mismatches, then re-run 'sandboxctl setup --adopt-providers'.")
+        typer.echo(f"{failures} provider(s)/profile(s) could not be adopted; nothing was deleted or replaced.")
+        typer.echo("Fix the reported problems, then re-run 'sandboxctl setup --adopt-providers'.")
     else:
         typer.echo("Adoption complete; nothing was deleted or replaced.")
     typer.echo("=" * 40)

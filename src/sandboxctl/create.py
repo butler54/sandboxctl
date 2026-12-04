@@ -5371,6 +5371,83 @@ def preflight_ssh_alias(name: str, profile_name: str, *, retry_command: str | No
     )
 
 
+def preflight_providers(
+    profile: Profile,
+    config: SandboxctlConfig,
+    *,
+    gateway: str | None = None,
+    retry_command: str | None = None,
+) -> None:
+    """Fail before a restart destroys the sandbox if providers cannot be set up.
+
+    ``restart`` deletes the sandbox and re-creates it from the profile; a
+    provider failure during the re-create (a pinned provider that cannot be
+    adopted and has no versioned fallback, or a missing required credential)
+    would leave no replacement. This preflight mirrors the create path's
+    provider reconciliation decision without mutating anything: plans are
+    rendered in memory, credentials resolved read-only, and each existing
+    gateway provider verified live. Only outcomes that would abort the
+    re-create are fatal — an unattached mismatched provider is legitimately
+    replaced at create, and a pinned custom provider takes the versioned
+    fallback, so neither fails here.
+
+    ``gateway`` is the resolved openshell gateway name (as ``create_sandbox``
+    resolves it); ``None`` means the CLI-active gateway.
+    """
+    retry = retry_command or f"sandboxctl create --profile {profile.name}"
+    plans = plan_providers(config, profile=profile)
+    adoption = adoption_context(config, gateway)
+    for plan in plans:
+        if plan.skip_message:
+            continue
+        if plan.credential_service is not None:
+            credential = get_credential(plan.credential_service, plan.credential_account or "")
+            if not credential:
+                if plan.credential_required:
+                    raise SandboxError(
+                        f"restart would fail after deleting the sandbox: "
+                        f"{_missing_credential_message(plan.name, plan.credential_service)} "
+                        f"(retry after fixing it, or with '{retry}')"
+                    )
+                continue
+        identity = _provider_plan_identity(plan)
+        if identity is None:
+            continue
+        try:
+            existing = osh.provider_read(plan.name, gateway=gateway)
+        except osh.SandboxError as exc:
+            raise SandboxError(
+                f"restart would fail after deleting the sandbox: the gateway providers could not "
+                f"be read ({exc}). Retry, or use '{retry}' after the gateway is reachable."
+            ) from exc
+        if existing is None:
+            continue  # created fresh at re-create time
+        verified, _problems = osh.verify_provider_identity(plan.name, identity, gateway=gateway, adoption=adoption)
+        if verified:
+            continue
+        # Not verifiable: fatal only when the provider is pinned (the gateway
+        # refuses deletion) AND no versioned fallback exists (built-ins).
+        try:
+            attached = osh.provider_attached_sandboxes(plan.name, gateway=gateway)
+        except osh.SandboxError as exc:
+            raise SandboxError(
+                f"restart would fail after deleting the sandbox: provider attachment could not "
+                f"be checked for '{plan.name}' ({exc}). Retry, or use '{retry}'."
+            ) from exc
+        if not attached:
+            continue  # create replaces the unpinned provider as before
+        if _pinned_provider_fallback_plan(config, plan, identity) is not None:
+            continue  # create registers the versioned fallback
+        raise SandboxError(
+            f"restart would fail after deleting the sandbox: provider '{plan.name}' is pinned by "
+            f"running sandboxes ({', '.join(attached)}) and its identity could not be verified or "
+            "adopted for this profile. The sandbox was NOT deleted. Record a matching provider "
+            "with 'sandboxctl setup --adopt-providers', correct the provider configuration, or "
+            f"remove the sandboxes pinning it — then retry. Or recreate directly with '{retry}' "
+            "once resolved."
+        )
+
+
 def create_sandbox(
     profile: Profile,
     config: SandboxctlConfig,

@@ -525,3 +525,130 @@ class TestProviderOverlapRedundancy:
         message = find_provider_overlap(self._policy(endpoint), rules)
         assert message is not None
         assert "authoritative" in message
+
+
+class TestProviderOverlapMixedStanzas:
+    """#357 review: a redundant stanza must not mask a later conflict.
+
+    A partially-migrated profile can carry both a semantically identical
+    stanza (redundant) and a conflicting one; the conflict must still fail
+    closed regardless of ordering.
+    """
+
+    _COMPOSED = {"host": "api.enmaas.devshift.net", "port": 443, "protocol": "rest", "enforcement": "enforce"}
+    _CONFLICTING = {"host": "api.enmaas.devshift.net", "port": 443, "protocol": "rest", "enforcement": "audit"}
+
+    def _finding(self, rules: dict) -> object:
+        from sandboxctl.policy import ProviderRuleSpec, evaluate_provider_overlap, rule_endpoint_specs
+
+        spec = ProviderRuleSpec(endpoints=rule_endpoint_specs({"endpoints": [self._COMPOSED]}))
+        return evaluate_provider_overlap(
+            rules,
+            {"_provider_enmaas": {("api.enmaas.devshift.net", 443)}},
+            {"_provider_enmaas": spec},
+        )
+
+    def test_redundant_then_conflicting_still_rejected(self) -> None:
+        policy = {
+            "network_policies": {
+                "enmaas": {"endpoints": [self._COMPOSED]},
+                "enmaas-old": {"endpoints": [self._CONFLICTING]},
+            }
+        }
+        finding = self._finding(policy)
+        assert finding.error is not None
+        assert "enmaas-old" in finding.error
+
+    def test_conflicting_then_redundant_still_rejected(self) -> None:
+        policy = {
+            "network_policies": {
+                "a-enmaas-old": {"endpoints": [self._CONFLICTING]},
+                "z-enmaas": {"endpoints": [self._COMPOSED]},
+            }
+        }
+        finding = self._finding(policy)
+        assert finding.error is not None
+        assert "a-enmaas-old" in finding.error
+
+    def test_two_redundant_stanzas_for_the_same_provider_warn(self) -> None:
+        policy = {
+            "network_policies": {
+                "enmaas": {"endpoints": [self._COMPOSED]},
+                "enmaas-mirror": {"endpoints": [self._COMPOSED]},
+            }
+        }
+        finding = self._finding(policy)
+        assert finding.error is None
+        assert finding.warning is not None
+
+    def test_redundant_stanza_for_one_provider_conflict_on_another(self) -> None:
+        """Redundancy on one composed rule does not mask a conflict on another."""
+        from sandboxctl.policy import ProviderRuleSpec, evaluate_provider_overlap, rule_endpoint_specs
+
+        specs = {
+            "_provider_enmaas": ProviderRuleSpec(endpoints=rule_endpoint_specs({"endpoints": [self._COMPOSED]})),
+            "_provider_matilda": ProviderRuleSpec(
+                endpoints=rule_endpoint_specs({"endpoints": [self._COMPOSED | {"host": "matilda.example.com"}]})
+            ),
+        }
+        policy = {
+            "network_policies": {
+                "enmaas": {"endpoints": [self._COMPOSED]},
+                "matilda": {"endpoints": [self._COMPOSED | {"host": "matilda.example.com", "enforcement": "audit"}]},
+            }
+        }
+        finding = evaluate_provider_overlap(
+            policy,
+            {
+                "_provider_enmaas": {("api.enmaas.devshift.net", 443)},
+                "_provider_matilda": {("matilda.example.com", 443)},
+            },
+            specs,
+        )
+        assert finding.error is not None
+        assert "matilda" in finding.error
+
+
+class TestProviderOverlapEnmaasFixture:
+    """The real-world migration shape (#357 item 1): hand-authored enmaas stanzas.
+
+    The fixture mirrors the settings-mirror profiles' stanza (doc-derived —
+    see tests/data/policies/enmaas_hand_authored.yaml).
+    """
+
+    _FIXTURE = Path(__file__).parent / "data" / "policies" / "enmaas_hand_authored.yaml"
+    _COMPOSED = {"host": "api.enmaas.devshift.net", "port": 443, "protocol": "rest", "enforcement": "enforce"}
+
+    def _policy(self) -> dict:
+        return yaml.safe_load(self._FIXTURE.read_text())
+
+    def _specs(self, composed: dict) -> dict:
+        from sandboxctl.policy import ProviderRuleSpec, rule_endpoint_specs
+
+        return {"_provider_enmaas": ProviderRuleSpec(endpoints=rule_endpoint_specs({"endpoints": [composed]}))}
+
+    def test_identical_hand_stanza_warns(self) -> None:
+        """The aicoe/network stanza against a matching composed rule: warning."""
+        from sandboxctl.policy import evaluate_provider_overlap
+
+        finding = evaluate_provider_overlap(
+            self._policy(),
+            {"_provider_enmaas": {("api.enmaas.devshift.net", 443)}},
+            self._specs(self._COMPOSED),
+        )
+        assert finding.error is None
+        assert finding.warning is not None
+        assert "'enmaas'" in finding.warning
+
+    def test_conflicting_composed_rule_rejects_the_same_stanza(self) -> None:
+        """The same stanza against a drifted composed rule: hard rejection (#218)."""
+        from sandboxctl.policy import evaluate_provider_overlap
+
+        drifted = {**self._COMPOSED, "enforcement": "audit"}
+        finding = evaluate_provider_overlap(
+            self._policy(),
+            {"_provider_enmaas": {("api.enmaas.devshift.net", 443)}},
+            self._specs(drifted),
+        )
+        assert finding.error is not None
+        assert finding.warning is None

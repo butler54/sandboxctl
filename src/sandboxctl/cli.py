@@ -828,11 +828,18 @@ def setup(
     ),
 ) -> None:
     """First-time setup: prerequisites, SSH key, credentials, providers."""
+    from sandboxctl.provider_adoption import AdoptionRecordError
     from sandboxctl.setup_cmd import run_provider_adoption, run_setup
 
     cfg = load_config()
     if adopt_providers:
-        failures = run_provider_adoption(cfg, gateway)
+        try:
+            failures = run_provider_adoption(cfg, gateway)
+        except AdoptionRecordError as exc:
+            # Damaged local trust state fails closed at the command boundary
+            # with a clean message instead of a traceback.
+            typer.echo(f"✗ {exc}")
+            raise typer.Exit(1) from None
         if failures:
             raise typer.Exit(1)
         return
@@ -871,8 +878,9 @@ def restart(
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
 ) -> None:
     """Delete and recreate a sandbox from its profile."""
+    from sandboxctl import gateways as gateway_routing
     from sandboxctl import openshell as osh
-    from sandboxctl.create import create_sandbox, preflight_ssh_alias
+    from sandboxctl.create import create_sandbox, preflight_providers, preflight_ssh_alias
     from sandboxctl.profile import list_profiles, load_profile
 
     cfg = load_config()
@@ -888,6 +896,23 @@ def restart(
     # restart would have deleted the only sandbox and left no replacement.
     try:
         preflight_ssh_alias(name, prof.name, retry_command=f"sandboxctl restart {name}")
+    except osh.SandboxError as exc:
+        typer.echo(f"✗ {exc}")
+        typer.echo("The sandbox was not deleted; it still exists.")
+        raise typer.Exit(1) from None
+
+    # Provider preflight (#357 review): a provider failure during the
+    # re-create (a pinned provider that cannot be adopted, a missing required
+    # credential) would destroy the sandbox and leave no replacement. The
+    # check runs before the confirmation and before --yes proceeds, and is
+    # read-only — nothing is deleted or replaced here either.
+    try:
+        preflight_providers(
+            prof,
+            cfg,
+            gateway=gateway_routing.resolve_openshell_name(cfg, prof.gateway) if prof.gateway else None,
+            retry_command=f"sandboxctl restart {name}",
+        )
     except osh.SandboxError as exc:
         typer.echo(f"✗ {exc}")
         typer.echo("The sandbox was not deleted; it still exists.")

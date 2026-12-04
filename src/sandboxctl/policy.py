@@ -320,12 +320,18 @@ def evaluate_provider_overlap(
     (e.g. ``*-aiplatform.googleapis.com``), and an exact set intersection
     would silently miss a hand-authored rule covered by such a pattern.
 
-    Returns a finding carrying at most one of an actionable error or a
-    redundancy warning; both are None when no rule overlaps.
+    Every overlapping rule is evaluated — a partially-migrated profile can
+    carry one redundant stanza *and* one conflicting stanza, and the conflict
+    must still fail closed. Redundancy warnings are accumulated (first one
+    wins for reporting); if any conflicting overlap exists, the error is
+    returned and the warnings are suppressed (the create/sync is rejected
+    either way). Returns a finding carrying at most one of an actionable
+    error or a redundancy warning; both are None when no rule overlaps.
     """
     network_policies = policy_data.get("network_policies", {}) if isinstance(policy_data, dict) else {}
     if not isinstance(network_policies, dict):
         return ProviderOverlapFinding()
+    warning: str | None = None
     for provider_rule, identities in provider_rules.items():
         if not identities:
             continue
@@ -351,15 +357,19 @@ def evaluate_provider_overlap(
                 )
                 spec = provider_rule_specs.get(provider_rule) if provider_rule_specs is not None else None
                 if spec is not None and _hand_rule_is_redundant(rule, spec):
-                    return ProviderOverlapFinding(
-                        warning=(
+                    # Redundant, not conflicting: remember it and keep
+                    # scanning — a later stanza may still conflict (#357
+                    # review: fail-open on partially-migrated profiles).
+                    if warning is None:
+                        warning = (
                             f"network policy rule '{name}' duplicates composed provider rule "
                             f"'{provider_rule}' on {host}:{port}{detail}. The hand-authored rule is "
                             "redundant — composed _provider_* rules are authoritative for provider "
                             f"egress; remove the '{name}' rule from the profile policy (see "
                             "docs/configuration/credentials.md, 'Provider egress and trusted records')"
                         )
-                    )
+                    # This hand rule is decided; evaluate the next rule.
+                    break
                 return ProviderOverlapFinding(
                     error=(
                         f"network policy rule '{name}' overlaps composed provider rule "
@@ -368,7 +378,7 @@ def evaluate_provider_overlap(
                         f"'{name}' rule from the profile policy"
                     )
                 )
-    return ProviderOverlapFinding()
+    return ProviderOverlapFinding(warning=warning)
 
 
 def effective_provider_rules(sandbox_name: str) -> dict[str, set[EndpointIdentity]]:

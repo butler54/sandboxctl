@@ -94,6 +94,43 @@ class TestAdoptionStore:
         # Gateway-scoped: another gateway has no record yet.
         assert trusted_digest(config, "other-gw", "github") is None
 
+    def test_records_are_scoped_per_gateway(self, tmp_path: Path) -> None:
+        """Trust never bleeds across gateways (#357 review)."""
+        config = SandboxctlConfig(config_dir=tmp_path)
+        record(config, "gw-a", "github", "digest-a")
+        record(config, "gw-b", "github", "digest-b")
+
+        assert trusted_digest(config, "gw-a", "github") == "digest-a"
+        assert trusted_digest(config, "gw-b", "github") == "digest-b"
+        assert trusted_digest(config, "gw-c", "github") is None
+
+    def test_active_gateway_resolves_to_its_real_name(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A None (active) gateway is keyed by its resolved name, not a shared bucket."""
+        config = SandboxctlConfig(config_dir=tmp_path)
+        monkeypatch.setenv("OPENSHELL_GATEWAY", "prod")
+        record(config, None, "github", "digest-prod")
+
+        # Resolves through the same key on read ...
+        assert trusted_digest(config, None, "github") == "digest-prod"
+        assert trusted_digest(config, "prod", "github") == "digest-prod"
+        # ... and does not leak to any other gateway.
+        assert trusted_digest(config, "staging", "github") is None
+        monkeypatch.setenv("OPENSHELL_GATEWAY", "staging")
+        assert trusted_digest(config, None, "github") is None
+
+    def test_unresolvable_active_gateway_uses_collision_proof_sentinel(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without a resolvable active name, a dunder sentinel buckets the record."""
+        config = SandboxctlConfig(config_dir=tmp_path)
+        monkeypatch.delenv("OPENSHELL_GATEWAY", raising=False)
+        monkeypatch.setattr("sandboxctl.gateways.active_gateway_name", lambda: None)
+        record(config, None, "github", "digest-x")
+
+        assert trusted_digest(config, "__active__", "github") == "digest-x"
+        # The sentinel cannot collide with a real gateway name.
+        assert trusted_digest(config, "real-gw", "github") is None
+
     def test_missing_record_reads_as_none(self, tmp_path: Path) -> None:
         config = SandboxctlConfig(config_dir=tmp_path)
         assert trusted_digest(config, None, "github") is None
@@ -109,6 +146,28 @@ class TestAdoptionStore:
         (tmp_path / "provider_adoption.json").write_text(json.dumps({"version": 99, "gateways": {}}))
         with pytest.raises(AdoptionRecordError, match="unrecognized schema"):
             trusted_digest(config, None, "github")
+
+    def test_writes_are_atomic_and_leave_no_temp_files(self, tmp_path: Path) -> None:
+        """The store is swapped in atomically; no partial files remain behind."""
+        config = SandboxctlConfig(config_dir=tmp_path)
+        record(config, None, "github", "digest-1")
+        record(config, None, "enmaas", "digest-2")
+
+        leftovers = [p.name for p in tmp_path.iterdir() if p.name != "provider_adoption.json"]
+        assert leftovers == []
+        # The store itself always parses — never a torn write.
+        payload = json.loads((tmp_path / "provider_adoption.json").read_text())
+        assert payload["version"] == 1
+
+    def test_unwritable_store_fails_closed(self, tmp_path: Path) -> None:
+        config = SandboxctlConfig(config_dir=tmp_path)
+        store = tmp_path / "provider_adoption.json"
+        store.write_text("blocked")
+        store.chmod(0o444)
+        # Root ignores mode bits; only assert the failure when they apply.
+        if store.stat().st_mode & 0o222:
+            with pytest.raises(AdoptionRecordError, match="could not be written"):
+                record(config, None, "github", "digest")
 
 
 class TestVerifyProviderReuseAdoption:
@@ -134,18 +193,72 @@ class TestVerifyProviderReuseAdoption:
         # The verified identity was recorded for later operations.
         assert trusted_digest(SandboxctlConfig(config_dir=tmp_path), None, "example") == identity.digest()
 
-    def test_adopted_record_short_circuits_live_verification(self, tmp_path: Path) -> None:
-        """A previously adopted provider verifies without re-reading the profile."""
+    def test_adopted_record_does_not_short_circuit_live_verification(self, tmp_path: Path) -> None:
+        """A previously recorded digest never replaces live verification.
+
+        The local record is not gateway-written state, so trusting it without
+        re-reading the gateway would be weaker than label trust: every
+        verification re-checks the live profile and only then re-records.
+        """
         identity = _custom_provider_identity()
         config = SandboxctlConfig(config_dir=tmp_path)
-        record(config, None, "example", identity.digest())
+        record(config, None, "example", "stale-or-forged-digest")
         existing = _existing_provider(identity)
+        with (
+            patch("sandboxctl.openshell._lookup_existing_provider", return_value=existing),
+            patch(
+                "sandboxctl.openshell._run",
+                return_value=_cli_result(stdout=_provider_yaml(_MATCHING_ENDPOINTS)),
+            ) as mock_run,
+        ):
+            assert verify_provider_reuse("example", identity, adoption=adoption_context(config, None)) is True
+        # The live profile export still happened ...
+        assert any("export" in call.args[0] for call in mock_run.call_args_list)
+        # ... and the record was refreshed with the verified digest.
+        assert trusted_digest(config, None, "example") == identity.digest()
+
+    def test_stale_local_record_cannot_force_reuse(self, tmp_path: Path) -> None:
+        """A recorded digest matching the request does not override a live mismatch."""
+        identity = _custom_provider_identity()
+        config = SandboxctlConfig(config_dir=tmp_path)
+        record(config, None, "example", identity.digest())  # matches the request ...
+        existing = _existing_provider(identity)
+        with (
+            patch("sandboxctl.openshell._lookup_existing_provider", return_value=existing),
+            patch(
+                "sandboxctl.openshell._run",
+                # ... but the live gateway profile serves different endpoints.
+                return_value=_cli_result(stdout=_provider_yaml([{"host": "other.example.com", "port": 443}])),
+            ),
+            patch("sandboxctl.openshell.provider_attached_sandboxes", return_value=["sb1"]),
+        ):
+            with pytest.raises(ProviderPinnedError):
+                verify_provider_reuse("example", identity, adoption=adoption_context(config, None))
+
+    def test_unmanaged_profile_provider_adopts_on_field_identity(self, tmp_path: Path) -> None:
+        """anthropic-direct (no managed profile, no endpoints) adopts on fields.
+
+        A plan whose provider type comes from an upstream profile sandboxctl
+        does not manage asserts no endpoints, so adoption verifies the live
+        field identity (type + credential/config references) only.
+        """
+        identity = ProviderIdentity(provider_type="anthropic", credential_keys=("ANTHROPIC_API_KEY",))
+        assert identity.endpoints == ()
+        existing = {
+            "name": "anthropic-direct",
+            "type": "anthropic",
+            "credential_keys": ["ANTHROPIC_API_KEY"],
+            "config_keys": [],
+        }
+        config = SandboxctlConfig(config_dir=tmp_path)
         with (
             patch("sandboxctl.openshell._lookup_existing_provider", return_value=existing),
             patch("sandboxctl.openshell._run") as mock_run,
         ):
-            assert verify_provider_reuse("example", identity, adoption=adoption_context(config, None)) is True
+            assert verify_provider_reuse("anthropic-direct", identity, adoption=adoption_context(config, None)) is True
+        # No profile export was needed: there are no endpoints to compare.
         mock_run.assert_not_called()
+        assert trusted_digest(config, None, "anthropic-direct") == identity.digest()
 
     def test_mismatched_pinned_provider_never_deleted(self, tmp_path: Path) -> None:
         """An attached provider that cannot be verified raises, never deletes (#357)."""
@@ -252,16 +365,35 @@ class TestVerifyProviderReuseAdoption:
 
 
 class TestProviderAttachedSandboxes:
+    """Attachment reads use the gateway's paginated JSON contracts (#357 review).
+
+    The expected payload shapes are captured as doc-derived fixtures under
+    ``tests/data/openshell/`` (see that directory's README).
+    """
+
+    _FIXTURES = Path(__file__).parent / "data" / "openshell"
+
+    def _page(self, name: str) -> str:
+        return (self._FIXTURES / name).read_text()
+
     def test_reads_attachment_from_gateway_reads(self) -> None:
         """Attachment is derived from sandbox list + per-sandbox provider lists."""
+        sandboxes = ["aicoe", "coco", "docs"]
         responses = [
-            _cli_result(stdout=json.dumps({"sandboxes": [{"name": "aicoe"}, {"name": "docs"}]})),
-            _cli_result(stdout=json.dumps({"providers": [{"name": "example"}]})),
-            _cli_result(stdout=json.dumps({"providers": []})),
+            _cli_result(stdout=self._page("sandbox_list_page1.json").replace('"page-2"', '""')),
+            *[_cli_result(stdout=self._page("sandbox_provider_list.json")) for _ in sandboxes],
         ]
         with patch("sandboxctl.openshell._run", side_effect=responses) as mock_run:
-            assert osh.provider_attached_sandboxes("example") == ["aicoe"]
-        assert mock_run.call_args_list[0].args[0] == ["openshell", "sandbox", "list", "--output", "json"]
+            assert osh.provider_attached_sandboxes("github") == sandboxes
+        assert mock_run.call_args_list[0].args[0] == [
+            "openshell",
+            "sandbox",
+            "list",
+            "--output",
+            "json",
+            "--page-size",
+            "100",
+        ]
         assert mock_run.call_args_list[1].args[0] == [
             "openshell",
             "sandbox",
@@ -270,12 +402,68 @@ class TestProviderAttachedSandboxes:
             "aicoe",
             "--output",
             "json",
+            "--page-size",
+            "100",
         ]
+
+    def test_sandbox_list_is_paginated(self) -> None:
+        """Every page of the sandbox list is read (fixture-driven)."""
+        page1 = self._page("sandbox_list_page1.json")
+        page2 = self._page("sandbox_list_page2.json")
+        provider_page = self._page("sandbox_provider_list.json")
+        responses = [
+            _cli_result(stdout=page1),
+            _cli_result(stdout=page2),
+            *[_cli_result(stdout=provider_page) for _ in range(5)],
+        ]
+        with patch("sandboxctl.openshell._run", side_effect=responses) as mock_run:
+            attached = osh.provider_attached_sandboxes("github")
+        assert attached == ["aicoe", "coco", "docs", "fw", "sandboxctl"]
+        # Page 2 was requested with the continuation token from page 1.
+        assert mock_run.call_args_list[1].args[0][-2:] == ["--page-token", "page-2"]
+
+    def test_unexpected_shapes_fail_closed(self) -> None:
+        """Unexpected-but-valid JSON must not silently read as "unattached"."""
+        bad_payloads = [
+            '{"boxes": []}',  # wrong collection key
+            '{"sandboxes": {}}',  # collection is not a list
+            '{"sandboxes": ["aicoe"]}',  # entries are not objects
+            '"[]"',  # not an object
+        ]
+        for payload in bad_payloads:
+            with patch("sandboxctl.openshell._run", return_value=_cli_result(stdout=payload)):
+                with pytest.raises(SandboxError, match="unexpected payload"):
+                    osh.provider_attached_sandboxes("github")
+
+    def test_entry_without_name_fails_closed(self) -> None:
+        payload = json.dumps({"sandboxes": [{"phase": "Ready"}], "next_page_token": ""})
+        with patch("sandboxctl.openshell._run", return_value=_cli_result(stdout=payload)):
+            with pytest.raises(SandboxError, match="without a name"):
+                osh.provider_attached_sandboxes("github")
+
+    def test_non_terminating_pagination_fails_closed(self) -> None:
+        payload = json.dumps({"sandboxes": [], "next_page_token": "forever"})
+        with patch("sandboxctl.openshell._run", return_value=_cli_result(stdout=payload)):
+            with pytest.raises(SandboxError, match="pagination did not terminate"):
+                osh.provider_attached_sandboxes("github")
 
     def test_unreadable_sandbox_fails_loud(self) -> None:
         with patch("sandboxctl.openshell._run", return_value=_cli_result(returncode=1, stderr="boom")):
             with pytest.raises(SandboxError, match="sandbox list failed"):
-                osh.provider_attached_sandboxes("example")
+                osh.provider_attached_sandboxes("github")
+
+    def test_delete_refusal_message_is_scanned_from_both_streams(self) -> None:
+        """A refusal naming sandboxes is recognized from stdout or stderr."""
+        refusal = (self._FIXTURES / "provider_delete_refusal.txt").read_text().strip()
+        for stderr_text, stdout_text in ((refusal, "unrelated stdout"), ("", refusal)):
+            assert osh._parse_attached_sandboxes(f"{stdout_text}\n{stderr_text}") == [
+                "aicoe",
+                "coco",
+                "docs",
+                "fw",
+                "osac",
+                "sandboxctl",
+            ]
 
 
 class TestProviderCreateAdoption:
@@ -665,3 +853,102 @@ class TestAdoptionCommand:
             result = runner.invoke(app, ["setup", "--adopt-providers"])
 
         assert result.exit_code == 1
+
+
+class TestAdoptionCommandRobustness:
+    """Idempotency, broken profiles, and the command-boundary error handling."""
+
+    def _config(self, tmp_path: Path) -> SandboxctlConfig:
+        return SandboxctlConfig(
+            config_dir=tmp_path,
+            keychain_github="sandboxctl-github-token",
+            opencode=OpencodeConfig(
+                custom_providers={
+                    "example": CustomProviderConfig(
+                        base_url="https://api.example.com/v1",
+                        api_key_env="EXAMPLE_KEY",
+                    )
+                }
+            ),
+        )
+
+    def test_adoption_is_idempotent(self, tmp_path: Path) -> None:
+        """Re-running adoption re-verifies live and records the same trust."""
+        from sandboxctl.setup_cmd import _adoption_candidate_plans, run_provider_adoption
+
+        config = self._config(tmp_path)
+        identity = _custom_provider_identity()
+        existing = _existing_provider(identity)
+        with (
+            patch("sandboxctl.create.get_credential", side_effect=_credential_for),
+            patch("sandboxctl.setup_cmd.list_profiles", return_value=[]),
+            patch("sandboxctl.openshell._lookup_existing_provider", return_value=existing),
+            patch(
+                "sandboxctl.openshell._run",
+                return_value=_cli_result(stdout=_provider_yaml(_MATCHING_ENDPOINTS)),
+            ) as mock_run,
+            patch("sandboxctl.openshell.provider_attached_sandboxes", return_value=[]),
+        ):
+            first = run_provider_adoption(config)
+            exports_before = sum(1 for call in mock_run.call_args_list if "export" in call.args[0])
+            second = run_provider_adoption(config)
+            exports_after = sum(1 for call in mock_run.call_args_list if "export" in call.args[0])
+
+        assert first == 0 and second == 0
+        # The second run re-verified live (no short-circuit) ...
+        assert exports_after > exports_before
+        # ... and recorded the same digest, not a duplicate entry.
+        plans, _errors = _adoption_candidate_plans(config)
+        assert trusted_digest(config, None, "example") == identity.digest()
+        store = json.loads((tmp_path / "provider_adoption.json").read_text())
+        gateway_buckets = store["gateways"]
+        assert sum(1 for bucket in gateway_buckets.values() for key in bucket if key == "example") == 1
+
+    def test_broken_profile_counts_as_failure(self, tmp_path: Path) -> None:
+        """A profile that cannot be planned is reported, never 'complete'."""
+        from sandboxctl.setup_cmd import run_provider_adoption
+
+        config = self._config(tmp_path)
+        with (
+            patch("sandboxctl.create.get_credential", side_effect=_credential_for),
+            patch(
+                "sandboxctl.setup_cmd.list_profiles",
+                return_value=["aicoe", "network"],
+            ),
+            patch(
+                "sandboxctl.setup_cmd.load_profile",
+                side_effect=RuntimeError("unreadable profile"),
+            ),
+            patch("sandboxctl.openshell._lookup_existing_provider", return_value=None),
+        ):
+            failures = run_provider_adoption(config)
+
+        assert failures == 2
+
+    def test_damaged_store_surfaces_cleanly_at_the_cli_boundary(self, tmp_path: Path) -> None:
+        """A damaged adoption store exits 1 with a clean message, not a traceback."""
+        from typer.testing import CliRunner
+
+        from sandboxctl.cli import app
+
+        config = self._config(tmp_path)
+        (tmp_path / "provider_adoption.json").write_text("{torn write")
+        identity = _custom_provider_identity()
+        runner = CliRunner()
+        with (
+            patch("sandboxctl.cli.load_config", return_value=config),
+            patch("sandboxctl.create.get_credential", side_effect=_credential_for),
+            patch("sandboxctl.setup_cmd.list_profiles", return_value=[]),
+            # The gateway side is healthy: the live verification succeeds and
+            # only the damaged local store fails.
+            patch("sandboxctl.openshell._lookup_existing_provider", return_value=_existing_provider(identity)),
+            patch(
+                "sandboxctl.openshell._run",
+                return_value=_cli_result(stdout=_provider_yaml(_MATCHING_ENDPOINTS)),
+            ),
+        ):
+            result = runner.invoke(app, ["setup", "--adopt-providers"])
+
+        assert result.exit_code == 1
+        assert "cannot be read" in result.output
+        assert "Traceback" not in result.output

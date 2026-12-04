@@ -7,30 +7,48 @@ which the gateway refuses while running sandboxes pin them. Adoption is the
 non-destructive migration path: the provider's *live* identity is verified
 against the desired plan (type, credential/config references from the
 provider read API; endpoints from the gateway's live provider profile), and
-the verified identity digest is recorded locally. From then on the provider
-is trusted exactly like a labelled one.
+the verified identity digest is recorded locally as evidence.
+
+The record supplements — never replaces — live verification: unlike the
+gateway label, this file is not written by the gateway, so every verification
+re-reads the live gateway state and (re-)writes the record only after that
+check passes.
 
 The store is a small JSON file under the sandboxctl config directory, keyed
-by gateway and provider name. A damaged store is never silently rewritten:
-reading it raises so trust decisions stay fail-closed.
+by the **resolved** gateway name (an unresolved "active gateway" falls back
+to a ``__active__`` sentinel that cannot collide with a real gateway name)
+and by provider name, so trust never bleeds across gateways. Writes are
+atomic (mkstemp + os.replace) and a damaged store is never silently
+rewritten: reading it raises so trust decisions stay fail-closed.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 from sandboxctl.config import SandboxctlConfig
-from sandboxctl.openshell import ProviderAdoption
+from sandboxctl.openshell import AdoptionRecordError, ProviderAdoption
+
+__all__ = [
+    "ADOPTION_STORE_VERSION",
+    "AdoptionRecordError",
+    "AdoptionContext",
+    "adoption_context",
+    "attached_sandboxes",
+    "record",
+    "store_path",
+    "trusted_digest",
+]
 
 ADOPTION_STORE_VERSION = 1
-_DEFAULT_GATEWAY_KEY = "default"
-
-
-class AdoptionRecordError(RuntimeError):
-    """The local provider adoption store cannot be read safely."""
+# Bucket for "the CLI-active gateway, name unknown" — dunder names cannot be
+# real openshell gateway names, so this never collides with a resolved name.
+_ACTIVE_GATEWAY_KEY = "__active__"
 
 
 def store_path(config: SandboxctlConfig) -> Path:
@@ -39,7 +57,23 @@ def store_path(config: SandboxctlConfig) -> Path:
 
 
 def _gateway_key(gateway: str | None) -> str:
-    return gateway if gateway else _DEFAULT_GATEWAY_KEY
+    """Bucket key for one gateway, resolving "active" to its real name.
+
+    An explicit (already resolved) gateway name is used verbatim. ``None``
+    means the CLI-active gateway: resolving its name keeps records scoped per
+    gateway instead of bleeding trust from one gateway's provider to a
+    same-named provider on another. When the active name cannot be resolved
+    (no gateway configured / unreadable state), a dunder sentinel that cannot
+    collide with a real gateway name is used.
+    """
+    if gateway:
+        return gateway
+    from sandboxctl import gateways
+
+    try:
+        return gateways.active_gateway_name() or _ACTIVE_GATEWAY_KEY
+    except Exception:  # noqa: BLE001 — resolution failure must not crash trust decisions
+        return _ACTIVE_GATEWAY_KEY
 
 
 def _load(config: SandboxctlConfig) -> dict:
@@ -67,9 +101,33 @@ def _load(config: SandboxctlConfig) -> dict:
 
 
 def _store(config: SandboxctlConfig, payload: dict) -> None:
+    """Atomically persist the adoption store (mkstemp + os.replace).
+
+    A partially written store must never be observable: readers fail closed
+    on damaged JSON, so a torn write would block every provider operation
+    until the file is fixed. Writing to a sibling temporary file and renaming
+    makes the swap atomic.
+    """
     path = store_path(config)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    content = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    try:
+        fd, temp_path = tempfile.mkstemp(dir=path.parent, prefix=".provider_adoption.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as handle:
+                handle.write(content)
+            os.replace(temp_path, path)
+        except BaseException:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+            raise
+    except OSError as exc:
+        raise AdoptionRecordError(
+            f"provider adoption record at {path} could not be written ({exc}); "
+            "fix the permissions or remove the file, then retry"
+        ) from exc
 
 
 def trusted_digest(config: SandboxctlConfig, gateway: str | None, name: str) -> str | None:
@@ -126,7 +184,8 @@ class AdoptionContext:
 
     Implements the :class:`~sandboxctl.openshell.ProviderAdoption` protocol:
     verification reads recorded digests through this object and records newly
-    verified ones, scoped to one gateway.
+    verified ones, scoped to one gateway. The record is evidence only —
+    verification always re-reads the live gateway state.
     """
 
     config: SandboxctlConfig

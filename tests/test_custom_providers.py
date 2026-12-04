@@ -1350,7 +1350,7 @@ class TestSetupCmdProviders:
             _setup_providers(config, None)
 
         assert order.index(("import", "my-llm")) < order.index(("create", "my-llm"))
-        mock_create.assert_called_once_with("my-llm", "my-llm", "MY_LLM_API_KEY=sk-custom", identity=ANY)
+        mock_create.assert_called_once_with("my-llm", "my-llm", "MY_LLM_API_KEY=sk-custom", identity=ANY, adoption=ANY)
         assert (tmp_path / "providers" / "my-llm.yaml").exists()
         assert any("my-llm: configured" in str(call) for call in mock_echo.call_args_list)
 
@@ -1530,7 +1530,7 @@ class TestReservedGatewayProviderNames:
         assert any("github: reserved" in str(call) for call in mock_echo.call_args_list)
         mock_import.assert_called_once()
         assert mock_import.call_args.args[1] == "my-llm"
-        mock_create.assert_called_once_with("my-llm", "my-llm", "MY_LLM_API_KEY=sk-custom", identity=ANY)
+        mock_create.assert_called_once_with("my-llm", "my-llm", "MY_LLM_API_KEY=sk-custom", identity=ANY, adoption=ANY)
         assert not (tmp_path / "providers" / "github.yaml").exists()
 
     def test_distinct_custom_provider_still_allowed(self, tmp_path: Path) -> None:

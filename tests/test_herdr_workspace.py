@@ -929,10 +929,12 @@ class TestLifecycleHooks:
         from unittest.mock import MagicMock, patch
 
         profile = MagicMock()
+        profile.gateway = None
         with (
             patch("sandboxctl.cli.load_config", return_value=config),
             patch("sandboxctl.profile.load_profile", return_value=profile),
             patch("sandboxctl.create.preflight_ssh_alias"),
+            patch("sandboxctl.create.preflight_providers"),
             patch("sandboxctl.openshell.sandbox_delete"),
             patch("sandboxctl.openshell.sandbox_wait_deleted"),
             patch("sandboxctl.create.create_sandbox"),
@@ -956,10 +958,12 @@ class TestLifecycleHooks:
         from unittest.mock import MagicMock, patch
 
         profile = MagicMock()
+        profile.gateway = None
         with (
             patch("sandboxctl.cli.load_config", return_value=config),
             patch("sandboxctl.profile.load_profile", return_value=profile),
             patch("sandboxctl.create.preflight_ssh_alias"),
+            patch("sandboxctl.create.preflight_providers"),
             patch("sandboxctl.openshell.sandbox_delete"),
             patch("sandboxctl.openshell.sandbox_wait_deleted"),
             patch("sandboxctl.create.create_sandbox"),

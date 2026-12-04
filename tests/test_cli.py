@@ -700,6 +700,7 @@ class TestRestartCommand:
             patch("sandboxctl.profile.list_profiles", return_value=["test"]),
             patch("sandboxctl.cli.load_config", return_value=MagicMock()),
             patch("sandboxctl.create.preflight_ssh_alias"),
+            patch("sandboxctl.create.preflight_providers"),
             patch("sandboxctl.openshell.sandbox_delete") as mock_delete,
             patch("sandboxctl.openshell.sandbox_wait_deleted"),
             patch("sandboxctl.gateways.remove_gateway_association"),
@@ -722,6 +723,7 @@ class TestRestartCommand:
             patch("sandboxctl.profile.list_profiles", return_value=["test"]),
             patch("sandboxctl.cli.load_config", return_value=MagicMock()),
             patch("sandboxctl.create.preflight_ssh_alias"),
+            patch("sandboxctl.create.preflight_providers"),
             patch("sandboxctl.openshell.sandbox_delete"),
             patch("sandboxctl.openshell.sandbox_wait_deleted"),
             patch("sandboxctl.gateways.remove_gateway_association"),
@@ -743,6 +745,7 @@ class TestRestartCommand:
             patch("sandboxctl.profile.list_profiles", return_value=["test"]),
             patch("sandboxctl.cli.load_config", return_value=MagicMock()),
             patch("sandboxctl.create.preflight_ssh_alias"),
+            patch("sandboxctl.create.preflight_providers"),
             patch("sandboxctl.openshell.sandbox_delete") as mock_delete,
             patch("sandboxctl.openshell.sandbox_wait_deleted"),
             patch("sandboxctl.gateways.remove_gateway_association"),
@@ -764,6 +767,7 @@ class TestRestartCommand:
             patch("sandboxctl.profile.list_profiles", return_value=["test"]),
             patch("sandboxctl.cli.load_config", return_value=MagicMock()),
             patch("sandboxctl.create.preflight_ssh_alias"),
+            patch("sandboxctl.create.preflight_providers"),
             patch("sandboxctl.openshell.sandbox_delete") as mock_delete,
             patch("sandboxctl.openshell.sandbox_wait_deleted"),
             patch("sandboxctl.gateways.remove_gateway_association"),
@@ -775,3 +779,63 @@ class TestRestartCommand:
         assert result.exit_code == 0
         mock_delete.assert_called_once_with("test")
         mock_create.assert_called_once()
+
+
+class TestRestartProviderPreflight:
+    """#357 review: the provider preflight runs before restart destroys anything."""
+
+    def _invoke(self, input_text: str | None) -> tuple:
+        from sandboxctl.models import Profile, SandboxConfig
+
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))
+        with (
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+            patch("sandboxctl.profile.list_profiles", return_value=["test"]),
+            patch("sandboxctl.cli.load_config", return_value=MagicMock()),
+            patch("sandboxctl.create.preflight_ssh_alias"),
+            patch("sandboxctl.create.preflight_providers") as mock_preflight,
+            patch("sandboxctl.openshell.sandbox_delete") as mock_delete,
+            patch("sandboxctl.openshell.sandbox_wait_deleted"),
+            patch("sandboxctl.gateways.remove_gateway_association"),
+            patch("sandboxctl.herdr_workspace.release_herdr_workspace", return_value=False),
+            patch("sandboxctl.create.create_sandbox") as mock_create,
+        ):
+            result = runner.invoke(
+                app, ["restart", "test"] + (["--yes"] if input_text is None else []), input=input_text
+            )
+        return result, mock_preflight, mock_delete, mock_create
+
+    def test_failing_preflight_leaves_sandbox_intact(self) -> None:
+        """A provider preflight failure aborts before the delete — with --yes too."""
+        from sandboxctl.models import Profile, SandboxConfig
+        from sandboxctl.openshell import SandboxError
+
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))
+        for extra in (["--yes"], []):
+            with (
+                patch("sandboxctl.profile.load_profile", return_value=profile),
+                patch("sandboxctl.profile.list_profiles", return_value=["test"]),
+                patch("sandboxctl.cli.load_config", return_value=MagicMock()),
+                patch("sandboxctl.create.preflight_ssh_alias"),
+                patch(
+                    "sandboxctl.create.preflight_providers",
+                    side_effect=SandboxError("provider 'github' is pinned by running sandboxes"),
+                ),
+                patch("sandboxctl.openshell.sandbox_delete") as mock_delete,
+                patch("sandboxctl.openshell.sandbox_wait_deleted"),
+                patch("sandboxctl.gateways.remove_gateway_association"),
+                patch("sandboxctl.herdr_workspace.release_herdr_workspace", return_value=False),
+                patch("sandboxctl.create.create_sandbox") as mock_create,
+            ):
+                result = runner.invoke(app, ["restart", "test", *extra], input=None if extra else "y\n")
+            assert result.exit_code == 1
+            assert "not deleted" in result.output
+            mock_delete.assert_not_called()
+            mock_create.assert_not_called()
+
+    def test_preflight_runs_before_confirmation(self) -> None:
+        """The preflight is read-only and runs even when the user declines."""
+        result, mock_preflight, mock_delete, _mock_create = self._invoke("n\n")
+        assert result.exit_code == 1  # declined
+        mock_preflight.assert_called_once()
+        mock_delete.assert_not_called()

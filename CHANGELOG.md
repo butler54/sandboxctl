@@ -2,6 +2,21 @@
 
 <!-- version list -->
 
+## v2.13.2 (2026-12-04)
+
+### Bug Fixes
+
+- **herdr**: Align client contracts with live 0.9.5
+  ([#359](https://github.com/butler54/sandboxctl/pull/359),
+  [`ecb7a24`](https://github.com/butler54/sandboxctl/commit/ecb7a241189e58aa40a19823bc9713963cea543d))
+
+### Code Style
+
+- **herdr**: Fit fake-herdr to the pre-commit ruff line limit
+  ([#359](https://github.com/butler54/sandboxctl/pull/359),
+  [`ecb7a24`](https://github.com/butler54/sandboxctl/commit/ecb7a241189e58aa40a19823bc9713963cea543d))
+
+
 ## v2.13.1 (2026-12-04)
 
 ### Bug Fixes

@@ -894,10 +894,23 @@ def main(argv: list[str]) -> int:
         failure = os.environ.get("FAKE_HERDR_PANE_INFO_ERROR")
         if failure:
             return _fail_with(failure)
-        if len(words) > 2 and not words[2].startswith("-"):
-            sys.stderr.write(f"unknown option: {words[2]}\n")
-            return 2
-        return _emit("pane-process-info.json")
+        pane_id = None
+        index = 2
+        while index < len(words):
+            word = words[index]
+            if word == "--pane":
+                if index + 1 >= len(words):
+                    sys.stderr.write("missing value for --pane\n")
+                    return 2
+                pane_id = words[index + 1]
+                index += 2
+            elif word == "--current":
+                index += 1
+            else:
+                sys.stderr.write(f"unknown option: {word}\n")
+                return 2
+        dead = {item for item in os.environ.get("FAKE_HERDR_DEAD_PANES", "").split(",") if item}
+        return _emit("pane-process-info-dead.json" if pane_id in dead else "pane-process-info.json")
 
     if words[:2] == ["pane", "split"]:
         return _emit("pane-split.json")

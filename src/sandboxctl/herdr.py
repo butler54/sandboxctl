@@ -253,8 +253,10 @@ class AgentExplanation:
     ``conclusion`` is the human-readable summary of how detection ended;
     ``steps`` are the ordered trail that led there. Live 0.9.5 prints the
     explain object itself and does not echo a pane/id, so both fields are
-    synthesized when absent (#360). They may echo pane process argv/env,
-    so callers render them through
+    synthesized when absent (#360). ``state``/``manifest_source``/
+    ``manifest_version`` carry the live explain facts (doctor falls back to
+    the manifest when ``agent get`` omits it). They may echo pane process
+    argv/env, so callers render them through
     :func:`sandboxctl.redaction.redact_text`.
     """
 
@@ -764,7 +766,12 @@ class CliHerdrClient:
             return payload
         root = payload.get("root_pane")
         if isinstance(root, dict):
-            panes = [root]
+            normalized_root = _normalize_pane(root)
+            if not isinstance(normalized_root.get("id"), str) or not normalized_root["id"]:
+                raise HerdrUnparsableOutputError(
+                    "herdr workspace create payload has a 'root_pane' without a usable 'pane_id' (str)"
+                )
+            panes = [normalized_root]
         else:
             pane_count = workspace.get("pane_count")
             if isinstance(pane_count, int) and pane_count > 0:
@@ -810,6 +817,8 @@ class CliHerdrClient:
         if isinstance(pane_count, int) and pane_count > 0 and not panes:
             # Never let an unreadable pane list read as a valid empty
             # workspace: ensure_herdr_workspace would close a live one.
+            # A *partial* list is tolerated: pane_count can momentarily
+            # exceed the panes `pane list` resolves during a launch race.
             raise HerdrUnparsableOutputError(
                 f"herdr pane list returned no panes for a workspace reporting {pane_count} pane(s)"
             )

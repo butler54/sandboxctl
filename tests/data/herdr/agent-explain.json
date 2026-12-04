@@ -38,5 +38,5 @@
       "evidence": {}
     }
   ],
-  "hint": "captured from herdr 0.9.5 (#360); `agent explain --json` prints the explain object itself"
+  "hint": "derived from the herdr 0.9.5 source (#360); `agent explain --json` prints the explain object itself"
 }

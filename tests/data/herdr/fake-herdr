@@ -198,16 +198,50 @@ def _save_state(state: dict) -> None:
         Path(target).write_text(json.dumps(state, indent=2) + "\n")
 
 
-def _workspace_envelope(state: dict, workspace: dict, *, focused: bool = True) -> dict:
-    """Layout envelope for a stateful workspace (unknown fields included)."""
-    return {
-        "id": workspace["id"],
-        "name": workspace["name"],
-        "panes": [dict(pane) for pane in workspace["panes"]],
-        "socket": "/home/agent/.config/herdr/sessions/default/herdr.sock",
-        "created_at": workspace.get("created_at", "2026-12-03T10:00:00Z"),
+#: The fake's single tab id (the state only models panes, not multiple tabs).
+_TAB_ID = "tab-1"
+
+
+def _pane_info(pane: dict, workspace_id: str, *, focused: bool = False) -> dict:
+    """Live ``PaneInfo`` for a stateful pane (#360)."""
+    info = {
+        "pane_id": pane["id"],
+        "terminal_id": pane.get("terminal_id", f"term-{pane['id']}"),
+        "workspace_id": workspace_id,
+        "tab_id": _TAB_ID,
         "focused": focused,
+        "agent_status": pane.get("agent_status", "unknown"),
+        "revision": 1,
     }
+    for key in ("title", "agent", "cwd"):
+        value = pane.get(key)
+        if value is not None:
+            info[key] = value
+    return info
+
+
+def _workspace_info(workspace: dict, *, focused: bool = True) -> dict:
+    """Live ``WorkspaceInfo`` for a stateful workspace (#360)."""
+    return {
+        "workspace_id": workspace["id"],
+        "number": workspace.get("number", 1),
+        "label": workspace["name"],
+        "focused": focused,
+        "pane_count": len(workspace["panes"]),
+        "tab_count": 1,
+        "active_tab_id": _TAB_ID,
+        "agent_status": workspace.get("agent_status", "unknown"),
+    }
+
+
+def _current_pane(state: dict, workspaces: dict) -> tuple[dict | None, dict | None]:
+    """The pane ``pane current`` resolves: ``(workspace, pane)``."""
+    pane_id = os.environ.get("FAKE_HERDR_CURRENT_PANE") or state.get("current_pane")
+    for workspace in workspaces.values():
+        for pane in workspace["panes"]:
+            if pane_id is None or pane.get("id") == pane_id:
+                return workspace, pane
+    return None, None
 
 
 def _positional(words: list[str], index: int) -> str | None:
@@ -272,12 +306,8 @@ def _stateful_pane_split(words: list[str], state: dict, workspaces: dict) -> int
     _save_state(state)
     return _emit_json(
         {
-            "pane": new_pane["id"],
-            "source": source,
-            "direction": _option_value(words, "--direction") or "right",
-            "ratio": _option_value(words, "--ratio") or "0.38",
-            "workspace": owner["id"],
-            "panes": [dict(pane) for pane in owner["panes"]],
+            "id": "cli:pane:split",
+            "result": {"type": "pane_info", "pane": _pane_info(new_pane, owner["id"], focused=False)},
             "hint": "extra fields are tolerated",
         }
     )
@@ -351,6 +381,51 @@ def _stateful(words: list[str]) -> int | None:
         # ... otherwise fall through to the mode-driven stateless answer.
 
     # ── #314: pane split / pane run / workspace focus ─────────────────────
+    if words[:2] == ["pane", "list"]:
+        workspace_id = None
+        index = 2
+        while index < len(words):
+            word = words[index]
+            if word == "--workspace":
+                if index + 1 >= len(words):
+                    sys.stderr.write("missing value for --workspace\n")
+                    return 2
+                workspace_id = words[index + 1]
+                index += 2
+            else:
+                sys.stderr.write(f"unknown option: {word}\n")
+                return 2
+        if workspace_id is None:
+            owner = next(iter(workspaces.values()), None)
+        else:
+            owner = workspaces.get(workspace_id)
+            if owner is None:
+                return _error("error-workspace-not-found.json")
+        panes = (
+            [_pane_info(pane, owner["id"], focused=(position == 0)) for position, pane in enumerate(owner["panes"])]
+            if owner is not None
+            else []
+        )
+        return _emit_json(
+            {
+                "id": "cli:pane:list",
+                "result": {"type": "pane_list", "panes": panes},
+                "hint": "extra fields are tolerated",
+            }
+        )
+
+    if words[:2] == ["pane", "current"]:
+        owner, pane = _current_pane(state, workspaces)
+        if owner is None or pane is None:
+            return _error("error-pane-not-found.json")
+        return _emit_json(
+            {
+                "id": "cli:pane:current",
+                "result": {"type": "pane_current", "pane": _pane_info(pane, owner["id"], focused=True)},
+                "hint": "extra fields are tolerated",
+            }
+        )
+
     if words[:2] == ["pane", "split"]:
         return _stateful_pane_split(words, state, workspaces)
 
@@ -386,14 +461,36 @@ def _stateful(words: list[str]) -> int | None:
         }
         workspaces[workspace["id"]] = workspace
         _save_state(state)
-        return _emit_json(_workspace_envelope(state, workspace, focused="--no-focus" not in words))
+        focused = "--no-focus" not in words
+        result = {
+            "type": "workspace_created",
+            "workspace": _workspace_info(workspace, focused=focused),
+            "tab": {
+                "tab_id": _TAB_ID,
+                "workspace_id": workspace["id"],
+                "number": 1,
+                "label": "1",
+                "focused": focused,
+                "pane_count": len(workspace["panes"]),
+                "agent_status": "unknown",
+            },
+        }
+        if workspace["panes"]:
+            result["root_pane"] = _pane_info(workspace["panes"][0], workspace["id"], focused=focused)
+        return _emit_json({"id": "cli:workspace:create", "result": result, "hint": "extra fields are tolerated"})
 
     if words[:2] == ["workspace", "get"]:
         workspace_id = words[2] if len(words) > 2 else ""
         workspace = workspaces.get(workspace_id)
         if workspace is None:
             return _error("error-workspace-not-found.json")
-        return _emit_json(_workspace_envelope(state, workspace))
+        return _emit_json(
+            {
+                "id": "cli:workspace:get",
+                "result": {"type": "workspace_info", "workspace": _workspace_info(workspace)},
+                "hint": "extra fields are tolerated",
+            }
+        )
 
     if words[:2] == ["workspace", "close"]:
         workspace_id = words[2] if len(words) > 2 else ""
@@ -535,7 +632,34 @@ def _stateful(words: list[str]) -> int | None:
         agent = _find_agent(agents, key)
         if agent is None:
             return _error("error-agent-not-found.json")
-        return _emit_json(dict(agent))
+        pane_id = agent.get("pane") or agent.get("pane_id")
+        owner = next(
+            (
+                workspace
+                for workspace in workspaces.values()
+                if any(pane.get("id") == pane_id for pane in workspace["panes"])
+            ),
+            None,
+        )
+        info = {
+            "terminal_id": f"term-{pane_id}",
+            "agent": agent.get("kind") or agent.get("agent"),
+            "agent_status": agent.get("state") or agent.get("agent_status") or "unknown",
+            "workspace_id": owner["id"] if owner else "",
+            "tab_id": _TAB_ID,
+            "pane_id": pane_id,
+            "focused": False,
+            "revision": 1,
+        }
+        if isinstance(agent.get("manifest"), dict):
+            info["manifest"] = agent["manifest"]
+        return _emit_json(
+            {
+                "id": "cli:agent:get",
+                "result": {"type": "agent_info", "agent": info},
+                "hint": "extra fields are tolerated",
+            }
+        )
 
     if words[:2] == ["agent", "explain"]:
         failure = os.environ.get("FAKE_HERDR_AGENT_ERROR") or os.environ.get("FAKE_HERDR_AGENT_EXPLAIN_ERROR")
@@ -563,17 +687,31 @@ def _stateful(words: list[str]) -> int | None:
                     "hint": "extra fields are tolerated",
                 }
             )
+        manifest = agent.get("manifest") if isinstance(agent.get("manifest"), dict) else {}
         return _emit_json(
             {
-                "id": agent.get("id"),
-                "pane": agent.get("pane"),
-                "kind": kind,
-                "conclusion": f"{state_final}: foreground process matched the {kind} manifest probe",
-                "steps": [
-                    f"pane process started (pane {agent.get('pane', '?')})",
-                    f"manifest probe '{kind}' matched the process argv",
-                    f"detection state machine reached '{state_final}'",
+                "agent": kind,
+                "state": state_final,
+                "manifest_source": manifest.get("source"),
+                "manifest_version": manifest.get("version"),
+                "matched_rule": {
+                    "id": f"{kind}-{state_final}",
+                    "priority": 10,
+                    "region": "bottom",
+                    "state": state_final,
+                },
+                "evaluated_rules": [
+                    {
+                        "id": f"{kind}-{state_final}",
+                        "priority": 10,
+                        "region": "bottom",
+                        "state": state_final,
+                        "matched": True,
+                        "evidence": {},
+                    }
                 ],
+                "fallback_reason": None,
+                "warning": None,
                 "hint": "extra fields are tolerated",
             }
         )
@@ -628,6 +766,7 @@ _JSON_VALUE_OPTIONS = frozenset(
         "--text",
         "--token",
         "--ttl-ms",
+        "--workspace",
     }
 )
 
@@ -725,6 +864,15 @@ def main(argv: list[str]) -> int:
 
     if words[:2] == ["workspace", "create"]:
         return _emit("workspace-create.json")
+
+    if words[:2] == ["workspace", "get"]:
+        return _emit("workspace-get.json")
+
+    if words[:2] == ["pane", "list"]:
+        return _emit("pane-list.json")
+
+    if words[:2] == ["pane", "current"]:
+        return _emit("pane-current.json")
 
     if words[:2] == ["pane", "split"]:
         return _emit("pane-split.json")

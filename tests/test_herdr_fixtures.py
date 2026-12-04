@@ -131,7 +131,12 @@ class TestWorkspaceShapes:
         assert herdr_workspace._pane_ids(payload) == ["pane-1"]
 
     def test_workspace_get_envelope(self) -> None:
-        client = _client_returning(_fixture_text("workspace-get.json"))
+        client = _routing_client(
+            {
+                ("workspace", "get", "ws-7f3a2b"): (_fixture_text("workspace-get.json"), 0, ""),
+                ("pane", "list", "ws-7f3a2b"): (_fixture_text("pane-list.json"), 0, ""),
+            }
+        )
         payload = client.workspace_get("ws-7f3a2b")
         assert payload["id"] == "ws-7f3a2b"
         assert herdr_workspace._pane_ids(payload) == ["pane-1", "pane-2"]
@@ -147,6 +152,7 @@ class TestWorkspaceShapes:
         client = _routing_client(
             {
                 ("workspace", "get", "ws-7f3a2b"): (_fixture_text("workspace-get.json"), 0, ""),
+                ("pane", "list", "ws-7f3a2b"): (_fixture_text("pane-list.json"), 0, ""),
                 ("pane", "process-info", "pane-1"): (_fixture_text("pane-process-info.json"), 0, ""),
                 ("pane", "process-info", "pane-2"): (_fixture_text("pane-process-info-dead.json"), 0, ""),
             }
@@ -196,19 +202,19 @@ class TestAgentShapes:
         client = _client_returning(_fixture_text("agent-get.json"))
         assert client.agent_get("pane-1") == AgentDetection(
             pane="pane-1",
-            agent_id="ag-1",
+            agent_id=None,
             kind="pi",
-            state="confirmed",
-            manifest_source="builtin",
-            manifest_version="2026.10.01.1",
+            state="idle",
+            manifest_source=None,
+            manifest_version=None,
         )
 
     def test_agent_explain_fixture_parses(self) -> None:
         client = _client_returning(_fixture_text("agent-explain.json"))
         explanation = client.agent_explain("pane-1")
-        assert explanation.agent_id == "ag-1"
-        assert isinstance(explanation.conclusion, str) and explanation.conclusion
-        assert len(explanation.steps) == 3
+        assert explanation.agent_id is None
+        assert "state idle" in (explanation.conclusion or "")
+        assert explanation.steps == ("rule pi-idle matched",)
         assert all(isinstance(step, str) for step in explanation.steps)
 
     def test_agent_manifests_fixture_covers_supported_agents(self) -> None:
@@ -308,7 +314,7 @@ class TestFakeHerdrEmission:
         entries = client.agent_list()
         assert [(entry.pane, entry.kind) for entry in entries] == [("w1:p1", "pi"), ("w2:p1", "opencode")]
         assert client.agent_get("pane-1").kind == "pi"
-        assert client.agent_explain("pane-1").agent_id == "ag-1"
+        assert "state idle" in (client.agent_explain("pane-1").conclusion or "")
         assert {manifest.kind for manifest in client.agent_manifests()} >= set(SUPPORTED_AGENTS)
 
     def test_payload_free_verbs_answer_empty_payloads(self, monkeypatch: pytest.MonkeyPatch) -> None:

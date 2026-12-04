@@ -1,11 +1,42 @@
 {
-  "id": "ag-1",
-  "kind": "pi",
-  "conclusion": "confirmed: foreground process matched the pi manifest probe",
-  "steps": [
-    "pane process started (pid 4801)",
-    "manifest probe 'pi' matched the process argv",
-    "detection state machine reached 'confirmed'"
+  "agent": "pi",
+  "state": "idle",
+  "manifest_source": "builtin",
+  "manifest_version": "2026.10.01.1",
+  "cached_remote_version": null,
+  "local_override_shadowing_remote": false,
+  "remote_update_status": null,
+  "remote_update_error": null,
+  "matched_rule": {
+    "id": "pi-idle",
+    "priority": 10,
+    "region": "bottom",
+    "state": "idle"
+  },
+  "visible_idle": true,
+  "visible_blocker": false,
+  "visible_working": false,
+  "screen_detection_skipped": false,
+  "skip_state_update": false,
+  "fallback_reason": null,
+  "warning": null,
+  "evaluated_rules": [
+    {
+      "id": "pi-idle",
+      "priority": 10,
+      "region": "bottom",
+      "state": "idle",
+      "matched": true,
+      "evidence": {}
+    },
+    {
+      "id": "pi-working",
+      "priority": 20,
+      "region": "bottom",
+      "state": "working",
+      "matched": false,
+      "evidence": {}
+    }
   ],
-  "hint": "extra fields are tolerated"
+  "hint": "captured from herdr 0.9.5 (#360); `agent explain --json` prints the explain object itself"
 }

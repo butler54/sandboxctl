@@ -278,11 +278,21 @@ class TestLayoutCommands:
 
     def test_pane_split_current(self) -> None:
         calls: list[list[str]] = []
-        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("pane-split.json"), calls=calls))
+
+        def run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            calls.append(list(argv))
+            stdout = (
+                _fixture("pane-current.json") if list(argv[1:3]) == ["pane", "current"] else _fixture("pane-split.json")
+            )
+            return subprocess.CompletedProcess(list(argv), 0, stdout, "")
+
+        client = CliHerdrClient(runner=run)
         payload = client.pane_split(current=True)
         assert payload["pane"] == "pane-2"
+        assert payload["source"] == "pane-1"
         assert calls == [
-            ["herdr", "pane", "split", "--current", "--direction", "right", "--ratio", "0.38", "--no-focus"]
+            ["herdr", "pane", "current"],
+            ["herdr", "pane", "split", "--current", "--direction", "right", "--ratio", "0.38", "--no-focus"],
         ]
 
     def test_pane_split_needs_exactly_one_target(self) -> None:
@@ -306,11 +316,24 @@ class TestLayoutCommands:
 
     def test_workspace_get(self) -> None:
         calls: list[list[str]] = []
-        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("workspace-get.json"), calls=calls))
+
+        def run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            calls.append(list(argv))
+            stdout = (
+                _fixture("workspace-get.json")
+                if list(argv[1:3]) == ["workspace", "get"]
+                else _fixture("pane-list.json")
+            )
+            return subprocess.CompletedProcess(list(argv), 0, stdout, "")
+
+        client = CliHerdrClient(runner=run)
         payload = client.workspace_get("ws-7f3a2b")
         assert payload["id"] == "ws-7f3a2b"
         assert [pane["id"] for pane in payload["panes"]] == ["pane-1", "pane-2"]
-        assert calls == [["herdr", "workspace", "get", "ws-7f3a2b"]]
+        assert calls == [
+            ["herdr", "workspace", "get", "ws-7f3a2b"],
+            ["herdr", "pane", "list", "--workspace", "ws-7f3a2b"],
+        ]
 
     def test_workspace_get_not_found_raises(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stderr=_fixture("error-workspace-not-found.json"), returncode=1))
@@ -498,17 +521,32 @@ class TestAgentVerbs:
         # The raw payload never enters the message (secrets, #316 review).
         assert "stuff" not in excinfo.value.message
 
-    def test_agent_get_parses_manifest_and_state(self) -> None:
+    def test_agent_get_parses_the_live_wrapped_shape(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("agent-get.json")))
         detection = client.agent_get("pane-1")
         assert detection == herdr.AgentDetection(
             pane="pane-1",
-            agent_id="ag-1",
+            agent_id=None,
             kind="pi",
-            state="confirmed",
-            manifest_source="builtin",
-            manifest_version="2026.10.01.1",
+            state="idle",
+            manifest_source=None,
+            manifest_version=None,
         )
+
+    def test_agent_get_parses_a_flat_manifest_shape(self) -> None:
+        payload = {
+            "id": "ag-1",
+            "pane": "pane-1",
+            "kind": "pi",
+            "state": "confirmed",
+            "manifest": {"source": "builtin", "version": "2026.10.01.1"},
+        }
+        client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps(payload)))
+        detection = client.agent_get("pane-1")
+        assert detection.agent_id == "ag-1"
+        assert detection.state == "confirmed"
+        assert detection.manifest_source == "builtin"
+        assert detection.manifest_version == "2026.10.01.1"
 
     def test_agent_get_pane_only_key_echo(self) -> None:
         """The doc-derived shape echoes the pane and no agent id."""
@@ -548,13 +586,25 @@ class TestAgentVerbs:
         assert "sk-live-xyz" not in excinfo.value.message
         assert "api_key" not in excinfo.value.message
 
-    def test_agent_explain_parses_conclusion_and_steps(self) -> None:
+    def test_agent_explain_parses_the_live_shape(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("agent-explain.json")))
         explanation = client.agent_explain("pane-1")
+        assert explanation.agent_id is None
+        assert "state idle" in (explanation.conclusion or "")
+        assert "manifest builtin 2026.10.01.1" in (explanation.conclusion or "")
+        assert explanation.steps == ("rule pi-idle matched",)
+
+    def test_agent_explain_parses_a_flat_conclusion_and_steps(self) -> None:
+        payload = {
+            "id": "ag-1",
+            "conclusion": "confirmed: foreground process matched the pi manifest probe",
+            "steps": ["started", "matched"],
+        }
+        client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps(payload)))
+        explanation = client.agent_explain("pane-1")
         assert explanation.agent_id == "ag-1"
-        assert "confirmed" in (explanation.conclusion or "")
-        assert len(explanation.steps) == 3
-        assert all(isinstance(step, str) for step in explanation.steps)
+        assert "manifest probe" in (explanation.conclusion or "")
+        assert explanation.steps == ("started", "matched")
 
     def test_agent_explain_non_string_steps_is_unparsable(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout='{"id": "ag-1", "steps": [1, 2]}\n'))
@@ -613,7 +663,7 @@ class TestAgentVerbs:
         client = CliHerdrClient(binary=str(FAKE_HERDR), session="sandboxctl")
         assert len(client.agent_list()) == 2
         assert client.agent_get("ag-1").kind == "pi"
-        assert client.agent_explain("ag-1").agent_id == "ag-1"
+        assert "state idle" in (client.agent_explain("ag-1").conclusion or "")
         assert {m.kind for m in client.agent_manifests()} >= {"pi", "opencode"}
         assert _invocations(record) == [
             [str(FAKE_HERDR), "--session", "sandboxctl", "agent", "list"],

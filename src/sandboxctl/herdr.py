@@ -231,10 +231,10 @@ class AgentListEntry:
 class AgentDetection:
     """Parsed ``herdr agent get <pane>`` payload (#316).
 
-    Manifest source/version and the detection state machine's final state
-    are the detection-health facts doctor reports per pane. At least one
-    key echo (``pane`` or ``id``) is required; every other field degrades
-    to ``None`` (printed as unknown, never guessed) when herdr omits it.
+    Live 0.9.5 nests the facts under ``result.agent`` (the tagged
+    ``agent_info`` response, #360); flat payloads remain accepted. ``pane``
+    (``pane_id`` or ``pane``) or ``id`` is required; manifest facts are
+    optional and degrade to ``None`` (printed as unknown, never guessed).
     """
 
     pane: str | None = None
@@ -250,9 +250,10 @@ class AgentExplanation:
     """Parsed ``herdr agent explain <pane> --json`` payload (#316).
 
     ``conclusion`` is the human-readable summary of how detection ended;
-    ``steps`` are the ordered trail that led there. At least one key echo
-    (``pane`` or ``id``) is required. Both fields may echo pane process
-    argv/env, so callers render them through
+    ``steps`` are the ordered trail that led there. Live 0.9.5 prints the
+    explain object itself and does not echo a pane/id, so both fields are
+    synthesized when absent (#360). They may echo pane process argv/env,
+    so callers render them through
     :func:`sandboxctl.redaction.redact_text`.
     """
 
@@ -366,6 +367,37 @@ def _parse_error_envelope(stderr: str) -> tuple[str, str] | None:
 def _describe(args: Sequence[str]) -> str:
     """Human-readable one-liner for error messages (never secrets)."""
     return " ".join(shlex.quote(str(part)) for part in args)
+
+
+def _normalize_pane(pane: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a live ``PaneInfo`` to the ``id`` shape the cockpit uses.
+
+    Live 0.9.5 keys panes as ``pane_id``; the cockpit/workspace layers
+    (and their fixtures) key them as ``id``. Unknown fields are kept.
+    """
+    normalized = dict(pane)
+    pane_id = pane.get("pane_id")
+    if isinstance(pane_id, str) and pane_id and "id" not in normalized:
+        normalized["id"] = pane_id
+    return normalized
+
+
+def _normalize_workspace(workspace: dict[str, Any], panes: list[dict[str, Any]]) -> dict[str, Any]:
+    """Normalize a live ``WorkspaceInfo`` + panes to the ``id``/``name`` shape.
+
+    Live 0.9.5 keys workspaces as ``workspace_id``/``label`` and does not
+    embed a pane list (``pane list`` carries it). The rest of sandboxctl
+    expects ``id``/``name``/``panes``; unknown fields are kept.
+    """
+    normalized = dict(workspace)
+    workspace_id = workspace.get("workspace_id")
+    if isinstance(workspace_id, str) and workspace_id:
+        normalized["id"] = workspace_id
+    label = workspace.get("label")
+    if isinstance(label, str):
+        normalized["name"] = label
+    normalized["panes"] = [_normalize_pane(pane) for pane in panes]
+    return normalized
 
 
 def _invoke(args: Sequence[str], runner: Runner) -> subprocess.CompletedProcess[str]:
@@ -708,20 +740,55 @@ class CliHerdrClient:
         )
 
     def workspace_create(self, name: str, *, no_focus: bool = False) -> dict[str, Any]:
-        """Create a workspace (doc-derived argv; live validation in #319).
+        """Create a workspace and return the normalized ``id``/``panes`` shape.
 
         0.9.5 shapes the label as an option — ``workspace create --label
         <name>`` — and ``no_focus`` appends ``--no-focus`` so the cockpit
-        (#314) can build both panes before the workspace is focused.
+        (#314) can build both panes before the workspace is focused. Live
+        0.9.5 answers ``result.workspace_created`` with a ``WorkspaceInfo``
+        (``workspace_id``/``label``, no pane list) plus the ``root_pane``;
+        :func:`_normalize_workspace` restores the contract the cockpit uses.
+        Flat payloads (older fixtures) pass through unchanged.
         """
         args = ["workspace", "create", "--label", name]
         if no_focus:
             args.append("--no-focus")
-        return _herdr_json(self._argv(args), runner=self._runner)
+        payload = _herdr_json(self._argv(args), runner=self._runner)
+        workspace = payload.get("workspace")
+        if not isinstance(workspace, dict):
+            return payload
+        root = payload.get("root_pane")
+        panes = [root] if isinstance(root, dict) else []
+        normalized = _normalize_workspace(workspace, panes)
+        if not isinstance(normalized.get("id"), str) or not normalized["id"]:
+            raise HerdrUnparsableOutputError(
+                "herdr workspace create payload lacks a usable 'workspace.workspace_id' (str) field"
+            )
+        return normalized
 
     def workspace_get(self, workspace: str) -> dict[str, Any]:
-        """Fetch a workspace by id (doc-derived argv; live validation in #319)."""
-        return _herdr_json(self._argv(["workspace", "get", workspace]), runner=self._runner)
+        """Fetch a workspace and its panes as the normalized ``id``/``panes`` shape.
+
+        Live 0.9.5 answers ``result.workspace_info`` with a ``WorkspaceInfo``
+        that carries ``pane_count`` but no pane list, so the panes are read
+        separately via ``pane list --workspace <id>``. Flat payloads (older
+        fixtures) pass through unchanged.
+        """
+        payload = _herdr_json(self._argv(["workspace", "get", workspace]), runner=self._runner)
+        live_workspace = payload.get("workspace")
+        if not isinstance(live_workspace, dict):
+            return payload
+        workspace_id = live_workspace.get("workspace_id")
+        if not isinstance(workspace_id, str) or not workspace_id:
+            raise HerdrUnparsableOutputError(
+                "herdr workspace get payload lacks a usable 'workspace.workspace_id' (str) field"
+            )
+        pane_payload = _herdr_json(self._argv(["pane", "list", "--workspace", workspace_id]), runner=self._runner)
+        live_panes = pane_payload.get("panes")
+        if not isinstance(live_panes, list):
+            raise HerdrUnparsableOutputError("herdr pane list payload lacks the required 'panes' (list) field")
+        panes = [pane for pane in live_panes if isinstance(pane, dict)]
+        return _normalize_workspace(live_workspace, panes)
 
     def workspace_close(self, workspace: str) -> int:
         """Close a workspace — payload-free; stdout is never parsed."""
@@ -769,11 +836,21 @@ class CliHerdrClient:
         ``pane split <pane> --direction <d> --ratio <r> --no-focus``, or
         ``pane split --current ...`` from inside a herdr pane. 0.9.5 prints
         the JSON envelope by default and rejects ``--json`` here (#360).
-        The envelope answers with the new pane under ``pane`` and the split
-        origin under ``source``; unknown fields are kept.
+        Live 0.9.5 answers ``result.pane_info`` with a ``PaneInfo``; the
+        normalized payload exposes the new pane under ``pane`` and the split
+        origin under ``source``. A ``--current`` split resolves the caller
+        pane first via ``pane current`` (the CLI's own ``HERDR_PANE_ID``
+        lookup). Unknown fields are kept.
         """
         if current == (pane is not None):
             raise ValueError("pane_split takes exactly one of pane or current=True")
+        source = pane
+        if current:
+            current_payload = _herdr_json(self._argv(["pane", "current"]), runner=self._runner)
+            current_pane = current_payload.get("pane")
+            source = current_pane.get("pane_id") if isinstance(current_pane, dict) else None
+            if not isinstance(source, str) or not source:
+                raise HerdrUnparsableOutputError("herdr pane current payload lacks a usable 'pane.pane_id' (str) field")
         args = ["pane", "split", "--current" if current else str(pane)]
         # ``:g`` keeps the argv stable for any float input (0.38 stays
         # "0.38", 1/3 becomes "0.333333") — never a repr artifact like
@@ -781,7 +858,17 @@ class CliHerdrClient:
         args.extend(["--direction", direction, "--ratio", f"{ratio:g}"])
         if no_focus:
             args.append("--no-focus")
-        return _herdr_json(self._argv(args), runner=self._runner)
+        payload = _herdr_json(self._argv(args), runner=self._runner)
+        pane_info = payload.get("pane")
+        if not isinstance(pane_info, dict):
+            return payload
+        new_pane = pane_info.get("pane_id")
+        if not isinstance(new_pane, str) or not new_pane:
+            raise HerdrUnparsableOutputError("herdr pane split payload lacks a usable 'pane.pane_id' (str) field")
+        normalized = _normalize_pane(pane_info)
+        normalized["pane"] = new_pane
+        normalized["source"] = source
+        return normalized
 
     def pane_run(self, pane: str, command: Sequence[str]) -> int:
         """Run a command in a pane — payload-free; stdout is never parsed."""
@@ -883,6 +970,11 @@ class CliHerdrClient:
         contents never enter error messages.
         """
         payload = _herdr_json(self._argv(["agent", "get", pane]), runner=self._runner)
+        # Live 0.9.5 wraps the facts as ``result.agent`` (the tagged
+        # ``agent_info`` response, #360); flat payloads stay accepted.
+        nested = payload.get("agent")
+        if isinstance(nested, dict):
+            payload = nested
         # Live 0.9.5 uses pane_id/agent/agent_status (#356); accept the
         # older spellings too.
         pane_echo = payload.get("pane_id", payload.get("pane"))
@@ -909,35 +1001,83 @@ class CliHerdrClient:
     def agent_explain(self, pane: str) -> AgentExplanation:
         """Parse the detection trail; never exit codes.
 
-        Doc-derived argv (envelope verb), pane-keyed (#314 docs):
         ``agent explain <pane> --json``. 0.9.5 accepts ``--json`` here and
         its default output is human-readable text, so the flag is required.
-        ``steps`` must be a list of
-        strings when present; a non-string step is unparsable output
-        rather than a silently dropped trail. The conclusion/steps may
-        echo pane process argv/env — callers render them through
-        :func:`sandboxctl.redaction.redact_text`.
+        Live 0.9.5 prints the explain object itself (no envelope, no
+        ``pane_id``/``id``, and no ``conclusion``/``steps``): the summary is
+        synthesized from ``state``/``manifest_source``/``manifest_version``
+        and ``matched_rule``, and the trail from ``evaluated_rules``.
+        Older flat payloads keep their explicit ``conclusion``/``steps``.
+        The result may echo pane process argv/env — callers render it
+        through :func:`sandboxctl.redaction.redact_text`.
         """
         payload = _herdr_json(self._argv(["agent", "explain", pane, "--json"]), runner=self._runner)
+        nested = payload.get("explain")
+        if isinstance(nested, dict):
+            payload = nested
         pane_echo = payload.get("pane_id", payload.get("pane"))
         agent_id = payload.get("id")
-        has_pane = isinstance(pane_echo, str) and bool(pane_echo)
-        has_id = isinstance(agent_id, str) and bool(agent_id)
-        if not has_pane and not has_id:
-            logger.debug("herdr agent explain payload: %r", payload)
-            raise HerdrUnparsableOutputError("herdr agent explain payload lacks a 'pane_id' or 'id' (str) key echo")
         conclusion = payload.get("conclusion")
         steps = payload.get("steps")
-        if steps is not None:
-            if not isinstance(steps, list) or not all(isinstance(step, str) for step in steps):
-                logger.debug("herdr agent explain steps: %r", steps)
-                raise HerdrUnparsableOutputError("herdr agent explain 'steps' is not a list of strings")
+        if steps is not None and (not isinstance(steps, list) or not all(isinstance(step, str) for step in steps)):
+            logger.debug("herdr agent explain steps: %r", steps)
+            raise HerdrUnparsableOutputError("herdr agent explain 'steps' is not a list of strings")
+        state = payload.get("state")
+        evaluated = payload.get("evaluated_rules")
+        if (
+            not isinstance(conclusion, str)
+            and not isinstance(state, str)
+            and not isinstance(evaluated, list)
+            and not isinstance(steps, list)
+        ):
+            logger.debug("herdr agent explain payload: %r", payload)
+            raise HerdrUnparsableOutputError(
+                "herdr agent explain payload carries no 'conclusion', 'state', 'evaluated_rules', or 'steps'"
+            )
+        if not isinstance(conclusion, str) or not conclusion:
+            conclusion = self._explain_summary(payload)
+        if not isinstance(steps, list):
+            steps = self._explain_steps(payload)
         return AgentExplanation(
-            pane=pane_echo if has_pane else None,
-            agent_id=agent_id if has_id else None,
-            conclusion=conclusion if isinstance(conclusion, str) else None,
-            steps=tuple(steps) if isinstance(steps, list) else (),
+            pane=pane_echo if isinstance(pane_echo, str) and pane_echo else None,
+            agent_id=agent_id if isinstance(agent_id, str) and agent_id else None,
+            conclusion=conclusion if isinstance(conclusion, str) and conclusion else None,
+            steps=tuple(steps),
         )
+
+    @staticmethod
+    def _explain_summary(payload: dict[str, Any]) -> str | None:
+        """Human-readable summary for the live explain object (#360)."""
+        parts: list[str] = []
+        state = payload.get("state")
+        if isinstance(state, str) and state:
+            parts.append(f"state {state}")
+        source = payload.get("manifest_source")
+        version = payload.get("manifest_version")
+        manifest = " ".join(part for part in (source, version) if isinstance(part, str) and part)
+        if manifest:
+            parts.append(f"manifest {manifest}")
+        rule = payload.get("matched_rule")
+        if isinstance(rule, dict) and isinstance(rule.get("id"), str) and rule["id"]:
+            parts.append(f"matched rule {rule['id']}")
+        for key, label in (("fallback_reason", "fallback"), ("warning", "warning")):
+            value = payload.get(key)
+            if isinstance(value, str) and value:
+                parts.append(f"{label}: {value}")
+        return "; ".join(parts) or None
+
+    @staticmethod
+    def _explain_steps(payload: dict[str, Any]) -> list[str]:
+        """Detection trail from live ``evaluated_rules`` (#360)."""
+        evaluated = payload.get("evaluated_rules")
+        if not isinstance(evaluated, list):
+            return []
+        matched = [
+            f"rule {rule['id']} matched"
+            for rule in evaluated
+            if isinstance(rule, dict) and rule.get("matched") is True and isinstance(rule.get("id"), str)
+        ]
+        return matched or (["no rule matched"] if evaluated else [])
 
     def agent_manifests(self) -> tuple[AgentManifest, ...]:
         """Parse the server's detection-manifest listing; never exit codes.

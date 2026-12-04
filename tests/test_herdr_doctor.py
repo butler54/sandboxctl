@@ -470,7 +470,7 @@ class TestHerdrAgentSummary:
             f"pane {shell_pane}: agent opencode (state: confirmed, manifest: builtin 2026.06.10.1)" in line.message
             for line in lines
         )
-        assert any("detection:" in line.message and "manifest probe" in line.message for line in lines)
+        assert any("detection:" in line.message and "manifest builtin 2026.10.01.1" in line.message for line in lines)
 
     def test_summary_never_prints_secret_payload_fields(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         state = _expose_fake_herdr(tmp_path, monkeypatch)

@@ -1,12 +1,17 @@
 {
-  "id": "ag-1",
-  "pane": "pane-1",
-  "kind": "pi",
-  "state": "confirmed",
-  "manifest": {
-    "source": "builtin",
-    "version": "2026.10.01.1"
+  "id": "cli:agent:get",
+  "result": {
+    "type": "agent_info",
+    "agent": {
+      "terminal_id": "term-1",
+      "agent": "pi",
+      "agent_status": "idle",
+      "workspace_id": "ws-7f3a2b",
+      "tab_id": "tab-1",
+      "pane_id": "pane-1",
+      "focused": true,
+      "revision": 1
+    }
   },
-  "detected_at": "2026-12-03T10:00:02Z",
-  "hint": "extra fields are tolerated"
+  "hint": "captured from herdr 0.9.5 (#360); the tagged result nests the AgentInfo under `agent`"
 }

@@ -1,0 +1,16 @@
+{
+  "id": "cli:pane:current",
+  "result": {
+    "type": "pane_current",
+    "pane": {
+      "pane_id": "pane-1",
+      "terminal_id": "term-1",
+      "workspace_id": "ws-7f3a2b",
+      "tab_id": "tab-1",
+      "focused": true,
+      "agent_status": "idle",
+      "revision": 1
+    }
+  },
+  "hint": "captured from herdr 0.9.5 (#360)"
+}

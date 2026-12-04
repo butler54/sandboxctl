@@ -1,18 +1,16 @@
 {
-  "pane": "pane-2",
-  "source": "pane-1",
-  "direction": "right",
-  "ratio": 0.38,
-  "workspace": "ws-7f3a2b",
-  "panes": [
-    {
-      "id": "pane-1",
-      "title": "agent"
-    },
-    {
-      "id": "pane-2",
-      "title": "agent"
+  "id": "cli:pane:split",
+  "result": {
+    "type": "pane_info",
+    "pane": {
+      "pane_id": "pane-2",
+      "terminal_id": "term-2",
+      "workspace_id": "ws-7f3a2b",
+      "tab_id": "tab-1",
+      "focused": false,
+      "agent_status": "unknown",
+      "revision": 1
     }
-  ],
-  "hint": "extra fields are tolerated"
+  },
+  "hint": "captured from herdr 0.9.5 (#360); `pane split` answers with the new PaneInfo only"
 }

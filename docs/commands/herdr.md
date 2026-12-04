@@ -8,36 +8,32 @@ sandbox name on two gateways never shares a workspace. `delete` and
 `restart` close and forget the workspace automatically; these commands
 exist for inspection and manual cleanup.
 
-Requires the Herdr TUI (`herdr` >= 0.9.5) with its server running.
+Requires the Herdr TUI (`herdr` >= 0.9.5) with its server running. For
+installing and validating the right herdr product, an end-to-end walkthrough,
+and the known limitations, see the
+[Herdr cockpit guide](../herdr.md).
 
 ## Sessions
 
-All sandboxctl↔herdr traffic — the `open --herdr` cockpit, these commands,
+All sandboxctl↔herdr traffic — these commands, the `open --herdr` cockpit,
 and the `delete`/`restart` lifecycle hooks — runs on the dedicated named
 session `sandboxctl` (socket under
 `~/.config/herdr/sessions/sandboxctl/herdr.sock`), so a bare `herdr` (the
-default session) **will not show** sandboxctl cockpits. View and drive
-them with:
+default session) never shows a cockpit. Prefix every cockpit-state command
+with it:
 
+```bash
+herdr --session sandboxctl              # bare TUI: launch or attach
+herdr --session sandboxctl agent list   # and every other herdr verb
 ```
-herdr --session sandboxctl
-```
 
-`sandboxctl open NAME --herdr` auto-starts that session's server when it
-is down. With `[herdr] enabled = true` a plain `open NAME` (in an agent
-mode) builds the cockpit too — the same resolution and precedence as the
-`--herdr` flag apply (see the
-[configuration reference](../configuration/index.md#herdr-cockpit)). With
-`[herdr] attach_on_open = true` (the default), the open then attaches the
-TUI to the session (`herdr --session sandboxctl`, the bare TUI) in the current
-terminal and exits with the TUI's exit status. The one exception is an
-`open --herdr` invoked from *inside* a herdr pane (`HERDR_ENV=1`): the
-pane split goes to the session that owns the current pane, not the
-`sandboxctl` session, and no attach runs (the TUI is already up).
-
-Non-TTY or CI contexts never build a cockpit (a note is printed and the
-plain open proceeds), so these commands and the server are never spawned
-there.
+`open --herdr` starts that session's server when it is down (the bare
+foreground verb `herdr --session sandboxctl server`, spawned detached) and,
+with `[herdr] attach_on_open = true` (the default), attaches the TUI and
+exits with its status. Non-TTY or CI contexts never build a cockpit, so
+these commands and the server are never spawned there. An in-pane open
+splits the current herdr pane instead and records no mapping — see
+[Sessions, attach, and in-pane opens](../herdr.md#sessions-attach-and-in-pane-opens).
 
 ## status
 
@@ -100,16 +96,18 @@ health before opening a cockpit.
 
 ## Configuration
 
-The `[herdr]` section (see the
-[configuration reference](../configuration/index.md#herdr-cockpit)) tunes
-every sandboxctl↔herdr interaction, not just the cockpit: `binary` replaces
-PATH discovery and `min_version` raises the version floor for `herdr
-status` and `herdr close` as well — both commands gate on the same
-availability check as the cockpit, so an absent or below-floor herdr fails
-with the actionable install/upgrade message (and `close` keeps the mapping
-so it can be retried). `right_ratio` and `attach_on_open` only affect the
+The `[herdr]` section tunes every sandboxctl↔herdr interaction, not just
+the cockpit: `binary` replaces PATH discovery and `min_version` raises the
+version floor for `herdr status` and `herdr close` as well (once a
+workspace is recorded) — both commands gate on the same availability check
+as the cockpit, so an absent or below-floor herdr fails with the
+actionable install/upgrade message, and `close` still keeps the mapping so
+it can be retried. `right_ratio` and `attach_on_open` only affect the
 cockpit build. `extra_panes` is a deferred future key — it is accepted by
-the schema but ignored with a warning at config load.
+the schema but ignored with a warning at config load. Full reference:
+[configuration](../configuration/index.md#herdr-cockpit); the cockpit
+mechanics and install discipline are in the
+[Herdr cockpit guide](../herdr.md#configuration).
 
 ## Live smoke tests
 
@@ -154,8 +152,9 @@ that `agent list` reports the sandbox's recorded agent kind (`agent`; the
 `agent_status` field is coarse activity state, not a completion signal),
 then tears everything down: the workspace is closed (and verified gone),
 the session's server is stopped — via `server stop` when the installed
-herdr carries the verb, otherwise by terminating the pid the readiness
-payload reports, and only when its socket belongs to the `sandboxctl-test`
+herdr carries the verb (0.9.5 always does), otherwise by terminating the pid
+the readiness payload reports (a defensive fallback for builds that lack the
+verb), and only when its socket belongs to the `sandboxctl-test`
 session; only an observed stop (or the verb, or an already-stopped
 server) counts, an unreadable or never-stopping server fails the smoke.
 Nothing is left behind.

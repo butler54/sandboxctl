@@ -630,7 +630,8 @@ class HerdrClient(Protocol):
     def attach(self) -> int:
         """Attach the Herdr TUI to the session — interactive, payload-free.
 
-        Runs ``herdr [--session <name>] attach`` with the caller's terminal
+        Runs the bare ``herdr [--session <name>]`` (0.9.5 has no ``attach``
+        subcommand) with the caller's terminal
         inherited (never captured), so the TUI takes over until the user
         leaves it. The TUI's exit status is *data* the caller propagates —
         unlike every other verb it is not mapped onto the error taxonomy —

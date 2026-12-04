@@ -452,7 +452,7 @@ def open_cmd(
         # `\[herdr]` escapes Rich markup: the app renders help with
         # rich_markup_mode="rich", where a bare "[herdr]" would be parsed
         # as a tag and vanish from the output (#317 review).
-        help="Open in a Herdr cockpit (preview — herdr interop is doc-derived until live smoke testing): "
+        help="Open in a Herdr cockpit (live-validated against herdr 0.9.5): "
         "the coding agent in one pane, a sandbox shell in the other. Beats \\[herdr] enabled and env switches.",
     ),
     no_herdr: bool = typer.Option(
@@ -1066,7 +1066,7 @@ def herdr_close_cmd(
     if not server.running:
         typer.echo(
             f"✗ herdr server is not running (status: {server.status}) — "
-            "start it with `herdr --session sandboxctl server start`"
+            "start it with `herdr --session sandboxctl server` (foreground, second terminal)"
         )
         raise typer.Exit(1)
     try:

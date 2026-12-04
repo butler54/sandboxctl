@@ -104,7 +104,7 @@ HERDR_METADATA_SOURCE = "sandboxctl"
 #: The named herdr session every sandboxctl↔herdr interaction runs on (#314).
 #: A dedicated session keeps cockpits isolated from the user's own herdr
 #: sessions, and it is the session whose server ``open --herdr``
-#: auto-starts (``herdr --session sandboxctl server start``). Attach to it
+#: auto-starts (the bare ``herdr --session sandboxctl server``). Attach to it
 #: with ``herdr --session sandboxctl`` to view and drive cockpits.
 HERDR_COCKPIT_SESSION = "sandboxctl"
 
@@ -763,7 +763,7 @@ def describe_herdr_workspace(
                 liveness=None,
                 unavailable=(
                     f"herdr server is not running (status: {status.status}) — "
-                    f"start it with `herdr --session {HERDR_COCKPIT_SESSION} server start` and retry"
+                    f"start it with `herdr --session {HERDR_COCKPIT_SESSION} server` and retry"
                 ),
             )
         liveness = inspect_herdr_workspace(client, mapping.workspace_id)

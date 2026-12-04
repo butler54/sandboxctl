@@ -614,7 +614,7 @@ class TestDescribeHerdrWorkspace:
         status = describe_herdr_workspace("mybox", config, gateway="k8s-prod", client=client)
 
         assert status.unavailable is not None
-        assert "herdr --session sandboxctl server start" in status.unavailable
+        assert "herdr --session sandboxctl server" in status.unavailable
         assert status.liveness is None
 
     def test_describe_unknown_pane_state_is_unavailable_not_dead(
@@ -716,7 +716,7 @@ class TestHerdrCli:
         result = runner.invoke(app, ["herdr", "status", "mybox", "--gateway", "k8s-prod"])
 
         assert result.exit_code == 1
-        assert "herdr --session sandboxctl server start" in result.output
+        assert "herdr --session sandboxctl server" in result.output
 
     def test_close_closes_and_clears(self, herdr_env: tuple[SandboxctlConfig, Path]) -> None:
         config, state = herdr_env
@@ -760,7 +760,7 @@ class TestHerdrCli:
         result = runner.invoke(app, ["herdr", "close", "mybox", "--gateway", "k8s-prod"])
 
         assert result.exit_code == 1
-        assert "herdr --session sandboxctl server start" in result.output
+        assert "herdr --session sandboxctl server" in result.output
         # The mapping is kept so the close can be retried.
         assert lookup_herdr_workspace(config, "mybox", gateway="k8s-prod") is not None
 

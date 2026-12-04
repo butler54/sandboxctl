@@ -140,9 +140,10 @@ class MlflowConfig(_SubConfig):
 class HerdrConfig(_SubConfig):
     """The ``[herdr]`` section: Herdr cockpit settings and opt-outs (#317).
 
-    ``enabled`` defaults to false — the cockpit is a preview (live smoke
-    testing pending, #319) and must never activate without an explicit
-    opt-in. Whether one ``open`` invocation builds a cockpit is resolved by
+    ``enabled`` defaults to false — the cockpit stays opt-in even though the
+    herdr interop is live-validated against 0.9.5 (the end-to-end live smoke
+    is itself opt-in via ``SANDBOXCTL_HERDR_LIVE``). Whether one ``open``
+    invocation builds a cockpit is resolved by
     :func:`resolve_herdr_enabled` with the precedence
     ``[herdr] enabled`` < ``SANDBOXCTL_HERDR_ENABLED`` /
     ``SANDBOXCTL_NO_HERDR`` < ``--herdr`` / ``--no-herdr`` (the explicit
@@ -159,7 +160,7 @@ class HerdrConfig(_SubConfig):
     min_version: str = "0.9.5"
     # Fraction of the terminal width given to the right-hand (shell) pane.
     right_ratio: float = 0.38
-    # Attach the herdr TUI (`herdr --session sandboxctl attach`) in the
+    # Attach the herdr TUI (the bare `herdr --session sandboxctl`) in the
     # current terminal after building/focusing the cockpit.
     attach_on_open: bool = True
     # Deferred future key (#317 review): extra panes beyond the cockpit's
@@ -755,8 +756,9 @@ CONFIG_TEMPLATE = """\
 # extra_paths = [".some-plugin"]
 
 [herdr]
-# Herdr cockpit (preview): a 2-pane herdr workspace per sandbox — the coding
-# agent left, an interactive sandbox shell right (docs/commands/open.md).
+# Herdr cockpit (live-validated against herdr 0.9.5): a 2-pane herdr workspace
+# per sandbox — the coding agent left, an interactive sandbox shell right
+# (docs/herdr.md).
 # Precedence for whether `open` builds one: [herdr] enabled <
 # SANDBOXCTL_HERDR_ENABLED / SANDBOXCTL_NO_HERDR < --herdr / --no-herdr
 # (--no-herdr always wins). Non-TTY/CI contexts never build a cockpit.

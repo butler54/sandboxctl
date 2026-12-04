@@ -12,10 +12,11 @@ Deliberately include unknown/extra fields (`pid`, `hint`, `retryable`, ...)
 so the client's "tolerate schema growth, require only consumed fields"
 contract is exercised on every read.
 
-herdr 0.9.5 accepts `--json` only on `status server` and
-`server agent-manifests`; every other verb prints its JSON envelope by
-default and rejects the flag (exit 2, `unknown option: --json`). The fake
-mirrors that rejection so the fixture catches a re-introduced flag (#360).
+herdr 0.9.5 accepts `--json` only on `status server`,
+`server agent-manifests`, and `agent explain` (whose default output is
+human-readable text). Every other verb prints its JSON envelope by default
+and rejects the flag (exit 2, `unknown option: --json`). The fake mirrors
+that surface so the fixture catches a re-introduced flag (#360).
 
 | Fixture | Shape |
 | --- | --- |

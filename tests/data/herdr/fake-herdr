@@ -70,9 +70,10 @@ Simulated surface (mirrors the shapes captured in issue #313):
 - ``herdr [...] workspace create ...``        -> fixture on stdout, exit 0
 - ``herdr [...] workspace split ...``         -> fixture on stdout, exit 0
 - ``herdr [...] pane split ...``              -> fixture on stdout, exit 0
-- ``--json`` is accepted only on ``status server`` and
-  ``server agent-manifests``; every other verb rejects it with exit 2
-  (``unknown option: --json``), exactly like 0.9.5 (#360)
+- ``--json`` is accepted only on ``status server``,
+  ``server agent-manifests``, and ``agent explain``; every other verb
+  rejects it with exit 2 (``unknown option: --json``), exactly like 0.9.5
+  (#360)
 - ``herdr [...] pane run ...`` / ``send-text`` -> empty payload, exit 0
 - ``herdr [...] workspace focus <id>``         -> empty, exit 0
 - ``herdr [--session N] server`` (bare)         -> empty, exit 0; in the real
@@ -120,7 +121,7 @@ Stateful additions (issue #316, same doc-derived shapes):
   ``state["agents"]`` (default: the ``agent-list.json`` fixture)
 - ``agent get <id>``                           -> the agent's envelope, or
   ``agent_not_found`` + exit 1 when unknown
-- ``agent explain <id>``                       -> synthesized detection
+- ``agent explain <id> --json``                -> synthesized detection
   trail for the agent, or ``agent_not_found`` + exit 1
 - ``server agent-manifests --json``            -> envelope listing
   ``state["agent_manifests"]`` (default: the ``agent-manifests.json``
@@ -607,16 +608,18 @@ def main(argv: list[str]) -> int:
         sys.stdout.write(f"herdr {os.environ.get('FAKE_HERDR_VERSION', '0.9.5')}\n")
         return 0
 
-    # 0.9.5 accepts --json only on ``status server`` and
-    # ``server agent-manifests``; every other verb emits the JSON envelope by
-    # default and rejects the flag (#360). Mirror that here so the fixture
-    # catches this class of drift. Words after ``--`` belong to a pane
-    # command, not herdr's option parser.
+    # 0.9.5 accepts --json only on ``status server``,
+    # ``server agent-manifests``, and ``agent explain`` (whose default output
+    # is human-readable text, so the flag is required for JSON). Every other
+    # verb emits the JSON envelope by default and rejects the flag (#360).
+    # Mirror that here so the fixture catches this class of drift. Words
+    # after ``--`` belong to a pane command, not herdr's option parser.
     option_words = words[: words.index("--")] if "--" in words else words
-    if "--json" in option_words and option_words[:3] not in (
+    accepted_json = option_words[:3] in (
         ["status", "server", "--json"],
         ["server", "agent-manifests", "--json"],
-    ):
+    ) or option_words[:2] == ["agent", "explain"]
+    if "--json" in option_words and not accepted_json:
         sys.stderr.write("herdr: unknown option: --json\n")
         return 2
 

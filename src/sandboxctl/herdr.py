@@ -246,7 +246,7 @@ class AgentDetection:
 
 @dataclass(frozen=True)
 class AgentExplanation:
-    """Parsed ``herdr agent explain <pane>`` payload (#316).
+    """Parsed ``herdr agent explain <pane> --json`` payload (#316).
 
     ``conclusion`` is the human-readable summary of how detection ended;
     ``steps`` are the ordered trail that led there. At least one key echo
@@ -579,7 +579,7 @@ class HerdrClient(Protocol):
         ...
 
     def agent_explain(self, pane: str) -> AgentExplanation:
-        """How a pane's agent detection concluded, from ``agent explain``."""
+        """How a pane's agent detection concluded, from ``agent explain --json``."""
         ...
 
     def agent_manifests(self) -> tuple[AgentManifest, ...]:
@@ -901,13 +901,15 @@ class CliHerdrClient:
         """Parse the detection trail; never exit codes.
 
         Doc-derived argv (envelope verb), pane-keyed (#314 docs):
-        ``agent explain <pane>``. ``steps`` must be a list of
+        ``agent explain <pane> --json``. 0.9.5 accepts ``--json`` here and
+        its default output is human-readable text, so the flag is required.
+        ``steps`` must be a list of
         strings when present; a non-string step is unparsable output
         rather than a silently dropped trail. The conclusion/steps may
         echo pane process argv/env — callers render them through
         :func:`sandboxctl.redaction.redact_text`.
         """
-        payload = _herdr_json(self._argv(["agent", "explain", pane]), runner=self._runner)
+        payload = _herdr_json(self._argv(["agent", "explain", pane, "--json"]), runner=self._runner)
         pane_echo = payload.get("pane_id", payload.get("pane"))
         agent_id = payload.get("id")
         has_pane = isinstance(pane_echo, str) and bool(pane_echo)

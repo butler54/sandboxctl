@@ -596,7 +596,7 @@ class TestAgentVerbs:
         def _dispatching_runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
             calls.append(list(argv))
             # argv: [herdr, --session, NAME, <verb...>]; --json only on
-            # status server / server agent-manifests (#360)
+            # status server / server agent-manifests / agent explain (#360)
             for prefix, stdout in payloads.items():
                 if list(argv[3 : 3 + len(prefix)]) == list(prefix):
                     return subprocess.CompletedProcess(list(argv), 0, stdout, "")
@@ -610,7 +610,7 @@ class TestAgentVerbs:
         assert calls == [
             ["herdr", "--session", "sandboxctl", "agent", "list"],
             ["herdr", "--session", "sandboxctl", "agent", "get", "pane-1"],
-            ["herdr", "--session", "sandboxctl", "agent", "explain", "pane-1"],
+            ["herdr", "--session", "sandboxctl", "agent", "explain", "pane-1", "--json"],
             ["herdr", "--session", "sandboxctl", "server", "agent-manifests", "--json"],
         ]
 
@@ -625,7 +625,7 @@ class TestAgentVerbs:
         assert _invocations(record) == [
             [str(FAKE_HERDR), "--session", "sandboxctl", "agent", "list"],
             [str(FAKE_HERDR), "--session", "sandboxctl", "agent", "get", "ag-1"],
-            [str(FAKE_HERDR), "--session", "sandboxctl", "agent", "explain", "ag-1"],
+            [str(FAKE_HERDR), "--session", "sandboxctl", "agent", "explain", "ag-1", "--json"],
             [str(FAKE_HERDR), "--session", "sandboxctl", "server", "agent-manifests", "--json"],
         ]
 

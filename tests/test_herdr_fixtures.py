@@ -9,8 +9,8 @@ the live ``agent list`` shape (``result.agents[]`` keyed ``agent`` /
 ``agent_status`` / ``pane_id``) with the older ``kind`` / ``state`` /
 ``pane`` and ``id`` tolerances, and checks the fake-herdr script still
 emits payloads those same parsers accept (script ↔ fixture parity). It
-also pins the 0.9.5 ``--json`` acceptance surface: only ``status server``
-and ``server agent-manifests`` accept the flag (#360).
+also pins the 0.9.5 ``--json`` acceptance surface: only ``status server``,
+``server agent-manifests``, and ``agent explain`` accept the flag (#360).
 
 Nothing here needs a real herdr binary: the default ``uv run pytest``
 stays herdr-free; live validation is the opt-in ``herdr_live`` marker in
@@ -328,11 +328,14 @@ class TestFakeHerdrEmission:
 
 
 class TestJsonFlagAcceptance:
-    """0.9.5 accepts ``--json`` only on ``status server`` / ``agent-manifests``.
+    """0.9.5 accepts ``--json`` only on three verbs.
 
-    #360: every other envelope verb prints JSON by default and exits 2 with
-    ``unknown option: --json``. The fixture must reject the same flags so a
-    re-introduced ``--json`` fails the default suite instead of a live run.
+    #360: ``status server``, ``server agent-manifests``, and ``agent
+    explain`` take the flag (``agent explain`` needs it for JSON — its
+    default output is human-readable text). Every other envelope verb
+    prints JSON by default and exits 2 with ``unknown option: --json``.
+    The fixture must reject the same flags so a re-introduced ``--json``
+    fails the default suite instead of a live run.
     """
 
     #: Verbs whose envelopes are printed without ``--json`` in 0.9.5.
@@ -344,7 +347,6 @@ class TestJsonFlagAcceptance:
         ["pane", "process-info", "pane-1"],
         ["agent", "list"],
         ["agent", "get", "pane-1"],
-        ["agent", "explain", "pane-1"],
     ]
 
     @staticmethod
@@ -369,6 +371,8 @@ class TestJsonFlagAcceptance:
         [
             ["status", "server", "--json"],
             ["server", "agent-manifests", "--json"],
+            ["agent", "explain", "pane-1", "--json"],
+            ["agent", "explain", "--json", "pane-1"],
         ],
     )
     def test_accepted_verbs_still_take_json(self, monkeypatch: pytest.MonkeyPatch, words: list[str]) -> None:

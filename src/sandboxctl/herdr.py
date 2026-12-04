@@ -595,7 +595,12 @@ class HerdrClient(Protocol):
         ...
 
     def pane_run(self, pane: str, command: Sequence[str]) -> int:
-        """Run a command in a pane (payload-free verb: empty stdout on success)."""
+        """Run a command in a pane (payload-free verb: empty stdout on success).
+
+        ``pane run <pane> <command>...`` has no ``--`` separator and types the
+        words into the pane's shell, so ``command`` must start with a plain
+        program name (#363).
+        """
         ...
 
     def pane_send_text(self, pane: str, text: str) -> int:
@@ -913,8 +918,18 @@ class CliHerdrClient:
         return normalized
 
     def pane_run(self, pane: str, command: Sequence[str]) -> int:
-        """Run a command in a pane — payload-free; stdout is never parsed."""
-        return _herdr_run(self._argv(["pane", "run", pane, "--", *command]), runner=self._runner)
+        """Run a command in a pane — payload-free; stdout is never parsed.
+
+        0.9.5 is ``pane run <pane> <command>...``: there is no ``--``
+        separator, and every word is typed into the pane's shell — a literal
+        ``--`` would run as a command (#363).
+        """
+        # No separator means a leading-dash token would parse as a herdr
+        # option instead of a command word, so the command must start with a
+        # plain program name (#363).
+        if command and command[0].startswith("-"):
+            raise ValueError(f"herdr pane command must start with a program name, not an option: {command[0]!r}")
+        return _herdr_run(self._argv(["pane", "run", pane, *command]), runner=self._runner)
 
     def pane_send_text(self, pane: str, text: str) -> int:
         """Send raw text to a pane — payload-free; stdout is never parsed."""

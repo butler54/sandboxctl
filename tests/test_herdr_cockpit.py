@@ -354,8 +354,8 @@ class TestOpenHerdrCockpitWorkspace:
         if flag is not None:
             agent_command.append(flag)
         agent_command.append("--no-herdr")
-        assert ["pane", "run", "pane-1", "--", *agent_command] in calls
-        assert ["pane", "run", "pane-2", "--", "sandboxctl", "open", "mybox", "--shell", "--no-herdr"] in calls
+        assert ["pane", "run", "pane-1", *agent_command] in calls
+        assert ["pane", "run", "pane-2", "sandboxctl", "open", "mybox", "--shell", "--no-herdr"] in calls
         # ... and focus the workspace once both panes carry their commands.
         assert ["workspace", "focus", "ws-1"] in calls
         # The 2-pane layout is real server-side and the mapping is recorded
@@ -440,7 +440,6 @@ class TestOpenHerdrCockpitWorkspace:
             "pane",
             "run",
             "pane-3",
-            "--",
             "env",
             "HERDR_AGENT=opencode",
             "sandboxctl",
@@ -448,7 +447,7 @@ class TestOpenHerdrCockpitWorkspace:
             "mybox",
             "--no-herdr",
         ] in calls
-        assert ["pane", "run", "pane-4", "--", "sandboxctl", "open", "mybox", "--shell", "--no-herdr"] in calls
+        assert ["pane", "run", "pane-4", "sandboxctl", "open", "mybox", "--shell", "--no-herdr"] in calls
         assert herdr_workspace.lookup_herdr_workspace(config, "mybox").cockpit_ready is True
 
     def test_new_session_is_passed_through_to_the_agent_pane(
@@ -464,7 +463,6 @@ class TestOpenHerdrCockpitWorkspace:
                 "pane",
                 "run",
                 "pane-1",
-                "--",
                 "env",
                 "HERDR_AGENT=pi",
                 "sandboxctl",
@@ -474,7 +472,7 @@ class TestOpenHerdrCockpitWorkspace:
                 "--new",
                 "--no-herdr",
             ],
-            ["pane", "run", "pane-2", "--", "sandboxctl", "open", "mybox", "--shell", "--no-herdr"],
+            ["pane", "run", "pane-2", "sandboxctl", "open", "mybox", "--shell", "--no-herdr"],
         ]
 
     def test_herdr_unavailable_propagates(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -510,12 +508,11 @@ class TestOpenHerdrCockpitInPane:
         # shell pane's): its shell only consumes the line once sandboxctl
         # exits. The agent command still carries the inline hint.
         assert _pane_run_calls(tmp_path) == [
-            ["pane", "run", "pane-10", "--", "sandboxctl", "open", "mybox", "--shell", "--no-herdr"],
+            ["pane", "run", "pane-10", "sandboxctl", "open", "mybox", "--shell", "--no-herdr"],
             [
                 "pane",
                 "run",
                 "pane-9",
-                "--",
                 "env",
                 "HERDR_AGENT=pi",
                 "sandboxctl",
@@ -558,13 +555,13 @@ class TestOpenHerdrCockpitInPane:
         self._expose_fake_herdr(tmp_path, monkeypatch)
         monkeypatch.setenv("HERDR_SESSION", "user-tui")
         herdr_cockpit.inpane_herdr_client().pane_run("pane-1", ["true"])
-        assert ["--session", "user-tui", "pane", "run", "pane-1", "--", "true"] in _client_calls(tmp_path)
+        assert ["--session", "user-tui", "pane", "run", "pane-1", "true"] in _client_calls(tmp_path)
 
     def test_inpane_client_is_session_less_by_default(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self._expose_fake_herdr(tmp_path, monkeypatch)
         monkeypatch.delenv("HERDR_SESSION", raising=False)
         herdr_cockpit.inpane_herdr_client().pane_run("pane-1", ["true"])
-        assert ["pane", "run", "pane-1", "--", "true"] in _client_calls(tmp_path)
+        assert ["pane", "run", "pane-1", "true"] in _client_calls(tmp_path)
 
     @staticmethod
     def _expose_fake_herdr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -696,7 +693,6 @@ class TestOpenCli:
             "pane",
             "run",
             "pane-1",
-            "--",
             "env",
             "HERDR_AGENT=opencode",
             "sandboxctl",
@@ -705,7 +701,7 @@ class TestOpenCli:
             "--no-herdr",
         ]
         assert agent_command in calls
-        assert ["pane", "run", "pane-2", "--", "sandboxctl", "open", "mybox", "--shell", "--no-herdr"] in calls
+        assert ["pane", "run", "pane-2", "sandboxctl", "open", "mybox", "--shell", "--no-herdr"] in calls
         assert ["workspace", "focus", "ws-1"] in calls
 
     def test_recorded_pi_agent_drives_the_cockpit(
@@ -724,7 +720,6 @@ class TestOpenCli:
             "pane",
             "run",
             "pane-1",
-            "--",
             "env",
             "HERDR_AGENT=pi",
             "sandboxctl",
@@ -745,7 +740,6 @@ class TestOpenCli:
             "pane",
             "run",
             "pane-1",
-            "--",
             "env",
             "HERDR_AGENT=pi",
             "sandboxctl",

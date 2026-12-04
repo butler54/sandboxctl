@@ -377,9 +377,27 @@ class TestJsonFlagAcceptance:
         assert self._run(monkeypatch, *words).returncode == 0
 
     def test_pane_commands_may_contain_json(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Words after ``--`` belong to the pane command, not herdr's parser.
-        result = self._run(monkeypatch, "pane", "run", "pane-1", "--", "echo", "--json")
+        # ``pane run`` types every word after the pane id into the shell:
+        # command words are never parsed as herdr flags, and there is no
+        # ``--`` separator (#363).
+        result = self._run(monkeypatch, "pane", "run", "pane-1", "echo", "--json")
         assert result.returncode == 0
+
+    def test_pane_run_types_a_literal_separator_through(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        # 0.9.5 does not consume ``--``: it reaches the shell and fails there.
+        # The fake records it as a command word so a re-added separator is
+        # caught by the cockpit assertions (#363).
+        state = tmp_path / "state.json"
+        monkeypatch.setenv("FAKE_HERDR_STATE", str(state))
+        monkeypatch.delenv("FAKE_HERDR_RECORD", raising=False)
+        result = subprocess.run(
+            [str(FAKE_HERDR), "pane", "run", "pane-1", "--", "true"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0
+        assert json.loads(state.read_text())["pane_runs"] == {"pane-1": [["--", "true"]]}
 
     def test_json_as_an_option_value_is_not_a_flag(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # ``--text --json`` is one option/value pair, not an unknown flag.

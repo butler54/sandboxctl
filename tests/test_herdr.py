@@ -518,7 +518,25 @@ class TestPayloadFreeVerbs:
 
         monkeypatch.setattr(herdr.json, "loads", _forbidden)
         assert client.pane_run("pane-1", ["opencode", "--version"]) == 0
-        assert calls == [["herdr", "pane", "run", "pane-1", "--", "opencode", "--version"]]
+        assert calls == [["herdr", "pane", "run", "pane-1", "opencode", "--version"]]
+
+    def test_pane_run_argv_accepts_no_separator(self) -> None:
+        """0.9.5 is ``pane run <pane> <command>...``: a ``--`` would be typed
+        into the pane's shell and run as a command (#363)."""
+        calls: list[list[str]] = []
+        client = CliHerdrClient(runner=_fake_runner(calls=calls), finder=_fake_finder)
+        assert client.pane_run("pane-1", ["env", "HERDR_AGENT=pi", "sandboxctl", "open", "mybox"]) == 0
+        assert calls == [["herdr", "pane", "run", "pane-1", "env", "HERDR_AGENT=pi", "sandboxctl", "open", "mybox"]]
+        assert "--" not in calls[0]
+
+    def test_pane_run_rejects_a_leading_dash_command(self) -> None:
+        """Without a separator a leading-dash token would parse as a herdr
+        option, so the command must start with a plain program name (#363)."""
+        calls: list[list[str]] = []
+        client = CliHerdrClient(runner=_fake_runner(calls=calls), finder=_fake_finder)
+        with pytest.raises(ValueError, match="program name"):
+            client.pane_run("pane-1", ["--shell", "sandboxctl"])
+        assert calls == []
 
     def test_pane_send_text_never_parses_json(self, monkeypatch: pytest.MonkeyPatch) -> None:
         calls: list[list[str]] = []
@@ -925,7 +943,7 @@ class TestFakeHerdrScript:
         assert client.pane_run("pane-1", ["opencode", "run"]) == 0
         assert client.pane_send_text("pane-1", "make test\n") == 0
         assert _invocations(record) == [
-            [str(FAKE_HERDR), "--session", "smoke-1", "pane", "run", "pane-1", "--", "opencode", "run"],
+            [str(FAKE_HERDR), "--session", "smoke-1", "pane", "run", "pane-1", "opencode", "run"],
             [str(FAKE_HERDR), "--session", "smoke-1", "send-text", "pane-1", "--text", "make test\n"],
         ]
 

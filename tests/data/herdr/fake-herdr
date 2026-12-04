@@ -112,8 +112,10 @@ Stateful additions (issue #314, same doc-derived shapes):
   and the workspace's panes; the new pane joins the state
 - ``workspace focus <id>``                     -> empty payload, exit 0
   (``workspace_not_found`` + exit 1 when unknown)
-- ``pane run <pane> -- <command...>``          -> empty payload, exit 0;
-  commands are recorded under ``pane_runs`` in the state
+- ``pane run <pane> <command...>``              -> empty payload, exit 0;
+  commands are recorded under ``pane_runs`` in the state. No ``--``
+  separator: like 0.9.5, every word after the pane id is typed into the
+  pane's shell, so a literal ``--`` is recorded as a command word (#363)
 
 Stateful additions (issue #316, same doc-derived shapes):
 
@@ -436,7 +438,10 @@ def _stateful(words: list[str]) -> int | None:
             _save_state(state)
             return _fail_with(os.environ.get("FAKE_HERDR_PANE_RUN_ERROR", "pane_not_ready"))
         pane_id = words[2] if len(words) > 2 else ""
-        command = words[words.index("--") + 1 :] if "--" in words else []
+        # 0.9.5 types every word after the pane id into the shell — there is
+        # no ``--`` separator, so a literal ``--`` is recorded like the real
+        # binary would execute it (#363).
+        command = words[3:]
         state.setdefault("pane_runs", {}).setdefault(pane_id, []).append(command)
         _save_state(state)
         return 0  # payload-free verb
@@ -842,9 +847,11 @@ def main(argv: list[str]) -> int:
     # ``server agent-manifests``, and ``agent explain`` (whose default output
     # is human-readable text, so the flag is required for JSON). Every other
     # verb emits the JSON envelope by default and rejects the flag (#360).
-    # Mirror that here so the fixture catches this class of drift. Words
-    # after ``--`` belong to a pane command, not herdr's option parser.
-    option_words = words[: words.index("--")] if "--" in words else words
+    # Mirror that here so the fixture catches this class of drift. The word
+    # after ``pane run <pane>`` starts the pane command and everything from
+    # there is typed into the shell — not herdr's option parser, and with no
+    # ``--`` separator (#363).
+    option_words = words[:3] if words[:2] == ["pane", "run"] else words
     accepted_json = option_words[:2] in (
         ["status", "server"],
         ["server", "agent-manifests"],

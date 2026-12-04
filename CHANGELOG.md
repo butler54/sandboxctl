@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v2.13.3 (2026-12-04)
+
+### Bug Fixes
+
+- **herdr**: Correct live 0.9.5 verb contracts
+  ([#361](https://github.com/butler54/sandboxctl/pull/361),
+  [`383f502`](https://github.com/butler54/sandboxctl/commit/383f50237259886594630a321c382d1a18f0728c))
+
+
 ## v2.13.2 (2026-12-04)
 
 ### Bug Fixes

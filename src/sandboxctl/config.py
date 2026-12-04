@@ -159,7 +159,7 @@ class HerdrConfig(_SubConfig):
     min_version: str = "0.9.5"
     # Fraction of the terminal width given to the right-hand (shell) pane.
     right_ratio: float = 0.38
-    # Attach the herdr TUI (`herdr --session sandboxctl attach`) in the
+    # Attach the herdr TUI (the bare `herdr --session sandboxctl`) in the
     # current terminal after building/focusing the cockpit.
     attach_on_open: bool = True
     # Deferred future key (#317 review): extra panes beyond the cockpit's

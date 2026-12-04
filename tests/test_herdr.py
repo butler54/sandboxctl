@@ -433,7 +433,7 @@ class TestWorkspaceLifecycleVerbs:
         assert calls == [["herdr", "workspace", "focus", "ws-7f3a2b"]]
 
     def test_server_start_never_parses_json(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """#314: server start is payload-free; readiness is re-read as data."""
+        """#314: the bare `server` verb is payload-free; readiness is re-read as data."""
         calls: list[list[str]] = []
         spawned: list[list[str]] = []
         client = CliHerdrClient(runner=_fake_runner(calls=calls), session="sandboxctl", server_spawner=spawned.append)

@@ -1066,7 +1066,7 @@ def herdr_close_cmd(
     if not server.running:
         typer.echo(
             f"✗ herdr server is not running (status: {server.status}) — "
-            "start it with `herdr --session sandboxctl server start`"
+            "start it with `herdr --session sandboxctl server` (foreground, second terminal)"
         )
         raise typer.Exit(1)
     try:

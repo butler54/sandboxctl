@@ -185,12 +185,13 @@ class ServerStatus:
 
 @dataclass(frozen=True)
 class PaneProcessInfo:
-    """Parsed ``herdr pane process-info <pane>`` payload.
+    """Parsed ``herdr pane process-info --pane <pane>`` payload.
 
-    ``alive`` is the pane's foreground process state (data, never the exit
-    code). ``pid`` comes from the nested ``process`` object and is optional:
-    herdr reports it for a running process and nulls the whole ``process``
-    field for a dead one, so only ``pane`` and ``alive`` are required.
+    Live 0.9.5 answers ``result.process_info`` with ``pane_id`` and a
+    ``foreground_processes`` list. A live pane always has at least one
+    foreground process (its shell is one), so an empty/omitted list reads
+    as the pane's process being gone. ``pid`` is the first foreground
+    process's pid, falling back to ``shell_pid``; it is optional.
     """
 
     pane: str
@@ -528,10 +529,6 @@ class HerdrClient(Protocol):
         """Stamp metadata server-side — payload-free verb (issue #315)."""
         ...
 
-    def workspace_split(self, workspace: str, *, direction: str = "right") -> dict[str, Any]:
-        """Split a workspace; returns the JSON envelope (unknown fields kept)."""
-        ...
-
     def server_start(self) -> int:
         """Start the session's server — payload-free verb (#314).
 
@@ -567,7 +564,7 @@ class HerdrClient(Protocol):
         ...
 
     def pane_process_info(self, pane: str) -> PaneProcessInfo:
-        """Liveness of a pane's process from ``pane process-info`` (data)."""
+        """Liveness of a pane's process from ``pane process-info --pane`` (data)."""
         ...
 
     def agent_list(self) -> tuple[AgentListEntry, ...]:
@@ -757,13 +754,6 @@ class CliHerdrClient:
             runner=self._runner,
         )
 
-    def workspace_split(self, workspace: str, *, direction: str = "right") -> dict[str, Any]:
-        """Split a workspace (doc-derived argv; live validation in #319)."""
-        return _herdr_json(
-            self._argv(["workspace", "split", workspace, "--direction", direction]),
-            runner=self._runner,
-        )
-
     def pane_split(
         self,
         pane: str | None = None,
@@ -802,23 +792,42 @@ class CliHerdrClient:
         return _herdr_run(self._argv(["send-text", pane, "--text", text]), runner=self._runner)
 
     def pane_process_info(self, pane: str) -> PaneProcessInfo:
-        """Parse ``pane`` / ``alive`` (and optional ``pid``); never the exit code.
+        """Parse ``result.process_info`` liveness; never the exit code.
 
-        Like ``status server``, liveness is *data*: the payload is the only
-        truth, and a missing ``pane`` (str) or ``alive`` (bool) field is
-        unparsable output rather than a guess.
+        0.9.5 addresses the pane by option — ``pane process-info --pane
+        <pane>`` (a positional target is rejected, #360) — and answers
+        ``result.process_info`` with ``pane_id`` plus a
+        ``foreground_processes`` list. A live pane always has a foreground
+        process (its shell), so an empty/omitted list reads as the pane's
+        process being gone. Like ``status server``, liveness is *data*;
+        an unusable shape is unparsable output rather than a guess.
+        Payload contents never enter error messages: ``argv``/``cwd`` may
+        carry secrets.
         """
-        payload = _herdr_json(self._argv(["pane", "process-info", pane]), runner=self._runner)
-        pane_id = payload.get("pane")
-        alive = payload.get("alive")
-        if not isinstance(pane_id, str) or not isinstance(alive, bool):
+        payload = _herdr_json(self._argv(["pane", "process-info", "--pane", pane]), runner=self._runner)
+        process_info = payload.get("process_info")
+        if not isinstance(process_info, dict):
             raise HerdrUnparsableOutputError(
-                "herdr pane process-info payload lacks the required 'pane' (str) "
-                f"and 'alive' (bool) fields: {payload!r}"
+                "herdr pane process-info payload lacks the required 'process_info' (object) field"
             )
-        process = payload.get("process")
-        pid = process.get("pid") if isinstance(process, dict) else None
-        return PaneProcessInfo(pane=pane_id, alive=alive, pid=pid if isinstance(pid, int) else None)
+        pane_id = process_info.get("pane_id")
+        if not isinstance(pane_id, str) or not pane_id:
+            raise HerdrUnparsableOutputError(
+                "herdr pane process-info payload lacks the required 'process_info.pane_id' (str) field"
+            )
+        foreground = process_info.get("foreground_processes", [])
+        if not isinstance(foreground, list):
+            raise HerdrUnparsableOutputError(
+                "herdr pane process-info payload has a non-list 'process_info.foreground_processes' field"
+            )
+        pid: int | None = None
+        if foreground and isinstance(foreground[0], dict):
+            candidate = foreground[0].get("pid")
+            pid = candidate if isinstance(candidate, int) else None
+        if pid is None:
+            shell_pid = process_info.get("shell_pid")
+            pid = shell_pid if isinstance(shell_pid, int) else None
+        return PaneProcessInfo(pane=pane_id, alive=bool(foreground), pid=pid)
 
     def agent_list(self) -> tuple[AgentListEntry, ...]:
         """Parse ``agent list``; the pane mapping is data, never exit codes.

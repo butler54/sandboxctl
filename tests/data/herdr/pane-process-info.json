@@ -1,10 +1,22 @@
 {
-  "pane": "pane-1",
-  "alive": true,
-  "process": {
-    "pid": 4821,
-    "command": ["/usr/local/bin/opencode"],
-    "state": "running"
+  "id": "cli:pane:process_info",
+  "result": {
+    "process_info": {
+      "pane_id": "pane-1",
+      "shell_pid": 4820,
+      "foreground_process_group_id": 4820,
+      "tty": "/dev/ttys001",
+      "foreground_processes": [
+        {
+          "pid": 4821,
+          "name": "opencode",
+          "argv0": "/usr/local/bin/opencode",
+          "argv": ["/usr/local/bin/opencode"],
+          "cmdline": "/usr/local/bin/opencode",
+          "cwd": "/Users/agent/project"
+        }
+      ]
+    }
   },
-  "hint": "extra fields are tolerated"
+  "hint": "captured from herdr 0.9.5 (#360); extra fields are tolerated"
 }

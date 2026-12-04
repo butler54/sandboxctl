@@ -136,12 +136,6 @@ class TestWorkspaceShapes:
         assert payload["id"] == "ws-7f3a2b"
         assert herdr_workspace._pane_ids(payload) == ["pane-1", "pane-2"]
 
-    def test_workspace_split_envelope(self) -> None:
-        client = _client_returning(_fixture_text("workspace-split.json"))
-        payload = client.workspace_split("ws-7f3a2b")
-        assert isinstance(payload["pane"], str) and payload["pane"]
-        assert herdr_workspace._pane_ids(payload) == ["pane-1", "pane-2"]
-
     def test_pane_split_envelope_feeds_the_cockpit_split(self) -> None:
         from sandboxctl import herdr_cockpit
 
@@ -178,7 +172,7 @@ class TestProcessInfoShapes:
         client = _client_returning(_fixture_text("pane-process-info.json"))
         assert client.pane_process_info("pane-1") == PaneProcessInfo(pane="pane-1", alive=True, pid=4821)
 
-    def test_dead_fixture_parses_with_null_process(self) -> None:
+    def test_dead_fixture_parses_without_foreground_processes(self) -> None:
         client = _client_returning(_fixture_text("pane-process-info-dead.json"))
         assert client.pane_process_info("pane-2") == PaneProcessInfo(pane="pane-2", alive=False, pid=None)
 

@@ -68,7 +68,6 @@ Simulated surface (mirrors the shapes captured in issue #313):
 - ``herdr --version``                          -> ``herdr 0.9.5``
 - ``herdr [--session N] status server --json`` -> fixture on stdout, exit 0
 - ``herdr [...] workspace create ...``        -> fixture on stdout, exit 0
-- ``herdr [...] workspace split ...``         -> fixture on stdout, exit 0
 - ``herdr [...] pane split ...``              -> fixture on stdout, exit 0
 - ``--json`` is accepted only on ``status server``,
   ``server agent-manifests``, and ``agent explain``; every other verb
@@ -91,7 +90,8 @@ Stateful additions (issue #315, same doc-derived shapes):
 - ``workspace close <id>``                     -> empty payload, exit 0
   (``workspace_not_found`` + exit 1 when unknown)
 - ``workspace report-metadata <id> --source S --token T`` -> empty, exit 0
-- ``pane process-info <pane>``                 -> liveness payload
+- ``pane process-info --pane <id>``            -> ``result.process_info``
+  liveness payload; a positional target is rejected, as in 0.9.5
   (``pane_not_found`` + exit 1 when the pane's workspace is gone)
 
 Stateful additions (issue #314, same doc-derived shapes):
@@ -421,7 +421,28 @@ def _stateful(words: list[str]) -> int | None:
         failure = os.environ.get("FAKE_HERDR_PANE_INFO_ERROR")
         if failure:
             return _fail_with(failure)
-        pane_id = words[2] if len(words) > 2 else ""
+        pane_id = None
+        index = 2
+        while index < len(words):
+            word = words[index]
+            if word == "--pane":
+                if index + 1 >= len(words):
+                    sys.stderr.write("missing value for --pane\n")
+                    return 2
+                pane_id = words[index + 1]
+                index += 2
+            elif word == "--current":
+                pane_id = os.environ.get("FAKE_HERDR_CURRENT_PANE") or state.get("current_pane")
+                if pane_id is None:
+                    first = next(iter(workspaces.values()), None)
+                    pane_id = first["panes"][0]["id"] if first and first["panes"] else None
+                index += 1
+            else:
+                sys.stderr.write(f"unknown option: {word}\n")
+                return 2
+        if pane_id is None:
+            first = next(iter(workspaces.values()), None)
+            pane_id = first["panes"][0]["id"] if first and first["panes"] else ""
         owner = None
         for workspace in workspaces.values():
             if any(pane.get("id") == pane_id for pane in workspace["panes"]):
@@ -434,12 +455,33 @@ def _stateful(words: list[str]) -> int | None:
             # registry: process-info answers pane_not_found.
             return _error("error-pane-not-found.json")
         if pane_id in state.get("dead_panes", []):
-            return _emit_json({"pane": pane_id, "alive": False, "process": None, "exit_code": 137})
+            return _emit_json(
+                {
+                    "id": "cli:pane:process_info",
+                    "result": {"process_info": {"pane_id": pane_id}},
+                    "hint": "an empty foreground_processes list means the process is gone",
+                }
+            )
+        pid = 4800 + int(pane_id.rsplit("-", 1)[-1])
         return _emit_json(
             {
-                "pane": pane_id,
-                "alive": True,
-                "process": {"pid": 4800 + int(pane_id.rsplit("-", 1)[-1]), "state": "running"},
+                "id": "cli:pane:process_info",
+                "result": {
+                    "process_info": {
+                        "pane_id": pane_id,
+                        "shell_pid": pid,
+                        "foreground_process_group_id": pid,
+                        "tty": "/dev/ttys001",
+                        "foreground_processes": [
+                            {
+                                "pid": pid + 1,
+                                "name": "sh",
+                                "argv0": "/bin/sh",
+                                "argv": ["/bin/sh"],
+                            }
+                        ],
+                    }
+                },
                 "hint": "extra fields are tolerated",
             }
         )
@@ -579,6 +621,7 @@ _JSON_VALUE_OPTIONS = frozenset(
         "--file",
         "--format",
         "--label",
+        "--pane",
         "--ratio",
         "--seq",
         "--source",
@@ -682,9 +725,6 @@ def main(argv: list[str]) -> int:
 
     if words[:2] == ["workspace", "create"]:
         return _emit("workspace-create.json")
-
-    if words[:2] == ["workspace", "split"]:
-        return _emit("workspace-split.json")
 
     if words[:2] == ["pane", "split"]:
         return _emit("pane-split.json")

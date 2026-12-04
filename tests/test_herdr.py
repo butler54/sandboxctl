@@ -304,13 +304,6 @@ class TestLayoutCommands:
         ratios = [call[call.index("--ratio") + 1] for call in calls]
         assert ratios == ["0.333333", "0.5", "0.38"]
 
-    def test_workspace_split(self) -> None:
-        calls: list[list[str]] = []
-        client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("workspace-split.json"), calls=calls))
-        payload = client.workspace_split("cockpit", direction="down")
-        assert payload["pane"] == "pane-2"
-        assert calls == [["herdr", "workspace", "split", "cockpit", "--direction", "down"]]
-
     def test_workspace_get(self) -> None:
         calls: list[list[str]] = []
         client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("workspace-get.json"), calls=calls))
@@ -399,7 +392,7 @@ class TestWorkspaceLifecycleVerbs:
         client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("pane-process-info.json"), calls=calls))
         info = client.pane_process_info("pane-1")
         assert info == herdr.PaneProcessInfo(pane="pane-1", alive=True, pid=4821)
-        assert calls == [["herdr", "pane", "process-info", "pane-1"]]
+        assert calls == [["herdr", "pane", "process-info", "--pane", "pane-1"]]
 
     def test_pane_process_info_dead_has_no_pid(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("pane-process-info-dead.json")))

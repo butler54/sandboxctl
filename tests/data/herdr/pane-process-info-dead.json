@@ -1,7 +1,9 @@
 {
-  "pane": "pane-2",
-  "alive": false,
-  "process": null,
-  "exit_code": 137,
-  "finished_at": "2026-12-03T11:04:31Z"
+  "id": "cli:pane:process_info",
+  "result": {
+    "process_info": {
+      "pane_id": "pane-2"
+    }
+  },
+  "hint": "an empty/omitted foreground_processes list means the pane process is gone (#360)"
 }

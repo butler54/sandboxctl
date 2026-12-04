@@ -25,11 +25,10 @@ that surface so the fixture catches a re-introduced flag (#360).
 | `status-server-binary-stale.json` | tolerated `server_binary_stale` state |
 | `error-server-not-running.json` | stderr JSON error envelope (exit 1) |
 | `workspace-create.json` | layout envelope for `workspace create` |
-| `workspace-split.json` | layout envelope for `workspace split` |
 | `pane-split.json` | layout envelope for `pane split` (#314) |
 | `workspace-get.json` | layout envelope for `workspace get` (#315) |
-| `pane-process-info.json` | liveness payload for a live pane (#315) |
-| `pane-process-info-dead.json` | liveness payload for a dead pane (#315) |
+| `pane-process-info.json` | live 0.9.5 `pane process-info --pane <id>` envelope (`result.process_info.foreground_processes`, #360) |
+| `pane-process-info-dead.json` | dead pane: `result.process_info` with no `foreground_processes` (#360) |
 | `error-workspace-not-found.json` | stderr envelope for a missing workspace (#315) |
 | `error-pane-not-found.json` | stderr envelope for a missing pane (#315) |
 | `agent-list.json` | live 0.9.5 `agent list` envelope (`result.agents[]` with `agent`/`agent_status`/`pane_id`, #356) |

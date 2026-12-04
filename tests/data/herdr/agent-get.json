@@ -8,10 +8,10 @@
       "agent_status": "idle",
       "workspace_id": "ws-7f3a2b",
       "tab_id": "tab-1",
-      "pane_id": "pane-1",
+      "pane_id": "w1:p1",
       "focused": true,
       "revision": 1
     }
   },
-  "hint": "captured from herdr 0.9.5 (#360); the tagged result nests the AgentInfo under `agent`"
+  "hint": "derived from the herdr 0.9.5 source (#360); the tagged result nests the AgentInfo under `agent`; pending live capture"
 }

@@ -472,6 +472,47 @@ class TestHerdrAgentSummary:
         )
         assert any("detection:" in line.message and "manifest builtin 2026.10.01.1" in line.message for line in lines)
 
+    def test_agent_details_use_the_listing_key(self) -> None:
+        """Doctor passes the listing's pane key to get/explain (composite included)."""
+        from sandboxctl.doctor import _herdr_agent_details
+        from sandboxctl.herdr import AgentDetection, AgentExplanation, AgentListEntry
+
+        class _RecordingClient:
+            def __init__(self) -> None:
+                self.keys: list[tuple[str, str]] = []
+
+            def agent_get(self, key: str) -> AgentDetection:
+                self.keys.append(("get", key))
+                return AgentDetection(pane=key, kind="pi", state="idle")
+
+            def agent_explain(self, key: str) -> AgentExplanation:
+                self.keys.append(("explain", key))
+                return AgentExplanation(conclusion="state idle")
+
+        client = _RecordingClient()
+        entry = AgentListEntry(pane="w1:p1", kind="pi", state="idle")
+        _herdr_agent_details("box", "w1:p1", entry, client)
+        assert client.keys == [("get", "w1:p1"), ("explain", "w1:p1")]
+
+    def test_summary_uses_explain_manifest_when_agent_get_lacks_it(self) -> None:
+        """Live `agent get` (AgentInfo) has no manifest; the explain object does."""
+        from sandboxctl.doctor import _herdr_agent_details
+        from sandboxctl.herdr import AgentDetection, AgentExplanation, AgentListEntry
+
+        class _Client:
+            def agent_get(self, key: str) -> AgentDetection:
+                return AgentDetection(pane=key, kind="pi", state="idle")
+
+            def agent_explain(self, key: str) -> AgentExplanation:
+                return AgentExplanation(
+                    conclusion="state idle",
+                    manifest_source="builtin",
+                    manifest_version="2026.10.01.1",
+                )
+
+        lines = _herdr_agent_details("box", "w1:p1", AgentListEntry(pane="w1:p1", kind="pi", state="idle"), _Client())
+        assert any("manifest: builtin 2026.10.01.1" in line.message for line in lines)
+
     def test_summary_never_prints_secret_payload_fields(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         state = _expose_fake_herdr(tmp_path, monkeypatch)
         config = _config(tmp_path)

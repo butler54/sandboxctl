@@ -295,6 +295,22 @@ class TestLayoutCommands:
             ["herdr", "pane", "split", "--current", "--direction", "right", "--ratio", "0.38", "--no-focus"],
         ]
 
+    def test_pane_split_current_prefers_herdr_pane_id(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The in-pane flow has HERDR_PANE_ID; use it instead of a TOCTOU lookup."""
+        monkeypatch.setenv("HERDR_PANE_ID", "pane-9")
+        calls: list[list[str]] = []
+
+        def run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(list(argv), 0, _fixture("pane-split.json"), "")
+
+        client = CliHerdrClient(runner=run)
+        payload = client.pane_split(current=True)
+        assert payload["source"] == "pane-9"
+        assert calls == [
+            ["herdr", "pane", "split", "--current", "--direction", "right", "--ratio", "0.38", "--no-focus"]
+        ]
+
     def test_pane_split_needs_exactly_one_target(self) -> None:
         client = CliHerdrClient(runner=_fake_runner())
         with pytest.raises(ValueError):
@@ -340,6 +356,48 @@ class TestLayoutCommands:
         with pytest.raises(herdr.HerdrError) as excinfo:
             client.workspace_get("ws-7f3a2b")
         assert excinfo.value.code == "workspace_not_found"
+
+    def test_workspace_get_pane_list_workspace_not_found_raises(self) -> None:
+        def run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            if list(argv[1:3]) == ["workspace", "get"]:
+                return subprocess.CompletedProcess(list(argv), 0, _fixture("workspace-get.json"), "")
+            return subprocess.CompletedProcess(list(argv), 1, "", _fixture("error-workspace-not-found.json"))
+
+        client = CliHerdrClient(runner=run)
+        with pytest.raises(herdr.HerdrError) as excinfo:
+            client.workspace_get("ws-7f3a2b")
+        assert excinfo.value.code == "workspace_not_found"
+
+    def test_workspace_get_empty_pane_list_with_positive_count_is_unparsable(self) -> None:
+        def run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            if list(argv[1:3]) == ["workspace", "get"]:
+                return subprocess.CompletedProcess(list(argv), 0, _fixture("workspace-get.json"), "")
+            return subprocess.CompletedProcess(list(argv), 0, json.dumps({"panes": []}), "")
+
+        client = CliHerdrClient(runner=run)
+        with pytest.raises(herdr.HerdrUnparsableOutputError):
+            client.workspace_get("ws-7f3a2b")
+
+    def test_workspace_get_non_object_pane_is_unparsable(self) -> None:
+        def run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            if list(argv[1:3]) == ["workspace", "get"]:
+                return subprocess.CompletedProcess(list(argv), 0, _fixture("workspace-get.json"), "")
+            return subprocess.CompletedProcess(list(argv), 0, json.dumps({"panes": ["pane-1"]}), "")
+
+        client = CliHerdrClient(runner=run)
+        with pytest.raises(herdr.HerdrUnparsableOutputError):
+            client.workspace_get("ws-7f3a2b")
+
+    def test_workspace_create_missing_root_pane_is_unparsable(self) -> None:
+        payload = {
+            "result": {
+                "type": "workspace_created",
+                "workspace": {"workspace_id": "ws-1", "label": "x", "pane_count": 1},
+            }
+        }
+        client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps(payload)))
+        with pytest.raises(herdr.HerdrUnparsableOutputError):
+            client.workspace_create("x")
 
     def test_workspace_error_envelope_raises(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stderr=_fixture("error-server-not-running.json"), returncode=1))
@@ -422,6 +480,19 @@ class TestWorkspaceLifecycleVerbs:
         info = client.pane_process_info("pane-2")
         assert info.alive is False
         assert info.pid is None
+
+    def test_pane_process_info_pid_falls_back_to_shell_pid(self) -> None:
+        payload = {
+            "process_info": {
+                "pane_id": "pane-1",
+                "shell_pid": 99,
+                "foreground_processes": [{"name": "sh"}],
+            }
+        }
+        client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps(payload)))
+        info = client.pane_process_info("pane-1")
+        assert info.alive is True
+        assert info.pid == 99
 
     def test_pane_process_info_missing_fields_is_unparsable(self) -> None:
         client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps({"pane": "pane-1"})))
@@ -525,7 +596,7 @@ class TestAgentVerbs:
         client = CliHerdrClient(runner=_fake_runner(stdout=_fixture("agent-get.json")))
         detection = client.agent_get("pane-1")
         assert detection == herdr.AgentDetection(
-            pane="pane-1",
+            pane="w1:p1",
             agent_id=None,
             kind="pi",
             state="idle",
@@ -593,6 +664,27 @@ class TestAgentVerbs:
         assert "state idle" in (explanation.conclusion or "")
         assert "manifest builtin 2026.10.01.1" in (explanation.conclusion or "")
         assert explanation.steps == ("rule pi-idle matched",)
+
+    def test_agent_explain_without_recognizable_fields_is_unparsable(self) -> None:
+        client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps({"foo": "bar"})))
+        with pytest.raises(herdr.HerdrUnparsableOutputError) as excinfo:
+            client.agent_explain("pane-1")
+        assert "foo" not in excinfo.value.message
+
+    def test_agent_explain_only_evaluated_rules(self) -> None:
+        payload = {"evaluated_rules": [{"id": "r1", "matched": True}, {"id": "r2", "matched": False}]}
+        client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps(payload)))
+        explanation = client.agent_explain("pane-1")
+        assert explanation.conclusion is None
+        assert explanation.steps == ("rule r1 matched",)
+
+    def test_agent_explain_only_steps(self) -> None:
+        payload = {"id": "ag-1", "steps": ["a", "b"]}
+        client = CliHerdrClient(runner=_fake_runner(stdout=json.dumps(payload)))
+        explanation = client.agent_explain("pane-1")
+        assert explanation.agent_id == "ag-1"
+        assert explanation.conclusion is None
+        assert explanation.steps == ("a", "b")
 
     def test_agent_explain_parses_a_flat_conclusion_and_steps(self) -> None:
         payload = {

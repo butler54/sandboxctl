@@ -8,6 +8,11 @@ the documented envelope/payload-free split between layout and pane verbs)
 plus the Herdr TUI docs. They exist so the default `uv run pytest` never
 needs the `herdr` binary installed.
 
+The #360 tagged-response fixtures (`workspace-create/get`, `pane-*`,
+`agent-get/explain`) are derived from the herdr v0.9.5 **source**
+(`src/api/schema/*.rs`, `src/app/api/*.rs`) because the test server was
+down during capture; the opt-in live smoke is the final confirmation.
+
 Deliberately include unknown/extra fields (`pid`, `hint`, `retryable`, ...)
 so the client's "tolerate schema growth, require only consumed fields"
 contract is exercised on every read.
@@ -24,18 +29,18 @@ that surface so the fixture catches a re-introduced flag (#360).
 | `status-server-not-running.json` | `status server --json` on a cold machine (exit 0) |
 | `status-server-binary-stale.json` | tolerated `server_binary_stale` state |
 | `error-server-not-running.json` | stderr JSON error envelope (exit 1) |
-| `workspace-create.json` | live 0.9.5 `workspace create` envelope (`result.workspace_created` + `root_pane`, #360) |
-| `pane-split.json` | live 0.9.5 `pane split` envelope (`result.pane_info`, #360) |
-| `workspace-get.json` | live 0.9.5 `workspace get` envelope (`result.workspace_info`, #360) |
-| `pane-list.json` | live 0.9.5 `pane list --workspace` envelope (`result.pane_list`, #360) |
-| `pane-current.json` | live 0.9.5 `pane current` envelope (`result.pane_current`, #360) |
-| `pane-process-info.json` | live 0.9.5 `pane process-info --pane <id>` envelope (`result.process_info.foreground_processes`, #360) |
+| `workspace-create.json` | 0.9.5-source `workspace create` envelope (`result.workspace_created` + `root_pane`, #360) |
+| `pane-split.json` | 0.9.5-source `pane split` envelope (`result.pane_info`, #360) |
+| `workspace-get.json` | 0.9.5-source `workspace get` envelope (`result.workspace_info`, #360) |
+| `pane-list.json` | 0.9.5-source `pane list --workspace` envelope (`result.pane_list`, #360) |
+| `pane-current.json` | 0.9.5-source `pane current` envelope (`result.pane_current`, #360) |
+| `pane-process-info.json` | 0.9.5-source `pane process-info --pane <id>` envelope (`result.process_info.foreground_processes`, #360) |
 | `pane-process-info-dead.json` | dead pane: `result.process_info` with no `foreground_processes` (#360) |
 | `error-workspace-not-found.json` | stderr envelope for a missing workspace (#315) |
 | `error-pane-not-found.json` | stderr envelope for a missing pane (#315) |
 | `agent-list.json` | live 0.9.5 `agent list` envelope (`result.agents[]` with `agent`/`agent_status`/`pane_id`, #356) |
-| `agent-get.json` | live 0.9.5 `agent get` envelope (`result.agent` with `agent`/`agent_status`/`pane_id`, #360) |
-| `agent-explain.json` | live 0.9.5 `agent explain --json` explain object (no envelope, #360) |
+| `agent-get.json` | 0.9.5-source `agent get` envelope (`result.agent` with `agent`/`agent_status`/`pane_id`, #360) |
+| `agent-explain.json` | 0.9.5-source `agent explain --json` explain object (no envelope, #360) |
 | `agent-manifests.json` | the server's detection-manifest kinds (#316) |
 | `error-agent-not-found.json` | stderr envelope for a pane with no detected agent (#316) |
 

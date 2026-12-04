@@ -292,7 +292,8 @@ pane's detected agent. The verbs are pane-keyed (`herdr agent get
 <pane>` / `herdr agent explain <pane>`, matching the [open
 documentation](open.md#herdr-cockpit-herdr)): the agent kind, the
 detection state machine's final state, and the manifest source/version
-from `agent get`, plus the detection trail from `agent explain`.
+from `agent get` (falling back to the `agent explain` object when the live
+`AgentInfo` omits it), plus the detection trail from `agent explain`.
 
 Dead panes (whose listed agent is stale knowledge, not a live
 confirmation), gone workspaces (rebuilt on the next `open --herdr`), a

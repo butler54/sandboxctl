@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shlex
 import shutil
@@ -261,6 +262,9 @@ class AgentExplanation:
     agent_id: str | None = None
     conclusion: str | None = None
     steps: tuple[str, ...] = ()
+    state: str | None = None
+    manifest_source: str | None = None
+    manifest_version: str | None = None
 
 
 @dataclass(frozen=True)
@@ -443,10 +447,11 @@ def _raise_for_exit(result: subprocess.CompletedProcess[str], args: Sequence[str
 def _herdr_json(args: Sequence[str], runner: Runner = _subprocess_runner) -> dict[str, Any]:
     """Run a herdr verb that answers with a JSON envelope on stdout.
 
-    For envelope verbs that print JSON (``status server --json``, ``workspace
-    create``, ...). 0.9.5 accepts ``--json`` only on ``status server`` and
-    ``server agent-manifests``; the other verbs emit the envelope by default
-    (#360).
+    For verbs that print a JSON object (``status server --json``, ``workspace
+    create``, ...). 0.9.5 accepts ``--json`` only on ``status server``,
+    ``server agent-manifests``, and ``agent explain``; the other verbs emit
+    the envelope by default, and ``agent explain --json`` prints a flat
+    explain object rather than an envelope (#360).
     Never use for payload-free verbs (``pane run``, ``send-text``): their
     empty success payloads must not go through ``json.loads`` — that
     ambiguity is exactly why this function exists separately from
@@ -758,7 +763,16 @@ class CliHerdrClient:
         if not isinstance(workspace, dict):
             return payload
         root = payload.get("root_pane")
-        panes = [root] if isinstance(root, dict) else []
+        if isinstance(root, dict):
+            panes = [root]
+        else:
+            pane_count = workspace.get("pane_count")
+            if isinstance(pane_count, int) and pane_count > 0:
+                raise HerdrUnparsableOutputError(
+                    "herdr workspace create payload lacks a usable 'root_pane' (object) "
+                    f"for a workspace reporting {pane_count} pane(s)"
+                )
+            panes = []
         normalized = _normalize_workspace(workspace, panes)
         if not isinstance(normalized.get("id"), str) or not normalized["id"]:
             raise HerdrUnparsableOutputError(
@@ -787,7 +801,18 @@ class CliHerdrClient:
         live_panes = pane_payload.get("panes")
         if not isinstance(live_panes, list):
             raise HerdrUnparsableOutputError("herdr pane list payload lacks the required 'panes' (list) field")
-        panes = [pane for pane in live_panes if isinstance(pane, dict)]
+        panes: list[dict[str, Any]] = []
+        for index, pane in enumerate(live_panes):
+            if not isinstance(pane, dict):
+                raise HerdrUnparsableOutputError(f"herdr pane list entry {index} is not an object")
+            panes.append(pane)
+        pane_count = live_workspace.get("pane_count")
+        if isinstance(pane_count, int) and pane_count > 0 and not panes:
+            # Never let an unreadable pane list read as a valid empty
+            # workspace: ensure_herdr_workspace would close a live one.
+            raise HerdrUnparsableOutputError(
+                f"herdr pane list returned no panes for a workspace reporting {pane_count} pane(s)"
+            )
         return _normalize_workspace(live_workspace, panes)
 
     def workspace_close(self, workspace: str) -> int:
@@ -846,11 +871,19 @@ class CliHerdrClient:
             raise ValueError("pane_split takes exactly one of pane or current=True")
         source = pane
         if current:
-            current_payload = _herdr_json(self._argv(["pane", "current"]), runner=self._runner)
-            current_pane = current_payload.get("pane")
-            source = current_pane.get("pane_id") if isinstance(current_pane, dict) else None
+            # The in-pane flow is gated on HERDR_ENV=1, where herdr sets
+            # HERDR_PANE_ID: using it avoids a TOCTOU between the origin
+            # lookup and the split. Fall back to ``pane current`` (which
+            # resolves the same env var) when it is absent (#360 review).
+            source = os.environ.get("HERDR_PANE_ID", "").strip() or None
             if not isinstance(source, str) or not source:
-                raise HerdrUnparsableOutputError("herdr pane current payload lacks a usable 'pane.pane_id' (str) field")
+                current_payload = _herdr_json(self._argv(["pane", "current"]), runner=self._runner)
+                current_pane = current_payload.get("pane")
+                source = current_pane.get("pane_id") if isinstance(current_pane, dict) else None
+                if not isinstance(source, str) or not source:
+                    raise HerdrUnparsableOutputError(
+                        "herdr pane current payload lacks a usable 'pane.pane_id' (str) field"
+                    )
         args = ["pane", "split", "--current" if current else str(pane)]
         # ``:g`` keeps the argv stable for any float input (0.38 stays
         # "0.38", 1/3 becomes "0.333333") — never a repr artifact like
@@ -1038,11 +1071,16 @@ class CliHerdrClient:
             conclusion = self._explain_summary(payload)
         if not isinstance(steps, list):
             steps = self._explain_steps(payload)
+        manifest_source = payload.get("manifest_source")
+        manifest_version = payload.get("manifest_version")
         return AgentExplanation(
             pane=pane_echo if isinstance(pane_echo, str) and pane_echo else None,
             agent_id=agent_id if isinstance(agent_id, str) and agent_id else None,
             conclusion=conclusion if isinstance(conclusion, str) and conclusion else None,
             steps=tuple(steps),
+            state=state if isinstance(state, str) and state else None,
+            manifest_source=manifest_source if isinstance(manifest_source, str) else None,
+            manifest_version=manifest_version if isinstance(manifest_version, str) else None,
         )
 
     @staticmethod

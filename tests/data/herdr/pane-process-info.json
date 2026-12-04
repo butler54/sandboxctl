@@ -11,12 +11,14 @@
           "pid": 4821,
           "name": "opencode",
           "argv0": "/usr/local/bin/opencode",
-          "argv": ["/usr/local/bin/opencode"],
+          "argv": [
+            "/usr/local/bin/opencode"
+          ],
           "cmdline": "/usr/local/bin/opencode",
           "cwd": "/Users/agent/project"
         }
       ]
     }
   },
-  "hint": "captured from herdr 0.9.5 (#360); extra fields are tolerated"
+  "hint": "derived from the herdr 0.9.5 source (#360); extra fields are tolerated; pending live capture"
 }

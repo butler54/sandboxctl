@@ -628,7 +628,7 @@ def _stateful(words: list[str]) -> int | None:
         agents = state.get("agents")
         if agents is None:
             return None  # stateless fixture answer
-        key = words[2] if len(words) > 2 else ""
+        key = _agent_key(words)
         agent = _find_agent(agents, key)
         if agent is None:
             return _error("error-agent-not-found.json")
@@ -668,7 +668,7 @@ def _stateful(words: list[str]) -> int | None:
         agents = state.get("agents")
         if agents is None:
             return None  # stateless fixture answer
-        key = words[2] if len(words) > 2 else ""
+        key = _agent_key(words)
         agent = _find_agent(agents, key)
         if agent is None:
             return _error("error-agent-not-found.json")
@@ -782,6 +782,22 @@ def _has_json_flag(words: list[str]) -> bool:
     return False
 
 
+def _agent_key(words: list[str]) -> str:
+    """The positional agent target after skipping explain's options."""
+    index = 2
+    while index < len(words):
+        word = words[index]
+        if word in ("--json", "--verbose"):
+            index += 1
+        elif word in ("--format", "--file", "--agent"):
+            index += 2
+        elif word.startswith("-"):
+            index += 1
+        else:
+            return word
+    return ""
+
+
 def _option_value(words: list[str], flag: str) -> str | None:
     if flag in words:
         index = words.index(flag)
@@ -873,6 +889,15 @@ def main(argv: list[str]) -> int:
 
     if words[:2] == ["pane", "current"]:
         return _emit("pane-current.json")
+
+    if words[:2] == ["pane", "process-info"]:
+        failure = os.environ.get("FAKE_HERDR_PANE_INFO_ERROR")
+        if failure:
+            return _fail_with(failure)
+        if len(words) > 2 and not words[2].startswith("-"):
+            sys.stderr.write(f"unknown option: {words[2]}\n")
+            return 2
+        return _emit("pane-process-info.json")
 
     if words[:2] == ["pane", "split"]:
         return _emit("pane-split.json")

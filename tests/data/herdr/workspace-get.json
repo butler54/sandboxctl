@@ -13,5 +13,5 @@
       "agent_status": "idle"
     }
   },
-  "hint": "captured from herdr 0.9.5 (#360); panes come from `pane list --workspace`"
+  "hint": "derived from the herdr 0.9.5 source (#360); panes come from `pane list --workspace`; pending live capture"
 }

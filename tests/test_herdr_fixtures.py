@@ -200,8 +200,8 @@ class TestAgentShapes:
 
     def test_agent_get_fixture_parses(self) -> None:
         client = _client_returning(_fixture_text("agent-get.json"))
-        assert client.agent_get("pane-1") == AgentDetection(
-            pane="pane-1",
+        assert client.agent_get("w1:p1") == AgentDetection(
+            pane="w1:p1",
             agent_id=None,
             kind="pi",
             state="idle",
@@ -342,7 +342,6 @@ class TestJsonFlagAcceptance:
     REJECTED = [
         ["workspace", "create", "--label", "cockpit", "--no-focus"],
         ["workspace", "get", "ws-1"],
-        ["workspace", "split", "ws-1", "--direction", "down"],
         ["pane", "split", "pane-1", "--direction", "right", "--ratio", "0.38", "--no-focus"],
         ["pane", "process-info", "pane-1"],
         ["agent", "list"],
@@ -372,7 +371,6 @@ class TestJsonFlagAcceptance:
             ["status", "server", "--json"],
             ["server", "agent-manifests", "--json"],
             ["agent", "explain", "pane-1", "--json"],
-            ["agent", "explain", "--json", "pane-1"],
         ],
     )
     def test_accepted_verbs_still_take_json(self, monkeypatch: pytest.MonkeyPatch, words: list[str]) -> None:
@@ -387,6 +385,18 @@ class TestJsonFlagAcceptance:
         # ``--text --json`` is one option/value pair, not an unknown flag.
         result = self._run(monkeypatch, "send-text", "pane-1", "--text", "--json")
         assert result.returncode == 0
+
+    def test_absent_workspace_split_is_unrecognized(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # 0.9.5 has no `workspace split`; the fake must not pretend otherwise.
+        result = self._run(monkeypatch, "workspace", "split", "ws-1", "--direction", "down")
+        assert result.returncode == 2
+        assert "unrecognized invocation" in result.stderr
+
+    def test_positional_process_info_is_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # 0.9.5 requires `--pane <id>`; a positional target is an unknown option.
+        result = self._run(monkeypatch, "pane", "process-info", "pane-1")
+        assert result.returncode == 2
+        assert "unknown option: pane-1" in result.stderr
 
 
 class TestBedOfFixtures:

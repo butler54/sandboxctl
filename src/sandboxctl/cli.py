@@ -1355,31 +1355,23 @@ def doctor(
 
     # Section 5: --fix mode
     if fix:
-        ssh_targets: list[str] = []
+        ssh_targets: list[tuple[str | None, str]] = []
         if name or all_sandboxes:
-            from sandboxctl import gateways
-            from sandboxctl.doctor import fix_inbound_ssh, live_sandbox_names
+            from sandboxctl.doctor import fix_inbound_ssh, live_sandbox_names, repair_targets
 
             # Attribution needs the strict union across every configured
             # gateway and workspace. The active-gateway display table
             # (`sandbox_names`) is not complete enough to prove absence.
             live_names = live_sandbox_names(cfg)
             if name:
-                ssh_targets = [name]
-            elif live_names is not None:
-                ssh_targets = sorted(live_names)
+                # A named fix resolves the sandbox's own gateway association.
+                ssh_targets = [(None, name)]
             else:
-                # The complete inventory is unavailable (e.g. an older CLI or
-                # admin-denied --all-workspaces). Repair the best-effort
-                # per-gateway subset, but never pass it as live_names: without
-                # a host-wide view, legacy dotted aliases stay unattributed.
-                best_effort: set[str] = set()
-                for target in gateways.gateway_targets(cfg):
-                    try:
-                        best_effort.update(osh.sandbox_names(target))
-                    except osh.SandboxError:
-                        continue
-                ssh_targets = sorted(best_effort)
+                # Repair only what each gateway lists in the scope its snippet
+                # is rendered in (the active/default workspace); a name found
+                # only in another workspace cannot be fetched or attributed by
+                # name alone.
+                ssh_targets = repair_targets(cfg)
 
             typer.echo("\n--- Fix: Inbound SSH ---")
             if live_names is None:
@@ -1387,8 +1379,16 @@ def doctor(
                     "  ! Could not read every configured gateway's sandbox list; legacy dotted "
                     "aliases will not be auto-attributed and repair targets may be incomplete."
                 )
-            for sname in ssh_targets:
-                ssh_fix = fix_inbound_ssh(sname, live_names=live_names)
+            if all_sandboxes and live_names is not None:
+                repaired_names = {sname for _gateway, sname in ssh_targets}
+                skipped = sorted(live_names - repaired_names)
+                if skipped:
+                    typer.echo(
+                        "  i Skipped SSH repair for sandbox(es) not in a gateway's active "
+                        f"workspace: {', '.join(skipped)}"
+                    )
+            for gateway_target, sname in ssh_targets:
+                ssh_fix = fix_inbound_ssh(sname, live_names=live_names, gateway=gateway_target)
                 symbol = "✓" if ssh_fix.success else "✗"
                 typer.echo(f"  {symbol} {sname}: {ssh_fix.details}")
             typer.echo(

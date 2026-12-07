@@ -40,6 +40,7 @@ from sandboxctl.doctor import (
     fix_sandbox_credentials,
     live_sandbox_names,
     remote_mcp_servers_from_fragment,
+    repair_targets,
 )
 from sandboxctl.models import CredentialConfig, OpencodeProfileConfig, Profile
 from sandboxctl.openshell import SandboxError, SshAliasAmbiguityError
@@ -774,6 +775,18 @@ class TestOrchestration:
         assert len(results) == 1
         assert results[0].success is False
         assert "pre-flight" in results[0].name
+
+    def test_fix_sandbox_preflight_diagnoses_strictly(self) -> None:
+        """A failed SSH repair must not let credentials trust a permissive route."""
+        cfg = _make_config()
+        health_report = MagicMock(
+            healthy=False,
+            recovery_action="container_missing_needs_recreate",
+            details=["Container: missing"],
+        )
+        with patch("sandboxctl.doctor.diagnose", return_value=health_report) as mock_diagnose:
+            fix_sandbox_credentials("mybox", cfg)
+        mock_diagnose.assert_called_once_with("mybox", auto_recover=True, strict_ssh=True)
 
     def test_fix_sandbox_healthy_runs_all(self) -> None:
         """When sandbox is healthy, all checks run their fix method."""
@@ -2738,6 +2751,64 @@ class TestInboundSsh:
         assert not result.success
         assert "strict host-key verification failed" in result.details
 
+    def test_fix_passes_gateway_to_the_snippet_fetch(self) -> None:
+        with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=_PINNED_SNIPPET) as mock_snippet,
+            patch(
+                "sandboxctl.openshell.apply_local_ssh_config",
+                return_value=(True, ("openshell-mybox",)),
+            ),
+            patch("sandboxctl.openshell.ensure_ssh_keepalive"),
+            patch(
+                "sandboxctl.openshell.tofu_ssh_host_keys",
+                return_value=("openshell-mybox", "host key verified for openshell-mybox"),
+            ),
+        ):
+            result = fix_inbound_ssh("mybox", gateway="gw2")
+
+        mock_snippet.assert_called_once_with("mybox", gateway="gw2")
+        assert result.success
+
+    def test_repair_targets_use_each_gateways_default_workspace(self) -> None:
+        with (
+            patch("sandboxctl.gateways.gateway_targets", return_value=[None, "gw2"]),
+            patch(
+                "sandboxctl.openshell.sandbox_names",
+                side_effect=[["active-box"], ["gw2-box"]],
+            ) as mock_names,
+        ):
+            assert repair_targets(MagicMock()) == [(None, "active-box"), ("gw2", "gw2-box")]
+        assert [call.args for call in mock_names.call_args_list] == [(None,), ("gw2",)]
+        assert all(call.kwargs == {} for call in mock_names.call_args_list)
+
+    def test_repair_targets_exclude_other_workspace_sandboxes(self) -> None:
+        """A sandbox listed only in another workspace is not a repair target."""
+        with (
+            patch("sandboxctl.gateways.gateway_targets", return_value=[None]),
+            patch("sandboxctl.openshell.sandbox_names", return_value=["active-box"]),
+        ):
+            targets = repair_targets(MagicMock())
+
+        assert targets == [(None, "active-box")]
+        assert "other-workspace-box" not in {name for _gateway, name in targets}
+
+    def test_repair_targets_skip_unreachable_gateways(self) -> None:
+        with (
+            patch("sandboxctl.gateways.gateway_targets", return_value=[None, "gw2", "gw3"]),
+            patch(
+                "sandboxctl.openshell.sandbox_names",
+                side_effect=[["box-a"], SandboxError("gateway down"), OSError("openshell missing")],
+            ),
+        ):
+            assert repair_targets(MagicMock()) == [(None, "box-a")]
+
+    def test_repair_targets_dedupe_pairs(self) -> None:
+        with (
+            patch("sandboxctl.gateways.gateway_targets", return_value=[None, None]),
+            patch("sandboxctl.openshell.sandbox_names", return_value=["box-a"]),
+        ):
+            assert repair_targets(MagicMock()) == [(None, "box-a")]
+
     def test_live_sandbox_names_unions_gateways(self) -> None:
         with (
             patch("sandboxctl.gateways.gateway_targets", return_value=[None, "gw2"]),
@@ -2842,7 +2913,7 @@ class TestInboundSsh:
         assert result.exit_code == 0
         assert "legacy dotted aliases will not be auto-attributed" in result.output
         assert "Stale SSH blocks are not pruned automatically" in result.output
-        mock_fix.assert_called_once_with("mybox", live_names=None)
+        mock_fix.assert_called_once_with("mybox", live_names=None, gateway=None)
 
     def test_doctor_cli_all_fix_continues_after_table_listing_failure(self, tmp_path: Path) -> None:
         """A failed table listing still fixes the SSH inventory, but reports incomplete."""
@@ -2862,6 +2933,7 @@ class TestInboundSsh:
                 return_value=FixResult(success=True, name="Inbound SSH", details="ok"),
             ) as mock_fix,
             patch("sandboxctl.doctor.live_sandbox_names", return_value=live),
+            patch("sandboxctl.doctor.repair_targets", return_value=[(None, "box-a")]),
         ):
             result = runner.invoke(app, ["doctor", "--all", "--fix"])
 
@@ -2871,6 +2943,7 @@ class TestInboundSsh:
         assert "Credential/policy fixes skipped: sandbox inventory incomplete." in result.output
         assert [fix_call.args[0] for fix_call in mock_fix.call_args_list] == ["box-a"]
         assert all(fix_call.kwargs["live_names"] == live for fix_call in mock_fix.call_args_list)
+        assert all(fix_call.kwargs["gateway"] is None for fix_call in mock_fix.call_args_list)
         # Credential/policy writes never use best-effort SSH fallback names.
         mock_creds.assert_not_called()
         mock_policy_fix.assert_not_called()
@@ -2896,10 +2969,10 @@ class TestInboundSsh:
         mock_fix.assert_not_called()
         assert "Stale SSH blocks are not pruned automatically" in result.output
 
-    def test_doctor_cli_all_fix_repairs_targets_from_the_live_union(self, tmp_path: Path) -> None:
-        """``--all`` SSH repair follows the union, not the active-gateway table."""
+    def test_doctor_cli_all_fix_repairs_gateway_scoped_targets(self, tmp_path: Path) -> None:
+        """``--all`` SSH repair uses each gateway's default-scope target list."""
         health_report = MagicMock(healthy=True, details=[], recovery_action="none")
-        live = frozenset({"box-b", "box-a"})
+        live = frozenset({"box-a", "box-b", "other-workspace-box"})
         with (
             patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
             patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
@@ -2924,16 +2997,21 @@ class TestInboundSsh:
                 return_value=FixResult(success=True, name="Inbound SSH", details="ok"),
             ) as mock_fix,
             patch("sandboxctl.doctor.live_sandbox_names", return_value=live),
-            patch("sandboxctl.openshell.sandbox_names") as mock_names,
+            patch(
+                "sandboxctl.doctor.repair_targets",
+                return_value=[(None, "box-a"), ("gw2", "box-b")],
+            ),
         ):
             result = runner.invoke(app, ["doctor", "--all", "--fix"])
 
         assert result.exit_code == 0
         assert "--fix results are incomplete" not in result.output
         assert [fix_call.args[0] for fix_call in mock_fix.call_args_list] == ["box-a", "box-b"]
+        assert [fix_call.kwargs["gateway"] for fix_call in mock_fix.call_args_list] == [None, "gw2"]
         assert all(fix_call.kwargs["live_names"] == live for fix_call in mock_fix.call_args_list)
         assert [call.args[0] for call in mock_creds.call_args_list] == ["active-box"]
-        mock_names.assert_not_called()
+        assert "Skipped SSH repair" in result.output
+        assert "other-workspace-box" in result.output
         assert "Stale SSH blocks are not pruned automatically" in result.output
 
     def test_doctor_cli_all_fix_falls_back_when_inventory_is_incomplete(self, tmp_path: Path) -> None:

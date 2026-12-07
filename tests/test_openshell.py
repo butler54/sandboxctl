@@ -1380,6 +1380,97 @@ class TestSshRouteConflictGuard:
         assert aliases == ()
         assert config_path.read_text() == original
 
+    def test_different_server_urls_are_refused(self, tmp_path: Path) -> None:
+        """v0.1.11 ``ssh-proxy --server URL`` selects a different endpoint."""
+        original = (
+            "Host openshell-job.default\n"
+            "  # sandboxctl-managed-sandbox: job\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw-a.example:8443 --session job\n"
+        )
+        config_path = self._write(tmp_path, original)
+        snippet = (
+            "Host openshell-job.default\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw-b.example:8443 --session job\n"
+        )
+
+        with (
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            pytest.warns(UserWarning, match="ProxyCommand route differs"),
+        ):
+            changed, aliases = apply_local_ssh_config("job", snippet)
+
+        assert changed is False
+        assert aliases == ()
+        assert config_path.read_text() == original
+
+    def test_same_server_with_known_hosts_pin_is_replaceable(self, tmp_path: Path) -> None:
+        original = (
+            "Host openshell-job.default\n"
+            "  # sandboxctl-managed-sandbox: job\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw.example:8443 --session job\n"
+        )
+        config_path = self._write(tmp_path, original)
+        snippet = (
+            "Host openshell-job.default\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw.example:8443 --session job "
+            "--known-hosts /home/test/.config/openshell/known_hosts/openshell/openshell-job.default\n"
+        )
+
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            changed, aliases = apply_local_ssh_config("job", snippet)
+
+        assert changed is True
+        assert aliases == ("openshell-job.default",)
+        assert "--known-hosts" in config_path.read_text()
+
+    def test_unknown_routing_option_fails_closed(self, tmp_path: Path) -> None:
+        """An option this parser does not know could change the target."""
+        original = (
+            "Host openshell-job.default\n"
+            "  # sandboxctl-managed-sandbox: job\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw-a --session job\n"
+        )
+        config_path = self._write(tmp_path, original)
+        snippet = (
+            "Host openshell-job.default\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw-a --session job --endpoint other\n"
+        )
+
+        with (
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            pytest.warns(UserWarning, match="cannot be compared"),
+        ):
+            changed, aliases = apply_local_ssh_config("job", snippet)
+
+        assert changed is False
+        assert aliases == ()
+        assert config_path.read_text() == original
+
+    @pytest.mark.parametrize(
+        "proxy",
+        [
+            "/usr/local/bin/proxy ssh-proxy --server https://gw-a --session job",
+            "/usr/local/bin/openshell tunnel --server https://gw-a --session job",
+        ],
+    )
+    def test_non_openshell_ssh_proxy_fails_closed(self, tmp_path: Path, proxy: str) -> None:
+        original = f"Host openshell-job.default\n  # sandboxctl-managed-sandbox: job\n  ProxyCommand {proxy}\n"
+        config_path = self._write(tmp_path, original)
+        snippet = (
+            "Host openshell-job.default\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw-a --session job\n"
+        )
+
+        with (
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            pytest.warns(UserWarning, match="cannot be compared"),
+        ):
+            changed, aliases = apply_local_ssh_config("job", snippet)
+
+        assert changed is False
+        assert aliases == ()
+        assert config_path.read_text() == original
+
     def test_equals_and_space_option_forms_are_the_same_route(self, tmp_path: Path) -> None:
         original = (
             "Host openshell-mybox.default\n"
@@ -1768,8 +1859,19 @@ class TestSshSnippetPinsHostKey:
         with patch("sandboxctl.openshell.ssh_effective_settings", return_value=None):
             assert ssh_snippet_pins_host_key(block, "foo") is False
 
-    def test_proxy_known_hosts_pin_must_appear_in_effective_store(self) -> None:
+    def test_exact_single_managed_store_passes_with_a_proxy_pin(self) -> None:
         """v0.1.11: the proxy's ``--known-hosts`` path must be the effective store."""
+        block = (
+            "Host openshell-foo\n"
+            "  StrictHostKeyChecking yes\n"
+            f"  ProxyCommand /opt/homebrew/bin/openshell ssh-proxy --session foo --known-hosts {self._MANAGED_STORE}\n"
+        )
+        settings = {**self._PINNED, "userknownhostsfile": self._MANAGED_STORE}
+        with patch("sandboxctl.openshell.ssh_effective_settings", return_value=settings):
+            assert ssh_snippet_pins_host_key(block, "foo") is True
+
+    def test_default_entry_ahead_of_managed_pin_fails(self) -> None:
+        """SSH always includes the default store; accepting it would prove nothing."""
         block = (
             "Host openshell-foo\n"
             "  StrictHostKeyChecking yes\n"
@@ -1777,10 +1879,23 @@ class TestSshSnippetPinsHostKey:
         )
         settings = {
             **self._PINNED,
-            # SSH always includes the default store first; the managed one must follow.
             "userknownhostsfile": f"/home/test/.ssh/known_hosts {self._MANAGED_STORE}",
         }
         with patch("sandboxctl.openshell.ssh_effective_settings", return_value=settings):
+            assert ssh_snippet_pins_host_key(block, "foo") is False
+
+    def test_managed_pin_path_with_spaces_matches(self) -> None:
+        """A managed path with spaces is one value, not several entries."""
+        managed = "/home/test/Known Hosts/openshell/openshell-foo"
+        block = (
+            "Host openshell-foo\n"
+            "  StrictHostKeyChecking yes\n"
+            f'  ProxyCommand /opt/homebrew/bin/openshell ssh-proxy --session foo --known-hosts "{managed}"\n'
+        )
+        with patch(
+            "sandboxctl.openshell.ssh_effective_settings",
+            return_value={**self._PINNED, "userknownhostsfile": f'"{managed}"'},
+        ):
             assert ssh_snippet_pins_host_key(block, "foo") is True
 
     def test_proxy_known_hosts_pin_accepts_equals_syntax(self) -> None:
@@ -1791,10 +1906,7 @@ class TestSshSnippetPinsHostKey:
         )
         with patch(
             "sandboxctl.openshell.ssh_effective_settings",
-            return_value={
-                **self._PINNED,
-                "userknownhostsfile": f"/home/test/.ssh/known_hosts {self._MANAGED_STORE}",
-            },
+            return_value={**self._PINNED, "userknownhostsfile": self._MANAGED_STORE},
         ):
             assert ssh_snippet_pins_host_key(block, "foo") is True
 

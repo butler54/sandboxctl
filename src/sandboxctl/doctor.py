@@ -1410,16 +1410,49 @@ def live_sandbox_names(config: SandboxctlConfig) -> frozenset[str] | None:
     return frozenset(counts)
 
 
+def repair_targets(config: SandboxctlConfig) -> list[tuple[str | None, str]]:
+    """Gateway-scoped sandbox targets for the fleet SSH repair sweep.
+
+    A gateway snippet is rendered in the gateway's active/default workspace,
+    so a sandbox discovered only in another workspace cannot be repaired by
+    name alone: the snippet would describe a different scope and, when no
+    block matches, the route guard would never run. Each pair is
+    ``(gateway_target, sandbox_name)`` exactly as listed in the scope used to
+    fetch that snippet.
+
+    Unreachable gateways and subprocess failures are skipped; the caller keeps
+    the per-gateway best-effort inventory and must not treat it as a complete
+    host-wide union.
+    """
+    from sandboxctl import gateways
+
+    targets: list[tuple[str | None, str]] = []
+    seen: set[tuple[str | None, str]] = set()
+    for target in gateways.gateway_targets(config):
+        try:
+            names = osh.sandbox_names(target)
+        except (osh.SandboxError, OSError, subprocess.SubprocessError):
+            continue
+        for name in names:
+            pair = (target, name)
+            if pair in seen:
+                continue
+            seen.add(pair)
+            targets.append(pair)
+    return targets
+
+
 def fix_inbound_ssh(
     sandbox_name: str,
     *,
     live_names: frozenset[str] | None = None,
+    gateway: str | None = None,
 ) -> FixResult:
     """Regenerate the SSH block, trust the host key, and verify the alias."""
     try:
         # Fetch the snippet first: it resolves the sandbox's gateway and lets
         # us reject an unusable block before it replaces a working one.
-        snippet = osh.sandbox_ssh_config(sandbox_name)
+        snippet = osh.sandbox_ssh_config(sandbox_name, gateway=gateway)
         snippet_aliases = osh.ssh_snippet_aliases(snippet, sandbox_name)
         if not snippet_aliases:
             return FixResult(
@@ -2423,8 +2456,10 @@ def fix_sandbox_credentials(
     Returns:
         List of FixResult for each attempted injection.
     """
-    # Pre-flight: ensure the sandbox is alive
-    health = diagnose(sandbox_name, auto_recover=True)
+    # Pre-flight: ensure the sandbox is alive. Host-key checks are strict so a
+    # permissive SSH route cannot authorize credential injection when the
+    # inbound repair failed.
+    health = diagnose(sandbox_name, auto_recover=True, strict_ssh=True)
     if not health.healthy:
         return [
             FixResult(

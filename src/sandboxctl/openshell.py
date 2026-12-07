@@ -1625,26 +1625,29 @@ def _pins_managed_known_hosts(value: str, declared_path: str | None = None) -> b
     Auto-trust is only meaningful when it writes to the per-sandbox store
     OpenShell manages. ``none``, ``/dev/null``, an empty value, and the default
     ``~/.ssh/known_hosts`` (which SSH always includes) all leave the "pinned"
-    claim unprovable, so at least one entry must name the managed store.
+    claim unprovable.
 
     When the snippet's ProxyCommand declares its own ``--known-hosts`` path,
-    that exact path is the pin and must appear in the effective entries: the
-    proxy and SSH must agree on the store or a key recorded by one is invisible
-    to the other.
+    that exact path is the pin: the *single* effective ``UserKnownHostsFile``
+    value must equal it (after ``~`` expansion and one surrounding quote pair
+    is stripped). Splitting on whitespace would both reject a legitimate path
+    containing spaces and accept a default store listed ahead of the managed
+    one, so a value with multiple entries never matches.
+
+    Without a proxy pin, the single effective value must name an OpenShell
+    known-hosts store (contain both ``openshell`` and ``known_hosts``) and not
+    be one of the rejected defaults.
     """
-    entries = value.split()
-    if not entries:
-        return False
+    entry = os.path.expanduser(_unquote_ssh_value(value.strip()))
     rejected = {"none", "/dev/null", "", os.path.expanduser("~/.ssh/known_hosts")}
     if declared_path is not None:
-        target = os.path.expanduser(declared_path)
+        target = os.path.expanduser(_unquote_ssh_value(declared_path.strip()))
         if target in rejected:
             return False
-        return any(os.path.expanduser(entry) == target for entry in entries)
-    return any(
-        "openshell" in entry.lower() and "known_hosts" in entry.lower() and os.path.expanduser(entry) not in rejected
-        for entry in entries
-    )
+        return entry == target
+    if not entry or entry in rejected:
+        return False
+    return "openshell" in entry.lower() and "known_hosts" in entry.lower()
 
 
 def ssh_snippet_pins_host_key(block: str, name: str | None = None) -> bool:
@@ -1830,8 +1833,11 @@ _SSH_ROUTE_DIRECTIVES = ("hostname", "port", "user")
 #: ProxyCommand options that select what the proxy connects to. Everything
 #: else (the binary path, ``--known-hosts``, future pinning flags, ...) is not
 #: part of the route and must never make a legitimate migration look like a
-#: reroute.
-_PROXY_ROUTE_SELECTORS = frozenset({"--gateway-name", "--gateway", "--name", "--sandbox", "--workspace", "--session"})
+#: reroute. OpenShell v0.1.11 also emits ``--server URL`` for direct gateway
+#: endpoints, which selects a different target just like ``--gateway``.
+_PROXY_ROUTE_SELECTORS = frozenset(
+    {"--gateway-name", "--gateway", "--name", "--sandbox", "--workspace", "--session", "--server"}
+)
 
 #: ProxyCommand options that name the managed known-hosts store.
 _PROXY_KNOWN_HOSTS_OPTIONS = frozenset({"--known-hosts", "--known-hosts-file"})
@@ -1881,34 +1887,51 @@ def _proxy_command_route(value: str) -> dict[str, str] | None:
     Homebrew prefix) and adds unrelated options between releases (v0.1.11
     appends ``--known-hosts`` for the same target), so neither the executable
     path nor pinning flags define the route. Only the selectors that identify
-    the target do. Handles ``--opt value`` and ``--opt=value``. Returns None
-    when the command cannot be split or declares no selector, which callers
-    treat as uncomparable.
+    the target do. Handles ``--opt value`` and ``--opt=value``.
+
+    The command must be an OpenShell ``ssh-proxy`` invocation: the binary
+    basename contains ``openshell`` and the next token is ``ssh-proxy``. Any
+    option other than a known route selector or pinning flag makes the command
+    uncomparable (None), because it could select a target this parser does not
+    understand. A command with no route selector is uncomparable too.
     """
     try:
         argv = shlex.split(value)
     except ValueError:
         return None
-    if not argv:
+    if len(argv) < 2:
+        return None
+    if "openshell" not in os.path.basename(argv[0]).lower() or argv[1] != "ssh-proxy":
         return None
     selectors: dict[str, str] = {}
-    index = 1
+    index = 2
     while index < len(argv):
         token = argv[index]
         key, has_equals, inline_value = token.partition("=")
-        if key not in _PROXY_ROUTE_SELECTORS:
-            index += 1
-            continue
-        if has_equals:
-            if not inline_value:
+        if key in _PROXY_ROUTE_SELECTORS:
+            if has_equals:
+                if not inline_value:
+                    return None
+                selectors[key] = inline_value
+                index += 1
+                continue
+            if index + 1 >= len(argv):
                 return None
-            selectors[key] = inline_value
-            index += 1
+            selectors[key] = argv[index + 1]
+            index += 2
             continue
-        if index + 1 >= len(argv):
-            return None
-        selectors[key] = argv[index + 1]
-        index += 2
+        if key in _PROXY_KNOWN_HOSTS_OPTIONS:
+            # Pinning flags may name the managed store but never the route.
+            if has_equals:
+                index += 1
+                continue
+            if index + 1 >= len(argv):
+                return None
+            index += 2
+            continue
+        # Unknown option or positional token: fail closed rather than silently
+        # dropping part of the target.
+        return None
     return selectors or None
 
 

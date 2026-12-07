@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v2.13.6 (2026-12-07)
+
+### Bug Fixes
+
+- **ssh**: Migrate pre-2.x SSH blocks and repair doctor --fix
+  ([#366](https://github.com/butler54/sandboxctl/pull/366),
+  [`e308ac8`](https://github.com/butler54/sandboxctl/commit/e308ac872a903064ffe2d92150e42ab1f8123b4b))
+
+
 ## v2.13.5 (2026-12-04)
 
 ### Bug Fixes

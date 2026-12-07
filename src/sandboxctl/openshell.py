@@ -1953,6 +1953,15 @@ def _proxy_command_route(value: str) -> dict[str, str] | None:
     return selectors
 
 
+def _is_openshell_ssh_proxy(value: str) -> bool:
+    """Whether ``value`` is an OpenShell ``ssh-proxy`` command."""
+    try:
+        argv = shlex.split(value)
+    except ValueError:
+        return False
+    return len(argv) >= 2 and os.path.basename(argv[0]).lower() == "openshell" and argv[1] == "ssh-proxy"
+
+
 def _proxy_known_hosts(block: str) -> str | None:
     """The known-hosts store a snippet's ProxyCommand declares, if any.
 
@@ -1966,6 +1975,12 @@ def _proxy_known_hosts(block: str) -> str | None:
         return None
     value = directives.get("proxycommand")
     if value is None:
+        return None
+    # Only a recognized OpenShell ssh-proxy executable can declare the managed
+    # pin; an unrelated wrapper must not be able to satisfy the trust check.
+    # A pin may be declared on a session-scoped command that lacks the full
+    # name+scope route, so this checks the executable/subcommand only.
+    if not _is_openshell_ssh_proxy(value):
         return None
     try:
         argv = shlex.split(value)

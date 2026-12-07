@@ -2164,6 +2164,20 @@ class TestAtomicWrite:
         assert list(tmp_path.iterdir()) == [target]
 
 
+class TestProxyPinRecognition:
+    """A pin only counts when it comes from a recognized openshell route."""
+
+    def test_unrelated_proxy_command_cannot_declare_the_pin(self) -> None:
+        block = (
+            "Host openshell-test\n"
+            "  ProxyCommand not-openshell ssh-proxy --name test --workspace default "
+            "--known-hosts ~/.config/openshell/known_hosts/openshell/openshell-test\n"
+            "  StrictHostKeyChecking yes\n"
+            "  UserKnownHostsFile ~/.config/openshell/known_hosts/openshell/openshell-test\n"
+        )
+        assert ssh_snippet_pins_host_key(block, "test") is False
+
+
 class TestSshAliasAmbiguityDetection:
     """Read-only detection used by open/health before using an alias."""
 

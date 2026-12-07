@@ -2679,6 +2679,55 @@ class TestInboundSsh:
         assert original_block in content
         assert "gw-b" not in content
 
+    def test_fix_refreshes_existing_block_when_new_aliases_are_forbidden(self, tmp_path: Path) -> None:
+        """``allow_new=False`` still refreshes a block the sandbox already owns."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        config_path.write_text(
+            "Host openshell-mybox\n"
+            "  # sandboxctl-managed-sandbox: mybox\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway gw-a --name mybox\n"
+            "  StrictHostKeyChecking no\n"
+            "\n"
+            "Host unrelated\n"
+            "  HostName 10.0.0.9\n"
+        )
+
+        with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=_PINNED_SNIPPET),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            patch(
+                "sandboxctl.openshell.tofu_ssh_host_keys",
+                return_value=("openshell-mybox", "host key verified for openshell-mybox"),
+            ),
+        ):
+            result = fix_inbound_ssh("mybox", allow_new=False)
+
+        assert result.success
+        content = config_path.read_text()
+        assert "StrictHostKeyChecking no" not in content
+        assert "StrictHostKeyChecking yes" in content
+        assert content.count("Host openshell-mybox\n") == 1
+        assert "Host unrelated" in content
+
+    def test_fix_creates_new_block_when_inventory_is_complete(self, tmp_path: Path) -> None:
+        """A complete inventory still claims a new alias."""
+        with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=_PINNED_SNIPPET),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            patch(
+                "sandboxctl.openshell.tofu_ssh_host_keys",
+                return_value=("openshell-mybox", "host key verified for openshell-mybox"),
+            ),
+        ):
+            result = fix_inbound_ssh("mybox", live_names=frozenset({"mybox"}), allow_new=True)
+
+        assert result.success
+        content = (tmp_path / ".config" / "openshell" / "ssh_config").read_text()
+        assert "Host openshell-mybox" in content
+        assert "# sandboxctl-managed-sandbox: mybox" in content
+
     def test_fix_migrates_the_pre_2x_block_and_trusts_the_host_key(self, tmp_path: Path) -> None:
         """The issue scenario: unmarked dotted legacy block + dead proxy + no host-key trust."""
         config_dir = tmp_path / ".config" / "openshell"
@@ -2787,7 +2836,7 @@ class TestInboundSsh:
                 side_effect=[["active-box"], ["gw2-box"]],
             ) as mock_names,
         ):
-            assert repair_targets(MagicMock()) == [(None, "active-box"), ("gw2", "gw2-box")]
+            assert repair_targets(MagicMock()) == ([(None, "active-box"), ("gw2", "gw2-box")], True)
         assert [call.args for call in mock_names.call_args_list] == [(None,), ("gw2",)]
         assert all(call.kwargs == {} for call in mock_names.call_args_list)
 
@@ -2797,9 +2846,10 @@ class TestInboundSsh:
             patch("sandboxctl.gateways.gateway_targets", return_value=[None]),
             patch("sandboxctl.openshell.sandbox_names", return_value=["active-box"]),
         ):
-            targets = repair_targets(MagicMock())
+            targets, complete = repair_targets(MagicMock())
 
         assert targets == [(None, "active-box")]
+        assert complete is True
         assert "other-workspace-box" not in {name for _gateway, name in targets}
 
     def test_repair_targets_skip_unreachable_gateways(self) -> None:
@@ -2810,14 +2860,14 @@ class TestInboundSsh:
                 side_effect=[["box-a"], SandboxError("gateway down"), OSError("openshell missing")],
             ),
         ):
-            assert repair_targets(MagicMock()) == [(None, "box-a")]
+            assert repair_targets(MagicMock()) == ([(None, "box-a")], False)
 
     def test_repair_targets_dedupe_pairs(self) -> None:
         with (
             patch("sandboxctl.gateways.gateway_targets", return_value=[None, None]),
             patch("sandboxctl.openshell.sandbox_names", return_value=["box-a"]),
         ):
-            assert repair_targets(MagicMock()) == [(None, "box-a")]
+            assert repair_targets(MagicMock()) == ([(None, "box-a")], True)
 
     @pytest.mark.parametrize(
         "listings",
@@ -2836,10 +2886,11 @@ class TestInboundSsh:
             patch("sandboxctl.gateways.gateway_targets", return_value=[None, "gw2"]),
             patch("sandboxctl.openshell.sandbox_names", side_effect=listings),
         ):
-            targets = repair_targets(MagicMock(), excluded=excluded)
+            targets, complete = repair_targets(MagicMock(), excluded=excluded)
 
         expected_gateway = None if "unique" in listings[0] else "gw2"
         assert targets == [(expected_gateway, "unique")]
+        assert complete is True
         assert excluded == {"job"}
         assert "job" not in {name for _gateway, name in targets}
 
@@ -2850,7 +2901,7 @@ class TestInboundSsh:
             patch("sandboxctl.gateways.gateway_targets", return_value=[None, "gw2"]),
             patch("sandboxctl.openshell.sandbox_names", side_effect=[["job"], ["job"]]),
         ):
-            assert repair_targets(MagicMock(), excluded=excluded) == []
+            assert repair_targets(MagicMock(), excluded=excluded) == ([], True)
         assert excluded == {"job"}
 
     def test_repair_targets_excluded_is_optional(self) -> None:
@@ -2858,7 +2909,7 @@ class TestInboundSsh:
             patch("sandboxctl.gateways.gateway_targets", return_value=[None, "gw2"]),
             patch("sandboxctl.openshell.sandbox_names", side_effect=[["job"], ["job"]]),
         ):
-            assert repair_targets(MagicMock()) == []
+            assert repair_targets(MagicMock()) == ([], True)
 
     def test_live_sandbox_names_unions_gateways(self) -> None:
         with (
@@ -2964,7 +3015,7 @@ class TestInboundSsh:
         assert result.exit_code == 0
         assert "legacy dotted aliases will not be auto-attributed" in result.output
         assert "Stale SSH blocks are not pruned automatically" in result.output
-        mock_fix.assert_called_once_with("mybox", live_names=None, gateway=None)
+        mock_fix.assert_called_once_with("mybox", live_names=None, gateway=None, allow_new=True)
 
     def test_doctor_cli_all_fix_continues_after_table_listing_failure(self, tmp_path: Path) -> None:
         """A failed table listing still fixes the SSH inventory, but reports incomplete."""
@@ -2984,7 +3035,7 @@ class TestInboundSsh:
                 return_value=FixResult(success=True, name="Inbound SSH", details="ok"),
             ) as mock_fix,
             patch("sandboxctl.doctor.live_sandbox_names", return_value=live),
-            patch("sandboxctl.doctor.repair_targets", return_value=[(None, "box-a")]),
+            patch("sandboxctl.doctor.repair_targets", return_value=([(None, "box-a")], False)),
         ):
             result = runner.invoke(app, ["doctor", "--all", "--fix"])
 
@@ -2995,6 +3046,8 @@ class TestInboundSsh:
         assert [fix_call.args[0] for fix_call in mock_fix.call_args_list] == ["box-a"]
         assert all(fix_call.kwargs["live_names"] == live for fix_call in mock_fix.call_args_list)
         assert all(fix_call.kwargs["gateway"] is None for fix_call in mock_fix.call_args_list)
+        assert all(fix_call.kwargs["allow_new"] is False for fix_call in mock_fix.call_args_list)
+        assert "Gateway inventory incomplete" in result.output
         # Credential/policy writes never use best-effort SSH fallback names.
         mock_creds.assert_not_called()
         mock_policy_fix.assert_not_called()
@@ -3050,7 +3103,7 @@ class TestInboundSsh:
             patch("sandboxctl.doctor.live_sandbox_names", return_value=live),
             patch(
                 "sandboxctl.doctor.repair_targets",
-                return_value=[(None, "box-a"), ("gw2", "box-b")],
+                return_value=([(None, "box-a"), ("gw2", "box-b")], True),
             ),
         ):
             result = runner.invoke(app, ["doctor", "--all", "--fix"])
@@ -3060,6 +3113,7 @@ class TestInboundSsh:
         assert [fix_call.args[0] for fix_call in mock_fix.call_args_list] == ["box-a", "box-b"]
         assert [fix_call.kwargs["gateway"] for fix_call in mock_fix.call_args_list] == [None, "gw2"]
         assert all(fix_call.kwargs["live_names"] == live for fix_call in mock_fix.call_args_list)
+        assert all(fix_call.kwargs["allow_new"] is True for fix_call in mock_fix.call_args_list)
         assert [call.args[0] for call in mock_creds.call_args_list] == ["active-box"]
         assert "Skipped SSH repair" in result.output
         assert "other-workspace-box" in result.output
@@ -3134,9 +3188,87 @@ class TestInboundSsh:
 
         assert result.exit_code == 0
         assert "repair targets may be incomplete" in result.output
+        assert "Gateway inventory incomplete" in result.output
         assert [fix_call.args[0] for fix_call in mock_fix.call_args_list] == ["box-a"]
         assert all(fix_call.kwargs["live_names"] is None for fix_call in mock_fix.call_args_list)
+        assert all(fix_call.kwargs["allow_new"] is False for fix_call in mock_fix.call_args_list)
         assert [call.kwargs for call in mock_names.call_args_list] == [{}, {}]
+
+    def test_doctor_cli_all_fix_refuses_new_alias_from_incomplete_inventory(self, tmp_path: Path) -> None:
+        """An unreachable gateway must not let a reachable name claim an alias."""
+        config_path = tmp_path / ".config" / "openshell" / "ssh_config"
+        with (
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
+            patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
+            patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
+            patch("sandboxctl.openshell.sandbox_list", return_value=[]),
+            patch("sandboxctl.gateways.gateway_targets", return_value=[None, "gw2"]),
+            patch(
+                "sandboxctl.openshell.sandbox_names",
+                side_effect=[["job"], SandboxError("gateway down")],
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            patch("sandboxctl.openshell.sandbox_ssh_config") as mock_snippet,
+            patch("sandboxctl.doctor.fix_sandbox_credentials", return_value=[]),
+            patch(
+                "sandboxctl.doctor.fix_policy_drift",
+                return_value=FixResult(success=True, name="policy", details="ok"),
+            ),
+            patch("sandboxctl.doctor.live_sandbox_names", return_value=None),
+        ):
+            result = runner.invoke(app, ["doctor", "--all", "--fix"])
+
+        assert result.exit_code == 0
+        assert "Gateway inventory incomplete" in result.output
+        assert "refusing to create a new alias from an incomplete gateway inventory" in result.output
+        assert "✗ job" in result.output
+        # No snippet was fetched and no block was written for the unproven name.
+        mock_snippet.assert_not_called()
+        assert not config_path.exists()
+
+    def test_doctor_cli_all_fix_skips_ambiguous_names_for_credentials(self, tmp_path: Path) -> None:
+        """A name on two gateways is never a credential/policy write target."""
+        health_report = MagicMock(healthy=True, details=[], recovery_action="none")
+        with (
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
+            patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
+            patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
+            patch(
+                "sandboxctl.openshell.sandbox_list",
+                return_value=[{"name": "job"}, {"name": "unique"}],
+            ),
+            patch("sandboxctl.gateways.gateway_targets", return_value=[None, "gw2"]),
+            patch(
+                "sandboxctl.openshell.sandbox_names",
+                side_effect=[["job", "unique"], ["job"]],
+            ),
+            patch("sandboxctl.health.diagnose", return_value=health_report),
+            patch(
+                "sandboxctl.doctor.check_inbound_ssh",
+                return_value=CheckResult(passed=True, name="Inbound SSH", details="ok"),
+            ),
+            patch(
+                "sandboxctl.doctor.check_remote_mcp_auth",
+                return_value=MagicMock(error=None, declared=False, not_connected=[]),
+            ),
+            patch("sandboxctl.doctor.fix_sandbox_credentials", return_value=[]) as mock_creds,
+            patch(
+                "sandboxctl.doctor.fix_policy_drift",
+                return_value=FixResult(success=True, name="policy", details="ok"),
+            ) as mock_policy_fix,
+            patch(
+                "sandboxctl.doctor.fix_inbound_ssh",
+                return_value=FixResult(success=True, name="Inbound SSH", details="ok"),
+            ) as mock_fix,
+            patch("sandboxctl.doctor.live_sandbox_names", return_value=None),
+        ):
+            result = runner.invoke(app, ["doctor", "--all", "--fix"])
+
+        assert result.exit_code == 0
+        assert "Skipped credential/policy fixes for sandbox(es) listed by more than one gateway" in (result.output)
+        assert [call.args[0] for call in mock_creds.call_args_list] == ["unique"]
+        assert [call.args[0] for call in mock_policy_fix.call_args_list] == ["unique"]
+        assert [call.args[0] for call in mock_fix.call_args_list] == ["unique"]
 
     def test_doctor_cli_shows_inbound_ssh_section(self, tmp_path: Path) -> None:
         health_report = MagicMock(

@@ -1414,7 +1414,7 @@ def repair_targets(
     config: SandboxctlConfig,
     *,
     excluded: set[str] | None = None,
-) -> list[tuple[str | None, str]]:
+) -> tuple[list[tuple[str | None, str]], bool]:
     """Gateway-scoped sandbox targets for the fleet SSH repair sweep.
 
     A gateway snippet is rendered in the gateway's active/default workspace,
@@ -1431,18 +1431,22 @@ def repair_targets(
     to one deduped pair and stays repairable there.) Excluded names are added
     to ``excluded`` when supplied so the caller can report the skip.
 
-    Unreachable gateways and subprocess failures are skipped; the caller keeps
-    the per-gateway best-effort inventory and must not treat it as a complete
-    host-wide union.
+    Returns ``(targets, complete)``. ``complete`` is True only when every
+    configured gateway target was listed successfully. Unreachable gateways
+    and subprocess failures are skipped, so the caller keeps the per-gateway
+    best-effort inventory but must not claim a new alias from it: an unseen
+    gateway could own the same sandbox name, making the alias ambiguous.
     """
     from sandboxctl import gateways
 
     targets: list[tuple[str | None, str]] = []
     seen: set[tuple[str | None, str]] = set()
+    complete = True
     for target in gateways.gateway_targets(config):
         try:
             names = osh.sandbox_names(target)
         except (osh.SandboxError, OSError, subprocess.SubprocessError):
+            complete = False
             continue
         for name in names:
             pair = (target, name)
@@ -1457,7 +1461,7 @@ def repair_targets(
     ambiguous = {name for name, count in counts.items() if count > 1}
     if ambiguous and excluded is not None:
         excluded.update(ambiguous)
-    return [pair for pair in targets if pair[1] not in ambiguous]
+    return [pair for pair in targets if pair[1] not in ambiguous], complete
 
 
 def fix_inbound_ssh(
@@ -1465,9 +1469,23 @@ def fix_inbound_ssh(
     *,
     live_names: frozenset[str] | None = None,
     gateway: str | None = None,
+    allow_new: bool = True,
 ) -> FixResult:
-    """Regenerate the SSH block, trust the host key, and verify the alias."""
+    """Regenerate the SSH block, trust the host key, and verify the alias.
+
+    ``allow_new=False`` forbids claiming an alias that is not already managed.
+    A fleet sweep with an incomplete gateway inventory cannot prove the name is
+    unique across gateways, so a new ``openshell-<name>`` block could shadow
+    another gateway's sandbox. An existing managed block is still refreshed
+    through the normal route guard/refusal path.
+    """
     try:
+        if not allow_new and not osh.has_managed_block(sandbox_name):
+            return FixResult(
+                success=False,
+                name="Inbound SSH",
+                details=("SSH config unchanged; refusing to create a new alias from an incomplete gateway inventory"),
+            )
         # Fetch the snippet first: it resolves the sandbox's gateway and lets
         # us reject an unusable block before it replaces a working one.
         snippet = osh.sandbox_ssh_config(sandbox_name, gateway=gateway)

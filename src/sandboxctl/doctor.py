@@ -1410,7 +1410,7 @@ def fix_inbound_ssh(
 ) -> FixResult:
     """Regenerate the SSH block, trust the host key, and verify the alias."""
     try:
-        changed, aliases = osh.update_local_ssh_config(sandbox_name, live_names=live_names)
+        changed, aliases, snippet = osh.update_local_ssh_config(sandbox_name, live_names=live_names)
         osh.ensure_ssh_keepalive()
     except osh.SshAliasAmbiguityError as exc:
         return FixResult(
@@ -1425,36 +1425,43 @@ def fix_inbound_ssh(
             details=f"SSH config re-sync failed: {exc}",
         )
 
+    state = "updated" if changed else "already current"
     if not aliases:
         return FixResult(
             success=False,
             name="Inbound SSH",
-            details="SSH config re-sync produced no usable alias (see the warning)",
+            details=f"SSH config {state}; re-sync produced no usable alias (see the warning)",
         )
-    verified, detail = osh.tofu_ssh_host_keys(aliases)
-    state = "updated" if changed else "already current"
-    if not verified:
-        return FixResult(success=False, name="Inbound SSH", details=f"SSH config {state}; {detail}")
-
-    from sandboxctl.health import resolve_ssh_host
-
-    try:
-        alias = resolve_ssh_host(sandbox_name)
-    except osh.SshAliasAmbiguityError as exc:
-        return FixResult(success=False, name="Inbound SSH", details=str(exc))
-    if alias is None:
+    if not snippet or not osh.ssh_snippet_pins_host_key(snippet):
         return FixResult(
             success=False,
             name="Inbound SSH",
             details=(
-                f"SSH config {state} and {detail}, but no alias resolved — check that "
-                "~/.ssh/config Includes ~/.config/openshell/ssh_config"
+                f"SSH config {state}; gateway snippet does not pin the host key; "
+                "upgrade openshell or fix the block manually"
+            ),
+        )
+    verified_alias, detail = osh.tofu_ssh_host_keys(aliases, config_block=snippet)
+    if verified_alias is None:
+        return FixResult(success=False, name="Inbound SSH", details=f"SSH config {state}; {detail}")
+
+    # The snippet probe runs with -F, so it proves the regenerated block works
+    # in isolation. Probe again against the user's effective config: if an
+    # earlier Host/Host * shadows the alias, that is the failure to report.
+    strict_ok, strict_detail = osh.strict_probe_ssh_alias(verified_alias)
+    if not strict_ok:
+        return FixResult(
+            success=False,
+            name="Inbound SSH",
+            details=(
+                f"SSH config {state}; {detail}; {strict_detail}; check that ~/.ssh/config Includes "
+                "~/.config/openshell/ssh_config and that no earlier Host block shadows the alias"
             ),
         )
     return FixResult(
         success=True,
         name="Inbound SSH",
-        details=f"SSH config {state}; {detail}; alias resolved: {alias}",
+        details=f"SSH config {state}; {detail}; {strict_detail}",
     )
 
 

@@ -1377,11 +1377,15 @@ def doctor(
             if live_names is None or refreshed is None:
                 typer.echo("  ! Stale SSH blocks not pruned: could not read every configured gateway's sandbox list.")
             else:
-                pruned = osh.prune_stale_ssh_blocks(live_names | refreshed)
-                if pruned:
-                    typer.echo(f"  ✓ Removed stale SSH block(s): {', '.join(pruned)}")
+                try:
+                    pruned = osh.prune_stale_ssh_blocks(live_names | refreshed)
+                except osh.SandboxError as exc:
+                    typer.echo(f"  ✗ SSH config prune failed: {exc}")
                 else:
-                    typer.echo("  ✓ No stale SSH blocks.")
+                    if pruned:
+                        typer.echo(f"  ✓ Removed stale SSH block(s): {', '.join(pruned)}")
+                    else:
+                        typer.echo("  ✓ No stale SSH blocks.")
 
         # Remote MCP auth has no automated fix (the OAuth handshake needs a
         # browser); --fix surfaces the exact command instead.

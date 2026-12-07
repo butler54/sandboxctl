@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import subprocess
+import tempfile
 import time
 import warnings
 from collections.abc import Callable, Iterable
@@ -1513,6 +1514,43 @@ def sandbox_ssh_config(name: str, *, gateway: str | None = None) -> str:
 
 
 _SSH_BLOCK_START_RE = re.compile(r"^\s*(Host|Match)(?=\s|=|$)", re.IGNORECASE)
+_SSH_DIRECTIVE_RE = re.compile(r"^(?P<key>[A-Za-z][\w]*)\s*(?:=\s*|\s+)(?P<value>.*)$")
+
+
+def _ssh_directive(line: str) -> tuple[str, str] | None:
+    """Split one SSH config line into a lower-cased keyword and its value."""
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    match = _SSH_DIRECTIVE_RE.match(stripped)
+    if match is None:
+        return None
+    return match.group("key").lower(), match.group("value").strip()
+
+
+def ssh_snippet_pins_host_key(block: str) -> bool:
+    """Whether a gateway snippet pins the sandbox identity on first connect.
+
+    A snippet is only safe to trust automatically when it both asks SSH to
+    verify the host key (``yes`` or ``accept-new``) and writes the key to a
+    real known-hosts file. ``StrictHostKeyChecking no`` or
+    ``UserKnownHostsFile /dev/null`` silently accepts any host, which would
+    make the "verified" claim meaningless.
+    """
+    strict: str | None = None
+    known_hosts: str | None = None
+    for line in block.splitlines():
+        directive = _ssh_directive(line)
+        if directive is None:
+            continue
+        key, value = directive
+        if key == "stricthostkeychecking":
+            strict = value.lower()
+        elif key == "userknownhostsfile":
+            known_hosts = value
+    if strict not in {"yes", "accept-new"}:
+        return False
+    return known_hosts is not None and known_hosts != "/dev/null"
 
 
 @dataclass(frozen=True)
@@ -1617,6 +1655,10 @@ def _managed_aliases_from_snippet(new_block: str, name: str) -> frozenset[str] |
     lines = new_block.splitlines(keepends=True)
     blocks = _parse_ssh_config_blocks(lines)
     if not blocks:
+        return None
+    # More than one Host stanza is not a shape this helper can safely manage:
+    # replacing only one of them would leave the other stale and ambiguous.
+    if sum(1 for block in blocks if block.patterns is not None) > 1:
         return None
     # Global directives outside any Host block would leak to every host.
     preamble = lines[: blocks[0].start]
@@ -1847,13 +1889,14 @@ def update_local_ssh_config(
     *,
     gateway: str | None = None,
     live_names: frozenset[str] | None = None,
-) -> tuple[bool, tuple[str, ...]]:
+) -> tuple[bool, tuple[str, ...], str]:
     """Add or refresh the OpenShell-managed SSH block for ``name``.
 
     Replaces the exact managed Host block for the sandbox when one exists,
     appends it when absent, and leaves unrelated entries untouched. Returns
-    ``(changed, snippet_aliases)`` so the callers that populate host keys can
-    use the same gateway snippet.
+    ``(changed, snippet_aliases, snippet)`` where ``snippet`` is the raw
+    gateway block: callers that trust the host key must probe with it (not the
+    ambient user config) so they prove the regenerated block was used.
 
     Ownership is explicit: every block written carries a
     ``# sandboxctl-managed-sandbox: <name>`` marker, so one sandbox's update
@@ -1875,7 +1918,7 @@ def update_local_ssh_config(
 
     new_block = sandbox_ssh_config(name, gateway=gateway)
     if not isinstance(new_block, str) or not new_block.strip():
-        return False, ()
+        return False, (), ""
     if not new_block.endswith("\n"):
         new_block = f"{new_block}\n"
     snippet_aliases = _managed_aliases_from_snippet(new_block, name)
@@ -1884,19 +1927,24 @@ def update_local_ssh_config(
             f"Refusing to update ~/.config/openshell/ssh_config: gateway snippet for sandbox '{name}' "
             "does not contain a recognizable managed Host block"
         )
-        return False, ()
+        return False, (), new_block
     aliases = tuple(sorted(snippet_aliases))
 
     bare_alias = f"openshell-{name}"
     # Only the snippet's aliases and the unambiguous bare alias may be claimed
-    # by name; a workspace-scoped alias is never assumed for ``name``.
+    # by name; a workspace-scoped alias is never assumed for ``name``. With a
+    # complete live set, the canonical workspace alias is also claimable: an
+    # old unmarked ``openshell-<name>.<workspace>`` block must be replaced
+    # when the new snippet declares only the bare alias (#365).
     managed_aliases = frozenset({*snippet_aliases, bare_alias})
+    if live_names is not None:
+        managed_aliases = managed_aliases | _candidate_aliases(name)
     marked_block = _mark_managed_block(new_block, name)
 
     existing = ssh_config_path.read_text() if ssh_config_path.exists() else ""
     if not existing.strip():
         ssh_config_path.write_text(marked_block)
-        return True, aliases
+        return True, aliases, new_block
 
     lines = existing.splitlines(keepends=True)
     plan = _plan_managed_ssh_update(lines, name, managed_aliases, live_names=live_names)
@@ -1904,7 +1952,7 @@ def update_local_ssh_config(
         raise SshAliasAmbiguityError(name, plan.ambiguity)
     if plan.refusal is not None:
         _warn_ssh_config(f"Refusing to update ~/.config/openshell/ssh_config: {plan.refusal}")
-        return False, ()
+        return False, (), new_block
     managed = list(plan.managed)
 
     if not managed:
@@ -1912,7 +1960,7 @@ def update_local_ssh_config(
             if existing and not existing.endswith("\n"):
                 f.write("\n")
             f.write(marked_block)
-        return True, aliases
+        return True, aliases, new_block
 
     block = managed[0]
     # Keep trailing blank lines/comments that precede the next block — they
@@ -1925,9 +1973,9 @@ def update_local_ssh_config(
         remove_end -= 1
 
     if "".join(lines[block.start : remove_end]) == marked_block:
-        return False, aliases
+        return False, aliases, new_block
     ssh_config_path.write_text("".join([*lines[: block.start], marked_block, *lines[remove_end:]]))
-    return True, aliases
+    return True, aliases, new_block
 
 
 def ensure_ssh_keepalive() -> None:
@@ -1972,61 +2020,122 @@ def ensure_ssh_keepalive() -> None:
         f.write(keepalive_block)
 
 
-def tofu_ssh_host_keys(aliases: Iterable[str], *, timeout: int = 10) -> tuple[bool, str]:
+def _ssh_probe(
+    alias: str,
+    *,
+    timeout: int,
+    strict_host_key_checking: str,
+    config_path: str | None = None,
+) -> tuple[bool, str]:
+    """Run one non-interactive ``echo ok`` probe against ``alias``.
+
+    Multiplexing is disabled for every probe: an existing control master (from
+    a previous, possibly stale, alias) would bypass our ``-F``/host-key
+    options and make the result meaningless. When ``config_path`` is given,
+    ``-F`` makes SSH ignore the ambient ``~/.ssh/config`` (and any ``Host *``
+    overrides) so the regenerated block is the one under test.
+    """
+    argv = ["ssh"]
+    if config_path is not None:
+        argv.extend(["-F", config_path])
+    argv.extend(
+        [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            f"StrictHostKeyChecking={strict_host_key_checking}",
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ControlPath=none",
+            "-o",
+            f"ConnectTimeout={min(timeout, 5)}",
+            alias,
+            "echo",
+            "ok",
+        ]
+    )
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        return False, f"ssh unavailable or timed out for {alias}: {exc}"
+    if result.returncode == 0 and "ok" in result.stdout:
+        return True, f"ssh probe succeeded for {alias}"
+    details = result.stderr.strip() or result.stdout.strip() or "ssh failed"
+    return False, details
+
+
+def tofu_ssh_host_keys(
+    aliases: Iterable[str],
+    *,
+    config_block: str | None = None,
+    timeout: int = 10,
+) -> tuple[str | None, str]:
     """Trust and verify a sandbox's SSH host key on first connect.
 
-    Runs ``ssh -o StrictHostKeyChecking=accept-new <alias> echo ok`` for each
-    gateway-snippet alias (workspace-scoped first, matching
-    :func:`sandboxctl.health.resolve_ssh_host`), then a strict probe without
-    the override. The snippet's ``UserKnownHostsFile`` receives the key, so
-    only the managed per-sandbox known-hosts file is touched. The command is
-    non-interactive (``BatchMode=yes``) and bounded by ``timeout``.
+    Probes each gateway-snippet alias (workspace-scoped first, matching
+    :func:`sandboxctl.health.resolve_ssh_host`): first with
+    ``StrictHostKeyChecking=accept-new`` to record the key, then with
+    ``StrictHostKeyChecking=yes`` to prove the recorded key verifies. When
+    ``config_block`` is provided, both probes run with ``-F`` against a
+    temporary copy of the regenerated snippet, so an ambient ``Host *`` in the
+    user's config cannot satisfy the probe on the block's behalf. The
+    snippet's ``UserKnownHostsFile`` receives the key, so only the managed
+    per-sandbox known-hosts file is touched. Returns
+    ``(verified_alias, detail)`` or ``(None, detail)``.
     """
     candidates = sorted(set(aliases), key=lambda alias: "." not in alias)
     last_error = "no alias to verify"
-    connect_timeout = min(timeout, 5)
-    for alias in candidates:
-        accept = [
-            "ssh",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-o",
-            f"ConnectTimeout={connect_timeout}",
-            alias,
-            "echo",
-            "ok",
-        ]
+    config_path: str | None = None
+    if config_block is not None:
         try:
-            result = subprocess.run(accept, capture_output=True, text=True, timeout=timeout, check=False)
-        except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
-            last_error = f"ssh unavailable or timed out for {alias}: {exc}"
-            continue
-        if result.returncode != 0 or "ok" not in result.stdout:
-            details = result.stderr.strip() or result.stdout.strip() or "ssh failed"
-            last_error = f"host-key trust failed for {alias}: {details}"
-            continue
-        strict = [
-            "ssh",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            f"ConnectTimeout={connect_timeout}",
-            alias,
-            "echo",
-            "ok",
-        ]
-        try:
-            verified = subprocess.run(strict, capture_output=True, text=True, timeout=timeout, check=False)
-        except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
-            last_error = f"strict probe could not run for {alias}: {exc}"
-            continue
-        if verified.returncode == 0 and "ok" in verified.stdout:
-            return True, f"host key verified for {alias}"
-        details = verified.stderr.strip() or verified.stdout.strip() or "ssh failed"
-        last_error = f"strict host-key verification failed for {alias}: {details}"
-    return False, last_error
+            with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8", prefix="sandboxctl-ssh-") as handle:
+                handle.write(config_block)
+                config_path = handle.name
+        except OSError as exc:
+            return None, f"could not stage the SSH config block for probing: {exc}"
+    try:
+        for alias in candidates:
+            accepted, accept_detail = _ssh_probe(
+                alias,
+                timeout=timeout,
+                strict_host_key_checking="accept-new",
+                config_path=config_path,
+            )
+            if not accepted:
+                last_error = f"host-key trust failed for {alias}: {accept_detail}"
+                continue
+            verified, verify_detail = _ssh_probe(
+                alias,
+                timeout=timeout,
+                strict_host_key_checking="yes",
+                config_path=config_path,
+            )
+            if verified:
+                return alias, f"host key verified for {alias}"
+            last_error = f"strict host-key verification failed for {alias}: {verify_detail}"
+        return None, last_error
+    finally:
+        if config_path is not None:
+            try:
+                os.unlink(config_path)
+            except OSError:  # pragma: no cover — best-effort temp cleanup
+                pass
+
+
+def strict_probe_ssh_alias(alias: str, *, timeout: int = 10) -> tuple[bool, str]:
+    """Prove ``alias`` verifies against the user's *effective* SSH config.
+
+    Unlike :func:`tofu_ssh_host_keys`, this probe deliberately omits ``-F``:
+    it checks that ``~/.ssh/config`` (including its ``Include`` line and block
+    order) actually exposes the regenerated block. A strict failure here means
+    an earlier ``Host``/``Host *`` block shadows the alias, even though the
+    snippet itself was correct.
+    """
+    ok, detail = _ssh_probe(alias, timeout=timeout, strict_host_key_checking="yes")
+    if ok:
+        return True, f"strict probe verified {alias}"
+    return False, f"strict probe against the effective SSH config failed for {alias}: {detail}"
 
 
 def _ssh_block_candidates(patterns: tuple[str, ...]) -> set[str] | None:
@@ -2046,23 +2155,54 @@ def _ssh_block_candidates(patterns: tuple[str, ...]) -> set[str] | None:
     return candidates
 
 
+def _atomic_write(path: Path, text: str) -> None:
+    """Replace ``path`` atomically with ``text``.
+
+    A failed write must never leave a truncated SSH config behind: the temp
+    file is created beside the target (same filesystem) and only moved into
+    place with ``os.replace`` after it is fully written.
+    """
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+_OPENSSHELL_PROXY_COMMAND_RE = re.compile(r"^\s*ProxyCommand\b.*\bopenshell\b", re.IGNORECASE)
+
+
+def _block_has_openshell_proxy_command(lines: list[str], block: _SshConfigBlock) -> bool:
+    """Whether an unmarked block looks written by OpenShell itself."""
+    return any(_OPENSSHELL_PROXY_COMMAND_RE.search(line) for line in lines[block.start : block.end])
+
+
 def prune_stale_ssh_blocks(live_names: frozenset[str]) -> tuple[str, ...]:
     """Remove managed SSH blocks whose sandbox no longer exists.
 
-    Only attributable blocks are considered: an ownership marker, or Host
-    patterns shaped like ``openshell-<name>`` / ``openshell-<name>.<ws>``.
-    Wildcard (keepalive), ``Match``, unparsable, mixed/unrelated, and blocks
-    with any live candidate are left untouched. Returns the removed Host
-    patterns. Callers must pass the union across every configured gateway and
-    skip the call when any listing is unavailable (fail closed).
+    Only attributable blocks are considered: an ownership marker, or an
+    unmarked block whose Host patterns are shaped like ``openshell-<name>`` /
+    ``openshell-<name>.<ws>`` *and* whose ``ProxyCommand`` invokes
+    ``openshell``. The second condition keeps hand-written or unrelated
+    ``openshell-*``-looking blocks safe. Wildcard (keepalive), ``Match``,
+    unparsable, mixed/unrelated, and blocks with any live candidate are left
+    untouched. Returns the removed Host patterns. Callers must pass the union
+    across every configured gateway and skip the call when any listing is
+    unavailable (fail closed).
     """
     ssh_config_path = Path.home() / ".config" / "openshell" / "ssh_config"
     if not ssh_config_path.exists():
         return ()
     try:
         lines = ssh_config_path.read_text().splitlines(keepends=True)
-    except (OSError, UnicodeDecodeError):
-        return ()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SandboxError(f"could not read ~/.config/openshell/ssh_config for pruning: {exc}") from exc
 
     removals: list[tuple[int, int, tuple[str, ...]]] = []
     for block in _parse_ssh_config_blocks(lines):
@@ -2082,6 +2222,11 @@ def prune_stale_ssh_blocks(live_names: frozenset[str]) -> tuple[str, ...]:
             continue
         if not candidates or candidates & live_names:
             continue
+        # An unmarked block is not provably ours just because its Host looks
+        # like an OpenShell alias. Only OpenShell's own ProxyCommand makes the
+        # generated shape recognizable; anything else is left alone.
+        if not _block_has_openshell_proxy_command(lines, block):
+            continue
         removals.append((block.start, block.end, block.patterns))
 
     if not removals:
@@ -2095,7 +2240,10 @@ def prune_stale_ssh_blocks(live_names: frozenset[str]) -> tuple[str, ...]:
             remove_end -= 1
         del lines[start:remove_end]
         removed.extend(patterns)
-    ssh_config_path.write_text("".join(lines))
+    try:
+        _atomic_write(ssh_config_path, "".join(lines))
+    except OSError as exc:
+        raise SandboxError(f"could not write ~/.config/openshell/ssh_config while pruning: {exc}") from exc
     return tuple(removed)
 
 

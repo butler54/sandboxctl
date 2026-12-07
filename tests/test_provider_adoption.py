@@ -674,7 +674,10 @@ class TestCreateSandboxWithAdoption:
             patch("sandboxctl.create.get_credential", side_effect=_credential_for),
             patch("sandboxctl.create.osh.provider_profile_import"),
             patch("sandboxctl.create.osh.provider_create"),
-            patch("sandboxctl.create.osh.update_local_ssh_config"),
+            patch(
+                "sandboxctl.create.osh.update_local_ssh_config",
+                return_value=(True, ("openshell-test",), "Host openshell-test\n"),
+            ),
             patch("sandboxctl.create.post_launch_setup"),
             patch("sandboxctl.create.clone_repos", return_value=[]),
             patch("sandboxctl.create.generate_workspace"),

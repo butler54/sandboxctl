@@ -5366,9 +5366,10 @@ def preflight_ssh_alias(name: str, profile_name: str, *, retry_command: str | No
     raise SandboxError(
         f"SSH alias for sandbox '{name}' is ambiguous: {ambiguity}. "
         "Resolve the conflicting Host block in ~/.config/openshell/ssh_config: "
-        "run 'sandboxctl doctor --all --fix' to migrate pre-2.x blocks, "
-        "or add a '# sandboxctl-managed-sandbox: <name>' ownership marker manually, "
-        f"then retry '{retry}'."
+        "if the block belongs to a live sandbox, run 'sandboxctl doctor <that-sandbox> --fix'; "
+        "otherwise inspect the block and remove it if stale, or add a "
+        "'# sandboxctl-managed-sandbox: <name>' ownership marker manually. "
+        f"Then retry '{retry}'."
     )
 
 

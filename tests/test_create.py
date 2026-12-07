@@ -3189,6 +3189,9 @@ class TestAssociationPreflight:
         mock_post.assert_not_called()
         message = str(excinfo.value)
         assert "~/.config/openshell/ssh_config" in message
+        assert "doctor <that-sandbox> --fix" in message
+        assert "doctor --all --fix" not in message
+        assert "remove it if stale" in message
         assert "sandboxctl-managed-sandbox: <name>" in message
         assert "sandboxctl create --profile test --name test" in message
 

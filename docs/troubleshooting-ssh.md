@@ -88,11 +88,10 @@ or a failure with the fix hint:
   ✗ my-project: No SSH alias for sandbox 'my-project' resolved (neither
     openshell-<name> nor openshell-<name>.<workspace> is reachable)
     Fix: Run: sandboxctl doctor my-project --fix (regenerates
-    ~/.config/openshell/ssh_config, trusts the host key on first connect,
-    and prunes stale blocks)
+    ~/.config/openshell/ssh_config and trusts the host key on first connect)
 ```
 
-To repair the SSH config, trust the host key, and remove stale blocks:
+To repair the SSH config and trust the host key:
 
 ```bash
 sandboxctl doctor <name> --fix
@@ -101,11 +100,12 @@ sandboxctl doctor <name> --fix
 `--fix` handles the three pre-2.x failure layers: it regenerates the block
 from `openshell sandbox ssh-config` (live binary path and host-key
 directives), adds the ownership marker when the live sandbox set proves there
-is no colliding name, TOFU-trusts the host key into the per-sandbox
-`UserKnownHostsFile`, and prunes blocks for deleted sandboxes. When a
-colliding sandbox name exists, it refuses the aliased block and asks for a
-manual marker. If any configured gateway's sandbox list is unreadable,
-pruning is skipped (fail closed).
+is no colliding name, and TOFU-trusts the host key into the per-sandbox
+`UserKnownHostsFile`. When a colliding sandbox name exists, it refuses the
+aliased block and asks for a manual marker. Stale blocks are **not** pruned
+automatically (the shared config spans workspaces and gateways, so absence
+cannot be proven); remove them manually if needed. Automatic pruning is
+deferred to a follow-up.
 
 Manual fix, step by step:
 

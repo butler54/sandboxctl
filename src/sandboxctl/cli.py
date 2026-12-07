@@ -1228,7 +1228,10 @@ def doctor(
         except osh.SandboxError as exc:
             sandbox_names = []
             typer.echo(f"  Could not list sandboxes: {exc}")
-            raise typer.Exit(1) from None
+            # An unreadable display table must not abort --fix: the inbound
+            # SSH sweep has its own (stricter) inventory.
+            if not fix:
+                raise typer.Exit(1) from None
     else:
         sandbox_names = []
 
@@ -1348,44 +1351,44 @@ def doctor(
     # Section 5: --fix mode
     if fix:
         if name or all_sandboxes:
+            from sandboxctl import gateways
             from sandboxctl.doctor import fix_inbound_ssh, live_sandbox_names
 
-            # Attribution and pruning need the strict union across every
-            # configured gateway and workspace. The active-gateway display
-            # table (`sandbox_names`) is not complete enough to prove absence.
+            # Attribution needs the strict union across every configured
+            # gateway and workspace. The active-gateway display table
+            # (`sandbox_names`) is not complete enough to prove absence.
             live_names = live_sandbox_names(cfg)
             if name:
                 ssh_targets = [name]
+            elif live_names is not None:
+                ssh_targets = sorted(live_names)
             else:
-                ssh_targets = sorted(live_names) if live_names is not None else []
+                # The complete inventory is unavailable (e.g. an older CLI or
+                # admin-denied --all-workspaces). Repair the best-effort
+                # per-gateway subset, but never pass it as live_names: without
+                # a host-wide view, legacy dotted aliases stay unattributed.
+                best_effort: set[str] = set()
+                for target in gateways.gateway_targets(cfg):
+                    try:
+                        best_effort.update(osh.sandbox_names(target))
+                    except osh.SandboxError:
+                        continue
+                ssh_targets = sorted(best_effort)
 
             typer.echo("\n--- Fix: Inbound SSH ---")
             if live_names is None:
                 typer.echo(
                     "  ! Could not read every configured gateway's sandbox list; legacy dotted "
-                    "aliases will not be auto-attributed."
+                    "aliases will not be auto-attributed and repair targets may be incomplete."
                 )
             for sname in ssh_targets:
                 ssh_fix = fix_inbound_ssh(sname, live_names=live_names)
                 symbol = "✓" if ssh_fix.success else "✗"
                 typer.echo(f"  {symbol} {sname}: {ssh_fix.details}")
-            # Refresh immediately before writing: a sandbox created or deleted
-            # since the first listing must not let a stale union authorize a
-            # removal. Pruning runs even with zero live names so blocks for
-            # every deleted sandbox are removed.
-            refreshed = live_sandbox_names(cfg)
-            if live_names is None or refreshed is None:
-                typer.echo("  ! Stale SSH blocks not pruned: could not read every configured gateway's sandbox list.")
-            else:
-                try:
-                    pruned = osh.prune_stale_ssh_blocks(live_names | refreshed)
-                except osh.SandboxError as exc:
-                    typer.echo(f"  ✗ SSH config prune failed: {exc}")
-                else:
-                    if pruned:
-                        typer.echo(f"  ✓ Removed stale SSH block(s): {', '.join(pruned)}")
-                    else:
-                        typer.echo("  ✓ No stale SSH blocks.")
+            typer.echo(
+                "  i Stale SSH blocks are not pruned automatically (gateway scope cannot be proven); "
+                "remove them manually if needed."
+            )
 
         # Remote MCP auth has no automated fix (the OAuth handshake needs a
         # browser); --fix surfaces the exact command instead.

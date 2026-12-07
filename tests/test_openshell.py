@@ -16,14 +16,13 @@ from sandboxctl.openshell import (
     SshAliasAmbiguityError,
     _alias_candidates,
     _atomic_write,
-    _ssh_block_candidates,
     _unattributable_alias,
+    apply_local_ssh_config,
     ensure_ssh_keepalive,
     gateway_status,
     provider_create,
     provider_identity_from_adc_profile,
     provider_profile_import,
-    prune_stale_ssh_blocks,
     sandbox_create,
     sandbox_delete,
     sandbox_exec,
@@ -35,6 +34,8 @@ from sandboxctl.openshell import (
     sandbox_ssh_config,
     sandbox_wait_deleted,
     ssh_alias_ambiguity,
+    ssh_effective_settings,
+    ssh_snippet_aliases,
     ssh_snippet_pins_host_key,
     strict_probe_ssh_alias,
     tofu_ssh_host_keys,
@@ -257,6 +258,39 @@ class TestSandboxNamesListing:
         with patch("sandboxctl.openshell._run", side_effect=FileNotFoundError("openshell")):
             with pytest.raises(SandboxError, match="not found"):
                 sandbox_names()
+
+    def test_strict_inventory_requires_a_page_token_field(self) -> None:
+        payload = json.dumps({"sandboxes": [{"name": "a"}]})
+        with patch("sandboxctl.openshell._run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout=payload, stderr="")
+            with pytest.raises(SandboxError, match="missing or non-string page token"):
+                sandbox_names(None, all_workspaces=True)
+
+    def test_strict_inventory_rejects_a_null_page_token(self) -> None:
+        with patch("sandboxctl.openshell._run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout=self._payload("a", token=None), stderr="")
+            with pytest.raises(SandboxError, match="missing or non-string page token"):
+                sandbox_names(None, all_workspaces=True)
+
+    def test_strict_inventory_accepts_an_empty_page_token(self) -> None:
+        with patch("sandboxctl.openshell._run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout=self._payload("a"), stderr="")
+            assert sandbox_names(None, all_workspaces=True) == ["a"]
+
+    def test_strict_inventory_follows_pages(self) -> None:
+        pages = [self._payload("a", token="next"), self._payload("b")]
+        responses = [MagicMock(returncode=0, stdout=page, stderr="") for page in pages]
+        with patch("sandboxctl.openshell._run", side_effect=responses) as mock_run:
+            assert sandbox_names(None, all_workspaces=True) == ["a", "b"]
+        assert mock_run.call_args_list[1].args[0][-2:] == ["--page-token", "next"]
+
+    def test_decode_failure_raises_sandbox_error(self) -> None:
+        with patch(
+            "sandboxctl.openshell._run",
+            side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+        ):
+            with pytest.raises(SandboxError, match="valid UTF-8"):
+                sandbox_names(None, all_workspaces=True)
 
 
 class TestSandboxGet:
@@ -539,6 +573,61 @@ class TestUpdateLocalSshConfig:
             assert "Host keepme" in content
             assert "HostName 10.0.0.1" in content
             assert content.count("Host openshell-foo.default") == 1
+
+    def test_marked_old_workspace_alias_appends_the_current_block(self, tmp_path: Path) -> None:
+        """A marked ``.beta`` alias is not replaced by a ``.default``/bare snippet."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        config_path.write_text(
+            "Host openshell-job.beta\n"
+            "  # sandboxctl-managed-sandbox: job\n"
+            "  HostName 10.0.0.1\n"
+            "  Port 1111\n"
+            "\n"
+            "Host keepme\n"
+            "  HostName 10.0.0.2\n"
+        )
+        snippet = "Host openshell-job.default openshell-job\n  HostName 127.0.0.1\n  Port 2222\n"
+
+        with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=snippet),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+        ):
+            changed, aliases, _returned = update_local_ssh_config("job")
+
+        assert changed is True
+        assert aliases == ("openshell-job", "openshell-job.default")
+        content = config_path.read_text()
+        # The old marked block is untouched and the new block was appended.
+        assert "Host openshell-job.beta" in content
+        assert "Port 1111" in content
+        assert "Host openshell-job.default openshell-job" in content
+        assert "Port 2222" in content
+        assert content.count("# sandboxctl-managed-sandbox: job") == 2
+        assert "Host keepme" in content
+
+    def test_marked_block_with_a_foreign_host_is_refused(self, tmp_path: Path) -> None:
+        """A marked block mixing in another host is never silently duplicated."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        original = "Host openshell-job otherhost\n  # sandboxctl-managed-sandbox: job\n  HostName 10.0.0.1\n"
+        config_path.write_text(original)
+
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-job.default\n  HostName 127.0.0.1\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            pytest.warns(UserWarning, match="unrelated patterns"),
+        ):
+            changed, aliases, _returned = update_local_ssh_config("job")
+
+        assert changed is False
+        assert aliases == ()
+        assert config_path.read_text() == original
 
     def test_appending_does_not_replace_dotted_sibling_alias(self, tmp_path: Path) -> None:
         """With only ``foo.bar`` present, adding ``foo`` must not clobber it."""
@@ -1025,6 +1114,91 @@ class TestUpdateLocalSshConfigWithLiveNames:
         assert "Host openshell-foo\n" in content
 
 
+class TestApplyLocalSshConfigWrites:
+    """#365 review: writes are locked, atomic, symlink-safe, and mode-preserving."""
+
+    def test_apply_does_not_fetch_the_gateway(self, tmp_path: Path) -> None:
+        with (
+            patch("sandboxctl.openshell.sandbox_ssh_config") as mock_fetch,
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+        ):
+            changed, aliases = apply_local_ssh_config("test", "Host openshell-test\n  HostName 127.0.0.1\n")
+        mock_fetch.assert_not_called()
+        assert changed is True
+        assert aliases == ("openshell-test",)
+
+    def test_symlink_target_is_preserved(self, tmp_path: Path) -> None:
+        dotfiles = tmp_path / "dotfiles"
+        dotfiles.mkdir()
+        real = dotfiles / "ssh_config"
+        real.write_text("Host keepme\n  HostName 10.0.0.1\n")
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        link = config_dir / "ssh_config"
+        link.symlink_to(real)
+
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-test\n  HostName 127.0.0.1\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+        ):
+            update_local_ssh_config("test")
+
+        assert link.is_symlink()
+        assert link.resolve() == real
+        assert "openshell-test" in real.read_text()
+        assert "Host keepme" in real.read_text()
+
+    def test_existing_mode_is_preserved(self, tmp_path: Path) -> None:
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        config_path.write_text("Host keepme\n  HostName 10.0.0.1\n")
+        config_path.chmod(0o600)
+
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-test\n  HostName 127.0.0.1\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+        ):
+            update_local_ssh_config("test")
+
+        assert (config_path.stat().st_mode & 0o777) == 0o600
+
+    def test_second_idempotent_update_does_not_rewrite(self, tmp_path: Path) -> None:
+        snippet = "Host openshell-test\n  HostName 127.0.0.1\n"
+        with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=snippet),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+        ):
+            first_changed, _first_aliases, _first = update_local_ssh_config("test")
+            first_content = (tmp_path / ".config" / "openshell" / "ssh_config").read_text()
+            with patch("sandboxctl.openshell._atomic_write") as mock_write:
+                second_changed, _second_aliases, _second = update_local_ssh_config("test")
+
+        assert first_changed is True
+        assert second_changed is False
+        mock_write.assert_not_called()
+        assert (tmp_path / ".config" / "openshell" / "ssh_config").read_text() == first_content
+
+    def test_keepalive_write_preserves_mode(self, tmp_path: Path) -> None:
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        config_path.write_text("Host keepme\n  HostName 10.0.0.1\n")
+        config_path.chmod(0o640)
+
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            ensure_ssh_keepalive()
+
+        assert (config_path.stat().st_mode & 0o777) == 0o640
+        assert "Host openshell-*" in config_path.read_text()
+
+
 class TestTofuSshHostKeys:
     """#365: first-connect host-key trust uses the managed known-hosts file."""
 
@@ -1110,26 +1284,122 @@ class TestTofuSshHostKeys:
         assert "ssh unavailable" in detail
 
 
+class TestSshEffectiveSettings:
+    """``ssh -G`` is the parser; callers never re-implement SSH semantics."""
+
+    def test_parses_key_value_lines_lowercased(self) -> None:
+        stdout = "hostname 10.0.0.1\nPort 2222\nUSER me\nproxycommand none\n"
+        with patch(
+            "sandboxctl.openshell.subprocess.run",
+            return_value=MagicMock(returncode=0, stdout=stdout, stderr=""),
+        ) as mock_run:
+            settings = ssh_effective_settings("openshell-foo")
+
+        assert settings == {"hostname": "10.0.0.1", "port": "2222", "user": "me", "proxycommand": "none"}
+        assert mock_run.call_args[0][0] == ["ssh", "-G", "openshell-foo"]
+
+    def test_config_block_is_staged_with_dash_f(self) -> None:
+        seen: dict[str, str] = {}
+
+        def run(cmd: list[str], **kwargs: object) -> MagicMock:
+            config_path = Path(cmd[cmd.index("-F") + 1])
+            seen["content"] = config_path.read_text()
+            seen["path"] = str(config_path)
+            return MagicMock(returncode=0, stdout="hostname h\n", stderr="")
+
+        block = "Host openshell-foo\n  HostName h\n"
+        with patch("sandboxctl.openshell.subprocess.run", side_effect=run):
+            settings = ssh_effective_settings("openshell-foo", config_block=block)
+
+        assert settings == {"hostname": "h"}
+        assert seen["content"] == block
+        assert not Path(seen["path"]).exists()
+
+    @pytest.mark.parametrize(
+        "side_effect",
+        [
+            FileNotFoundError("ssh"),
+            subprocess.TimeoutExpired(["ssh"], 1),
+            OSError("boom"),
+        ],
+    )
+    def test_unavailable_ssh_returns_none(self, side_effect: BaseException) -> None:
+        with patch("sandboxctl.openshell.subprocess.run", side_effect=side_effect):
+            assert ssh_effective_settings("openshell-foo") is None
+
+    def test_nonzero_exit_returns_none(self) -> None:
+        with patch(
+            "sandboxctl.openshell.subprocess.run",
+            return_value=MagicMock(returncode=255, stdout="", stderr="bad config"),
+        ):
+            assert ssh_effective_settings("openshell-foo") is None
+
+
+class TestSshSnippetAliases:
+    """Exact snippet aliases gate the write so a bad block never lands."""
+
+    def test_dotted_alias_comes_first(self) -> None:
+        block = "Host openshell-foo openshell-foo.default\n  HostName 10.0.0.1\n"
+        assert ssh_snippet_aliases(block, "foo") == ("openshell-foo.default", "openshell-foo")
+
+    def test_snippet_for_another_sandbox_is_rejected(self) -> None:
+        block = "Host openshell-other\n  HostName 10.0.0.1\n"
+        assert ssh_snippet_aliases(block, "foo") is None
+
+    def test_wildcard_snippet_is_rejected(self) -> None:
+        block = "Host openshell-*\n  HostName 10.0.0.1\n"
+        assert ssh_snippet_aliases(block, "foo") is None
+
+
 class TestSshSnippetPinsHostKey:
     """#365 review: the strict probe is meaningless unless the snippet pins the key."""
 
+    _PINNED = {
+        "stricthostkeychecking": "yes",
+        "userknownhostsfile": "/home/test/.ssh/known_hosts",
+    }
+
     @pytest.mark.parametrize("strict", ["yes", "accept-new", "YES", "Accept-New"])
-    def test_accepts_strict_values(self, strict: str) -> None:
+    def test_accepts_strict_effective_values(self, strict: str) -> None:
         block = f"Host openshell-foo\n  StrictHostKeyChecking {strict}\n  UserKnownHostsFile ~/.ssh/known_hosts\n"
-        assert ssh_snippet_pins_host_key(block) is True
+        settings = {**self._PINNED, "stricthostkeychecking": strict.lower()}
+        with patch("sandboxctl.openshell.ssh_effective_settings", return_value=settings):
+            assert ssh_snippet_pins_host_key(block, "foo") is True
+
+    def test_resolves_quoted_and_last_value_directives(self) -> None:
+        """A quoted value and repeated directives are resolved by ssh, not text."""
+        block = (
+            "Host openshell-foo\n"
+            '  StrictHostKeyChecking "accept-new"\n'
+            "  StrictHostKeyChecking no\n"
+            "  UserKnownHostsFile ~/.ssh/known_hosts\n"
+        )
+        with patch(
+            "sandboxctl.openshell.ssh_effective_settings",
+            return_value={**self._PINNED, "stricthostkeychecking": "no"},
+        ):
+            assert ssh_snippet_pins_host_key(block, "foo") is False
 
     @pytest.mark.parametrize(
-        "block",
+        "settings",
         [
-            "Host openshell-foo\n  StrictHostKeyChecking no\n  UserKnownHostsFile ~/.ssh/known_hosts\n",
-            "Host openshell-foo\n  StrictHostKeyChecking yes\n  UserKnownHostsFile /dev/null\n",
-            "Host openshell-foo\n  StrictHostKeyChecking yes\n",
-            "Host openshell-foo\n  UserKnownHostsFile ~/.ssh/known_hosts\n",
-            "Host openshell-foo\n  StrictHostKeyChecking=no\n  UserKnownHostsFile=/dev/null\n",
+            {"stricthostkeychecking": "no", "userknownhostsfile": "/home/test/.ssh/known_hosts"},
+            {"stricthostkeychecking": "yes", "userknownhostsfile": "/dev/null"},
+            {"stricthostkeychecking": "yes", "userknownhostsfile": "/dev/null /dev/null"},
+            {"stricthostkeychecking": "yes", "userknownhostsfile": ""},
+            {"stricthostkeychecking": "yes"},
+            {"userknownhostsfile": "/home/test/.ssh/known_hosts"},
         ],
     )
-    def test_rejects_unpinned_blocks(self, block: str) -> None:
-        assert ssh_snippet_pins_host_key(block) is False
+    def test_rejects_unpinned_effective_settings(self, settings: dict[str, str]) -> None:
+        block = "Host openshell-foo\n  HostName 10.0.0.1\n"
+        with patch("sandboxctl.openshell.ssh_effective_settings", return_value=settings):
+            assert ssh_snippet_pins_host_key(block, "foo") is False
+
+    def test_unavailable_ssh_settings_are_unpinned(self) -> None:
+        block = "Host openshell-foo\n  HostName 10.0.0.1\n"
+        with patch("sandboxctl.openshell.ssh_effective_settings", return_value=None):
+            assert ssh_snippet_pins_host_key(block, "foo") is False
 
 
 class TestStrictProbeSshAlias:
@@ -1193,170 +1463,11 @@ class TestAliasCandidates:
         # Only the prefix is live: the alias is attributed to it.
         assert _unattributable_alias(pattern, "foo.bar", frozenset({"foo.bar"})) is False
         # Never treated as ``foo``: it is not one of foo's candidates.
-        assert "foo" not in (_ssh_block_candidates((pattern,)) or set())
-
-
-class TestPruneStaleSshBlocks:
-    """#365: stale managed blocks are removed without touching live/special ones."""
-
-    @staticmethod
-    def _write(tmp_path: Path, text: str) -> Path:
-        config_dir = tmp_path / ".config" / "openshell"
-        config_dir.mkdir(parents=True, exist_ok=True)
-        path = config_dir / "ssh_config"
-        path.write_text(text)
-        return path
-
-    def test_prunes_stale_and_keeps_live_wildcard_and_unrelated(self, tmp_path: Path) -> None:
-        config_path = self._write(
-            tmp_path,
-            "Host openshell-gone\n  HostName 10.0.0.1\n"
-            "  ProxyCommand /opt/homebrew/bin/openshell ssh-proxy --session gone\n\n"
-            "Host openshell-live\n  HostName 10.0.0.2\n\n"
-            "Host openshell-dotted.default\n  HostName 10.0.0.3\n\n"
-            "Host openshell-stale.default\n  HostName 10.0.0.4\n"
-            "  ProxyCommand /opt/homebrew/bin/openshell ssh-proxy --session stale\n\n"
-            "Host openshell-* openshell-*.*\n  ServerAliveInterval 60\n\n"
-            "Host unrelated\n  HostName 10.0.0.5\n",
-        )
-        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
-            removed = prune_stale_ssh_blocks(frozenset({"live", "dotted"}))
-
-        assert "openshell-gone" in removed
-        assert "openshell-stale.default" in removed
-        content = config_path.read_text()
-        assert "openshell-live" in content
-        assert "openshell-dotted.default" in content
-        assert "openshell-* openshell-*.*" in content
-        assert "Host unrelated" in content
-        assert "openshell-gone" not in content
-        assert "openshell-stale.default" not in content
-
-    def test_marked_blocks_follow_the_marker(self, tmp_path: Path) -> None:
-        config_path = self._write(
-            tmp_path,
-            "Host openshell-a\n  # sandboxctl-managed-sandbox: live\n  HostName 10.0.0.1\n\n"
-            "Host openshell-b\n  # sandboxctl-managed-sandbox: gone\n  HostName 10.0.0.2\n",
-        )
-        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
-            removed = prune_stale_ssh_blocks(frozenset({"live"}))
-
-        assert removed == ("openshell-b",)
-        content = config_path.read_text()
-        assert "openshell-a" in content
-        assert "openshell-b" not in content
-
-    def test_marked_block_with_unrelated_pattern_is_left_alone(self, tmp_path: Path) -> None:
-        original = "Host openshell-a otherhost\n  # sandboxctl-managed-sandbox: gone\n  HostName 10.0.0.1\n"
-        config_path = self._write(tmp_path, original)
-        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
-            assert prune_stale_ssh_blocks(frozenset({"live"})) == ()
-        assert config_path.read_text() == original
-
-    def test_nested_dotted_block_kept_for_workspace_prefix(self, tmp_path: Path) -> None:
-        """``openshell-foo.bar.default`` belongs to ``foo.bar``, not ``foo``."""
-        config_path = self._write(
-            tmp_path,
-            "Host openshell-foo.bar.default\n  HostName 10.0.0.1\n",
-        )
-        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
-            assert prune_stale_ssh_blocks(frozenset({"foo.bar"})) == ()
-        assert "openshell-foo.bar.default" in config_path.read_text()
-
-    def test_nested_dotted_block_removed_when_neither_candidate_is_live(self, tmp_path: Path) -> None:
-        config_path = self._write(
-            tmp_path,
-            "Host openshell-foo.bar.default\n  HostName 10.0.0.1\n"
-            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --session foo.bar\n",
-        )
-        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
-            removed = prune_stale_ssh_blocks(frozenset({"foo"}))
-        assert removed == ("openshell-foo.bar.default",)
-        assert "openshell-foo.bar.default" not in config_path.read_text()
-
-    def test_unmarked_block_without_proxycommand_is_kept(self, tmp_path: Path) -> None:
-        """A custom ``openshell-*`` Host is not provably generated by OpenShell."""
-        original = "Host openshell-gone\n  HostName 10.0.0.1\n  User keepme\n"
-        config_path = self._write(tmp_path, original)
-        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
-            assert prune_stale_ssh_blocks(frozenset()) == ()
-        assert config_path.read_text() == original
-
-    def test_unmarked_block_with_openshell_proxycommand_is_pruned(self, tmp_path: Path) -> None:
-        config_path = self._write(
-            tmp_path,
-            "Host openshell-gone\n  HostName 10.0.0.1\n"
-            "  ProxyCommand /usr/local/bin/OpenShell ssh-proxy --session gone\n",
-        )
-        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
-            removed = prune_stale_ssh_blocks(frozenset())
-        assert removed == ("openshell-gone",)
-        assert "openshell-gone" not in config_path.read_text()
-
-    def test_wildcard_alias_is_never_pruned(self, tmp_path: Path) -> None:
-        original = "Host openshell-p?od\n  HostName 10.0.0.1\n"
-        config_path = self._write(tmp_path, original)
-        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
-            assert prune_stale_ssh_blocks(frozenset()) == ()
-        assert config_path.read_text() == original
-
-    def test_read_error_is_reported(self, tmp_path: Path) -> None:
-        """A read failure is an error, not a silent "nothing to prune"."""
-        config_path = tmp_path / ".config" / "openshell" / "ssh_config"
-        config_path.mkdir(parents=True)
-        with (
-            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
-            pytest.raises(SandboxError, match="could not read"),
-        ):
-            prune_stale_ssh_blocks(frozenset())
-
-    def test_undecodable_file_is_reported(self, tmp_path: Path) -> None:
-        config_path = self._write(tmp_path, "")
-        config_path.write_bytes(b"Host openshell-gone\n\xff\xfe\n")
-        with (
-            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
-            pytest.raises(SandboxError, match="could not read"),
-        ):
-            prune_stale_ssh_blocks(frozenset())
-
-    def test_write_error_is_reported_and_file_unchanged(self, tmp_path: Path) -> None:
-        original = (
-            "Host openshell-gone\n  HostName 10.0.0.1\n"
-            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --session gone\n"
-        )
-        config_path = self._write(tmp_path, original)
-        with (
-            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
-            patch("sandboxctl.openshell._atomic_write", side_effect=OSError("read-only")),
-            pytest.raises(SandboxError, match="could not write"),
-        ):
-            prune_stale_ssh_blocks(frozenset())
-        assert config_path.read_text() == original
-
-    def test_prune_preserves_the_config_mode(self, tmp_path: Path) -> None:
-        config_path = self._write(
-            tmp_path,
-            "Host openshell-gone\n  ProxyCommand /usr/bin/openshell ssh-proxy\n",
-        )
-        config_path.chmod(0o640)
-        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
-            assert prune_stale_ssh_blocks(frozenset()) == ("openshell-gone",)
-        assert (config_path.stat().st_mode & 0o777) == 0o640
-
-    def test_missing_file_is_a_noop(self, tmp_path: Path) -> None:
-        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
-            assert prune_stale_ssh_blocks(frozenset()) == ()
-
-    def test_no_stale_blocks_is_a_noop(self, tmp_path: Path) -> None:
-        config_path = self._write(tmp_path, "Host openshell-live\n  HostName 10.0.0.1\n")
-        before = config_path.read_text()
-        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
-            assert prune_stale_ssh_blocks(frozenset({"live"})) == ()
-        assert config_path.read_text() == before
+        assert "foo" not in (_alias_candidates(pattern) or set())
 
 
 class TestAtomicWrite:
-    """#365 review: a failed prune must never truncate the SSH config."""
+    """#365 review: a failed write must never truncate the SSH config."""
 
     def test_replaces_content(self, tmp_path: Path) -> None:
         target = tmp_path / "ssh_config"

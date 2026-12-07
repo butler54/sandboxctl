@@ -1368,18 +1368,20 @@ def check_inbound_ssh(sandbox_name: str) -> CheckResult:
             "(neither openshell-<name> nor openshell-<name>.<workspace> is reachable)"
         ),
         fix_hint=(
-            f"Run: sandboxctl doctor {sandbox_name} --fix (regenerates ~/.config/openshell/ssh_config, "
-            "trusts the host key on first connect, and prunes stale blocks)"
+            f"Run: sandboxctl doctor {sandbox_name} --fix (regenerates ~/.config/openshell/ssh_config "
+            "and trusts the host key on first connect)"
         ),
     )
 
 
 def live_sandbox_names(config: SandboxctlConfig) -> frozenset[str] | None:
-    """All sandbox names across configured gateways, or None if any listing fails.
+    """All sandbox names across configured gateways, or None if ambiguous.
 
-    Migration/pruning must fail closed: an unreachable gateway could hide a
-    sandbox whose name collides with a dotted alias, so an incomplete union
-    never authorizes attribution or removal.
+    Migration must fail closed: an unreachable gateway could hide a sandbox
+    whose name collides with a dotted alias, so an incomplete union never
+    authorizes attribution. A name reported more than once (the same name in
+    two workspaces/gateways) makes the alias scope ambiguous too, so that also
+    yields None.
 
     The shared ``~/.config/openshell/ssh_config`` spans workspaces, so every
     listing must cover all workspaces on the endpoint. The gateway-endpoint
@@ -1387,20 +1389,23 @@ def live_sandbox_names(config: SandboxctlConfig) -> frozenset[str] | None:
     every call to one endpoint, which makes the union impossible to prove:
     return None instead of querying the same endpoint repeatedly. An older CLI
     that rejects ``--all-workspaces`` raises ``SandboxError``, which also
-    yields None (no attribution or pruning).
+    yields None (no attribution).
     """
     from sandboxctl import gateways
 
     if osh.GATEWAY_ENDPOINT_ENV in os.environ:
         return None
 
-    names: set[str] = set()
+    counts: dict[str, int] = {}
     try:
         for target in gateways.gateway_targets(config):
-            names.update(osh.sandbox_names(target, all_workspaces=True))
+            for name in osh.sandbox_names(target, all_workspaces=True):
+                counts[name] = counts.get(name, 0) + 1
     except (osh.SandboxError, OSError, subprocess.SubprocessError):
         return None
-    return frozenset(names)
+    if any(count > 1 for count in counts.values()):
+        return None
+    return frozenset(counts)
 
 
 def fix_inbound_ssh(
@@ -1410,7 +1415,29 @@ def fix_inbound_ssh(
 ) -> FixResult:
     """Regenerate the SSH block, trust the host key, and verify the alias."""
     try:
-        changed, aliases, snippet = osh.update_local_ssh_config(sandbox_name, live_names=live_names)
+        # Fetch the snippet first: it resolves the sandbox's gateway and lets
+        # us reject an unusable block before it replaces a working one.
+        snippet = osh.sandbox_ssh_config(sandbox_name)
+        snippet_aliases = osh.ssh_snippet_aliases(snippet, sandbox_name)
+        if not snippet_aliases:
+            return FixResult(
+                success=False,
+                name="Inbound SSH",
+                details=(
+                    "SSH config unchanged; gateway snippet does not contain a recognizable managed "
+                    "Host block; upgrade openshell or fix the block manually"
+                ),
+            )
+        if not osh.ssh_snippet_pins_host_key(snippet, sandbox_name):
+            return FixResult(
+                success=False,
+                name="Inbound SSH",
+                details=(
+                    "SSH config unchanged; gateway snippet does not pin the host key; "
+                    "upgrade openshell or fix the block manually"
+                ),
+            )
+        changed, aliases = osh.apply_local_ssh_config(sandbox_name, snippet, live_names=live_names)
         osh.ensure_ssh_keepalive()
     except osh.SshAliasAmbiguityError as exc:
         return FixResult(
@@ -1432,22 +1459,32 @@ def fix_inbound_ssh(
             name="Inbound SSH",
             details=f"SSH config {state}; re-sync produced no usable alias (see the warning)",
         )
-    if not snippet or not osh.ssh_snippet_pins_host_key(snippet):
-        return FixResult(
-            success=False,
-            name="Inbound SSH",
-            details=(
-                f"SSH config {state}; gateway snippet does not pin the host key; "
-                "upgrade openshell or fix the block manually"
-            ),
-        )
     verified_alias, detail = osh.tofu_ssh_host_keys(aliases, config_block=snippet)
     if verified_alias is None:
         return FixResult(success=False, name="Inbound SSH", details=f"SSH config {state}; {detail}")
 
     # The snippet probe runs with -F, so it proves the regenerated block works
-    # in isolation. Probe again against the user's effective config: if an
-    # earlier Host/Host * shadows the alias, that is the failure to report.
+    # in isolation. Comparing the effective settings of the ambient config
+    # against the snippet proves the alias resolves to the same host through
+    # ~/.ssh/config (Include/order), and the strict probe proves the host key
+    # verifies on that path.
+    compared = ("hostname", "port", "user", "proxycommand", "userknownhostsfile", "stricthostkeychecking")
+    snippet_settings = osh.ssh_effective_settings(verified_alias, config_block=snippet)
+    effective_settings = osh.ssh_effective_settings(verified_alias)
+    if (
+        snippet_settings is None
+        or effective_settings is None
+        or any(snippet_settings.get(key) != effective_settings.get(key) for key in compared)
+    ):
+        return FixResult(
+            success=False,
+            name="Inbound SSH",
+            details=(
+                f"SSH config {state}; {detail}; effective SSH config shadows the managed block; "
+                "check ~/.ssh/config Include/order"
+            ),
+        )
+
     strict_ok, strict_detail = osh.strict_probe_ssh_alias(verified_alias)
     if not strict_ok:
         return FixResult(
@@ -1461,7 +1498,7 @@ def fix_inbound_ssh(
     return FixResult(
         success=True,
         name="Inbound SSH",
-        details=f"SSH config {state}; {detail}; {strict_detail}",
+        details=f"SSH config {state}; {detail}; {strict_detail} (alias {verified_alias})",
     )
 
 

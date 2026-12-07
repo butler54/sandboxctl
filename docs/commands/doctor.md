@@ -194,10 +194,11 @@ from the host and reports which alias resolved. `doctor --fix`:
   for a pre-2.x unmarked dotted alias when the live sandbox set proves no
   colliding `<name>.<workspace>` sandbox exists on any configured gateway,
 - trusts the host key on first connect (`ssh -o StrictHostKeyChecking=accept-new`)
-  into the block's per-sandbox `UserKnownHostsFile`, then verifies with a
-  strict probe, and
-- prunes blocks for sandboxes absent from **every** configured gateway. If any
-  gateway's sandbox list cannot be read, pruning is skipped (fail closed).
+  into the block's per-sandbox `UserKnownHostsFile`, then verifies the alias
+  with a strict probe against the effective SSH config, and
+- does **not** prune stale blocks automatically. The shared config spans
+  workspaces and gateways, so absence cannot be proven remotely; remove stale
+  blocks manually if needed. Automatic pruning is deferred to a follow-up.
 
 An unmarked dotted alias is still refused when a colliding sandbox name
 exists; add the ownership marker manually in that case. See

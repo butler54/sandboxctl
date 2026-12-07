@@ -67,6 +67,20 @@ def _default_strict_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     from sandboxctl import openshell as osh
 
     monkeypatch.setattr(osh, "strict_probe_ssh_alias", MagicMock(return_value=(True, "strict probe verified")))
+    monkeypatch.setattr(
+        osh,
+        "ssh_effective_settings",
+        MagicMock(
+            return_value={
+                "hostname": "127.0.0.1",
+                "port": "22",
+                "user": "test",
+                "proxycommand": "none",
+                "userknownhostsfile": "/home/test/.ssh/known_hosts",
+                "stricthostkeychecking": "yes",
+            }
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1706,9 +1720,10 @@ class TestDoctorCLI:
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
             patch("sandboxctl.health.diagnose", return_value=health_report),
             patch("sandboxctl.doctor.fix_sandbox_credentials", return_value=fix_results),
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=_PINNED_SNIPPET),
             patch(
-                "sandboxctl.openshell.update_local_ssh_config",
-                return_value=(True, ("openshell-mybox.default",), _PINNED_SNIPPET),
+                "sandboxctl.openshell.apply_local_ssh_config",
+                return_value=(True, ("openshell-mybox.default",)),
             ),
             patch("sandboxctl.openshell.ensure_ssh_keepalive"),
             patch(
@@ -1716,7 +1731,6 @@ class TestDoctorCLI:
                 return_value=("openshell-mybox.default", "host key verified for openshell-mybox.default"),
             ),
             patch("sandboxctl.doctor.live_sandbox_names", return_value=frozenset({"mybox"})),
-            patch("sandboxctl.openshell.prune_stale_ssh_blocks", return_value=()),
             patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox.default"),
         ):
             result = runner.invoke(app, ["doctor", "mybox", "--fix"])
@@ -2286,8 +2300,9 @@ class TestInboundSsh:
 
     def test_fix_reports_ambiguous_alias_failure(self) -> None:
         with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=_PINNED_SNIPPET),
             patch(
-                "sandboxctl.openshell.update_local_ssh_config",
+                "sandboxctl.openshell.apply_local_ssh_config",
                 side_effect=SshAliasAmbiguityError("mybox", "alias(es) openshell-mybox.default are ambiguous"),
             ),
             patch("sandboxctl.openshell.ensure_ssh_keepalive") as mock_keepalive,
@@ -2300,28 +2315,29 @@ class TestInboundSsh:
 
     def test_fix_calls_resync_and_keepalive(self) -> None:
         with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=_PINNED_SNIPPET),
             patch(
-                "sandboxctl.openshell.update_local_ssh_config",
-                return_value=(True, ("openshell-mybox",), _PINNED_SNIPPET),
-            ) as mock_update,
+                "sandboxctl.openshell.apply_local_ssh_config",
+                return_value=(True, ("openshell-mybox",)),
+            ) as mock_apply,
             patch("sandboxctl.openshell.ensure_ssh_keepalive") as mock_keepalive,
             patch(
                 "sandboxctl.openshell.tofu_ssh_host_keys",
                 return_value=("openshell-mybox", "host key verified for openshell-mybox"),
             ),
-            patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox"),
         ):
             result = fix_inbound_ssh("mybox")
-        mock_update.assert_called_once_with("mybox", live_names=None)
+        mock_apply.assert_called_once_with("mybox", _PINNED_SNIPPET, live_names=None)
         mock_keepalive.assert_called_once()
         assert result.success
         assert "openshell-mybox" in result.details
 
     def test_fix_fails_when_effective_config_probe_fails(self) -> None:
         with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=_PINNED_SNIPPET),
             patch(
-                "sandboxctl.openshell.update_local_ssh_config",
-                return_value=(True, ("openshell-mybox",), _PINNED_SNIPPET),
+                "sandboxctl.openshell.apply_local_ssh_config",
+                return_value=(True, ("openshell-mybox",)),
             ),
             patch("sandboxctl.openshell.ensure_ssh_keepalive"),
             patch(
@@ -2338,13 +2354,94 @@ class TestInboundSsh:
         assert "shadowed" in result.details
         assert "~/.ssh/config Includes" in result.details
 
-    def test_fix_fails_when_snippet_does_not_pin_host_key(self) -> None:
-        unpinned = "Host openshell-mybox\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n"
+    def test_fix_fails_when_settings_are_shadowed(self) -> None:
+        """Different effective settings prove another Host block wins."""
+        shadowed = {
+            "hostname": "10.0.0.9",
+            "port": "22",
+            "user": "test",
+            "proxycommand": "none",
+            "userknownhostsfile": "/dev/null",
+            "stricthostkeychecking": "no",
+        }
         with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=_PINNED_SNIPPET),
             patch(
-                "sandboxctl.openshell.update_local_ssh_config",
-                return_value=(True, ("openshell-mybox",), unpinned),
+                "sandboxctl.openshell.apply_local_ssh_config",
+                return_value=(True, ("openshell-mybox",)),
             ),
+            patch("sandboxctl.openshell.ensure_ssh_keepalive"),
+            patch("sandboxctl.openshell.ssh_snippet_pins_host_key", return_value=True),
+            patch(
+                "sandboxctl.openshell.tofu_ssh_host_keys",
+                return_value=("openshell-mybox", "host key verified for openshell-mybox"),
+            ),
+            patch(
+                "sandboxctl.openshell.ssh_effective_settings",
+                side_effect=[
+                    {
+                        "hostname": "127.0.0.1",
+                        "port": "22",
+                        "user": "test",
+                        "proxycommand": "none",
+                        "userknownhostsfile": "/home/test/.ssh/known_hosts",
+                        "stricthostkeychecking": "yes",
+                    },
+                    shadowed,
+                ],
+            ),
+            patch("sandboxctl.openshell.strict_probe_ssh_alias") as mock_strict,
+        ):
+            result = fix_inbound_ssh("mybox")
+
+        assert not result.success
+        assert "shadows the managed block" in result.details
+        assert "~/.ssh/config Include/order" in result.details
+        mock_strict.assert_not_called()
+
+    def test_fix_fails_when_effective_settings_are_unavailable(self) -> None:
+        with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=_PINNED_SNIPPET),
+            patch(
+                "sandboxctl.openshell.apply_local_ssh_config",
+                return_value=(True, ("openshell-mybox",)),
+            ),
+            patch("sandboxctl.openshell.ensure_ssh_keepalive"),
+            patch("sandboxctl.openshell.ssh_snippet_pins_host_key", return_value=True),
+            patch(
+                "sandboxctl.openshell.tofu_ssh_host_keys",
+                return_value=("openshell-mybox", "host key verified for openshell-mybox"),
+            ),
+            patch("sandboxctl.openshell.ssh_effective_settings", return_value=None),
+            patch("sandboxctl.openshell.strict_probe_ssh_alias") as mock_strict,
+        ):
+            result = fix_inbound_ssh("mybox")
+
+        assert not result.success
+        assert "shadows the managed block" in result.details
+        mock_strict.assert_not_called()
+
+    def test_fix_fails_when_snippet_does_not_pin_host_key(self, tmp_path: Path) -> None:
+        unpinned = "Host openshell-mybox\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n"
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        original = (
+            "Host openshell-mybox\n"
+            "  # sandboxctl-managed-sandbox: mybox\n"
+            "  HostName 127.0.0.1\n"
+            "  StrictHostKeyChecking yes\n"
+            "  UserKnownHostsFile ~/.ssh/known_hosts\n"
+        )
+        config_path.write_text(original)
+        with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=unpinned),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            patch(
+                "sandboxctl.openshell.ssh_effective_settings",
+                return_value={"stricthostkeychecking": "no", "userknownhostsfile": "/dev/null"},
+            ),
+            patch("sandboxctl.openshell.apply_local_ssh_config") as mock_apply,
             patch("sandboxctl.openshell.ensure_ssh_keepalive"),
             patch("sandboxctl.openshell.tofu_ssh_host_keys") as mock_tofu,
         ):
@@ -2352,13 +2449,16 @@ class TestInboundSsh:
 
         assert not result.success
         assert "does not pin the host key" in result.details
+        mock_apply.assert_not_called()
         mock_tofu.assert_not_called()
+        assert config_path.read_text() == original
 
     def test_fix_success_reports_the_verified_alias(self) -> None:
         with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=_PINNED_SNIPPET),
             patch(
-                "sandboxctl.openshell.update_local_ssh_config",
-                return_value=(True, ("openshell-mybox.default",), _PINNED_SNIPPET),
+                "sandboxctl.openshell.apply_local_ssh_config",
+                return_value=(True, ("openshell-mybox.default",)),
             ),
             patch("sandboxctl.openshell.ensure_ssh_keepalive"),
             patch(
@@ -2377,11 +2477,51 @@ class TestInboundSsh:
         mock_tofu.assert_called_once_with(("openshell-mybox.default",), config_block=_PINNED_SNIPPET)
         mock_strict.assert_called_once_with("openshell-mybox.default")
 
+    def test_fix_success_requires_matching_effective_settings(self) -> None:
+        """Matching settings + strict probe succeed and report the exact alias."""
+        settings = {
+            "hostname": "127.0.0.1",
+            "port": "22",
+            "user": "test",
+            "proxycommand": "none",
+            "userknownhostsfile": "/home/test/.ssh/known_hosts",
+            "stricthostkeychecking": "yes",
+        }
+        with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=_PINNED_SNIPPET),
+            patch(
+                "sandboxctl.openshell.apply_local_ssh_config",
+                return_value=(True, ("openshell-mybox.default",)),
+            ),
+            patch("sandboxctl.openshell.ensure_ssh_keepalive"),
+            patch("sandboxctl.openshell.ssh_snippet_pins_host_key", return_value=True),
+            patch(
+                "sandboxctl.openshell.tofu_ssh_host_keys",
+                return_value=("openshell-mybox.default", "host key verified"),
+            ),
+            patch(
+                "sandboxctl.openshell.ssh_effective_settings",
+                side_effect=[settings, settings],
+            ) as mock_settings,
+            patch(
+                "sandboxctl.openshell.strict_probe_ssh_alias",
+                return_value=(True, "strict probe verified openshell-mybox.default"),
+            ),
+        ):
+            result = fix_inbound_ssh("mybox")
+
+        assert result.success
+        assert "openshell-mybox.default" in result.details
+        assert [call.kwargs.get("config_block") for call in mock_settings.call_args_list] == [
+            _PINNED_SNIPPET,
+            None,
+        ]
+
     def test_fix_reports_error_when_resync_raises(self) -> None:
         with (
-            patch("sandboxctl.openshell.update_local_ssh_config", side_effect=OSError("boom")),
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=_PINNED_SNIPPET),
+            patch("sandboxctl.openshell.apply_local_ssh_config", side_effect=OSError("boom")),
             patch("sandboxctl.openshell.ensure_ssh_keepalive"),
-            patch("sandboxctl.health.resolve_ssh_host"),
         ):
             result = fix_inbound_ssh("mybox")
         assert not result.success
@@ -2477,27 +2617,28 @@ class TestInboundSsh:
 
     def test_fix_passes_live_names_to_migration(self) -> None:
         with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=_PINNED_SNIPPET),
             patch(
-                "sandboxctl.openshell.update_local_ssh_config",
-                return_value=(True, ("openshell-mybox",), _PINNED_SNIPPET),
-            ) as mock_update,
+                "sandboxctl.openshell.apply_local_ssh_config",
+                return_value=(True, ("openshell-mybox",)),
+            ) as mock_apply,
             patch("sandboxctl.openshell.ensure_ssh_keepalive"),
             patch(
                 "sandboxctl.openshell.tofu_ssh_host_keys",
                 return_value=("openshell-mybox", "host key verified for openshell-mybox"),
             ),
-            patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox"),
         ):
             result = fix_inbound_ssh("mybox", live_names=frozenset({"mybox"}))
 
-        mock_update.assert_called_once_with("mybox", live_names=frozenset({"mybox"}))
+        mock_apply.assert_called_once_with("mybox", _PINNED_SNIPPET, live_names=frozenset({"mybox"}))
         assert result.success
 
     def test_fix_reports_tofu_failure(self) -> None:
         with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=_PINNED_SNIPPET),
             patch(
-                "sandboxctl.openshell.update_local_ssh_config",
-                return_value=(True, ("openshell-mybox",), _PINNED_SNIPPET),
+                "sandboxctl.openshell.apply_local_ssh_config",
+                return_value=(True, ("openshell-mybox",)),
             ),
             patch("sandboxctl.openshell.ensure_ssh_keepalive"),
             patch(
@@ -2520,6 +2661,22 @@ class TestInboundSsh:
             {"all_workspaces": True},
             {"all_workspaces": True},
         ]
+
+    def test_live_sandbox_names_none_when_a_name_is_duplicated_across_gateways(self) -> None:
+        """The same name on two gateways makes alias scope ambiguous."""
+        with (
+            patch("sandboxctl.gateways.gateway_targets", return_value=[None, "gw2"]),
+            patch("sandboxctl.openshell.sandbox_names", side_effect=[["a", "dup"], ["dup"]]),
+        ):
+            assert live_sandbox_names(MagicMock()) is None
+
+    def test_live_sandbox_names_none_when_a_listing_repeats_a_name(self) -> None:
+        """A duplicate inside one listing is equally ambiguous."""
+        with (
+            patch("sandboxctl.gateways.gateway_targets", return_value=[None]),
+            patch("sandboxctl.openshell.sandbox_names", return_value=["a", "a"]),
+        ):
+            assert live_sandbox_names(MagicMock()) is None
 
     def test_live_sandbox_names_none_when_a_gateway_fails(self) -> None:
         with (
@@ -2551,7 +2708,7 @@ class TestInboundSsh:
         mock_targets.assert_not_called()
         mock_names.assert_not_called()
 
-    def test_doctor_cli_fix_reports_pruned_blocks(self, tmp_path: Path) -> None:
+    def test_doctor_cli_fix_reports_deferred_pruning(self, tmp_path: Path) -> None:
         health_report = MagicMock(healthy=True, details=[], recovery_action="none")
         with (
             patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
@@ -2568,49 +2725,14 @@ class TestInboundSsh:
                 return_value=FixResult(success=True, name="Inbound SSH", details="ok"),
             ),
             patch("sandboxctl.doctor.live_sandbox_names", return_value=frozenset({"mybox"})),
-            patch(
-                "sandboxctl.openshell.prune_stale_ssh_blocks",
-                return_value=("openshell-gone",),
-            ),
         ):
             result = runner.invoke(app, ["doctor", "mybox", "--fix"])
 
         assert result.exit_code == 0
-        assert "Removed stale SSH block(s): openshell-gone" in result.output
+        assert "Stale SSH blocks are not pruned automatically" in result.output
+        assert "remove them manually" in result.output
 
-    def test_doctor_cli_fix_reports_prune_failure_without_aborting(self, tmp_path: Path) -> None:
-        """A prune read/write failure is reported and the rest of --fix continues."""
-        health_report = MagicMock(healthy=True, details=[], recovery_action="none")
-        with (
-            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
-            patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
-            patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
-            patch("sandboxctl.health.diagnose", return_value=health_report),
-            patch(
-                "sandboxctl.doctor.fix_sandbox_credentials",
-                return_value=[FixResult(success=True, name="GitHub PAT", details="Injected")],
-            ) as mock_credentials,
-            patch(
-                "sandboxctl.doctor.fix_policy_drift",
-                return_value=FixResult(success=True, name="policy", details="ok"),
-            ),
-            patch(
-                "sandboxctl.doctor.fix_inbound_ssh",
-                return_value=FixResult(success=True, name="Inbound SSH", details="ok"),
-            ),
-            patch("sandboxctl.doctor.live_sandbox_names", return_value=frozenset({"mybox"})),
-            patch(
-                "sandboxctl.openshell.prune_stale_ssh_blocks",
-                side_effect=SandboxError("permission denied"),
-            ),
-        ):
-            result = runner.invoke(app, ["doctor", "mybox", "--fix"])
-
-        assert result.exit_code == 0
-        assert "SSH config prune failed: permission denied" in result.output
-        mock_credentials.assert_called_once()
-
-    def test_doctor_cli_fix_skips_prune_when_live_list_incomplete(self, tmp_path: Path) -> None:
+    def test_doctor_cli_fix_warns_when_live_list_incomplete(self, tmp_path: Path) -> None:
         health_report = MagicMock(healthy=True, details=[], recovery_action="none")
         with (
             patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
@@ -2625,23 +2747,23 @@ class TestInboundSsh:
             patch(
                 "sandboxctl.doctor.fix_inbound_ssh",
                 return_value=FixResult(success=True, name="Inbound SSH", details="ok"),
-            ),
+            ) as mock_fix,
             patch("sandboxctl.doctor.live_sandbox_names", return_value=None),
-            patch("sandboxctl.openshell.prune_stale_ssh_blocks") as mock_prune,
         ):
             result = runner.invoke(app, ["doctor", "mybox", "--fix"])
 
         assert result.exit_code == 0
-        assert "Stale SSH blocks not pruned" in result.output
-        mock_prune.assert_not_called()
+        assert "legacy dotted aliases will not be auto-attributed" in result.output
+        assert "Stale SSH blocks are not pruned automatically" in result.output
+        mock_fix.assert_called_once_with("mybox", live_names=None)
 
-    def test_doctor_cli_fix_prunes_with_the_refreshed_union(self, tmp_path: Path) -> None:
-        health_report = MagicMock(healthy=True, details=[], recovery_action="none")
+    def test_doctor_cli_all_fix_continues_after_table_listing_failure(self, tmp_path: Path) -> None:
+        live = frozenset({"box-a"})
         with (
             patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
             patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
-            patch("sandboxctl.health.diagnose", return_value=health_report),
+            patch("sandboxctl.openshell.sandbox_list", side_effect=SandboxError("gateway down")),
             patch("sandboxctl.doctor.fix_sandbox_credentials", return_value=[]),
             patch(
                 "sandboxctl.doctor.fix_policy_drift",
@@ -2650,48 +2772,18 @@ class TestInboundSsh:
             patch(
                 "sandboxctl.doctor.fix_inbound_ssh",
                 return_value=FixResult(success=True, name="Inbound SSH", details="ok"),
-            ),
-            patch(
-                "sandboxctl.doctor.live_sandbox_names",
-                side_effect=[frozenset({"mybox"}), frozenset({"created-during-fix"})],
-            ),
-            patch("sandboxctl.openshell.prune_stale_ssh_blocks", return_value=()) as mock_prune,
+            ) as mock_fix,
+            patch("sandboxctl.doctor.live_sandbox_names", return_value=live),
         ):
-            result = runner.invoke(app, ["doctor", "mybox", "--fix"])
+            result = runner.invoke(app, ["doctor", "--all", "--fix"])
 
         assert result.exit_code == 0
-        mock_prune.assert_called_once_with(frozenset({"mybox", "created-during-fix"}))
+        assert "Could not list sandboxes: gateway down" in result.output
+        assert [fix_call.args[0] for fix_call in mock_fix.call_args_list] == ["box-a"]
+        assert all(fix_call.kwargs["live_names"] == live for fix_call in mock_fix.call_args_list)
+        assert "Stale SSH blocks are not pruned automatically" in result.output
 
-    def test_doctor_cli_fix_skips_prune_when_refresh_fails(self, tmp_path: Path) -> None:
-        health_report = MagicMock(healthy=True, details=[], recovery_action="none")
-        with (
-            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
-            patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
-            patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
-            patch("sandboxctl.health.diagnose", return_value=health_report),
-            patch("sandboxctl.doctor.fix_sandbox_credentials", return_value=[]),
-            patch(
-                "sandboxctl.doctor.fix_policy_drift",
-                return_value=FixResult(success=True, name="policy", details="ok"),
-            ),
-            patch(
-                "sandboxctl.doctor.fix_inbound_ssh",
-                return_value=FixResult(success=True, name="Inbound SSH", details="ok"),
-            ),
-            patch(
-                "sandboxctl.doctor.live_sandbox_names",
-                side_effect=[frozenset({"mybox"}), None],
-            ),
-            patch("sandboxctl.openshell.prune_stale_ssh_blocks") as mock_prune,
-        ):
-            result = runner.invoke(app, ["doctor", "mybox", "--fix"])
-
-        assert result.exit_code == 0
-        assert "Stale SSH blocks not pruned" in result.output
-        mock_prune.assert_not_called()
-
-    def test_doctor_cli_all_fix_prunes_even_with_zero_live_names(self, tmp_path: Path) -> None:
-        """Zero live sandboxes must not disable pruning of every stale block."""
+    def test_doctor_cli_all_fix_with_zero_live_names_still_advises(self, tmp_path: Path) -> None:
         with (
             patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
             patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
@@ -2702,17 +2794,14 @@ class TestInboundSsh:
                 "sandboxctl.doctor.fix_policy_drift",
                 return_value=FixResult(success=True, name="policy", details="ok"),
             ),
+            patch("sandboxctl.doctor.fix_inbound_ssh") as mock_fix,
             patch("sandboxctl.doctor.live_sandbox_names", return_value=frozenset()),
-            patch(
-                "sandboxctl.openshell.prune_stale_ssh_blocks",
-                return_value=("openshell-gone",),
-            ) as mock_prune,
         ):
             result = runner.invoke(app, ["doctor", "--all", "--fix"])
 
         assert result.exit_code == 0
-        mock_prune.assert_called_once_with(frozenset())
-        assert "Removed stale SSH block(s): openshell-gone" in result.output
+        mock_fix.assert_not_called()
+        assert "Stale SSH blocks are not pruned automatically" in result.output
 
     def test_doctor_cli_all_fix_repairs_targets_from_the_live_union(self, tmp_path: Path) -> None:
         """``--all`` SSH repair follows the union, not the active-gateway table."""
@@ -2742,34 +2831,46 @@ class TestInboundSsh:
                 return_value=FixResult(success=True, name="Inbound SSH", details="ok"),
             ) as mock_fix,
             patch("sandboxctl.doctor.live_sandbox_names", return_value=live),
-            patch("sandboxctl.openshell.prune_stale_ssh_blocks", return_value=()) as mock_prune,
+            patch("sandboxctl.openshell.sandbox_names") as mock_names,
         ):
             result = runner.invoke(app, ["doctor", "--all", "--fix"])
 
         assert result.exit_code == 0
         assert [fix_call.args[0] for fix_call in mock_fix.call_args_list] == ["box-a", "box-b"]
         assert all(fix_call.kwargs["live_names"] == live for fix_call in mock_fix.call_args_list)
-        mock_prune.assert_called_once_with(live)
+        mock_names.assert_not_called()
+        assert "Stale SSH blocks are not pruned automatically" in result.output
 
-    def test_doctor_cli_all_fix_skips_prune_when_inventory_incomplete(self, tmp_path: Path) -> None:
+    def test_doctor_cli_all_fix_falls_back_when_inventory_is_incomplete(self, tmp_path: Path) -> None:
+        """Admin-denied ``--all-workspaces`` repairs a best-effort subset."""
         with (
             patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
             patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
             patch("sandboxctl.openshell.sandbox_list", return_value=[]),
+            patch("sandboxctl.gateways.gateway_targets", return_value=[None, "gw2"]),
+            patch(
+                "sandboxctl.openshell.sandbox_names",
+                side_effect=[["box-a"], SandboxError("admin denied")],
+            ) as mock_names,
             patch("sandboxctl.doctor.fix_sandbox_credentials", return_value=[]),
             patch(
                 "sandboxctl.doctor.fix_policy_drift",
                 return_value=FixResult(success=True, name="policy", details="ok"),
             ),
+            patch(
+                "sandboxctl.doctor.fix_inbound_ssh",
+                return_value=FixResult(success=True, name="Inbound SSH", details="ok"),
+            ) as mock_fix,
             patch("sandboxctl.doctor.live_sandbox_names", return_value=None),
-            patch("sandboxctl.openshell.prune_stale_ssh_blocks") as mock_prune,
         ):
             result = runner.invoke(app, ["doctor", "--all", "--fix"])
 
         assert result.exit_code == 0
-        assert "Stale SSH blocks not pruned" in result.output
-        mock_prune.assert_not_called()
+        assert "repair targets may be incomplete" in result.output
+        assert [fix_call.args[0] for fix_call in mock_fix.call_args_list] == ["box-a"]
+        assert all(fix_call.kwargs["live_names"] is None for fix_call in mock_fix.call_args_list)
+        assert [call.kwargs for call in mock_names.call_args_list] == [{}, {}]
 
     def test_doctor_cli_shows_inbound_ssh_section(self, tmp_path: Path) -> None:
         health_report = MagicMock(
@@ -2798,24 +2899,23 @@ class TestInboundSsh:
             patch("sandboxctl.health.diagnose", return_value=health_report),
             patch("sandboxctl.doctor.fix_sandbox_credentials", return_value=[]),
             patch("sandboxctl.doctor.fix_policy_drift") as mock_policy_fix,
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=_PINNED_SNIPPET),
             patch(
-                "sandboxctl.openshell.update_local_ssh_config",
-                return_value=(True, ("openshell-mybox",), _PINNED_SNIPPET),
-            ) as mock_update,
+                "sandboxctl.openshell.apply_local_ssh_config",
+                return_value=(True, ("openshell-mybox",)),
+            ) as mock_apply,
             patch("sandboxctl.openshell.ensure_ssh_keepalive") as mock_keepalive,
             patch(
                 "sandboxctl.openshell.tofu_ssh_host_keys",
                 return_value=("openshell-mybox", "host key verified for openshell-mybox"),
             ),
             patch("sandboxctl.doctor.live_sandbox_names", return_value=frozenset({"mybox"})),
-            patch("sandboxctl.openshell.prune_stale_ssh_blocks", return_value=()),
-            patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox"),
         ):
             mock_policy_fix.return_value = FixResult(success=True, name="policy", details="ok")
             result = runner.invoke(app, ["doctor", "mybox", "--fix"])
         assert result.exit_code == 0
         assert "Fix: Inbound SSH" in result.output
-        mock_update.assert_called_once_with("mybox", live_names=frozenset({"mybox"}))
+        mock_apply.assert_called_once_with("mybox", _PINNED_SNIPPET, live_names=frozenset({"mybox"}))
         mock_keepalive.assert_called_once()
 
 
@@ -3116,9 +3216,10 @@ class TestDoctorCliRemoteMcp:
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
             patch("sandboxctl.health.diagnose", return_value=health_report),
             patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox"),
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=_PINNED_SNIPPET),
             patch(
-                "sandboxctl.openshell.update_local_ssh_config",
-                return_value=(True, ("openshell-mybox",), _PINNED_SNIPPET),
+                "sandboxctl.openshell.apply_local_ssh_config",
+                return_value=(True, ("openshell-mybox",)),
             ),
             patch("sandboxctl.openshell.ensure_ssh_keepalive"),
             patch(
@@ -3126,7 +3227,6 @@ class TestDoctorCliRemoteMcp:
                 return_value=("openshell-mybox", "host key verified for openshell-mybox"),
             ),
             patch("sandboxctl.doctor.live_sandbox_names", return_value=frozenset({"mybox"})),
-            patch("sandboxctl.openshell.prune_stale_ssh_blocks", return_value=()),
             patch("sandboxctl.policy.resolve_policy_profile", return_value=None),
             patch("sandboxctl.mcp_auth.host_mcp_servers", return_value=host_servers or []),
             patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", side_effect=fake_exec),

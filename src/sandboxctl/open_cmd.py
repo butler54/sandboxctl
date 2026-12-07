@@ -760,8 +760,12 @@ def open_sandbox(
     # Policy lifecycle (#207): surface profile policy drift made after create.
     _warn_policy_drift(name, config)
 
-    # VSCODE-04 Layer 1: SSH keepalive for network-blip resilience
-    osh.ensure_ssh_keepalive()
+    # VSCODE-04 Layer 1: SSH keepalive for network-blip resilience. Best-effort:
+    # a lock/config failure must not abort an otherwise healthy open.
+    try:
+        osh.ensure_ssh_keepalive()
+    except osh.SandboxError as exc:
+        typer.echo(f"WARNING: SSH keepalive update failed: {exc}")
 
     # Agent-aware default (#247): with no explicit mode flag, launch the
     # sandbox's recorded agent — pi sandboxes open pi, not opencode. Explicit

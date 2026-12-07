@@ -105,7 +105,7 @@ is no colliding name, and TOFU-trusts the host key into the per-sandbox
 aliased block and asks for a manual marker. Stale blocks are **not** pruned
 automatically (the shared config spans workspaces and gateways, so absence
 cannot be proven); remove them manually if needed. Automatic pruning is
-deferred to a follow-up.
+deferred to #367.
 
 Manual fix, step by step:
 

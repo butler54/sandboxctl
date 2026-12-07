@@ -198,7 +198,7 @@ from the host and reports which alias resolved. `doctor --fix`:
   with a strict probe against the effective SSH config, and
 - does **not** prune stale blocks automatically. The shared config spans
   workspaces and gateways, so absence cannot be proven remotely; remove stale
-  blocks manually if needed. Automatic pruning is deferred to a follow-up.
+  blocks manually if needed. Automatic pruning is deferred to #367.
 
 An unmarked dotted alias is still refused when a colliding sandbox name
 exists; add the ownership marker manually in that case. See

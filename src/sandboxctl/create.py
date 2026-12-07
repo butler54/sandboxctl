@@ -5721,7 +5721,7 @@ def create_sandbox(
     ssh_config_updated = False
     try:
         changed, aliases, _snippet = osh.update_local_ssh_config(name, gateway=gateway_name)
-    except osh.SandboxError as exc:
+    except (osh.SandboxError, OSError, UnicodeDecodeError) as exc:
         # Defense in depth for a block that appeared (or was not visible to the
         # preflight) after provisioning started, and for a gateway whose SSH
         # config cannot be generated: the sandbox exists, so finish setting it

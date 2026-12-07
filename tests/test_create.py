@@ -3262,6 +3262,33 @@ class TestAssociationPreflight:
         assert "sandbox ssh-config failed" in output
         assert f"sandboxctl doctor {name} --fix" in output
 
+    def test_post_create_config_io_failure_still_finishes_setup(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A raw filesystem failure must not strand a partially configured create."""
+        config = self._config(tmp_path)
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))
+
+        with (
+            self._patched_create(tmp_path) as (mock_create, _mock_delete, mock_ssh, mock_post),
+            patch("sandboxctl.create.clone_repos", return_value=[]) as mock_clone,
+            patch("sandboxctl.create.generate_workspace") as mock_workspace,
+            patch("sandboxctl.open_cmd.open_sandbox") as mock_open,
+        ):
+            mock_ssh.side_effect = OSError("disk full")
+            name = create_sandbox(profile, config, open_editor=True)
+
+        assert name == "test"
+        mock_create.assert_called_once()
+        mock_post.assert_called_once()
+        mock_clone.assert_called_once()
+        mock_workspace.assert_called_once()
+        mock_open.assert_not_called()
+        output = capsys.readouterr().out
+        assert "SSH config not updated" in output
+        assert "disk full" in output
+        assert f"sandboxctl doctor {name} --fix" in output
+
     def test_association_write_failure_cleans_up_created_sandbox(self, tmp_path: Path) -> None:
         config = self._config(tmp_path)
         profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))

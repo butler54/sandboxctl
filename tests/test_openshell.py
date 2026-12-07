@@ -1333,6 +1333,16 @@ class TestPruneStaleSshBlocks:
             prune_stale_ssh_blocks(frozenset())
         assert config_path.read_text() == original
 
+    def test_prune_preserves_the_config_mode(self, tmp_path: Path) -> None:
+        config_path = self._write(
+            tmp_path,
+            "Host openshell-gone\n  ProxyCommand /usr/bin/openshell ssh-proxy\n",
+        )
+        config_path.chmod(0o640)
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            assert prune_stale_ssh_blocks(frozenset()) == ("openshell-gone",)
+        assert (config_path.stat().st_mode & 0o777) == 0o640
+
     def test_missing_file_is_a_noop(self, tmp_path: Path) -> None:
         with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
             assert prune_stale_ssh_blocks(frozenset()) == ()

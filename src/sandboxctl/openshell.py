@@ -2162,6 +2162,10 @@ def _atomic_write(path: Path, text: str) -> None:
     file is created beside the target (same filesystem) and only moved into
     place with ``os.replace`` after it is fully written.
     """
+    try:
+        existing_mode = path.stat().st_mode & 0o7777
+    except OSError:
+        existing_mode = None
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
@@ -2169,6 +2173,8 @@ def _atomic_write(path: Path, text: str) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
+        if existing_mode is not None:
+            os.chmod(tmp_path, existing_mode)
         os.replace(tmp_path, path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)

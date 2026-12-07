@@ -1380,14 +1380,25 @@ def live_sandbox_names(config: SandboxctlConfig) -> frozenset[str] | None:
     Migration/pruning must fail closed: an unreachable gateway could hide a
     sandbox whose name collides with a dotted alias, so an incomplete union
     never authorizes attribution or removal.
+
+    The shared ``~/.config/openshell/ssh_config`` spans workspaces, so every
+    listing must cover all workspaces on the endpoint. The gateway-endpoint
+    override (see :data:`sandboxctl.openshell.GATEWAY_ENDPOINT_ENV`) reroutes
+    every call to one endpoint, which makes the union impossible to prove:
+    return None instead of querying the same endpoint repeatedly. An older CLI
+    that rejects ``--all-workspaces`` raises ``SandboxError``, which also
+    yields None (no attribution or pruning).
     """
     from sandboxctl import gateways
+
+    if osh.GATEWAY_ENDPOINT_ENV in os.environ:
+        return None
 
     names: set[str] = set()
     try:
         for target in gateways.gateway_targets(config):
-            names.update(osh.sandbox_names(target))
-    except osh.SandboxError:
+            names.update(osh.sandbox_names(target, all_workspaces=True))
+    except (osh.SandboxError, OSError, subprocess.SubprocessError):
         return None
     return frozenset(names)
 

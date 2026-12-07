@@ -22,6 +22,13 @@ class SandboxError(Exception):
     """Raised when an openshell command fails."""
 
 
+#: Environment override that reroutes every OpenShell call to one endpoint.
+#: Read (never injected) by callers that must decide whether per-gateway
+#: routing can still be proven; kept here so the seam audit sees a single
+#: definition rather than a scattered literal.
+GATEWAY_ENDPOINT_ENV = "OPENSHELL_GATEWAY_ENDPOINT"
+
+
 class ProviderPinnedError(SandboxError):
     """A gateway provider attached to running sandboxes cannot be replaced (#357).
 
@@ -207,6 +214,7 @@ def _run(
     capture: bool = True,
     stdin_data: str | None = None,
     env: dict[str, str] | None = None,
+    timeout: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         args,
@@ -215,6 +223,7 @@ def _run(
         text=True,
         input=stdin_data,
         env=env,
+        timeout=timeout,
     )
 
 
@@ -964,7 +973,14 @@ def _json_pages(cmd: list[str], *, collection_key: str, action: str, gateway: st
         page_cmd = [*cmd, "--page-size", "100"]
         if page_token:
             page_cmd += ["--page-token", page_token]
-        result = _run(page_cmd, check=False, capture=True, env=_cli_env(gateway))
+        try:
+            result = _run(page_cmd, check=False, capture=True, env=_cli_env(gateway), timeout=30)
+        except subprocess.TimeoutExpired as exc:
+            raise SandboxError(f"{action} timed out while checking provider attachment") from exc
+        except FileNotFoundError as exc:
+            raise SandboxError("openshell executable not found") from exc
+        except OSError as exc:
+            raise SandboxError(f"{action} could not start: {exc}") from exc
         if result.returncode != 0:
             details = (result.stderr or result.stdout).strip()
             message = f"{action} failed while checking provider attachment"
@@ -982,16 +998,31 @@ def _json_pages(cmd: list[str], *, collection_key: str, action: str, gateway: st
             raise SandboxError(f"{action} returned an unexpected payload while checking provider attachment")
         entries.extend(collection)
         next_token = payload.get("next_page_token")
-        if not isinstance(next_token, str) or not next_token:
+        if next_token is None or next_token == "":
             return entries
+        if not isinstance(next_token, str):
+            raise SandboxError(
+                f"{action} returned a non-string page token ({type(next_token).__name__}) "
+                "while checking provider attachment"
+            )
         page_token = next_token
     raise SandboxError(f"{action} pagination did not terminate while checking provider attachment")
 
 
-def _sandbox_names(gateway: str | None) -> list[str]:
-    """Names of all sandboxes on the gateway (paginated, strictly validated)."""
+def _sandbox_names(gateway: str | None, *, all_workspaces: bool = False) -> list[str]:
+    """Names of all sandboxes on the gateway (paginated, strictly validated).
+
+    ``all_workspaces`` asks the CLI for every workspace on the endpoint. The
+    generated ``~/.config/openshell/ssh_config`` is shared across workspaces,
+    so callers that reason about host-wide absence (attribution, pruning) must
+    request it; provider-attachment callers keep the historical workspace
+    scoping.
+    """
+    cmd = ["openshell", "sandbox", "list", "--output", "json"]
+    if all_workspaces:
+        cmd.append("--all-workspaces")
     entries = _json_pages(
-        ["openshell", "sandbox", "list", "--output", "json"],
+        cmd,
         collection_key="sandboxes",
         action="sandbox list",
         gateway=gateway,
@@ -1005,13 +1036,16 @@ def _sandbox_names(gateway: str | None) -> list[str]:
     return names
 
 
-def sandbox_names(gateway: str | None = None) -> list[str]:
+def sandbox_names(gateway: str | None = None, *, all_workspaces: bool = False) -> list[str]:
     """Names of all sandboxes on a gateway (strict, paginated).
 
     Public wrapper over the provider-attachment listing so SSH migration can
-    build the live-name union without a second parser.
+    build the live-name union without a second parser. ``all_workspaces``
+    makes the listing cover every workspace on the endpoint (fail closed when
+    an older CLI rejects the flag: the resulting :class:`SandboxError` must
+    prevent attribution/pruning).
     """
-    return _sandbox_names(gateway)
+    return _sandbox_names(gateway, all_workspaces=all_workspaces)
 
 
 def _sandbox_attached_providers(sandbox_name: str, *, gateway: str | None) -> list[dict]:
@@ -1509,17 +1543,6 @@ def _is_sandbox_alias(pattern: str, name: str) -> bool:
     return pattern == bare or (pattern.startswith(f"{bare}.") and len(pattern) > len(bare) + 1)
 
 
-def _alias_is_dotted(pattern: str) -> bool:
-    """True when ``pattern`` is a dotted (workspace-scoped-shaped) alias.
-
-    ``openshell-<name>.<workspace>`` is also the bare alias of a sandbox
-    literally named ``<name>.<workspace>``. Only an alias with no dot after
-    the ``openshell-`` prefix identifies exactly one sandbox, so an unmarked
-    dotted alias must always be treated as ambiguous.
-    """
-    return "." in pattern.removeprefix("openshell-")
-
-
 def _mentions_managed_alias(line: str, aliases: frozenset[str]) -> bool:
     """Best-effort alias mention for an otherwise unparsable Host line.
 
@@ -1651,6 +1674,29 @@ class _SshConfigUpdatePlan:
     refusal: str | None = None
 
 
+def _alias_candidates(pattern: str) -> set[str] | None:
+    """Sandbox names a single ``Host`` pattern could belong to, or None if unsafe.
+
+    A bare ``openshell-<name>`` names exactly one sandbox. A dotted
+    ``openshell-<name>.<...>`` may be the workspace-scoped alias of the
+    *longest* prefix before the final dot, or the bare alias of the literal
+    dotted name: ``openshell-foo.bar.default`` belongs to ``foo.bar`` or to a
+    sandbox literally named ``foo.bar.default``, never to ``foo``. Wildcards,
+    non-OpenShell hosts, and an empty suffix are not attributable.
+    """
+    if "*" in pattern or "?" in pattern:
+        return None
+    if not pattern.startswith("openshell-"):
+        return None
+    suffix = pattern.removeprefix("openshell-")
+    if not suffix:
+        return None
+    candidates = {suffix}
+    if "." in suffix:
+        candidates.add(suffix.rsplit(".", 1)[0])
+    return candidates
+
+
 def _unattributable_alias(
     pattern: str,
     name: str,
@@ -1663,11 +1709,10 @@ def _unattributable_alias(
     set resolves that collision when the *other* candidate does not exist on
     any gateway (#365); None keeps the historical fail-closed behavior.
     """
-    bare_alias = f"openshell-{name}"
-    if not _alias_is_dotted(pattern):
-        return pattern != bare_alias
-    suffix = pattern.removeprefix("openshell-")
-    candidates = {suffix, suffix.split(".", 1)[0]} - {name}
+    candidates = _alias_candidates(pattern)
+    if candidates is None:
+        return True
+    candidates.discard(name)
     return bool(candidates) and (live_names is None or bool(candidates & live_names))
 
 
@@ -1988,20 +2033,16 @@ def _ssh_block_candidates(patterns: tuple[str, ...]) -> set[str] | None:
     """Sandbox names a block's Host patterns could belong to, or None if unsafe.
 
     A bare ``openshell-<name>`` names one sandbox; a dotted
-    ``openshell-<name>.<workspace>`` could belong to ``<name>`` or to a sandbox
-    literally named ``<name>.<workspace>``. Wildcards and non-OpenShell hosts
-    are not attributable.
+    ``openshell-<name>.<...>`` could belong to the longest dotted prefix or to
+    a sandbox literally named with the full suffix. Wildcards, non-OpenShell
+    hosts, and empty suffixes are not attributable.
     """
     candidates: set[str] = set()
     for pattern in patterns:
-        if "*" in pattern or not pattern.startswith("openshell-"):
+        pattern_candidates = _alias_candidates(pattern)
+        if pattern_candidates is None:
             return None
-        suffix = pattern.removeprefix("openshell-")
-        if not suffix:
-            return None
-        candidates.add(suffix)
-        if "." in suffix:
-            candidates.add(suffix.split(".", 1)[0])
+        candidates.update(pattern_candidates)
     return candidates
 
 

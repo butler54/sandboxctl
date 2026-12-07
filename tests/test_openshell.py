@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -13,6 +14,9 @@ from sandboxctl.openshell import (
     ProviderIdentity,
     SandboxError,
     SshAliasAmbiguityError,
+    _alias_candidates,
+    _ssh_block_candidates,
+    _unattributable_alias,
     ensure_ssh_keepalive,
     gateway_status,
     provider_create,
@@ -26,6 +30,7 @@ from sandboxctl.openshell import (
     sandbox_exec_pipe_result,
     sandbox_get,
     sandbox_list,
+    sandbox_names,
     sandbox_ssh_config,
     sandbox_wait_deleted,
     ssh_alias_ambiguity,
@@ -193,6 +198,62 @@ class TestSandboxList:
             mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="gateway unavailable\n")
             with pytest.raises(SandboxError, match="sandbox list reported an error: gateway unavailable"):
                 sandbox_list()
+
+
+class TestSandboxNamesListing:
+    """#365: host-wide inventory must be complete and pagination must be strict."""
+
+    @staticmethod
+    def _payload(*names: str, token: object = "") -> str:
+        return json.dumps({"sandboxes": [{"name": name} for name in names], "next_page_token": token})
+
+    def test_all_workspaces_is_opt_in(self) -> None:
+        with patch("sandboxctl.openshell._run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout=self._payload("a"), stderr="")
+            assert sandbox_names("gw") == ["a"]
+
+        cmd = mock_run.call_args[0][0]
+        assert cmd == ["openshell", "sandbox", "list", "--output", "json", "--page-size", "100"]
+        assert "--all-workspaces" not in cmd
+        assert mock_run.call_args.kwargs["timeout"] == 30
+
+    def test_all_workspaces_appends_flag(self) -> None:
+        with patch("sandboxctl.openshell._run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout=self._payload("a"), stderr="")
+            assert sandbox_names("gw", all_workspaces=True) == ["a"]
+
+        cmd = mock_run.call_args[0][0]
+        assert cmd[:6] == ["openshell", "sandbox", "list", "--output", "json", "--all-workspaces"]
+
+    def test_missing_page_token_ends_listing(self) -> None:
+        payload = json.dumps({"sandboxes": [{"name": "a"}]})
+        with patch("sandboxctl.openshell._run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout=payload, stderr="")
+            assert sandbox_names() == ["a"]
+
+    def test_empty_page_token_ends_listing(self) -> None:
+        with patch("sandboxctl.openshell._run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout=self._payload("a"), stderr="")
+            assert sandbox_names() == ["a"]
+
+    def test_non_string_page_token_raises(self) -> None:
+        with patch("sandboxctl.openshell._run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout=self._payload("a", token=42), stderr="")
+            with pytest.raises(SandboxError, match="non-string page token"):
+                sandbox_names()
+
+    def test_listing_timeout_raises_sandbox_error(self) -> None:
+        with patch(
+            "sandboxctl.openshell._run",
+            side_effect=subprocess.TimeoutExpired(cmd="openshell", timeout=30),
+        ):
+            with pytest.raises(SandboxError, match="timed out"):
+                sandbox_names()
+
+    def test_missing_executable_raises_sandbox_error(self) -> None:
+        with patch("sandboxctl.openshell._run", side_effect=FileNotFoundError("openshell")):
+            with pytest.raises(SandboxError, match="not found"):
+                sandbox_names()
 
 
 class TestSandboxGet:
@@ -945,6 +1006,35 @@ class TestTofuSshHostKeys:
         assert "ssh unavailable" in detail
 
 
+class TestAliasCandidates:
+    """#365: dotted aliases resolve to the longest workspace prefix, not the first."""
+
+    def test_nested_dotted_name_uses_the_longest_prefix(self) -> None:
+        candidates = _alias_candidates("openshell-foo.bar.default")
+        assert candidates == {"foo.bar.default", "foo.bar"}
+        assert "foo" not in candidates
+
+    def test_bare_and_single_dotted_names(self) -> None:
+        assert _alias_candidates("openshell-foo") == {"foo"}
+        assert _alias_candidates("openshell-foo.default") == {"foo.default", "foo"}
+
+    @pytest.mark.parametrize(
+        "pattern",
+        ["openshell-*", "openshell-*.*", "openshell-foo?", "openshell-", "other-foo", "ssh-foo"],
+    )
+    def test_unattributable_patterns(self, pattern: str) -> None:
+        assert _alias_candidates(pattern) is None
+
+    def test_nested_alias_attribution_for_the_workspace_prefix(self) -> None:
+        pattern = "openshell-foo.bar.default"
+        # The literal dotted sandbox is live: the prefix may not claim it.
+        assert _unattributable_alias(pattern, "foo.bar", frozenset({"foo.bar.default"})) is True
+        # Only the prefix is live: the alias is attributed to it.
+        assert _unattributable_alias(pattern, "foo.bar", frozenset({"foo.bar"})) is False
+        # Never treated as ``foo``: it is not one of foo's candidates.
+        assert "foo" not in (_ssh_block_candidates((pattern,)) or set())
+
+
 class TestPruneStaleSshBlocks:
     """#365: stale managed blocks are removed without touching live/special ones."""
 
@@ -999,6 +1089,26 @@ class TestPruneStaleSshBlocks:
         with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
             assert prune_stale_ssh_blocks(frozenset({"live"})) == ()
         assert config_path.read_text() == original
+
+    def test_nested_dotted_block_kept_for_workspace_prefix(self, tmp_path: Path) -> None:
+        """``openshell-foo.bar.default`` belongs to ``foo.bar``, not ``foo``."""
+        config_path = self._write(
+            tmp_path,
+            "Host openshell-foo.bar.default\n  HostName 10.0.0.1\n",
+        )
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            assert prune_stale_ssh_blocks(frozenset({"foo.bar"})) == ()
+        assert "openshell-foo.bar.default" in config_path.read_text()
+
+    def test_nested_dotted_block_removed_when_neither_candidate_is_live(self, tmp_path: Path) -> None:
+        config_path = self._write(
+            tmp_path,
+            "Host openshell-foo.bar.default\n  HostName 10.0.0.1\n",
+        )
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            removed = prune_stale_ssh_blocks(frozenset({"foo"}))
+        assert removed == ("openshell-foo.bar.default",)
+        assert "openshell-foo.bar.default" not in config_path.read_text()
 
     def test_missing_file_is_a_noop(self, tmp_path: Path) -> None:
         with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):

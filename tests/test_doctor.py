@@ -2448,9 +2448,13 @@ class TestInboundSsh:
     def test_live_sandbox_names_unions_gateways(self) -> None:
         with (
             patch("sandboxctl.gateways.gateway_targets", return_value=[None, "gw2"]),
-            patch("sandboxctl.openshell.sandbox_names", side_effect=[["a"], ["b"]]),
+            patch("sandboxctl.openshell.sandbox_names", side_effect=[["a"], ["b"]]) as mock_names,
         ):
             assert live_sandbox_names(MagicMock()) == frozenset({"a", "b"})
+        assert [invocation.kwargs for invocation in mock_names.call_args_list] == [
+            {"all_workspaces": True},
+            {"all_workspaces": True},
+        ]
 
     def test_live_sandbox_names_none_when_a_gateway_fails(self) -> None:
         with (
@@ -2461,6 +2465,26 @@ class TestInboundSsh:
             ),
         ):
             assert live_sandbox_names(MagicMock()) is None
+
+    def test_live_sandbox_names_none_when_executable_missing(self) -> None:
+        with (
+            patch("sandboxctl.gateways.gateway_targets", return_value=[None]),
+            patch("sandboxctl.openshell.sandbox_names", side_effect=FileNotFoundError("openshell")),
+        ):
+            assert live_sandbox_names(MagicMock()) is None
+
+    def test_live_sandbox_names_none_when_gateway_endpoint_overrides_routing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``OPENSHELL_GATEWAY_ENDPOINT`` defeats the named-gateway union."""
+        monkeypatch.setenv("OPENSHELL_GATEWAY_ENDPOINT", "grpc://fixed-endpoint")
+        with (
+            patch("sandboxctl.gateways.gateway_targets", return_value=[None, "gw2"]) as mock_targets,
+            patch("sandboxctl.openshell.sandbox_names") as mock_names,
+        ):
+            assert live_sandbox_names(MagicMock()) is None
+        mock_targets.assert_not_called()
+        mock_names.assert_not_called()
 
     def test_doctor_cli_fix_reports_pruned_blocks(self, tmp_path: Path) -> None:
         health_report = MagicMock(healthy=True, details=[], recovery_action="none")
@@ -2509,6 +2533,142 @@ class TestInboundSsh:
             patch("sandboxctl.openshell.prune_stale_ssh_blocks") as mock_prune,
         ):
             result = runner.invoke(app, ["doctor", "mybox", "--fix"])
+
+        assert result.exit_code == 0
+        assert "Stale SSH blocks not pruned" in result.output
+        mock_prune.assert_not_called()
+
+    def test_doctor_cli_fix_prunes_with_the_refreshed_union(self, tmp_path: Path) -> None:
+        health_report = MagicMock(healthy=True, details=[], recovery_action="none")
+        with (
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
+            patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
+            patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
+            patch("sandboxctl.health.diagnose", return_value=health_report),
+            patch("sandboxctl.doctor.fix_sandbox_credentials", return_value=[]),
+            patch(
+                "sandboxctl.doctor.fix_policy_drift",
+                return_value=FixResult(success=True, name="policy", details="ok"),
+            ),
+            patch(
+                "sandboxctl.doctor.fix_inbound_ssh",
+                return_value=FixResult(success=True, name="Inbound SSH", details="ok"),
+            ),
+            patch(
+                "sandboxctl.doctor.live_sandbox_names",
+                side_effect=[frozenset({"mybox"}), frozenset({"created-during-fix"})],
+            ),
+            patch("sandboxctl.openshell.prune_stale_ssh_blocks", return_value=()) as mock_prune,
+        ):
+            result = runner.invoke(app, ["doctor", "mybox", "--fix"])
+
+        assert result.exit_code == 0
+        mock_prune.assert_called_once_with(frozenset({"mybox", "created-during-fix"}))
+
+    def test_doctor_cli_fix_skips_prune_when_refresh_fails(self, tmp_path: Path) -> None:
+        health_report = MagicMock(healthy=True, details=[], recovery_action="none")
+        with (
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
+            patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
+            patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
+            patch("sandboxctl.health.diagnose", return_value=health_report),
+            patch("sandboxctl.doctor.fix_sandbox_credentials", return_value=[]),
+            patch(
+                "sandboxctl.doctor.fix_policy_drift",
+                return_value=FixResult(success=True, name="policy", details="ok"),
+            ),
+            patch(
+                "sandboxctl.doctor.fix_inbound_ssh",
+                return_value=FixResult(success=True, name="Inbound SSH", details="ok"),
+            ),
+            patch(
+                "sandboxctl.doctor.live_sandbox_names",
+                side_effect=[frozenset({"mybox"}), None],
+            ),
+            patch("sandboxctl.openshell.prune_stale_ssh_blocks") as mock_prune,
+        ):
+            result = runner.invoke(app, ["doctor", "mybox", "--fix"])
+
+        assert result.exit_code == 0
+        assert "Stale SSH blocks not pruned" in result.output
+        mock_prune.assert_not_called()
+
+    def test_doctor_cli_all_fix_prunes_even_with_zero_live_names(self, tmp_path: Path) -> None:
+        """Zero live sandboxes must not disable pruning of every stale block."""
+        with (
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
+            patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
+            patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
+            patch("sandboxctl.openshell.sandbox_list", return_value=[]),
+            patch("sandboxctl.doctor.fix_sandbox_credentials", return_value=[]),
+            patch(
+                "sandboxctl.doctor.fix_policy_drift",
+                return_value=FixResult(success=True, name="policy", details="ok"),
+            ),
+            patch("sandboxctl.doctor.live_sandbox_names", return_value=frozenset()),
+            patch(
+                "sandboxctl.openshell.prune_stale_ssh_blocks",
+                return_value=("openshell-gone",),
+            ) as mock_prune,
+        ):
+            result = runner.invoke(app, ["doctor", "--all", "--fix"])
+
+        assert result.exit_code == 0
+        mock_prune.assert_called_once_with(frozenset())
+        assert "Removed stale SSH block(s): openshell-gone" in result.output
+
+    def test_doctor_cli_all_fix_repairs_targets_from_the_live_union(self, tmp_path: Path) -> None:
+        """``--all`` SSH repair follows the union, not the active-gateway table."""
+        health_report = MagicMock(healthy=True, details=[], recovery_action="none")
+        live = frozenset({"box-b", "box-a"})
+        with (
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
+            patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
+            patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
+            patch("sandboxctl.openshell.sandbox_list", return_value=[{"name": "active-box"}]),
+            patch("sandboxctl.health.diagnose", return_value=health_report),
+            patch(
+                "sandboxctl.doctor.check_inbound_ssh",
+                return_value=CheckResult(passed=True, name="Inbound SSH", details="ok"),
+            ),
+            patch(
+                "sandboxctl.doctor.check_remote_mcp_auth",
+                return_value=MagicMock(error=None, declared=False, not_connected=[]),
+            ),
+            patch("sandboxctl.doctor.fix_sandbox_credentials", return_value=[]),
+            patch(
+                "sandboxctl.doctor.fix_policy_drift",
+                return_value=FixResult(success=True, name="policy", details="ok"),
+            ),
+            patch(
+                "sandboxctl.doctor.fix_inbound_ssh",
+                return_value=FixResult(success=True, name="Inbound SSH", details="ok"),
+            ) as mock_fix,
+            patch("sandboxctl.doctor.live_sandbox_names", return_value=live),
+            patch("sandboxctl.openshell.prune_stale_ssh_blocks", return_value=()) as mock_prune,
+        ):
+            result = runner.invoke(app, ["doctor", "--all", "--fix"])
+
+        assert result.exit_code == 0
+        assert [fix_call.args[0] for fix_call in mock_fix.call_args_list] == ["box-a", "box-b"]
+        assert all(fix_call.kwargs["live_names"] == live for fix_call in mock_fix.call_args_list)
+        mock_prune.assert_called_once_with(live)
+
+    def test_doctor_cli_all_fix_skips_prune_when_inventory_incomplete(self, tmp_path: Path) -> None:
+        with (
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
+            patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
+            patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
+            patch("sandboxctl.openshell.sandbox_list", return_value=[]),
+            patch("sandboxctl.doctor.fix_sandbox_credentials", return_value=[]),
+            patch(
+                "sandboxctl.doctor.fix_policy_drift",
+                return_value=FixResult(success=True, name="policy", details="ok"),
+            ),
+            patch("sandboxctl.doctor.live_sandbox_names", return_value=None),
+            patch("sandboxctl.openshell.prune_stale_ssh_blocks") as mock_prune,
+        ):
+            result = runner.invoke(app, ["doctor", "--all", "--fix"])
 
         assert result.exit_code == 0
         assert "Stale SSH blocks not pruned" in result.output

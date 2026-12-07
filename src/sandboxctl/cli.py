@@ -1347,24 +1347,37 @@ def doctor(
 
     # Section 5: --fix mode
     if fix:
-        if sandbox_names:
+        if name or all_sandboxes:
             from sandboxctl.doctor import fix_inbound_ssh, live_sandbox_names
 
+            # Attribution and pruning need the strict union across every
+            # configured gateway and workspace. The active-gateway display
+            # table (`sandbox_names`) is not complete enough to prove absence.
             live_names = live_sandbox_names(cfg)
+            if name:
+                ssh_targets = [name]
+            else:
+                ssh_targets = sorted(live_names) if live_names is not None else []
+
             typer.echo("\n--- Fix: Inbound SSH ---")
             if live_names is None:
                 typer.echo(
                     "  ! Could not read every configured gateway's sandbox list; legacy dotted "
                     "aliases will not be auto-attributed."
                 )
-            for sname in sandbox_names:
+            for sname in ssh_targets:
                 ssh_fix = fix_inbound_ssh(sname, live_names=live_names)
                 symbol = "✓" if ssh_fix.success else "✗"
                 typer.echo(f"  {symbol} {sname}: {ssh_fix.details}")
-            if live_names is None:
+            # Refresh immediately before writing: a sandbox created or deleted
+            # since the first listing must not let a stale union authorize a
+            # removal. Pruning runs even with zero live names so blocks for
+            # every deleted sandbox are removed.
+            refreshed = live_sandbox_names(cfg)
+            if live_names is None or refreshed is None:
                 typer.echo("  ! Stale SSH blocks not pruned: could not read every configured gateway's sandbox list.")
             else:
-                pruned = osh.prune_stale_ssh_blocks(live_names)
+                pruned = osh.prune_stale_ssh_blocks(live_names | refreshed)
                 if pruned:
                     typer.echo(f"  ✓ Removed stale SSH block(s): {', '.join(pruned)}")
                 else:

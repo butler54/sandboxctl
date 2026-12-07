@@ -21,7 +21,6 @@ from sandboxctl.openshell import (
     apply_local_ssh_config,
     ensure_ssh_keepalive,
     gateway_status,
-    has_managed_block,
     provider_create,
     provider_identity_from_adc_profile,
     provider_profile_import,
@@ -2270,48 +2269,6 @@ class TestSshAliasAmbiguityDetection:
 
         assert reason is not None
         assert "already owned by sandbox 'test.default'" in reason
-
-
-class TestHasManagedBlock:
-    """Read-only check before refusing a new alias claim (#366)."""
-
-    def _write_config(self, tmp_path: Path, content: str) -> Path:
-        config_dir = tmp_path / ".config" / "openshell"
-        config_dir.mkdir(parents=True)
-        config_path = config_dir / "ssh_config"
-        config_path.write_text(content)
-        return config_path
-
-    def test_missing_config_has_no_block(self, tmp_path: Path) -> None:
-        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
-            assert has_managed_block("job") is False
-
-    def test_marked_block_is_detected_without_writing(self, tmp_path: Path) -> None:
-        original = "Host openshell-job.default\n  # sandboxctl-managed-sandbox: job\n  HostName 10.0.0.9\n"
-        config_path = self._write_config(tmp_path, original)
-        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
-            assert has_managed_block("job") is True
-
-        assert config_path.read_text() == original
-
-    def test_unmarked_bare_alias_is_detected(self, tmp_path: Path) -> None:
-        self._write_config(tmp_path, "Host openshell-job\n  HostName 10.0.0.9\n")
-        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
-            assert has_managed_block("job") is True
-
-    def test_ambiguous_ownership_counts_as_existing_block(self, tmp_path: Path) -> None:
-        """An alias owned by another sandbox still exists; the planner refuses it."""
-        self._write_config(
-            tmp_path,
-            "Host openshell-job.default\n  # sandboxctl-managed-sandbox: job.default\n  HostName 10.0.0.9\n",
-        )
-        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
-            assert has_managed_block("job") is True
-
-    def test_unrelated_block_is_not_detected(self, tmp_path: Path) -> None:
-        self._write_config(tmp_path, "Host otherhost\n  HostName 10.0.0.9\n")
-        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
-            assert has_managed_block("job") is False
 
 
 class TestEnsureSshKeepalive:

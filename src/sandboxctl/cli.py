@@ -1355,65 +1355,31 @@ def doctor(
 
     # Section 5: --fix mode
     if fix:
-        ssh_targets: list[tuple[str | None, str]] = []
-        ambiguous_ssh_names: set[str] = set()
-        ssh_inventory_complete = True
-        if name or all_sandboxes:
-            from sandboxctl.doctor import fix_inbound_ssh, live_sandbox_names, repair_targets
+        if name:
+            from sandboxctl.doctor import fix_inbound_ssh, live_sandbox_names
 
             # Attribution needs the strict union across every configured
-            # gateway and workspace. The active-gateway display table
-            # (`sandbox_names`) is not complete enough to prove absence.
+            # gateway and workspace; without it, legacy dotted aliases stay
+            # fail-closed.
             live_names = live_sandbox_names(cfg)
-            if name:
-                # A named fix resolves the sandbox's own gateway association,
-                # so the user's explicit target authorizes a new alias claim.
-                ssh_targets = [(None, name)]
-            else:
-                # Repair only what each gateway lists in the scope its snippet
-                # is rendered in (the active/default workspace); a name found
-                # only in another workspace cannot be fetched or attributed by
-                # name alone. A name listed by more than one gateway is
-                # excluded before any write: its alias cannot be attributed,
-                # so repairing either one could claim it for the wrong gateway.
-                ssh_targets, ssh_inventory_complete = repair_targets(cfg, excluded=ambiguous_ssh_names)
-
             typer.echo("\n--- Fix: Inbound SSH ---")
             if live_names is None:
                 typer.echo(
                     "  ! Could not read every configured gateway's sandbox list; legacy dotted "
-                    "aliases will not be auto-attributed and repair targets may be incomplete."
+                    "aliases will not be auto-attributed."
                 )
-            if not ssh_inventory_complete:
-                typer.echo(
-                    "  ! Gateway inventory incomplete; refusing to create new SSH aliases "
-                    "(existing managed blocks may still be refreshed)."
-                )
-            if ambiguous_ssh_names:
-                typer.echo(
-                    "  i Skipped SSH repair for sandbox(es) listed by more than one gateway "
-                    f"(alias scope is ambiguous): {', '.join(sorted(ambiguous_ssh_names))}"
-                )
-            if all_sandboxes and live_names is not None:
-                repaired_names = {sname for _gateway, sname in ssh_targets}
-                skipped = sorted(live_names - repaired_names)
-                if skipped:
-                    typer.echo(
-                        "  i Skipped SSH repair for sandbox(es) not in a gateway's active "
-                        f"workspace: {', '.join(skipped)}"
-                    )
-            for gateway_target, sname in ssh_targets:
-                ssh_fix = fix_inbound_ssh(
-                    sname,
-                    live_names=live_names,
-                    gateway=gateway_target,
-                    allow_new=ssh_inventory_complete,
-                )
-                symbol = "✓" if ssh_fix.success else "✗"
-                typer.echo(f"  {symbol} {sname}: {ssh_fix.details}")
+            ssh_fix = fix_inbound_ssh(name, live_names=live_names)
+            symbol = "✓" if ssh_fix.success else "✗"
+            typer.echo(f"  {symbol} {name}: {ssh_fix.details}")
             typer.echo(
                 "  i Stale SSH blocks are not pruned automatically (gateway scope cannot be proven); "
                 "remove them manually if needed."
+            )
+        elif all_sandboxes:
+            typer.echo("\n--- Fix: Inbound SSH ---")
+            typer.echo(
+                "  i Fleet SSH repair is not performed automatically; run "
+                "'sandboxctl doctor <name> --fix' per sandbox (tracked in #368)."
             )
 
         # Remote MCP auth has no automated fix (the OAuth handshake needs a
@@ -1426,36 +1392,22 @@ def doctor(
                     typer.echo(f"  ! {sname}: no automated fix — run: sandboxctl mcp-auth {sname} {server}")
 
         typer.echo("\n--- Fix: Credential Injection ---")
-        # Credential and policy writes target sandboxes by name. When the
-        # display-table inventory is incomplete, the SSH repair targets are
-        # only a best-effort list, not verified sandbox identities, so those
-        # writes are skipped instead of touching a same-named sandbox.
-        # A name listed by more than one gateway is ambiguous even when the
-        # table lists it: a named write could resolve to the wrong sandbox, so
-        # the fleet sweep skips it too. Named fixes never populate this set.
-        credential_targets = [sname for sname in sandbox_names if sname not in ambiguous_ssh_names]
-        ambiguous_credential_targets = [sname for sname in sandbox_names if sname in ambiguous_ssh_names]
+        targets = sandbox_names if sandbox_names else []
         if inventory_incomplete:
             typer.echo("  ! Credential/policy fixes skipped: sandbox inventory incomplete.")
+        elif not targets:
+            typer.echo("  No sandbox targets for --fix.")
         else:
-            if ambiguous_credential_targets:
-                typer.echo(
-                    "  i Skipped credential/policy fixes for sandbox(es) listed by more than one "
-                    f"gateway (alias scope is ambiguous): {', '.join(sorted(ambiguous_credential_targets))}"
-                )
-            if not credential_targets:
-                typer.echo("  No sandbox targets for --fix.")
-            else:
-                for sname in credential_targets:
-                    typer.echo(f"\n  [{sname}]")
-                    fix_results = fix_sandbox_credentials(sname, cfg)
-                    for fr in fix_results:
-                        symbol = "✓" if fr.success else "✗"
-                        typer.echo(f"    {symbol} {fr.name}: {fr.details}")
-                    typer.echo("    Policy reload:")
-                    policy_result = fix_policy_drift(sname, cfg)
-                    symbol = "✓" if policy_result.success else "✗"
-                    typer.echo(f"    {symbol} {policy_result.name}: {policy_result.details}")
+            for sname in targets:
+                typer.echo(f"\n  [{sname}]")
+                fix_results = fix_sandbox_credentials(sname, cfg)
+                for fr in fix_results:
+                    symbol = "✓" if fr.success else "✗"
+                    typer.echo(f"    {symbol} {fr.name}: {fr.details}")
+                typer.echo("    Policy reload:")
+                policy_result = fix_policy_drift(sname, cfg)
+                symbol = "✓" if policy_result.success else "✗"
+                typer.echo(f"    {symbol} {policy_result.name}: {policy_result.details}")
 
     # Section 6: Profile Readiness
     typer.echo("\n--- Profile Readiness ---")

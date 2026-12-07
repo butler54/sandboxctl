@@ -205,6 +205,9 @@ key on the diagnostic path. `doctor --fix`:
 - does **not** prune stale blocks automatically. The shared config spans
   workspaces and gateways, so absence cannot be proven remotely; remove stale
   blocks manually if needed. Automatic pruning is deferred to #367.
+- repairs **one named sandbox per invocation**. Fleet SSH repair is not
+  automated yet: run `sandboxctl doctor <name> --fix` for each sandbox. A
+  scoped fleet sweep is tracked in #368.
 
 An unmarked dotted alias is still refused when a colliding sandbox name
 exists; add the ownership marker manually in that case. See

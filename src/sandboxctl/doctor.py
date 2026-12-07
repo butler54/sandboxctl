@@ -1410,85 +1410,16 @@ def live_sandbox_names(config: SandboxctlConfig) -> frozenset[str] | None:
     return frozenset(counts)
 
 
-def repair_targets(
-    config: SandboxctlConfig,
-    *,
-    excluded: set[str] | None = None,
-) -> tuple[list[tuple[str | None, str]], bool]:
-    """Gateway-scoped sandbox targets for the fleet SSH repair sweep.
-
-    A gateway snippet is rendered in the gateway's active/default workspace,
-    so a sandbox discovered only in another workspace cannot be repaired by
-    name alone: the snippet would describe a different scope and, when no
-    block matches, the route guard would never run. Each pair is
-    ``(gateway_target, sandbox_name)`` exactly as listed in the scope used to
-    fetch that snippet.
-
-    A name reported by more than one gateway is excluded entirely: its
-    ``openshell-<name>`` alias cannot be attributed to a single route, and
-    repairing the first one would claim the alias before the route guard could
-    reject the second. (A name repeated inside one gateway's listing collapses
-    to one deduped pair and stays repairable there.) Excluded names are added
-    to ``excluded`` when supplied so the caller can report the skip.
-
-    Returns ``(targets, complete)``. ``complete`` is True only when every
-    configured gateway target was listed successfully. Unreachable gateways
-    and subprocess failures are skipped, so the caller keeps the per-gateway
-    best-effort inventory but must not claim a new alias from it: an unseen
-    gateway could own the same sandbox name, making the alias ambiguous.
-    """
-    from sandboxctl import gateways
-
-    targets: list[tuple[str | None, str]] = []
-    seen: set[tuple[str | None, str]] = set()
-    complete = True
-    for target in gateways.gateway_targets(config):
-        try:
-            names = osh.sandbox_names(target)
-        except (osh.SandboxError, OSError, subprocess.SubprocessError):
-            complete = False
-            continue
-        for name in names:
-            pair = (target, name)
-            if pair in seen:
-                continue
-            seen.add(pair)
-            targets.append(pair)
-
-    counts: dict[str, int] = {}
-    for _target, name in targets:
-        counts[name] = counts.get(name, 0) + 1
-    ambiguous = {name for name, count in counts.items() if count > 1}
-    if ambiguous and excluded is not None:
-        excluded.update(ambiguous)
-    return [pair for pair in targets if pair[1] not in ambiguous], complete
-
-
 def fix_inbound_ssh(
     sandbox_name: str,
     *,
     live_names: frozenset[str] | None = None,
-    gateway: str | None = None,
-    allow_new: bool = True,
 ) -> FixResult:
-    """Regenerate the SSH block, trust the host key, and verify the alias.
-
-    ``allow_new=False`` forbids claiming an alias that is not already managed.
-    A fleet sweep with an incomplete gateway inventory cannot prove the name is
-    unique across gateways, so a new ``openshell-<name>`` block could shadow
-    another gateway's sandbox. An existing managed block is still refreshed
-    through the normal route guard/refusal path.
-    """
+    """Regenerate the SSH block, trust the host key, and verify the alias."""
     try:
-        if not allow_new and not osh.has_managed_block(sandbox_name):
-            return FixResult(
-                success=False,
-                name="Inbound SSH",
-                details=("SSH config unchanged; refusing to create a new alias from an incomplete gateway inventory"),
-            )
         # Fetch the snippet first: it resolves the sandbox's gateway and lets
         # us reject an unusable block before it replaces a working one.
-        snippet = osh.sandbox_ssh_config(sandbox_name, gateway=gateway)
+        snippet = osh.sandbox_ssh_config(sandbox_name)
         snippet_aliases = osh.ssh_snippet_aliases(snippet, sandbox_name)
         if not snippet_aliases:
             return FixResult(

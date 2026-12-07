@@ -2272,28 +2272,6 @@ def ssh_alias_ambiguity(name: str) -> str | None:
     return _update_plan_for_config(lines, name).ambiguity
 
 
-def has_managed_block(name: str) -> bool:
-    """Whether the managed SSH config already holds a block for ``name``.
-
-    Read-only: it runs the same planner as :func:`apply_local_ssh_config` over
-    the existing file without writing. A block counts as existing when the
-    planner would replace it, when it is ambiguous, or when it would be refused
-    for mixing in unrelated patterns — in every case the file already claims
-    this sandbox's alias, so callers that forbid new alias claims can still
-    let the normal route guard/refusal logic decide. A missing or unreadable
-    config reports False.
-    """
-    ssh_config_path = _ssh_config_path()
-    try:
-        existing = ssh_config_path.read_text()
-    except (OSError, UnicodeDecodeError):
-        return False
-    if not existing.strip():
-        return False
-    plan = _update_plan_for_config(existing.splitlines(keepends=True), name)
-    return bool(plan.managed or plan.ambiguity or plan.refusal)
-
-
 def apply_local_ssh_config(
     name: str,
     new_block: str,

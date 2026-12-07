@@ -109,7 +109,8 @@ left untouched: the same alias can name a sandbox on a different gateway, so
 remove it manually after verifying where it points. Stale blocks are **not**
 pruned automatically (the shared config spans workspaces and gateways, so
 absence cannot be proven); remove them manually if needed. Automatic pruning is
-deferred to #367.
+deferred to #367. SSH repair is per sandbox (`sandboxctl doctor <name>
+--fix`); a scoped fleet sweep is tracked in #368.
 
 Manual fix, step by step:
 

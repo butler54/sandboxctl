@@ -102,9 +102,13 @@ from `openshell sandbox ssh-config` (live binary path and host-key
 directives), adds the ownership marker when the live sandbox set proves there
 is no colliding name, and TOFU-trusts the host key into the per-sandbox
 `UserKnownHostsFile`. When a colliding sandbox name exists, it refuses the
-aliased block and asks for a manual marker. Stale blocks are **not** pruned
-automatically (the shared config spans workspaces and gateways, so absence
-cannot be proven); remove them manually if needed. Automatic pruning is
+aliased block and asks for a manual marker. A block for the exact alias whose
+route differs from the gateway snippet (ProxyCommand arguments, or
+HostName/Port/User when neither block has a ProxyCommand) is also refused and
+left untouched: the same alias can name a sandbox on a different gateway, so
+remove it manually after verifying where it points. Stale blocks are **not**
+pruned automatically (the shared config spans workspaces and gateways, so
+absence cannot be proven); remove them manually if needed. Automatic pruning is
 deferred to #367.
 
 Manual fix, step by step:

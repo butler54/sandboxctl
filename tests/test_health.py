@@ -612,6 +612,27 @@ class TestSshConnectivity:
             mock.return_value = MagicMock(returncode=1, stdout="")
             assert resolve_ssh_host("test") is None
 
+    def test_resolve_ssh_host_default_probe_is_permissive(self) -> None:
+        """health/open keep the historical non-strict probe."""
+        with patch("sandboxctl.health._run") as mock:
+            mock.return_value = MagicMock(returncode=1, stdout="")
+            resolve_ssh_host("test")
+
+        cmd = mock.call_args_list[0].args[0]
+        assert "StrictHostKeyChecking=no" in cmd
+        assert "BatchMode=yes" not in cmd
+
+    def test_resolve_ssh_host_strict_probe_verifies_the_key(self) -> None:
+        """doctor must not pre-trust a host key or prompt interactively."""
+        with patch("sandboxctl.health._run") as mock:
+            mock.return_value = MagicMock(returncode=0, stdout="ok\n")
+            assert resolve_ssh_host("test", strict=True) == "openshell-test.default"
+
+        cmd = mock.call_args_list[0].args[0]
+        assert "StrictHostKeyChecking=yes" in cmd
+        assert "BatchMode=yes" in cmd
+        assert "StrictHostKeyChecking=no" not in cmd
+
     def test_resolve_ssh_host_raises_on_ambiguous_alias(self) -> None:
         """An ambiguous alias is never probed: it may target another sandbox."""
         with (

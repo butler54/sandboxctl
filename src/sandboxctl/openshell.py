@@ -1612,16 +1612,38 @@ def ssh_snippet_aliases(block: str, name: str | None = None) -> tuple[str, ...] 
     return tuple(sorted(aliases, key=lambda alias: "." not in alias))
 
 
+#: Effective ``ssh -G`` values that verify the host key. OpenSSH normalizes
+#: the boolean spellings and prints ``true`` for ``StrictHostKeyChecking yes``
+#: (observed on OpenSSH 9.6), so both the source spellings and the normalized
+#: values must be accepted.
+_STRICT_HOST_KEY_CHECKING_VALUES = frozenset({"yes", "true", "on", "accept-new"})
+
+
+def _pins_managed_known_hosts(value: str) -> bool:
+    """Whether a ``UserKnownHostsFile`` value names an OpenShell store.
+
+    Auto-trust is only meaningful when it writes to the per-sandbox store
+    OpenShell manages. ``none``, ``/dev/null``, an empty value, and the default
+    ``~/.ssh/known_hosts`` (which SSH always includes) all leave the "pinned"
+    claim unprovable, so at least one entry must name the managed store.
+    """
+    entries = value.split()
+    if not entries:
+        return False
+    return any("openshell" in entry.lower() and "known_hosts" in entry.lower() for entry in entries)
+
+
 def ssh_snippet_pins_host_key(block: str, name: str | None = None) -> bool:
     """Whether a gateway snippet pins the sandbox identity on first connect.
 
     A snippet is only safe to trust automatically when its *effective* SSH
-    settings both ask SSH to verify the host key (``yes`` or ``accept-new``)
-    and write the key to a real known-hosts file. ``StrictHostKeyChecking no``
-    or ``UserKnownHostsFile /dev/null`` silently accepts any host, which would
-    make the "verified" claim meaningless. The check runs ``ssh -G`` against
-    the snippet so quoted values and last-value-wins directives are resolved
-    exactly as SSH resolves them.
+    settings both ask SSH to verify the host key (``yes``/``true``/``on``/
+    ``accept-new``) and write the key to the managed OpenShell known-hosts
+    store. ``StrictHostKeyChecking no``, ``UserKnownHostsFile /dev/null``, and
+    the default ``~/.ssh/known_hosts`` all silently accept (or fail to pin) any
+    host, which would make the "verified" claim meaningless. The check runs
+    ``ssh -G`` against the snippet so quoted values and last-value-wins
+    directives are resolved exactly as SSH resolves them.
     """
     aliases = ssh_snippet_aliases(block, name)
     if not aliases:
@@ -1629,10 +1651,9 @@ def ssh_snippet_pins_host_key(block: str, name: str | None = None) -> bool:
     settings = ssh_effective_settings(aliases[0], config_block=block)
     if settings is None:
         return False
-    if settings.get("stricthostkeychecking", "").lower() not in {"yes", "accept-new"}:
+    if settings.get("stricthostkeychecking", "").lower() not in _STRICT_HOST_KEY_CHECKING_VALUES:
         return False
-    entries = settings.get("userknownhostsfile", "").split()
-    return bool(entries) and not all(entry == "/dev/null" for entry in entries)
+    return _pins_managed_known_hosts(settings.get("userknownhostsfile", ""))
 
 
 @dataclass(frozen=True)
@@ -1787,6 +1808,90 @@ def _mark_managed_block(new_block: str, name: str) -> str:
 def _warn_ssh_config(message: str) -> None:
     """Warn without touching the config (non-ambiguity safety path)."""
     warnings.warn(message, UserWarning, stacklevel=3)
+
+
+#: Directives that identify the connection target when no ProxyCommand exists.
+_SSH_ROUTE_DIRECTIVES = ("hostname", "port", "user")
+
+
+def _unquote_ssh_value(value: str) -> str:
+    """Strip one matching pair of surrounding quotes from a directive value."""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        return value[1:-1]
+    return value
+
+
+def _ssh_block_directives(block: str) -> dict[str, str]:
+    """Effective directives of one Host block, keyed lowercased.
+
+    OpenSSH resolves repeated directives last-value-wins, so the dict keeps
+    the last occurrence. The ``Host``/``Match`` line itself is not a directive.
+    """
+    directives: dict[str, str] = {}
+    for line in block.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = re.match(r"(?P<key>[\w-]+)\s*(?:=\s*|\s+)(?P<value>.*)", stripped)
+        if match is None:
+            continue
+        key = match.group("key").lower()
+        value = match.group("value").strip()
+        if not value or key in {"host", "match"}:
+            continue
+        directives[key] = _unquote_ssh_value(value)
+    return directives
+
+
+def _proxy_command_route(value: str) -> tuple[str, ...] | None:
+    """The argv route of a ProxyCommand, with the binary path dropped.
+
+    OpenShell relocates its binary between installs (``~/.local/bin`` vs a
+    Homebrew prefix), so the executable path legitimately changes while the
+    route — subcommand, gateway, session — does not. Returns None when the
+    command cannot be split, which callers treat as uncomparable.
+    """
+    try:
+        argv = shlex.split(value)
+    except ValueError:
+        return None
+    if not argv:
+        return None
+    return tuple(argv[1:])
+
+
+def _ssh_route_conflict(existing_block: str, new_block: str) -> str | None:
+    """Why replacing ``existing_block`` with ``new_block`` would reroute it.
+
+    An alias name is not a gateway target: ``openshell-job.default`` can be
+    served by snippets fetched from different gateways, so the exact alias
+    must not silently switch routes. The ProxyCommand argv (without the
+    replaceable binary path) is the route when both blocks declare one;
+    otherwise HostName/Port/User must agree. Anything uncomparable fails
+    closed with a reason.
+    """
+    existing = _ssh_block_directives(existing_block)
+    new = _ssh_block_directives(new_block)
+    existing_proxy = existing.get("proxycommand")
+    new_proxy = new.get("proxycommand")
+    if existing_proxy is not None and new_proxy is not None:
+        existing_route = _proxy_command_route(existing_proxy)
+        new_route = _proxy_command_route(new_proxy)
+        if existing_route is None or new_route is None:
+            return "the existing and new ProxyCommand routes cannot be compared"
+        if existing_route != new_route:
+            return (
+                "ProxyCommand route differs "
+                f"({' '.join(existing_route) or '<binary only>'} vs "
+                f"{' '.join(new_route) or '<binary only>'})"
+            )
+        return None
+    for directive in _SSH_ROUTE_DIRECTIVES:
+        existing_value = existing.get(directive)
+        new_value = new.get(directive)
+        if existing_value is not None and new_value is not None and existing_value != new_value:
+            return f"{directive.capitalize()} differs ({existing_value} vs {new_value})"
+    return None
 
 
 @dataclass(frozen=True)
@@ -1984,9 +2089,13 @@ def _ssh_config_lock(path: Path) -> Iterator[None]:
     lock_path = path.parent / f".{path.name}.lock"
     try:
         handle = lock_path.open("a")
-    except OSError:
-        yield
-        return
+    except OSError as exc:
+        # Failing open would let two processes interleave a read-plan-write
+        # cycle, so an unusable lock must abort the write instead.
+        raise SandboxError(
+            f"could not open the SSH config lock file {lock_path}: {exc}; "
+            "refusing to update ~/.config/openshell/ssh_config without mutual exclusion"
+        ) from exc
     try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         yield
@@ -2103,8 +2212,17 @@ def apply_local_ssh_config(
         ):
             remove_end -= 1
 
-        if "".join(lines[block.start : remove_end]) == marked_block:
+        existing_block = "".join(lines[block.start : remove_end])
+        if existing_block == marked_block:
             return False, aliases
+        conflict = _ssh_route_conflict(existing_block, marked_block)
+        if conflict is not None:
+            _warn_ssh_config(
+                f"Refusing to update ~/.config/openshell/ssh_config: the existing block for sandbox "
+                f"'{name}' routes to a different target than the gateway snippet ({conflict}); "
+                "remove the stale Host block manually if the sandbox moved"
+            )
+            return False, ()
         _atomic_write(ssh_config_path, "".join([*lines[: block.start], marked_block, *lines[remove_end:]]))
         return True, aliases
 

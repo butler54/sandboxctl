@@ -1337,12 +1337,14 @@ def check_inbound_ssh(sandbox_name: str) -> CheckResult:
 
     Probes both alias shapes OpenShell has used (``openshell-<name>`` and the
     workspace-scoped ``openshell-<name>.<workspace>``) via
-    ``health.resolve_ssh_host`` and reports which alias is live.
+    ``health.resolve_ssh_host`` and reports which alias is live. The probe is
+    strict: a permissive ``StrictHostKeyChecking=no`` diagnostic would record
+    and pre-trust the key before the repair path does.
     """
     from sandboxctl.health import resolve_ssh_host
 
     try:
-        alias = resolve_ssh_host(sandbox_name)
+        alias = resolve_ssh_host(sandbox_name, strict=True)
     except osh.SshAliasAmbiguityError as exc:
         return CheckResult(
             passed=False,

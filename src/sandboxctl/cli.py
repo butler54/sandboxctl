@@ -1219,6 +1219,10 @@ def doctor(
                 typer.echo(f"  Shared volume: {volume} (not charged to an individual sandbox)")
             for error in breakdown.errors:
                 typer.echo(f"  {error}")
+    # The active-gateway display table is the primary inventory. When it is
+    # unreadable, --fix falls back to the SSH repair inventory (a superset
+    # attempt across gateways) and must report the run as incomplete.
+    inventory_incomplete = False
     if name:
         sandbox_names = [name]
     elif all_sandboxes:
@@ -1227,6 +1231,7 @@ def doctor(
             sandbox_names = [sb["name"] for sb in sandboxes]
         except osh.SandboxError as exc:
             sandbox_names = []
+            inventory_incomplete = True
             typer.echo(f"  Could not list sandboxes: {exc}")
             # An unreadable display table must not abort --fix: the inbound
             # SSH sweep has its own (stricter) inventory.
@@ -1350,6 +1355,7 @@ def doctor(
 
     # Section 5: --fix mode
     if fix:
+        ssh_targets: list[str] = []
         if name or all_sandboxes:
             from sandboxctl import gateways
             from sandboxctl.doctor import fix_inbound_ssh, live_sandbox_names
@@ -1400,7 +1406,11 @@ def doctor(
                     typer.echo(f"  ! {sname}: no automated fix — run: sandboxctl mcp-auth {sname} {server}")
 
         typer.echo("\n--- Fix: Credential Injection ---")
-        targets = sandbox_names if sandbox_names else []
+        # The SSH sweep inventory is complete for the union across gateways;
+        # when the display table was unreadable it is the best available
+        # target list, so credential/policy fixes still run instead of being
+        # silently skipped.
+        targets = sandbox_names or ssh_targets
         if not targets:
             typer.echo("  No sandbox targets for --fix.")
         for sname in targets:
@@ -1432,6 +1442,16 @@ def doctor(
     else:
         failed = [r.name for r in host_results if not r.passed]
         typer.echo(f"\nHost credentials: {len(failed)} check(s) failed.")
+
+    # A failed display-table listing leaves --fix working from the SSH sweep
+    # inventory; some sandboxes may be missing, so the run is incomplete and
+    # must not report success.
+    if inventory_incomplete:
+        typer.echo(
+            "\nWARNING: could not list sandboxes; --fix results are incomplete "
+            "(credential and policy fixes used the inbound-SSH target inventory)."
+        )
+        raise typer.Exit(1)
 
 
 @extensions_app.command("install")

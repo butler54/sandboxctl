@@ -186,10 +186,16 @@ reported with the required restart command instead.
 
 For every checked sandbox, doctor probes the inbound SSH aliases
 (`openshell-<name>` and the workspace-scoped `openshell-<name>.<workspace>`)
-from the host and reports which alias resolved. `doctor --fix`:
+from the host, strictly (`StrictHostKeyChecking=yes`, `BatchMode=yes`), and
+reports which alias resolved. The strict probe never records or pre-trusts a
+key on the diagnostic path. `doctor --fix`:
 
 - regenerates the sandbox's block from `openshell sandbox ssh-config` (fixing
-  stale `ProxyCommand` paths and old host-key directives),
+  stale `ProxyCommand` paths and old host-key directives), but only when the
+  existing block's route matches the snippet: a different ProxyCommand argv
+  (binary path excluded) or different HostName/Port/User is refused and the
+  file is left unchanged, because the exact alias can name a sandbox on
+  another gateway,
 - adds the `# sandboxctl-managed-sandbox: <name>` ownership marker, including
   for a pre-2.x unmarked dotted alias when the live sandbox set proves no
   colliding `<name>.<workspace>` sandbox exists on any configured gateway,

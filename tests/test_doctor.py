@@ -76,8 +76,8 @@ def _default_strict_probe(monkeypatch: pytest.MonkeyPatch) -> None:
                 "port": "22",
                 "user": "test",
                 "proxycommand": "none",
-                "userknownhostsfile": "/home/test/.ssh/known_hosts",
-                "stricthostkeychecking": "yes",
+                "userknownhostsfile": "/home/test/.config/openshell/known_hosts/openshell/openshell-mybox",
+                "stricthostkeychecking": "true",
             }
         ),
     )
@@ -2278,6 +2278,12 @@ class TestInboundSsh:
         assert result.name == "Inbound SSH"
         assert "openshell-mybox.default" in result.details
 
+    def test_check_uses_the_strict_host_key_probe(self) -> None:
+        """The diagnostic must not pre-trust a key before the repair path runs."""
+        with patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox.default") as mock_resolve:
+            check_inbound_ssh("mybox")
+        mock_resolve.assert_called_once_with("mybox", strict=True)
+
     def test_check_reports_failure_with_fix_hint(self) -> None:
         with patch("sandboxctl.health.resolve_ssh_host", return_value=None):
             result = check_inbound_ssh("mybox")
@@ -2536,7 +2542,8 @@ class TestInboundSsh:
             "Host openshell-mybox.default\n"
             "  # sandboxctl-managed-sandbox: mybox\n"
             "  HostName 127.0.0.1\n"
-            "  Port 1111\n"
+            "  Port 2222\n"
+            "  StrictHostKeyChecking no\n"
             "\n"
             "Host unrelated\n"
             "  HostName 10.0.0.9\n"
@@ -2564,11 +2571,45 @@ class TestInboundSsh:
         assert result.success
         assert mock_tofu.call_args.kwargs["config_block"] == snippet
         content = config_path.read_text()
-        assert "Port 1111" not in content
-        assert "Port 2222" in content
+        assert "StrictHostKeyChecking no" not in content
+        assert "StrictHostKeyChecking yes" in content
         assert content.count("Host openshell-mybox.default") == 1
         assert "Host unrelated" in content
         assert "Host openshell-* openshell-*.*" in content
+
+    def test_fix_refuses_to_reroute_the_alias_to_another_gateway(self, tmp_path: Path) -> None:
+        """A snippet from another gateway must not replace the same alias."""
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True)
+        config_path = config_dir / "ssh_config"
+        original_block = (
+            "Host openshell-mybox.default\n"
+            "  # sandboxctl-managed-sandbox: mybox\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway gw-a --session mybox\n"
+            "  StrictHostKeyChecking yes\n"
+            "  UserKnownHostsFile ~/.config/openshell/known_hosts/openshell/openshell-mybox.default\n"
+        )
+        config_path.write_text(original_block)
+        snippet = (
+            "Host openshell-mybox.default\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway gw-b --session mybox\n"
+            "  StrictHostKeyChecking yes\n"
+            "  UserKnownHostsFile ~/.config/openshell/known_hosts/openshell/openshell-mybox.default\n"
+        )
+        with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=snippet),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            patch("sandboxctl.openshell.tofu_ssh_host_keys") as mock_tofu,
+            pytest.warns(UserWarning, match="routes to a different target"),
+        ):
+            result = fix_inbound_ssh("mybox")
+
+        assert not result.success
+        assert "no usable alias" in result.details
+        mock_tofu.assert_not_called()
+        content = config_path.read_text()
+        assert original_block in content
+        assert "gw-b" not in content
 
     def test_fix_migrates_the_pre_2x_block_and_trusts_the_host_key(self, tmp_path: Path) -> None:
         """The issue scenario: unmarked dotted legacy block + dead proxy + no host-key trust."""
@@ -2758,17 +2799,18 @@ class TestInboundSsh:
         mock_fix.assert_called_once_with("mybox", live_names=None)
 
     def test_doctor_cli_all_fix_continues_after_table_listing_failure(self, tmp_path: Path) -> None:
+        """A failed table listing still fixes the SSH inventory, but reports incomplete."""
         live = frozenset({"box-a"})
         with (
             patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
             patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
             patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
             patch("sandboxctl.openshell.sandbox_list", side_effect=SandboxError("gateway down")),
-            patch("sandboxctl.doctor.fix_sandbox_credentials", return_value=[]),
+            patch("sandboxctl.doctor.fix_sandbox_credentials", return_value=[]) as mock_creds,
             patch(
                 "sandboxctl.doctor.fix_policy_drift",
                 return_value=FixResult(success=True, name="policy", details="ok"),
-            ),
+            ) as mock_policy_fix,
             patch(
                 "sandboxctl.doctor.fix_inbound_ssh",
                 return_value=FixResult(success=True, name="Inbound SSH", details="ok"),
@@ -2777,10 +2819,14 @@ class TestInboundSsh:
         ):
             result = runner.invoke(app, ["doctor", "--all", "--fix"])
 
-        assert result.exit_code == 0
+        assert result.exit_code == 1
         assert "Could not list sandboxes: gateway down" in result.output
+        assert "--fix results are incomplete" in result.output
         assert [fix_call.args[0] for fix_call in mock_fix.call_args_list] == ["box-a"]
         assert all(fix_call.kwargs["live_names"] == live for fix_call in mock_fix.call_args_list)
+        # Credential/policy fixes are no longer skipped for the SSH targets.
+        assert [call.args[0] for call in mock_creds.call_args_list] == ["box-a"]
+        assert [call.args[0] for call in mock_policy_fix.call_args_list] == ["box-a"]
         assert "Stale SSH blocks are not pruned automatically" in result.output
 
     def test_doctor_cli_all_fix_with_zero_live_names_still_advises(self, tmp_path: Path) -> None:
@@ -2821,7 +2867,7 @@ class TestInboundSsh:
                 "sandboxctl.doctor.check_remote_mcp_auth",
                 return_value=MagicMock(error=None, declared=False, not_connected=[]),
             ),
-            patch("sandboxctl.doctor.fix_sandbox_credentials", return_value=[]),
+            patch("sandboxctl.doctor.fix_sandbox_credentials", return_value=[]) as mock_creds,
             patch(
                 "sandboxctl.doctor.fix_policy_drift",
                 return_value=FixResult(success=True, name="policy", details="ok"),
@@ -2836,8 +2882,10 @@ class TestInboundSsh:
             result = runner.invoke(app, ["doctor", "--all", "--fix"])
 
         assert result.exit_code == 0
+        assert "--fix results are incomplete" not in result.output
         assert [fix_call.args[0] for fix_call in mock_fix.call_args_list] == ["box-a", "box-b"]
         assert all(fix_call.kwargs["live_names"] == live for fix_call in mock_fix.call_args_list)
+        assert [call.args[0] for call in mock_creds.call_args_list] == ["active-box"]
         mock_names.assert_not_called()
         assert "Stale SSH blocks are not pruned automatically" in result.output
 

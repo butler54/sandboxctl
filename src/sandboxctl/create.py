@@ -5365,9 +5365,11 @@ def preflight_ssh_alias(name: str, profile_name: str, *, retry_command: str | No
     retry = retry_command or f"sandboxctl create --profile {profile_name} --name {name}"
     raise SandboxError(
         f"SSH alias for sandbox '{name}' is ambiguous: {ambiguity}. "
-        "Resolve the conflicting Host block in ~/.config/openshell/ssh_config "
-        "(remove it, or add a '# sandboxctl-managed-sandbox: <name>' ownership marker), "
-        f"then retry '{retry}'."
+        "Resolve the conflicting Host block in ~/.config/openshell/ssh_config: "
+        "if the block belongs to a live sandbox, run 'sandboxctl doctor <that-sandbox> --fix'; "
+        "otherwise inspect the block and remove it if stale, or add a "
+        "'# sandboxctl-managed-sandbox: <name>' ownership marker manually. "
+        f"Then retry '{retry}'."
     )
 
 
@@ -5717,20 +5719,29 @@ def create_sandbox(
         )
         raise SandboxError(f"could not record the profile association for sandbox '{name}': {exc}; {recovery}") from exc
 
-    ssh_config_updated = True
+    ssh_config_updated = False
     try:
-        osh.update_local_ssh_config(name, gateway=gateway_name)
-        typer.echo("  SSH config: updated")
-    except osh.SshAliasAmbiguityError as exc:
+        changed, aliases, _snippet = osh.update_local_ssh_config(name, gateway=gateway_name)
+    except (osh.SandboxError, OSError, UnicodeDecodeError) as exc:
         # Defense in depth for a block that appeared (or was not visible to the
-        # preflight) after provisioning started: the sandbox exists, so finish
-        # setting it up instead of aborting with a partially configured sandbox
-        # that conflicts on retry. `open` re-syncs the alias after the fix.
-        ssh_config_updated = False
+        # preflight) after provisioning started, and for a gateway whose SSH
+        # config cannot be generated: the sandbox exists, so finish setting it
+        # up instead of aborting with a partially configured sandbox that
+        # conflicts on retry. `open` re-syncs the alias after the fix.
         typer.echo(f"  WARNING: SSH config not updated: {exc}")
         typer.echo(
-            f"  The sandbox is fully configured; fix ~/.config/openshell/ssh_config, then run 'sandboxctl open {name}'."
+            f"  The sandbox is fully configured; run 'sandboxctl doctor {name} --fix', then 'sandboxctl open {name}'."
         )
+    else:
+        if aliases:
+            ssh_config_updated = True
+            typer.echo("  SSH config: updated" if changed else "  SSH config: already current")
+        else:
+            typer.echo("  WARNING: SSH config not updated: the gateway returned no usable SSH alias")
+            typer.echo(
+                f"  The sandbox is fully configured; run 'sandboxctl doctor {name} --fix', "
+                f"then 'sandboxctl open {name}'."
+            )
 
     post_launch_setup(name, profile, config)
     repo_names = clone_repos(name, profile)

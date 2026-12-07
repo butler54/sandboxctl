@@ -1873,7 +1873,7 @@ class TestSshHostResync:
 
         out = capsys.readouterr().out
         assert "WARNING" in out
-        assert "openshell sandbox ssh-config mybox" in out
+        assert "doctor mybox --fix" in out
         assert "~/.config/openshell/ssh_config" in out
         assert "sandboxctl doctor mybox" in out
 
@@ -1944,7 +1944,7 @@ class TestSshHostResync:
 
         out = capsys.readouterr().out
         assert "WARNING" in out
-        assert "openshell sandbox ssh-config mybox" in out
+        assert "doctor mybox --fix" in out
         assert "sandboxctl doctor mybox" in out
         ssh_cmd = run_mock.call_args.args[0]
         assert ssh_cmd[-1] == "openshell-mybox"

@@ -475,7 +475,7 @@ class TestDoctorCommand:
         ):
             result = runner.invoke(app, ["doctor", "mybox", "--no-recover"])
             assert result.exit_code == 0
-            mock_diag.assert_called_once_with("mybox", auto_recover=False)
+            mock_diag.assert_called_once_with("mybox", auto_recover=False, strict_ssh=True)
 
 
 class TestCreateCommand:

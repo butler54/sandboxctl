@@ -2484,7 +2484,10 @@ class TestCreateSandbox:
             patch("sandboxctl.create.osh.sandbox_create") as mock_create,
             patch("sandboxctl.create.osh.gateway_status") as mock_gw_status,
             patch("sandboxctl.create.osh.policy_set") as mock_policy,
-            patch("sandboxctl.create.osh.update_local_ssh_config"),
+            patch(
+                "sandboxctl.create.osh.update_local_ssh_config",
+                return_value=(True, ("openshell-test",), "Host openshell-test\n"),
+            ),
             patch("sandboxctl.create.post_launch_setup"),
             patch("sandboxctl.create.clone_repos", return_value=[]),
             patch("sandboxctl.create.generate_workspace"),
@@ -2538,7 +2541,10 @@ class TestCreateSandbox:
             patch("sandboxctl.create.setup_providers", return_value=["example"]),
             patch("sandboxctl.create.osh.sandbox_create"),
             patch("sandboxctl.create.osh.policy_set"),
-            patch("sandboxctl.create.osh.update_local_ssh_config"),
+            patch(
+                "sandboxctl.create.osh.update_local_ssh_config",
+                return_value=(True, ("openshell-test",), "Host openshell-test\n"),
+            ),
             patch("sandboxctl.create.post_launch_setup"),
             patch("sandboxctl.create.clone_repos", return_value=[]),
             patch("sandboxctl.create.generate_workspace"),
@@ -2592,7 +2598,10 @@ class TestCreateSandbox:
             patch("sandboxctl.create.setup_providers", return_value=[gateway_name]),
             patch("sandboxctl.create.osh.sandbox_create"),
             patch("sandboxctl.create.osh.policy_set"),
-            patch("sandboxctl.create.osh.update_local_ssh_config"),
+            patch(
+                "sandboxctl.create.osh.update_local_ssh_config",
+                return_value=(True, ("openshell-test",), "Host openshell-test\n"),
+            ),
             patch("sandboxctl.create.post_launch_setup"),
             patch("sandboxctl.create.clone_repos", return_value=[]),
             patch("sandboxctl.create.generate_workspace"),
@@ -2732,7 +2741,10 @@ class TestCreateSandbox:
             patch("sandboxctl.create.setup_providers", return_value=["enabled-provider"]),
             patch("sandboxctl.create.osh.sandbox_create"),
             patch("sandboxctl.create.osh.policy_set"),
-            patch("sandboxctl.create.osh.update_local_ssh_config"),
+            patch(
+                "sandboxctl.create.osh.update_local_ssh_config",
+                return_value=(True, ("openshell-test",), "Host openshell-test\n"),
+            ),
             patch("sandboxctl.create.post_launch_setup"),
             patch("sandboxctl.create.clone_repos", return_value=[]),
             patch("sandboxctl.create.generate_workspace"),
@@ -2865,7 +2877,10 @@ class TestCreateSandbox:
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
             patch("sandboxctl.create.setup_providers", return_value=["github", "vertex-claude"]),
             patch("sandboxctl.create.osh.sandbox_create"),
-            patch("sandboxctl.create.osh.update_local_ssh_config") as mock_ssh,
+            patch(
+                "sandboxctl.create.osh.update_local_ssh_config",
+                return_value=(True, ("openshell-test",), "Host openshell-test\n"),
+            ) as mock_ssh,
             patch("sandboxctl.create.osh.policy_set") as mock_policy_set,
             patch("sandboxctl.create.post_launch_setup"),
             patch("sandboxctl.create.clone_repos", return_value=[]),
@@ -2903,7 +2918,10 @@ class TestCreateSandbox:
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
             patch("sandboxctl.create.setup_providers", return_value=["github", "vertex-claude"]),
             patch("sandboxctl.create.osh.sandbox_create"),
-            patch("sandboxctl.create.osh.update_local_ssh_config"),
+            patch(
+                "sandboxctl.create.osh.update_local_ssh_config",
+                return_value=(True, ("openshell-test",), "Host openshell-test\n"),
+            ),
             patch("sandboxctl.create.osh.policy_set"),
             patch("sandboxctl.create.post_launch_setup"),
             patch("sandboxctl.create.clone_repos", return_value=[]),
@@ -2930,7 +2948,10 @@ class TestCreateSandbox:
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
             patch("sandboxctl.create.setup_providers", return_value=["github", "anthropic-direct"]),
             patch("sandboxctl.create.osh.sandbox_create") as mock_create,
-            patch("sandboxctl.create.osh.update_local_ssh_config"),
+            patch(
+                "sandboxctl.create.osh.update_local_ssh_config",
+                return_value=(True, ("openshell-test",), "Host openshell-test\n"),
+            ),
             patch("sandboxctl.create.osh.policy_set"),
             patch("sandboxctl.create.post_launch_setup"),
             patch("sandboxctl.create.clone_repos", return_value=[]),
@@ -2996,7 +3017,12 @@ class TestAssociationPreflight:
                 patch("sandboxctl.create.osh.sandbox_delete", side_effect=delete_side_effect)
             )
             stack.enter_context(patch("sandboxctl.create.osh.sandbox_wait_deleted"))
-            mock_ssh = stack.enter_context(patch("sandboxctl.create.osh.update_local_ssh_config"))
+            mock_ssh = stack.enter_context(
+                patch(
+                    "sandboxctl.create.osh.update_local_ssh_config",
+                    return_value=(True, ("openshell-test",), "Host openshell-test\n"),
+                )
+            )
             mock_post = stack.enter_context(patch("sandboxctl.create.post_launch_setup"))
             yield mock_create, mock_delete, mock_ssh, mock_post
 
@@ -3163,6 +3189,9 @@ class TestAssociationPreflight:
         mock_post.assert_not_called()
         message = str(excinfo.value)
         assert "~/.config/openshell/ssh_config" in message
+        assert "doctor <that-sandbox> --fix" in message
+        assert "doctor --all --fix" not in message
+        assert "remove it if stale" in message
         assert "sandboxctl-managed-sandbox: <name>" in message
         assert "sandboxctl create --profile test --name test" in message
 
@@ -3208,6 +3237,60 @@ class TestAssociationPreflight:
         assert "SSH config not updated" in output
         assert "fully configured" in output
         assert "sandboxctl open test" in output
+
+    def test_post_create_ssh_setup_failure_still_finishes_setup(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A new SandboxError path (e.g. ssh-config failure) must not strand create."""
+        config = self._config(tmp_path)
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))
+
+        with (
+            self._patched_create(tmp_path) as (mock_create, _mock_delete, mock_ssh, mock_post),
+            patch("sandboxctl.create.clone_repos", return_value=[]) as mock_clone,
+            patch("sandboxctl.create.generate_workspace") as mock_workspace,
+            patch("sandboxctl.open_cmd.open_sandbox") as mock_open,
+        ):
+            mock_ssh.side_effect = SandboxError("sandbox ssh-config failed (exit 1)")
+            name = create_sandbox(profile, config, open_editor=True)
+
+        assert name == "test"
+        mock_create.assert_called_once()
+        mock_post.assert_called_once()
+        mock_clone.assert_called_once()
+        mock_workspace.assert_called_once()
+        mock_open.assert_not_called()
+        output = capsys.readouterr().out
+        assert "SSH config not updated" in output
+        assert "sandbox ssh-config failed" in output
+        assert f"sandboxctl doctor {name} --fix" in output
+
+    def test_post_create_config_io_failure_still_finishes_setup(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A raw filesystem failure must not strand a partially configured create."""
+        config = self._config(tmp_path)
+        profile = Profile(name="test", sandbox=SandboxConfig(image="img:v1"))
+
+        with (
+            self._patched_create(tmp_path) as (mock_create, _mock_delete, mock_ssh, mock_post),
+            patch("sandboxctl.create.clone_repos", return_value=[]) as mock_clone,
+            patch("sandboxctl.create.generate_workspace") as mock_workspace,
+            patch("sandboxctl.open_cmd.open_sandbox") as mock_open,
+        ):
+            mock_ssh.side_effect = OSError("disk full")
+            name = create_sandbox(profile, config, open_editor=True)
+
+        assert name == "test"
+        mock_create.assert_called_once()
+        mock_post.assert_called_once()
+        mock_clone.assert_called_once()
+        mock_workspace.assert_called_once()
+        mock_open.assert_not_called()
+        output = capsys.readouterr().out
+        assert "SSH config not updated" in output
+        assert "disk full" in output
+        assert f"sandboxctl doctor {name} --fix" in output
 
     def test_association_write_failure_cleans_up_created_sandbox(self, tmp_path: Path) -> None:
         config = self._config(tmp_path)
@@ -4362,7 +4445,10 @@ def test_create_reports_resolved_opencode_models(tmp_path: Path, capsys: pytest.
         patch("sandboxctl.create.setup_providers", return_value=[]),
         patch("sandboxctl.openshell.sandbox_create"),
         patch("sandboxctl.openshell.policy_set"),
-        patch("sandboxctl.openshell.update_local_ssh_config"),
+        patch(
+            "sandboxctl.openshell.update_local_ssh_config",
+            return_value=(True, ("openshell-test",), "Host openshell-test\n"),
+        ),
         patch("sandboxctl.create.post_launch_setup"),
         patch("sandboxctl.create.clone_repos", return_value=[]),
         patch("sandboxctl.create.generate_workspace"),
@@ -4454,7 +4540,10 @@ class TestProviderOverlapRejection:
             patch("sandboxctl.create.setup_providers", return_value=providers),
             patch("sandboxctl.create.osh.sandbox_create") as mock_create,
             patch("sandboxctl.create.osh.policy_set"),
-            patch("sandboxctl.create.osh.update_local_ssh_config"),
+            patch(
+                "sandboxctl.create.osh.update_local_ssh_config",
+                return_value=(True, ("openshell-test",), "Host openshell-test\n"),
+            ),
             patch("sandboxctl.create.post_launch_setup"),
             patch("sandboxctl.create.clone_repos", return_value=[]),
             patch("sandboxctl.create.generate_workspace"),

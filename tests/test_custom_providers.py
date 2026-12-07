@@ -956,7 +956,10 @@ network_policies:
             patch("sandboxctl.create.osh.ssh_alias_ambiguity", return_value=None),
             patch("sandboxctl.create.osh.sandbox_create") as mock_create,
             patch("sandboxctl.create.osh.policy_set"),
-            patch("sandboxctl.create.osh.update_local_ssh_config"),
+            patch(
+                "sandboxctl.create.osh.update_local_ssh_config",
+                return_value=(True, ("openshell-test",), "Host openshell-test\n"),
+            ),
             patch("sandboxctl.create.post_launch_setup"),
             patch("sandboxctl.create.clone_repos", return_value=[]),
             patch("sandboxctl.create.generate_workspace"),

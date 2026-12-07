@@ -446,12 +446,18 @@ def check_container_state(sandbox_name: str) -> ContainerState:
         return ContainerState.UNKNOWN
 
 
-def resolve_ssh_host(sandbox_name: str, timeout: int = 5) -> str | None:
+def resolve_ssh_host(sandbox_name: str, timeout: int = 5, *, strict: bool = False) -> str | None:
     """Resolve the SSH alias that actually connects for this sandbox.
 
     OpenShell has used both a bare host alias (openshell-{name}) and a
     workspace-scoped one (openshell-{name}.{workspace}) across versions, so we
     probe both and return whichever one is live.
+
+    ``strict`` verifies the host key (``StrictHostKeyChecking=yes`` with
+    ``BatchMode=yes`` so it never prompts) instead of the permissive
+    ``StrictHostKeyChecking=no`` used by health/open. Diagnostics must use the
+    strict form: a permissive probe would record and pre-trust whatever key the
+    alias presents before the repair path runs.
 
     Raises ``SshAliasAmbiguityError`` when the managed alias cannot be
     attributed to this sandbox: an ambiguous old block may point at a
@@ -464,10 +470,12 @@ def resolve_ssh_host(sandbox_name: str, timeout: int = 5) -> str | None:
     if reason is not None:
         raise osh.SshAliasAmbiguityError(sandbox_name, reason)
 
+    host_key_options = (
+        ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes"] if strict else ["-o", "StrictHostKeyChecking=no"]
+    )
     for ssh_host in (f"openshell-{sandbox_name}.default", f"openshell-{sandbox_name}"):
         try:
-            # Accepted risk: StrictHostKeyChecking=no — health probe only, not data channel
-            cmd = ["ssh", "-o", "ConnectTimeout=3", "-o", "StrictHostKeyChecking=no", ssh_host, "echo", "ok"]
+            cmd = ["ssh", "-o", "ConnectTimeout=3", *host_key_options, ssh_host, "echo", "ok"]
             result = _run(cmd, timeout=timeout)
             if result.returncode == 0 and "ok" in result.stdout:
                 return ssh_host
@@ -476,9 +484,9 @@ def resolve_ssh_host(sandbox_name: str, timeout: int = 5) -> str | None:
     return None
 
 
-def check_ssh_connectivity(sandbox_name: str, timeout: int = 5) -> bool:
+def check_ssh_connectivity(sandbox_name: str, timeout: int = 5, *, strict: bool = False) -> bool:
     """Check if SSH into the sandbox works."""
-    return resolve_ssh_host(sandbox_name, timeout=timeout) is not None
+    return resolve_ssh_host(sandbox_name, timeout=timeout, strict=strict) is not None
 
 
 def recover_compute() -> bool:
@@ -1048,11 +1056,16 @@ def recover_container(sandbox_name: str, env: dict[str, str] | None = None) -> b
         return False
 
 
-def diagnose(sandbox_name: str, auto_recover: bool = True) -> HealthReport:
+def diagnose(sandbox_name: str, auto_recover: bool = True, *, strict_ssh: bool = False) -> HealthReport:
     """Run full health check with optional auto-recovery.
 
     Auto-recovery only performs safe operations (starting stopped containers).
     Never recreates or flushes a container — that requires explicit user action.
+
+    ``strict_ssh`` makes the SSH probe verify the host key (``StrictHostKeyChecking=yes``)
+    instead of the permissive form used by ``open``/health. Diagnostics that run
+    before a repair must set it: a permissive probe would record and pre-trust
+    whatever key the alias presents before the repair path does.
     """
     details: list[str] = []
     recovery_action = "none"
@@ -1190,7 +1203,7 @@ def diagnose(sandbox_name: str, auto_recover: bool = True) -> HealthReport:
         from sandboxctl import openshell as osh
 
         try:
-            ssh_ok = check_ssh_connectivity(sandbox_name)
+            ssh_ok = check_ssh_connectivity(sandbox_name, strict=strict_ssh)
         except osh.SshAliasAmbiguityError as exc:
             # Fatal: an ambiguous alias may resolve to a different sandbox.
             # Do not probe or reuse it; surface the actionable guidance.

@@ -87,14 +87,30 @@ or a failure with the fix hint:
 --- Inbound SSH ---
   ✗ my-project: No SSH alias for sandbox 'my-project' resolved (neither
     openshell-<name> nor openshell-<name>.<workspace> is reachable)
-    Fix: Run: sandboxctl doctor my-project --fix (re-syncs ~/.config/openshell/ssh_config)
+    Fix: Run: sandboxctl doctor my-project --fix (regenerates
+    ~/.config/openshell/ssh_config and trusts the host key on first connect)
 ```
 
-To re-sync the SSH config and re-ensure the keepalive block:
+To repair the SSH config and trust the host key:
 
 ```bash
 sandboxctl doctor <name> --fix
 ```
+
+`--fix` handles the three pre-2.x failure layers: it regenerates the block
+from `openshell sandbox ssh-config` (live binary path and host-key
+directives), adds the ownership marker when the live sandbox set proves there
+is no colliding name, and TOFU-trusts the host key into the per-sandbox
+`UserKnownHostsFile`. When a colliding sandbox name exists, it refuses the
+aliased block and asks for a manual marker. A block for the exact alias whose
+route differs from the gateway snippet (ProxyCommand arguments, or
+HostName/Port/User when neither block has a ProxyCommand) is also refused and
+left untouched: the same alias can name a sandbox on a different gateway, so
+remove it manually after verifying where it points. Stale blocks are **not**
+pruned automatically (the shared config spans workspaces and gateways, so
+absence cannot be proven); remove them manually if needed. Automatic pruning is
+deferred to #367. SSH repair is per sandbox (`sandboxctl doctor <name>
+--fix`); a scoped fleet sweep is tracked in #368.
 
 Manual fix, step by step:
 
@@ -105,7 +121,10 @@ openshell sandbox ssh-config <name>
 # 2. Verify your ~/.ssh/config includes the OpenShell-managed file
 grep -i "^Include .*openshell/ssh_config" ~/.ssh/config
 
-# 3. Probe both alias shapes
+# 3. Trust the host key on first connect (writes the block's known-hosts file)
+ssh -o StrictHostKeyChecking=accept-new openshell-<name>.default echo ok
+
+# 4. Probe both alias shapes strictly
 ssh -o ConnectTimeout=3 openshell-<name>.default echo ok
 ssh -o ConnectTimeout=3 openshell-<name> echo ok
 ```

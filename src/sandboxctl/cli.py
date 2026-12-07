@@ -1125,7 +1125,7 @@ def doctor(
         help="Sandbox name (omit to check host only).",
         callback=lambda v: _validate_name(v) if v else v,
     ),
-    fix: bool = typer.Option(False, "--fix", help="Re-inject credentials into running sandbox(es)."),
+    fix: bool = typer.Option(False, "--fix", help="Repair credentials and inbound SSH for running sandbox(es)."),
     no_recover: bool = typer.Option(False, "--no-recover", help="Skip auto-recovery, diagnose only."),
     all_sandboxes: bool = typer.Option(False, "--all", help="Check/fix all running sandboxes."),
     storage: bool = typer.Option(False, "--storage", help="Show read-only Podman and sandbox volume usage."),
@@ -1219,6 +1219,10 @@ def doctor(
                 typer.echo(f"  Shared volume: {volume} (not charged to an individual sandbox)")
             for error in breakdown.errors:
                 typer.echo(f"  {error}")
+    # The active-gateway display table is the primary inventory. When it is
+    # unreadable, --fix falls back to the SSH repair inventory (a superset
+    # attempt across gateways) and must report the run as incomplete.
+    inventory_incomplete = False
     if name:
         sandbox_names = [name]
     elif all_sandboxes:
@@ -1227,8 +1231,12 @@ def doctor(
             sandbox_names = [sb["name"] for sb in sandboxes]
         except osh.SandboxError as exc:
             sandbox_names = []
+            inventory_incomplete = True
             typer.echo(f"  Could not list sandboxes: {exc}")
-            raise typer.Exit(1) from None
+            # An unreadable display table must not abort --fix: the inbound
+            # SSH sweep has its own (stricter) inventory.
+            if not fix:
+                raise typer.Exit(1) from None
     else:
         sandbox_names = []
 
@@ -1237,7 +1245,7 @@ def doctor(
             typer.echo("  No running sandboxes found.")
     else:
         for sname in sandbox_names:
-            report = health_diagnose(sname, auto_recover=not no_recover)
+            report = health_diagnose(sname, auto_recover=not no_recover, strict_ssh=True)
             symbol = "✓" if report.healthy else "✗"
             typer.echo(f"  {symbol} {sname}:")
             for detail in report.details:
@@ -1347,14 +1355,32 @@ def doctor(
 
     # Section 5: --fix mode
     if fix:
-        if sandbox_names:
-            from sandboxctl.doctor import fix_inbound_ssh
+        if name:
+            from sandboxctl.doctor import fix_inbound_ssh, live_sandbox_names
 
+            # Attribution needs the strict union across every configured
+            # gateway and workspace; without it, legacy dotted aliases stay
+            # fail-closed.
+            live_names = live_sandbox_names(cfg)
             typer.echo("\n--- Fix: Inbound SSH ---")
-            for sname in sandbox_names:
-                ssh_fix = fix_inbound_ssh(sname)
-                symbol = "✓" if ssh_fix.success else "✗"
-                typer.echo(f"  {symbol} {sname}: {ssh_fix.details}")
+            if live_names is None:
+                typer.echo(
+                    "  ! Could not read every configured gateway's sandbox list; legacy dotted "
+                    "aliases will not be auto-attributed."
+                )
+            ssh_fix = fix_inbound_ssh(name, live_names=live_names)
+            symbol = "✓" if ssh_fix.success else "✗"
+            typer.echo(f"  {symbol} {name}: {ssh_fix.details}")
+            typer.echo(
+                "  i Stale SSH blocks are not pruned automatically (gateway scope cannot be proven); "
+                "remove them manually if needed."
+            )
+        elif all_sandboxes:
+            typer.echo("\n--- Fix: Inbound SSH ---")
+            typer.echo(
+                "  i Fleet SSH repair is not performed automatically; run "
+                "'sandboxctl doctor <name> --fix' per sandbox (tracked in #368)."
+            )
 
         # Remote MCP auth has no automated fix (the OAuth handshake needs a
         # browser); --fix surfaces the exact command instead.
@@ -1367,18 +1393,21 @@ def doctor(
 
         typer.echo("\n--- Fix: Credential Injection ---")
         targets = sandbox_names if sandbox_names else []
-        if not targets:
+        if inventory_incomplete:
+            typer.echo("  ! Credential/policy fixes skipped: sandbox inventory incomplete.")
+        elif not targets:
             typer.echo("  No sandbox targets for --fix.")
-        for sname in targets:
-            typer.echo(f"\n  [{sname}]")
-            fix_results = fix_sandbox_credentials(sname, cfg)
-            for fr in fix_results:
-                symbol = "✓" if fr.success else "✗"
-                typer.echo(f"    {symbol} {fr.name}: {fr.details}")
-            typer.echo("    Policy reload:")
-            policy_result = fix_policy_drift(sname, cfg)
-            symbol = "✓" if policy_result.success else "✗"
-            typer.echo(f"    {symbol} {policy_result.name}: {policy_result.details}")
+        else:
+            for sname in targets:
+                typer.echo(f"\n  [{sname}]")
+                fix_results = fix_sandbox_credentials(sname, cfg)
+                for fr in fix_results:
+                    symbol = "✓" if fr.success else "✗"
+                    typer.echo(f"    {symbol} {fr.name}: {fr.details}")
+                typer.echo("    Policy reload:")
+                policy_result = fix_policy_drift(sname, cfg)
+                symbol = "✓" if policy_result.success else "✗"
+                typer.echo(f"    {symbol} {policy_result.name}: {policy_result.details}")
 
     # Section 6: Profile Readiness
     typer.echo("\n--- Profile Readiness ---")
@@ -1398,6 +1427,16 @@ def doctor(
     else:
         failed = [r.name for r in host_results if not r.passed]
         typer.echo(f"\nHost credentials: {len(failed)} check(s) failed.")
+
+    # A failed display-table listing leaves --fix working from the SSH sweep
+    # inventory; some sandboxes may be missing, credential/policy writes were
+    # skipped, and the run must not report success.
+    if inventory_incomplete:
+        typer.echo(
+            "\nWARNING: could not list sandboxes; --fix results are incomplete "
+            "(credential and policy fixes were skipped)."
+        )
+        raise typer.Exit(1)
 
 
 @extensions_app.command("install")

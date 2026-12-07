@@ -18,7 +18,7 @@ sandboxctl doctor NAME [OPTIONS]
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `--fix` | Re-inject credentials and hot-reload drifted network policy. Filesystem-policy drift requires `sandboxctl restart`. | `False` |
+| `--fix` | Re-inject credentials, repair inbound SSH, and hot-reload drifted network policy. Filesystem-policy drift requires `sandboxctl restart`. | `False` |
 | `--no-recover` | Skip auto-recovery, diagnose only. | `False` |
 | `--all` | Check or fix every running sandbox. | `False` |
 | `--herdr` | Add Herdr cockpit diagnostics: per-pane agent detection summary and agent-manifest parity for every sandbox with a recorded workspace (or `NAME` when given). | `False` |
@@ -186,10 +186,33 @@ reported with the required restart command instead.
 
 For every checked sandbox, doctor probes the inbound SSH aliases
 (`openshell-<name>` and the workspace-scoped `openshell-<name>.<workspace>`)
-from the host and reports which alias resolved. `doctor --fix` re-syncs
-`~/.config/openshell/ssh_config` from the gateway and re-ensures the
-keepalive block. See [SSH troubleshooting](../troubleshooting-ssh.md) for the
-full alias chain and manual fix steps.
+from the host, strictly (`StrictHostKeyChecking=yes`, `BatchMode=yes`), and
+reports which alias resolved. The strict probe never records or pre-trusts a
+key on the diagnostic path. `doctor --fix`:
+
+- regenerates the sandbox's block from `openshell sandbox ssh-config` (fixing
+  stale `ProxyCommand` paths and old host-key directives), but only when the
+  existing block's route matches the snippet: a different ProxyCommand argv
+  (binary path excluded) or different HostName/Port/User is refused and the
+  file is left unchanged, because the exact alias can name a sandbox on
+  another gateway,
+- adds the `# sandboxctl-managed-sandbox: <name>` ownership marker, including
+  for a pre-2.x unmarked dotted alias when the live sandbox set proves no
+  colliding `<name>.<workspace>` sandbox exists on any configured gateway,
+- trusts the host key on first connect (`ssh -o StrictHostKeyChecking=accept-new`)
+  into the block's per-sandbox `UserKnownHostsFile`, then verifies the alias
+  with a strict probe against the effective SSH config, and
+- does **not** prune stale blocks automatically. The shared config spans
+  workspaces and gateways, so absence cannot be proven remotely; remove stale
+  blocks manually if needed. Automatic pruning is deferred to #367.
+- repairs **one named sandbox per invocation**. Fleet SSH repair is not
+  automated yet: run `sandboxctl doctor <name> --fix` for each sandbox. A
+  scoped fleet sweep is tracked in #368.
+
+An unmarked dotted alias is still refused when a colliding sandbox name
+exists; add the ownership marker manually in that case. See
+[SSH troubleshooting](../troubleshooting-ssh.md) for the full alias chain and
+manual fix steps.
 
 ## Remote MCP
 

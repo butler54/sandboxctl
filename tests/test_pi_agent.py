@@ -1510,7 +1510,10 @@ class TestPiPonytailConfig:
             patch("sandboxctl.create.setup_providers", return_value=[]),
             patch("sandboxctl.create.osh.ssh_alias_ambiguity", return_value=None),
             patch("sandboxctl.create.osh.sandbox_create", side_effect=fake_create),
-            patch("sandboxctl.create.osh.update_local_ssh_config"),
+            patch(
+                "sandboxctl.create.osh.update_local_ssh_config",
+                return_value=(True, ("openshell-test",), "Host openshell-test\n"),
+            ),
             patch("sandboxctl.create.osh.policy_set"),
             patch("sandboxctl.create.post_launch_setup"),
             patch("sandboxctl.create.clone_repos", return_value=[]),
@@ -2669,7 +2672,10 @@ class TestOpenDefaultMode:
             patch("sandboxctl.create.setup_providers", return_value=[]),
             patch("sandboxctl.create.osh.ssh_alias_ambiguity", return_value=None),
             patch("sandboxctl.create.osh.sandbox_create"),
-            patch("sandboxctl.create.osh.update_local_ssh_config"),
+            patch(
+                "sandboxctl.create.osh.update_local_ssh_config",
+                return_value=(True, ("openshell-test",), "Host openshell-test\n"),
+            ),
             patch("sandboxctl.create.osh.policy_set"),
             patch("sandboxctl.create.post_launch_setup"),
             patch("sandboxctl.create.clone_repos", return_value=[]),

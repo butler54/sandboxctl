@@ -379,6 +379,32 @@ class TestDiagnose:
             assert report.healthy is True
             assert report.recovery_action == "none"
 
+    def test_diagnose_passes_strict_ssh_to_the_probe(self) -> None:
+        """A pre-repair doctor diagnosis must verify, not pre-trust, the host key."""
+        with (
+            patch("sandboxctl.health.check_gateway_state", return_value=GatewayState.RUNNING),
+            patch("sandboxctl.health.check_compute_state", return_value=ComputeState.RUNNING),
+            patch("sandboxctl.health.check_gateway_api_state", return_value=GatewayApiState.RUNNING),
+            patch("sandboxctl.health.check_container_state", return_value=ContainerState.RUNNING),
+            patch("sandboxctl.health.check_ssh_connectivity", return_value=True) as mock_ssh,
+        ):
+            diagnose("test", strict_ssh=True)
+
+        mock_ssh.assert_called_once_with("test", strict=True)
+
+    def test_diagnose_default_probe_stays_permissive(self) -> None:
+        """open/health keep the historical permissive probe."""
+        with (
+            patch("sandboxctl.health.check_gateway_state", return_value=GatewayState.RUNNING),
+            patch("sandboxctl.health.check_compute_state", return_value=ComputeState.RUNNING),
+            patch("sandboxctl.health.check_gateway_api_state", return_value=GatewayApiState.RUNNING),
+            patch("sandboxctl.health.check_container_state", return_value=ContainerState.RUNNING),
+            patch("sandboxctl.health.check_ssh_connectivity", return_value=True) as mock_ssh,
+        ):
+            diagnose("test")
+
+        mock_ssh.assert_called_once_with("test", strict=False)
+
     def test_ssh_alias_ambiguity_is_reported_and_fatal(self) -> None:
         """diagnose records the ambiguity and never marks the sandbox healthy."""
         with (
@@ -611,6 +637,12 @@ class TestSshConnectivity:
         with patch("sandboxctl.health._run") as mock:
             mock.return_value = MagicMock(returncode=1, stdout="")
             assert resolve_ssh_host("test") is None
+
+    def test_check_ssh_connectivity_forwards_strict(self) -> None:
+        with patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-test.default") as mock_resolve:
+            assert check_ssh_connectivity("test", timeout=3, strict=True) is True
+
+        mock_resolve.assert_called_once_with("test", timeout=3, strict=True)
 
     def test_resolve_ssh_host_default_probe_is_permissive(self) -> None:
         """health/open keep the historical non-strict probe."""

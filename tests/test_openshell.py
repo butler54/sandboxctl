@@ -379,13 +379,13 @@ class TestUpdateLocalSshConfig:
         config_dir = tmp_path / ".config" / "openshell"
         config_dir.mkdir(parents=True)
         config_path = config_dir / "ssh_config"
-        config_path.write_text("Host openshell-test\n  HostName 127.0.0.1\n")
+        config_path.write_text("Host openshell-test\n  HostName 127.0.0.1\n  Port 22\n  User sandbox\n")
 
         with (
             patch("sandboxctl.openshell.sandbox_ssh_config") as mock_ssh_config,
             patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
         ):
-            mock_ssh_config.return_value = "Host openshell-test\n  HostName 127.0.0.1\n"
+            mock_ssh_config.return_value = "Host openshell-test\n  HostName 127.0.0.1\n  Port 22\n  User sandbox\n"
             update_local_ssh_config("test")
 
         assert config_path.read_text().count("openshell-test") == 1
@@ -412,13 +412,16 @@ class TestUpdateLocalSshConfig:
             "Host openshell-test\n"
             "  HostName 127.0.0.1\n"
             "  Port 2222\n"
+            "  User sandbox\n"
             "  StrictHostKeyChecking no\n"
             "\n"
             "# keep this comment for the next entry\n"
             "Host another\n"
             "  HostName 127.0.0.3\n"
         )
-        new_block = "Host openshell-test\n  HostName 127.0.0.1\n  Port 2222\n  StrictHostKeyChecking yes\n"
+        new_block = (
+            "Host openshell-test\n  HostName 127.0.0.1\n  Port 2222\n  User sandbox\n  StrictHostKeyChecking yes\n"
+        )
 
         with (
             patch("sandboxctl.openshell.sandbox_ssh_config", return_value=new_block),
@@ -447,12 +450,16 @@ class TestUpdateLocalSshConfig:
             "  # sandboxctl-managed-sandbox: test\n"
             "  HostName 127.0.0.1\n"
             "  Port 1111\n"
+            "  User sandbox\n"
             "  StrictHostKeyChecking no\n"
             "\n"
             "Host keepme\n"
             "  HostName 10.0.0.1\n"
         )
-        new_block = "Host openshell-test.default\n  HostName 127.0.0.1\n  Port 1111\n  StrictHostKeyChecking yes\n"
+        new_block = (
+            "Host openshell-test.default\n  HostName 127.0.0.1\n  Port 1111\n  User sandbox\n"
+            "  StrictHostKeyChecking yes\n"
+        )
 
         with (
             patch("sandboxctl.openshell.sandbox_ssh_config", return_value=new_block),
@@ -495,6 +502,7 @@ class TestUpdateLocalSshConfig:
             "Host openshell-foo\n"
             "  HostName 127.0.0.1\n"
             "  Port 1111\n"
+            "  User foo\n"
             "\n"
             "Host openshell-foo.bar\n"
             "  HostName 127.0.0.2\n"
@@ -504,7 +512,9 @@ class TestUpdateLocalSshConfig:
         with (
             patch(
                 "sandboxctl.openshell.sandbox_ssh_config",
-                return_value=("Host openshell-foo\n  HostName 127.0.0.1\n  Port 1111\n  StrictHostKeyChecking yes\n"),
+                return_value=(
+                    "Host openshell-foo\n  HostName 127.0.0.1\n  Port 1111\n  User foo\n  StrictHostKeyChecking yes\n"
+                ),
             ),
             patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
         ):
@@ -557,6 +567,7 @@ class TestUpdateLocalSshConfig:
                 f"  # sandboxctl-managed-sandbox: {owner}\n"
                 f"  HostName {hostname}\n"
                 "  Port 1111\n"
+                f"  User {owner}\n"
                 "\n"
                 "Host keepme\n"
                 "  HostName 10.0.0.1\n"
@@ -748,12 +759,16 @@ class TestUpdateLocalSshConfig:
         config_dir = tmp_path / ".config" / "openshell"
         config_dir.mkdir(parents=True)
         config_path = config_dir / "ssh_config"
-        config_path.write_text(f"{host_line}\n  HostName 127.0.0.1\n  Port 1111\n\nHost keepme\n  HostName 10.0.0.1\n")
+        config_path.write_text(
+            f"{host_line}\n  HostName 127.0.0.1\n  Port 1111\n  User test\n\nHost keepme\n  HostName 10.0.0.1\n"
+        )
 
         with (
             patch(
                 "sandboxctl.openshell.sandbox_ssh_config",
-                return_value=("Host openshell-test\n  HostName 127.0.0.1\n  Port 1111\n  StrictHostKeyChecking yes\n"),
+                return_value=(
+                    "Host openshell-test\n  HostName 127.0.0.1\n  Port 1111\n  User test\n  StrictHostKeyChecking yes\n"
+                ),
             ),
             patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
         ):
@@ -791,6 +806,7 @@ class TestUpdateLocalSshConfig:
             "  # sandboxctl-managed-sandbox: test\n"
             "  HostName 127.0.0.1\n"
             "  Port 1111\n"
+            "  User test\n"
             "\n"
             "Host keepme\n"
             "  HostName 10.0.0.1\n"
@@ -803,6 +819,7 @@ class TestUpdateLocalSshConfig:
                     "Host openshell-test openshell-test.default\n"
                     "  HostName 127.0.0.1\n"
                     "  Port 1111\n"
+                    "  User test\n"
                     "  StrictHostKeyChecking yes\n"
                 ),
             ),
@@ -1006,9 +1023,11 @@ class TestUpdateLocalSshConfigWithLiveNames:
     def test_attributes_unmarked_dotted_alias_when_no_collision(self, tmp_path: Path) -> None:
         config_path = self._write(
             tmp_path,
-            "Host openshell-foo.default\n  HostName 127.0.0.1\n  Port 2222\n",
+            "Host openshell-foo.default\n  HostName 127.0.0.1\n  Port 2222\n  User foo\n",
         )
-        snippet = "Host openshell-foo.default\n  HostName 127.0.0.1\n  Port 2222\n  StrictHostKeyChecking yes\n"
+        snippet = (
+            "Host openshell-foo.default\n  HostName 127.0.0.1\n  Port 2222\n  User foo\n  StrictHostKeyChecking yes\n"
+        )
         with (
             patch("sandboxctl.openshell.sandbox_ssh_config", return_value=snippet),
             patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
@@ -1039,7 +1058,7 @@ class TestUpdateLocalSshConfigWithLiveNames:
     def test_attributes_the_dotted_sandbox_side_when_no_collision(self, tmp_path: Path) -> None:
         config_path = self._write(
             tmp_path,
-            "Host openshell-foo.default\n  HostName 127.0.0.2\n  Port 2222\n",
+            "Host openshell-foo.default\n  HostName 127.0.0.2\n  Port 2222\n  User foo.default\n",
         )
         with (
             patch(
@@ -1079,9 +1098,10 @@ class TestUpdateLocalSshConfigWithLiveNames:
         """#365: with a complete live set, an old dotted block yields to the bare one."""
         config_path = self._write(
             tmp_path,
-            "Host openshell-foo.default\n  HostName 127.0.0.1\n  Port 2222\n\nHost keepme\n  HostName 10.0.0.1\n",
+            "Host openshell-foo.default\n  HostName 127.0.0.1\n  Port 2222\n  User foo\n"
+            "\nHost keepme\n  HostName 10.0.0.1\n",
         )
-        snippet = "Host openshell-foo\n  HostName 127.0.0.1\n  Port 2222\n  StrictHostKeyChecking yes\n"
+        snippet = "Host openshell-foo\n  HostName 127.0.0.1\n  Port 2222\n  User foo\n  StrictHostKeyChecking yes\n"
         with (
             patch("sandboxctl.openshell.sandbox_ssh_config", return_value=snippet),
             patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
@@ -1296,6 +1316,202 @@ class TestSshRouteConflictGuard:
         assert changed is False
         assert aliases == ()
         assert config_path.read_text() == original
+
+    def test_real_release_upgrade_relocates_binary_and_adds_known_hosts(self, tmp_path: Path) -> None:
+        """v0.1.10 → v0.1.11: same target, relocated binary, new pinning flag."""
+        original = (
+            "Host openshell-mybox.default\n"
+            "  # sandboxctl-managed-sandbox: mybox\n"
+            "  ProxyCommand /Users/old/.local/bin/openshell ssh-proxy "
+            "--gateway-name gw-a --name mybox --workspace default\n"
+            "  StrictHostKeyChecking no\n"
+        )
+        config_path = self._write(tmp_path, original)
+        snippet = (
+            "Host openshell-mybox.default\n"
+            "  ProxyCommand /opt/homebrew/bin/openshell ssh-proxy "
+            "--gateway-name gw-a --name mybox --workspace default "
+            "--known-hosts /home/test/.config/openshell/known_hosts/openshell/openshell-mybox.default\n"
+            "  StrictHostKeyChecking yes\n"
+        )
+
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            changed, aliases = apply_local_ssh_config("mybox", snippet)
+
+        assert changed is True
+        assert aliases == ("openshell-mybox.default",)
+        content = config_path.read_text()
+        assert "/opt/homebrew/bin/openshell" in content
+        assert "--known-hosts" in content
+        assert "StrictHostKeyChecking yes" in content
+
+    @pytest.mark.parametrize(
+        ("old_selector", "new_selector"),
+        [
+            ("--gateway-name gw-a", "--gateway-name gw-b"),
+            ("--gateway gw-a", "--gateway gw-b"),
+            ("--name mybox", "--name otherbox"),
+            ("--sandbox mybox", "--sandbox otherbox"),
+            ("--workspace default", "--workspace other"),
+            ("--session mybox", "--session otherbox"),
+        ],
+    )
+    def test_different_route_selector_is_refused(
+        self,
+        tmp_path: Path,
+        old_selector: str,
+        new_selector: str,
+    ) -> None:
+        original = (
+            "Host openshell-mybox.default\n"
+            "  # sandboxctl-managed-sandbox: mybox\n"
+            f"  ProxyCommand /usr/local/bin/openshell ssh-proxy {old_selector}\n"
+        )
+        config_path = self._write(tmp_path, original)
+        snippet = f"Host openshell-mybox.default\n  ProxyCommand /usr/local/bin/openshell ssh-proxy {new_selector}\n"
+
+        with (
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            pytest.warns(UserWarning, match="ProxyCommand route differs"),
+        ):
+            changed, aliases = apply_local_ssh_config("mybox", snippet)
+
+        assert changed is False
+        assert aliases == ()
+        assert config_path.read_text() == original
+
+    def test_equals_and_space_option_forms_are_the_same_route(self, tmp_path: Path) -> None:
+        original = (
+            "Host openshell-mybox.default\n"
+            "  # sandboxctl-managed-sandbox: mybox\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway-name gw-a --name=mybox\n"
+        )
+        config_path = self._write(tmp_path, original)
+        snippet = (
+            "Host openshell-mybox.default\n"
+            "  ProxyCommand /opt/homebrew/bin/openshell ssh-proxy --gateway-name=gw-a --name mybox\n"
+        )
+
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            changed, _aliases = apply_local_ssh_config("mybox", snippet)
+
+        assert changed is True
+        assert "--gateway-name=gw-a" in config_path.read_text()
+
+    def test_duplicate_proxycommand_with_different_gateways_fails_closed(self, tmp_path: Path) -> None:
+        """OpenSSH uses the first ProxyCommand; a conflicting duplicate is unprovable."""
+        original = (
+            "Host openshell-job.default\n"
+            "  # sandboxctl-managed-sandbox: job\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway gw-a --session job\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway gw-b --session job\n"
+        )
+        config_path = self._write(tmp_path, original)
+        snippet = (
+            "Host openshell-job.default\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway gw-a --session job\n"
+        )
+
+        with (
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            pytest.warns(UserWarning, match="cannot be compared"),
+        ):
+            changed, aliases = apply_local_ssh_config("job", snippet)
+
+        assert changed is False
+        assert aliases == ()
+        assert config_path.read_text() == original
+
+    def test_proxy_without_a_route_selector_fails_closed(self, tmp_path: Path) -> None:
+        """A proxy argv that names no target cannot prove the route is the same."""
+        original = (
+            "Host openshell-job.default\n"
+            "  # sandboxctl-managed-sandbox: job\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --known-hosts /tmp/kh\n"
+        )
+        config_path = self._write(tmp_path, original)
+        snippet = (
+            "Host openshell-job.default\n  ProxyCommand /opt/homebrew/bin/openshell ssh-proxy --known-hosts /tmp/kh2\n"
+        )
+
+        with (
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            pytest.warns(UserWarning, match="cannot be compared"),
+        ):
+            changed, aliases = apply_local_ssh_config("job", snippet)
+
+        assert changed is False
+        assert aliases == ()
+        assert config_path.read_text() == original
+
+    def test_proxy_to_direct_transition_is_refused(self, tmp_path: Path) -> None:
+        original = (
+            "Host openshell-job.default\n"
+            "  # sandboxctl-managed-sandbox: job\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --session job\n"
+        )
+        config_path = self._write(tmp_path, original)
+        snippet = "Host openshell-job.default\n  HostName 127.0.0.1\n  Port 2222\n  User sandbox\n"
+
+        with (
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            pytest.warns(UserWarning, match="proxy/direct transition"),
+        ):
+            changed, aliases = apply_local_ssh_config("job", snippet)
+
+        assert changed is False
+        assert aliases == ()
+        assert config_path.read_text() == original
+
+    @pytest.mark.parametrize("missing", ["HostName", "Port", "User"])
+    def test_direct_to_direct_missing_a_field_is_refused(self, tmp_path: Path, missing: str) -> None:
+        complete = {"HostName": "127.0.0.1", "Port": "2222", "User": "sandbox"}
+        original = "Host openshell-job.default\n  # sandboxctl-managed-sandbox: job\n" + "".join(
+            f"  {key} {value}\n" for key, value in complete.items()
+        )
+        config_path = self._write(tmp_path, original)
+        snippet = (
+            "Host openshell-job.default\n"
+            + "".join(f"  {key} {value}\n" for key, value in complete.items() if key != missing)
+            + "  StrictHostKeyChecking yes\n"
+        )
+
+        with (
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            pytest.warns(UserWarning, match="cannot be compared"),
+        ):
+            changed, aliases = apply_local_ssh_config("job", snippet)
+
+        assert changed is False
+        assert aliases == ()
+        assert config_path.read_text() == original
+
+    def test_direct_to_direct_with_equal_values_is_replaced(self, tmp_path: Path) -> None:
+        original = (
+            "Host openshell-job.default\n"
+            "  # sandboxctl-managed-sandbox: job\n"
+            "  HostName 127.0.0.1\n"
+            "  Port 2222\n"
+            "  User sandbox\n"
+            "  StrictHostKeyChecking no\n"
+        )
+        config_path = self._write(tmp_path, original)
+        snippet = (
+            "Host openshell-job.default\n"
+            "  HostName 127.0.0.1\n"
+            "  Port 2222\n"
+            "  User sandbox\n"
+            "  StrictHostKeyChecking yes\n"
+        )
+
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            changed, aliases = apply_local_ssh_config("job", snippet)
+
+        assert changed is True
+        assert aliases == ("openshell-job.default",)
+        content = config_path.read_text()
+        assert "StrictHostKeyChecking yes" in content
+        assert "StrictHostKeyChecking no" not in content
 
 
 class TestSshConfigLockFailure:
@@ -1551,6 +1767,78 @@ class TestSshSnippetPinsHostKey:
         block = "Host openshell-foo\n  HostName 10.0.0.1\n"
         with patch("sandboxctl.openshell.ssh_effective_settings", return_value=None):
             assert ssh_snippet_pins_host_key(block, "foo") is False
+
+    def test_proxy_known_hosts_pin_must_appear_in_effective_store(self) -> None:
+        """v0.1.11: the proxy's ``--known-hosts`` path must be the effective store."""
+        block = (
+            "Host openshell-foo\n"
+            "  StrictHostKeyChecking yes\n"
+            f"  ProxyCommand /opt/homebrew/bin/openshell ssh-proxy --session foo --known-hosts {self._MANAGED_STORE}\n"
+        )
+        settings = {
+            **self._PINNED,
+            # SSH always includes the default store first; the managed one must follow.
+            "userknownhostsfile": f"/home/test/.ssh/known_hosts {self._MANAGED_STORE}",
+        }
+        with patch("sandboxctl.openshell.ssh_effective_settings", return_value=settings):
+            assert ssh_snippet_pins_host_key(block, "foo") is True
+
+    def test_proxy_known_hosts_pin_accepts_equals_syntax(self) -> None:
+        block = (
+            "Host openshell-foo\n"
+            "  StrictHostKeyChecking yes\n"
+            f"  ProxyCommand /opt/homebrew/bin/openshell ssh-proxy --session foo --known-hosts={self._MANAGED_STORE}\n"
+        )
+        with patch(
+            "sandboxctl.openshell.ssh_effective_settings",
+            return_value={
+                **self._PINNED,
+                "userknownhostsfile": f"/home/test/.ssh/known_hosts {self._MANAGED_STORE}",
+            },
+        ):
+            assert ssh_snippet_pins_host_key(block, "foo") is True
+
+    def test_proxy_known_hosts_pin_missing_from_effective_store_fails(self) -> None:
+        block = (
+            "Host openshell-foo\n"
+            "  StrictHostKeyChecking yes\n"
+            f"  ProxyCommand /opt/homebrew/bin/openshell ssh-proxy --session foo --known-hosts {self._MANAGED_STORE}\n"
+        )
+        with patch(
+            "sandboxctl.openshell.ssh_effective_settings",
+            return_value={
+                **self._PINNED,
+                "userknownhostsfile": "/home/test/.ssh/known_hosts",
+            },
+        ):
+            assert ssh_snippet_pins_host_key(block, "foo") is False
+
+    def test_proxy_known_hosts_pin_mismatch_fails(self) -> None:
+        block = (
+            "Host openshell-foo\n"
+            "  StrictHostKeyChecking yes\n"
+            "  ProxyCommand /opt/homebrew/bin/openshell ssh-proxy --session foo "
+            "--known-hosts /home/test/.config/openshell/known_hosts/openshell/other\n"
+        )
+        with patch(
+            "sandboxctl.openshell.ssh_effective_settings",
+            return_value={
+                **self._PINNED,
+                "userknownhostsfile": f"/home/test/.ssh/known_hosts {self._MANAGED_STORE}",
+            },
+        ):
+            assert ssh_snippet_pins_host_key(block, "foo") is False
+
+    def test_default_then_managed_store_passes_without_a_proxy_pin(self) -> None:
+        block = "Host openshell-foo\n  HostName 10.0.0.1\n"
+        with patch(
+            "sandboxctl.openshell.ssh_effective_settings",
+            return_value={
+                **self._PINNED,
+                "userknownhostsfile": f"/home/test/.ssh/known_hosts {self._MANAGED_STORE}",
+            },
+        ):
+            assert ssh_snippet_pins_host_key(block, "foo") is True
 
     @pytest.mark.skipif(shutil.which("ssh") is None, reason="ssh is not installed")
     def test_real_ssh_g_output_pins_the_managed_store(self) -> None:

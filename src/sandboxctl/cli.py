@@ -1245,7 +1245,7 @@ def doctor(
             typer.echo("  No running sandboxes found.")
     else:
         for sname in sandbox_names:
-            report = health_diagnose(sname, auto_recover=not no_recover)
+            report = health_diagnose(sname, auto_recover=not no_recover, strict_ssh=True)
             symbol = "✓" if report.healthy else "✗"
             typer.echo(f"  {symbol} {sname}:")
             for detail in report.details:
@@ -1406,23 +1406,25 @@ def doctor(
                     typer.echo(f"  ! {sname}: no automated fix — run: sandboxctl mcp-auth {sname} {server}")
 
         typer.echo("\n--- Fix: Credential Injection ---")
-        # The SSH sweep inventory is complete for the union across gateways;
-        # when the display table was unreadable it is the best available
-        # target list, so credential/policy fixes still run instead of being
-        # silently skipped.
-        targets = sandbox_names or ssh_targets
-        if not targets:
+        # Credential and policy writes target sandboxes by name. When the
+        # display-table inventory is incomplete, the SSH repair targets are
+        # only a best-effort list, not verified sandbox identities, so those
+        # writes are skipped instead of touching a same-named sandbox.
+        if inventory_incomplete:
+            typer.echo("  ! Credential/policy fixes skipped: sandbox inventory incomplete.")
+        elif not sandbox_names:
             typer.echo("  No sandbox targets for --fix.")
-        for sname in targets:
-            typer.echo(f"\n  [{sname}]")
-            fix_results = fix_sandbox_credentials(sname, cfg)
-            for fr in fix_results:
-                symbol = "✓" if fr.success else "✗"
-                typer.echo(f"    {symbol} {fr.name}: {fr.details}")
-            typer.echo("    Policy reload:")
-            policy_result = fix_policy_drift(sname, cfg)
-            symbol = "✓" if policy_result.success else "✗"
-            typer.echo(f"    {symbol} {policy_result.name}: {policy_result.details}")
+        else:
+            for sname in sandbox_names:
+                typer.echo(f"\n  [{sname}]")
+                fix_results = fix_sandbox_credentials(sname, cfg)
+                for fr in fix_results:
+                    symbol = "✓" if fr.success else "✗"
+                    typer.echo(f"    {symbol} {fr.name}: {fr.details}")
+                typer.echo("    Policy reload:")
+                policy_result = fix_policy_drift(sname, cfg)
+                symbol = "✓" if policy_result.success else "✗"
+                typer.echo(f"    {symbol} {policy_result.name}: {policy_result.details}")
 
     # Section 6: Profile Readiness
     typer.echo("\n--- Profile Readiness ---")
@@ -1444,12 +1446,12 @@ def doctor(
         typer.echo(f"\nHost credentials: {len(failed)} check(s) failed.")
 
     # A failed display-table listing leaves --fix working from the SSH sweep
-    # inventory; some sandboxes may be missing, so the run is incomplete and
-    # must not report success.
+    # inventory; some sandboxes may be missing, credential/policy writes were
+    # skipped, and the run must not report success.
     if inventory_incomplete:
         typer.echo(
             "\nWARNING: could not list sandboxes; --fix results are incomplete "
-            "(credential and policy fixes used the inbound-SSH target inventory)."
+            "(credential and policy fixes were skipped)."
         )
         raise typer.Exit(1)
 

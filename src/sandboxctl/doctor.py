@@ -1470,7 +1470,19 @@ def fix_inbound_ssh(
     # against the snippet proves the alias resolves to the same host through
     # ~/.ssh/config (Include/order), and the strict probe proves the host key
     # verifies on that path.
-    compared = ("hostname", "port", "user", "proxycommand", "userknownhostsfile", "stricthostkeychecking")
+    compared = (
+        "hostname",
+        "port",
+        "user",
+        "proxycommand",
+        "userknownhostsfile",
+        "stricthostkeychecking",
+        "hostkeyalias",
+        "globalknownhostsfile",
+        "verifyhostkeydns",
+        "controlmaster",
+        "controlpath",
+    )
     snippet_settings = osh.ssh_effective_settings(verified_alias, config_block=snippet)
     effective_settings = osh.ssh_effective_settings(verified_alias)
     if (

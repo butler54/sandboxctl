@@ -1619,18 +1619,32 @@ def ssh_snippet_aliases(block: str, name: str | None = None) -> tuple[str, ...] 
 _STRICT_HOST_KEY_CHECKING_VALUES = frozenset({"yes", "true", "on", "accept-new"})
 
 
-def _pins_managed_known_hosts(value: str) -> bool:
+def _pins_managed_known_hosts(value: str, declared_path: str | None = None) -> bool:
     """Whether a ``UserKnownHostsFile`` value names an OpenShell store.
 
     Auto-trust is only meaningful when it writes to the per-sandbox store
     OpenShell manages. ``none``, ``/dev/null``, an empty value, and the default
     ``~/.ssh/known_hosts`` (which SSH always includes) all leave the "pinned"
     claim unprovable, so at least one entry must name the managed store.
+
+    When the snippet's ProxyCommand declares its own ``--known-hosts`` path,
+    that exact path is the pin and must appear in the effective entries: the
+    proxy and SSH must agree on the store or a key recorded by one is invisible
+    to the other.
     """
     entries = value.split()
     if not entries:
         return False
-    return any("openshell" in entry.lower() and "known_hosts" in entry.lower() for entry in entries)
+    rejected = {"none", "/dev/null", "", os.path.expanduser("~/.ssh/known_hosts")}
+    if declared_path is not None:
+        target = os.path.expanduser(declared_path)
+        if target in rejected:
+            return False
+        return any(os.path.expanduser(entry) == target for entry in entries)
+    return any(
+        "openshell" in entry.lower() and "known_hosts" in entry.lower() and os.path.expanduser(entry) not in rejected
+        for entry in entries
+    )
 
 
 def ssh_snippet_pins_host_key(block: str, name: str | None = None) -> bool:
@@ -1653,7 +1667,7 @@ def ssh_snippet_pins_host_key(block: str, name: str | None = None) -> bool:
         return False
     if settings.get("stricthostkeychecking", "").lower() not in _STRICT_HOST_KEY_CHECKING_VALUES:
         return False
-    return _pins_managed_known_hosts(settings.get("userknownhostsfile", ""))
+    return _pins_managed_known_hosts(settings.get("userknownhostsfile", ""), _proxy_known_hosts(block))
 
 
 @dataclass(frozen=True)
@@ -1813,6 +1827,15 @@ def _warn_ssh_config(message: str) -> None:
 #: Directives that identify the connection target when no ProxyCommand exists.
 _SSH_ROUTE_DIRECTIVES = ("hostname", "port", "user")
 
+#: ProxyCommand options that select what the proxy connects to. Everything
+#: else (the binary path, ``--known-hosts``, future pinning flags, ...) is not
+#: part of the route and must never make a legitimate migration look like a
+#: reroute.
+_PROXY_ROUTE_SELECTORS = frozenset({"--gateway-name", "--gateway", "--name", "--sandbox", "--workspace", "--session"})
+
+#: ProxyCommand options that name the managed known-hosts store.
+_PROXY_KNOWN_HOSTS_OPTIONS = frozenset({"--known-hosts", "--known-hosts-file"})
+
 
 def _unquote_ssh_value(value: str) -> str:
     """Strip one matching pair of surrounding quotes from a directive value."""
@@ -1821,11 +1844,14 @@ def _unquote_ssh_value(value: str) -> str:
     return value
 
 
-def _ssh_block_directives(block: str) -> dict[str, str]:
+def _ssh_block_directives(block: str) -> dict[str, str] | None:
     """Effective directives of one Host block, keyed lowercased.
 
-    OpenSSH resolves repeated directives last-value-wins, so the dict keeps
-    the last occurrence. The ``Host``/``Match`` line itself is not a directive.
+    OpenSSH resolves repeated directives first-value-wins, so the dict keeps
+    the first occurrence. A key repeated with two *different* values makes the
+    block uncomparable (None): text-level re-parsing could pick a different
+    route than SSH or the proxy actually uses, so callers must fail closed.
+    The ``Host``/``Match`` line itself is not a directive.
     """
     directives: dict[str, str] = {}
     for line in block.splitlines():
@@ -1839,17 +1865,25 @@ def _ssh_block_directives(block: str) -> dict[str, str]:
         value = match.group("value").strip()
         if not value or key in {"host", "match"}:
             continue
-        directives[key] = _unquote_ssh_value(value)
+        value = _unquote_ssh_value(value)
+        if key in directives:
+            if directives[key] != value:
+                return None
+            continue
+        directives[key] = value
     return directives
 
 
-def _proxy_command_route(value: str) -> tuple[str, ...] | None:
-    """The argv route of a ProxyCommand, with the binary path dropped.
+def _proxy_command_route(value: str) -> dict[str, str] | None:
+    """The route selectors of a ProxyCommand, with the binary path dropped.
 
     OpenShell relocates its binary between installs (``~/.local/bin`` vs a
-    Homebrew prefix), so the executable path legitimately changes while the
-    route — subcommand, gateway, session — does not. Returns None when the
-    command cannot be split, which callers treat as uncomparable.
+    Homebrew prefix) and adds unrelated options between releases (v0.1.11
+    appends ``--known-hosts`` for the same target), so neither the executable
+    path nor pinning flags define the route. Only the selectors that identify
+    the target do. Handles ``--opt value`` and ``--opt=value``. Returns None
+    when the command cannot be split or declares no selector, which callers
+    treat as uncomparable.
     """
     try:
         argv = shlex.split(value)
@@ -1857,7 +1891,55 @@ def _proxy_command_route(value: str) -> tuple[str, ...] | None:
         return None
     if not argv:
         return None
-    return tuple(argv[1:])
+    selectors: dict[str, str] = {}
+    index = 1
+    while index < len(argv):
+        token = argv[index]
+        key, has_equals, inline_value = token.partition("=")
+        if key not in _PROXY_ROUTE_SELECTORS:
+            index += 1
+            continue
+        if has_equals:
+            if not inline_value:
+                return None
+            selectors[key] = inline_value
+            index += 1
+            continue
+        if index + 1 >= len(argv):
+            return None
+        selectors[key] = argv[index + 1]
+        index += 2
+    return selectors or None
+
+
+def _proxy_known_hosts(block: str) -> str | None:
+    """The known-hosts store a snippet's ProxyCommand declares, if any.
+
+    OpenShell v0.1.11 passes ``--known-hosts <path>`` to ``ssh-proxy`` so the
+    proxy writes the sandbox key where SSH's effective ``UserKnownHostsFile``
+    can verify it. Returns None when the block has no ProxyCommand or the
+    proxy declares no such option.
+    """
+    directives = _ssh_block_directives(block)
+    if directives is None:
+        return None
+    value = directives.get("proxycommand")
+    if value is None:
+        return None
+    try:
+        argv = shlex.split(value)
+    except ValueError:
+        return None
+    for index, token in enumerate(argv):
+        key, has_equals, inline_value = token.partition("=")
+        if key not in _PROXY_KNOWN_HOSTS_OPTIONS:
+            continue
+        if has_equals:
+            return inline_value or None
+        if index + 1 >= len(argv):
+            return None
+        return argv[index + 1]
+    return None
 
 
 def _ssh_route_conflict(existing_block: str, new_block: str) -> str | None:
@@ -1865,33 +1947,41 @@ def _ssh_route_conflict(existing_block: str, new_block: str) -> str | None:
 
     An alias name is not a gateway target: ``openshell-job.default`` can be
     served by snippets fetched from different gateways, so the exact alias
-    must not silently switch routes. The ProxyCommand argv (without the
-    replaceable binary path) is the route when both blocks declare one;
-    otherwise HostName/Port/User must agree. Anything uncomparable fails
-    closed with a reason.
+    must not silently switch routes. When both blocks declare a ProxyCommand,
+    their route selectors must match (the binary path and pinning options are
+    not route). A proxy/direct transition is never replaceable. When neither
+    block declares a ProxyCommand, HostName/Port/User must all be present on
+    both sides and agree. Anything uncomparable fails closed with a reason.
     """
     existing = _ssh_block_directives(existing_block)
     new = _ssh_block_directives(new_block)
+    if existing is None or new is None:
+        return "the existing and new Host blocks cannot be compared"
     existing_proxy = existing.get("proxycommand")
     new_proxy = new.get("proxycommand")
-    if existing_proxy is not None and new_proxy is not None:
+    if existing_proxy is not None or new_proxy is not None:
+        if existing_proxy is None or new_proxy is None:
+            return "one block uses a ProxyCommand and the other connects directly (proxy/direct transition)"
         existing_route = _proxy_command_route(existing_proxy)
         new_route = _proxy_command_route(new_proxy)
         if existing_route is None or new_route is None:
             return "the existing and new ProxyCommand routes cannot be compared"
         if existing_route != new_route:
-            return (
-                "ProxyCommand route differs "
-                f"({' '.join(existing_route) or '<binary only>'} vs "
-                f"{' '.join(new_route) or '<binary only>'})"
-            )
+            return f"ProxyCommand route differs ({_format_route(existing_route)} vs {_format_route(new_route)})"
         return None
     for directive in _SSH_ROUTE_DIRECTIVES:
         existing_value = existing.get(directive)
         new_value = new.get(directive)
-        if existing_value is not None and new_value is not None and existing_value != new_value:
+        if existing_value is None or new_value is None:
+            return f"{directive.capitalize()} is missing from one of the blocks and cannot be compared"
+        if existing_value != new_value:
             return f"{directive.capitalize()} differs ({existing_value} vs {new_value})"
     return None
+
+
+def _format_route(route: dict[str, str]) -> str:
+    """Render route selectors deterministically for a refusal message."""
+    return " ".join(f"{key}={value}" for key, value in sorted(route.items()))
 
 
 @dataclass(frozen=True)

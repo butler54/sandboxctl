@@ -2405,6 +2405,50 @@ class TestInboundSsh:
         assert "~/.ssh/config Include/order" in result.details
         mock_strict.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "key",
+        ["hostkeyalias", "globalknownhostsfile", "verifyhostkeydns", "controlmaster", "controlpath"],
+    )
+    @pytest.mark.parametrize("variant", ["different", "missing"])
+    def test_fix_fails_when_an_additional_compared_key_is_shadowed(self, key: str, variant: str) -> None:
+        """Every effective route/multiplexing setting must match the snippet."""
+        base = {
+            "hostname": "127.0.0.1",
+            "port": "22",
+            "user": "test",
+            "proxycommand": "none",
+            "userknownhostsfile": "/home/test/.config/openshell/known_hosts/openshell/openshell-mybox",
+            "stricthostkeychecking": "true",
+        }
+        snippet_settings = {**base, key: "managed-value"}
+        effective_settings = {**base}
+        if variant == "different":
+            effective_settings[key] = "shadow-value"
+        with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=_PINNED_SNIPPET),
+            patch(
+                "sandboxctl.openshell.apply_local_ssh_config",
+                return_value=(True, ("openshell-mybox",)),
+            ),
+            patch("sandboxctl.openshell.ensure_ssh_keepalive"),
+            patch("sandboxctl.openshell.ssh_snippet_pins_host_key", return_value=True),
+            patch(
+                "sandboxctl.openshell.tofu_ssh_host_keys",
+                return_value=("openshell-mybox", "host key verified for openshell-mybox"),
+            ),
+            patch(
+                "sandboxctl.openshell.ssh_effective_settings",
+                side_effect=[snippet_settings, effective_settings],
+            ),
+            patch("sandboxctl.openshell.strict_probe_ssh_alias") as mock_strict,
+        ):
+            result = fix_inbound_ssh("mybox")
+
+        assert not result.success
+        assert "shadows the managed block" in result.details
+        assert "~/.ssh/config Include/order" in result.details
+        mock_strict.assert_not_called()
+
     def test_fix_fails_when_effective_settings_are_unavailable(self) -> None:
         with (
             patch("sandboxctl.openshell.sandbox_ssh_config", return_value=_PINNED_SNIPPET),
@@ -2543,6 +2587,7 @@ class TestInboundSsh:
             "  # sandboxctl-managed-sandbox: mybox\n"
             "  HostName 127.0.0.1\n"
             "  Port 2222\n"
+            "  User sandbox\n"
             "  StrictHostKeyChecking no\n"
             "\n"
             "Host unrelated\n"
@@ -2553,6 +2598,7 @@ class TestInboundSsh:
             "Host openshell-mybox.default\n"
             "  HostName 127.0.0.1\n"
             "  Port 2222\n"
+            "  User sandbox\n"
             "  StrictHostKeyChecking yes\n"
             "  UserKnownHostsFile ~/.config/openshell/known_hosts/openshell/openshell-mybox.default\n"
         )
@@ -2822,11 +2868,12 @@ class TestInboundSsh:
         assert result.exit_code == 1
         assert "Could not list sandboxes: gateway down" in result.output
         assert "--fix results are incomplete" in result.output
+        assert "Credential/policy fixes skipped: sandbox inventory incomplete." in result.output
         assert [fix_call.args[0] for fix_call in mock_fix.call_args_list] == ["box-a"]
         assert all(fix_call.kwargs["live_names"] == live for fix_call in mock_fix.call_args_list)
-        # Credential/policy fixes are no longer skipped for the SSH targets.
-        assert [call.args[0] for call in mock_creds.call_args_list] == ["box-a"]
-        assert [call.args[0] for call in mock_policy_fix.call_args_list] == ["box-a"]
+        # Credential/policy writes never use best-effort SSH fallback names.
+        mock_creds.assert_not_called()
+        mock_policy_fix.assert_not_called()
         assert "Stale SSH blocks are not pruned automatically" in result.output
 
     def test_doctor_cli_all_fix_with_zero_live_names_still_advises(self, tmp_path: Path) -> None:

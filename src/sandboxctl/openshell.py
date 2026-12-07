@@ -1619,13 +1619,16 @@ def ssh_snippet_aliases(block: str, name: str | None = None) -> tuple[str, ...] 
 _STRICT_HOST_KEY_CHECKING_VALUES = frozenset({"yes", "true", "on", "accept-new"})
 
 
-def _pins_managed_known_hosts(value: str, declared_path: str | None = None) -> bool:
-    """Whether a ``UserKnownHostsFile`` value names an OpenShell store.
+def _pins_managed_known_hosts(value: str, declared_path: str | None) -> bool:
+    """Whether the snippet's own proxy pin matches the effective SSH store.
 
-    Auto-trust is only meaningful when it writes to the per-sandbox store
-    OpenShell manages. ``none``, ``/dev/null``, an empty value, and the default
-    ``~/.ssh/known_hosts`` (which SSH always includes) all leave the "pinned"
-    claim unprovable.
+    Auto-trust is only meaningful when the proxy itself writes to a per-sandbox
+    store OpenShell manages *and* SSH verifies the key against that same store.
+    A snippet with no proxy ``--known-hosts`` pin proves neither half: SSH's
+    default ``~/.ssh/known_hosts`` is always included, so an effective value
+    that merely mentions a managed path (``default store managed store``) says
+    nothing about where the proxy writes. Such snippets are never trusted
+    automatically.
 
     When the snippet's ProxyCommand declares its own ``--known-hosts`` path,
     that exact path is the pin: the *single* effective ``UserKnownHostsFile``
@@ -1633,34 +1636,30 @@ def _pins_managed_known_hosts(value: str, declared_path: str | None = None) -> b
     is stripped). Splitting on whitespace would both reject a legitimate path
     containing spaces and accept a default store listed ahead of the managed
     one, so a value with multiple entries never matches.
-
-    Without a proxy pin, the single effective value must name an OpenShell
-    known-hosts store (contain both ``openshell`` and ``known_hosts``) and not
-    be one of the rejected defaults.
     """
+    if declared_path is None:
+        return False
     entry = os.path.expanduser(_unquote_ssh_value(value.strip()))
     rejected = {"none", "/dev/null", "", os.path.expanduser("~/.ssh/known_hosts")}
-    if declared_path is not None:
-        target = os.path.expanduser(_unquote_ssh_value(declared_path.strip()))
-        if target in rejected:
-            return False
-        return entry == target
-    if not entry or entry in rejected:
+    target = os.path.expanduser(_unquote_ssh_value(declared_path.strip()))
+    if target in rejected:
         return False
-    return "openshell" in entry.lower() and "known_hosts" in entry.lower()
+    return entry == target
 
 
 def ssh_snippet_pins_host_key(block: str, name: str | None = None) -> bool:
     """Whether a gateway snippet pins the sandbox identity on first connect.
 
     A snippet is only safe to trust automatically when its *effective* SSH
-    settings both ask SSH to verify the host key (``yes``/``true``/``on``/
-    ``accept-new``) and write the key to the managed OpenShell known-hosts
-    store. ``StrictHostKeyChecking no``, ``UserKnownHostsFile /dev/null``, and
-    the default ``~/.ssh/known_hosts`` all silently accept (or fail to pin) any
-    host, which would make the "verified" claim meaningless. The check runs
-    ``ssh -G`` against the snippet so quoted values and last-value-wins
-    directives are resolved exactly as SSH resolves them.
+    settings ask SSH to verify the host key (``yes``/``true``/``on``/
+    ``accept-new``) and its ProxyCommand declares an explicit
+    ``--known-hosts``/``--known-hosts-file`` pin that resolves to the single
+    effective ``UserKnownHostsFile`` store. ``StrictHostKeyChecking no``,
+    ``UserKnownHostsFile /dev/null``, the default ``~/.ssh/known_hosts``, and a
+    snippet with no proxy pin all leave the managed store unprovable, which
+    would make the "verified" claim meaningless. The check runs ``ssh -G``
+    against the snippet so quoted values and last-value-wins directives are
+    resolved exactly as SSH resolves them.
     """
     aliases = ssh_snippet_aliases(block, name)
     if not aliases:
@@ -1830,14 +1829,18 @@ def _warn_ssh_config(message: str) -> None:
 #: Directives that identify the connection target when no ProxyCommand exists.
 _SSH_ROUTE_DIRECTIVES = ("hostname", "port", "user")
 
+#: ProxyCommand options that name the sandbox being proxied.
+_PROXY_NAME_SELECTORS = frozenset({"--name", "--sandbox"})
+
+#: ProxyCommand options that select the gateway/workspace/session scope.
+_PROXY_SCOPE_SELECTORS = frozenset({"--gateway-name", "--gateway", "--server", "--workspace", "--session"})
+
 #: ProxyCommand options that select what the proxy connects to. Everything
 #: else (the binary path, ``--known-hosts``, future pinning flags, ...) is not
 #: part of the route and must never make a legitimate migration look like a
 #: reroute. OpenShell v0.1.11 also emits ``--server URL`` for direct gateway
 #: endpoints, which selects a different target just like ``--gateway``.
-_PROXY_ROUTE_SELECTORS = frozenset(
-    {"--gateway-name", "--gateway", "--name", "--sandbox", "--workspace", "--session", "--server"}
-)
+_PROXY_ROUTE_SELECTORS = _PROXY_NAME_SELECTORS | _PROXY_SCOPE_SELECTORS
 
 #: ProxyCommand options that name the managed known-hosts store.
 _PROXY_KNOWN_HOSTS_OPTIONS = frozenset({"--known-hosts", "--known-hosts-file"})
@@ -1889,11 +1892,19 @@ def _proxy_command_route(value: str) -> dict[str, str] | None:
     path nor pinning flags define the route. Only the selectors that identify
     the target do. Handles ``--opt value`` and ``--opt=value``.
 
-    The command must be an OpenShell ``ssh-proxy`` invocation: the binary
-    basename contains ``openshell`` and the next token is ``ssh-proxy``. Any
+    The command must be an OpenShell ``ssh-proxy`` invocation: the executable
+    basename must be exactly ``openshell`` (an unrelated ``not-openshell``
+    executable is uncomparable) and the next token must be ``ssh-proxy``. Any
     option other than a known route selector or pinning flag makes the command
     uncomparable (None), because it could select a target this parser does not
-    understand. A command with no route selector is uncomparable too.
+    understand.
+
+    A complete target needs at least one name selector (``--name``/
+    ``--sandbox``) *and* at least one scope selector (``--gateway-name``/
+    ``--gateway``/``--server``/``--workspace``/``--session``); a command with
+    only one half is uncomparable. A selector repeated with a different value
+    (``--gateway-name a --gateway-name b``) is also uncomparable: last-wins
+    could compare a route the proxy does not use.
     """
     try:
         argv = shlex.split(value)
@@ -1901,7 +1912,7 @@ def _proxy_command_route(value: str) -> dict[str, str] | None:
         return None
     if len(argv) < 2:
         return None
-    if "openshell" not in os.path.basename(argv[0]).lower() or argv[1] != "ssh-proxy":
+    if os.path.basename(argv[0]).lower() != "openshell" or argv[1] != "ssh-proxy":
         return None
     selectors: dict[str, str] = {}
     index = 2
@@ -1912,13 +1923,16 @@ def _proxy_command_route(value: str) -> dict[str, str] | None:
             if has_equals:
                 if not inline_value:
                     return None
-                selectors[key] = inline_value
+                option_value = inline_value
                 index += 1
-                continue
-            if index + 1 >= len(argv):
+            else:
+                if index + 1 >= len(argv):
+                    return None
+                option_value = argv[index + 1]
+                index += 2
+            if selectors.get(key, option_value) != option_value:
                 return None
-            selectors[key] = argv[index + 1]
-            index += 2
+            selectors[key] = option_value
             continue
         if key in _PROXY_KNOWN_HOSTS_OPTIONS:
             # Pinning flags may name the managed store but never the route.
@@ -1932,7 +1946,11 @@ def _proxy_command_route(value: str) -> dict[str, str] | None:
         # Unknown option or positional token: fail closed rather than silently
         # dropping part of the target.
         return None
-    return selectors or None
+    if not _PROXY_NAME_SELECTORS & selectors.keys():
+        return None
+    if not _PROXY_SCOPE_SELECTORS & selectors.keys():
+        return None
+    return selectors
 
 
 def _proxy_known_hosts(block: str) -> str | None:

@@ -1356,6 +1356,7 @@ def doctor(
     # Section 5: --fix mode
     if fix:
         ssh_targets: list[tuple[str | None, str]] = []
+        ambiguous_ssh_names: set[str] = set()
         if name or all_sandboxes:
             from sandboxctl.doctor import fix_inbound_ssh, live_sandbox_names, repair_targets
 
@@ -1370,14 +1371,21 @@ def doctor(
                 # Repair only what each gateway lists in the scope its snippet
                 # is rendered in (the active/default workspace); a name found
                 # only in another workspace cannot be fetched or attributed by
-                # name alone.
-                ssh_targets = repair_targets(cfg)
+                # name alone. A name listed by more than one gateway is
+                # excluded before any write: its alias cannot be attributed,
+                # so repairing either one could claim it for the wrong gateway.
+                ssh_targets = repair_targets(cfg, excluded=ambiguous_ssh_names)
 
             typer.echo("\n--- Fix: Inbound SSH ---")
             if live_names is None:
                 typer.echo(
                     "  ! Could not read every configured gateway's sandbox list; legacy dotted "
                     "aliases will not be auto-attributed and repair targets may be incomplete."
+                )
+            if ambiguous_ssh_names:
+                typer.echo(
+                    "  i Skipped SSH repair for sandbox(es) listed by more than one gateway "
+                    f"(alias scope is ambiguous): {', '.join(sorted(ambiguous_ssh_names))}"
                 )
             if all_sandboxes and live_names is not None:
                 repaired_names = {sname for _gateway, sname in ssh_targets}

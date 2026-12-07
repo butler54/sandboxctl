@@ -1238,13 +1238,13 @@ class TestSshRouteConflictGuard:
         original = (
             "Host openshell-job.default\n"
             "  # sandboxctl-managed-sandbox: job\n"
-            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway gw-a --session job\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway gw-a --name job --session job\n"
             "  StrictHostKeyChecking yes\n"
         )
         config_path = self._write(tmp_path, original)
         snippet = (
             "Host openshell-job.default\n"
-            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway gw-b --session job\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway gw-b --name job --session job\n"
             "  StrictHostKeyChecking yes\n"
         )
 
@@ -1263,13 +1263,13 @@ class TestSshRouteConflictGuard:
         original = (
             "Host openshell-job.default\n"
             "  # sandboxctl-managed-sandbox: job\n"
-            "  ProxyCommand /Users/old/.local/bin/openshell ssh-proxy --session job\n"
+            "  ProxyCommand /Users/old/.local/bin/openshell ssh-proxy --gateway gw-a --name job\n"
             "  StrictHostKeyChecking no\n"
         )
         config_path = self._write(tmp_path, original)
         snippet = (
             "Host openshell-job.default\n"
-            "  ProxyCommand /opt/homebrew/bin/openshell ssh-proxy --session job\n"
+            "  ProxyCommand /opt/homebrew/bin/openshell ssh-proxy --gateway gw-a --name job\n"
             "  StrictHostKeyChecking yes\n"
         )
 
@@ -1348,12 +1348,21 @@ class TestSshRouteConflictGuard:
     @pytest.mark.parametrize(
         ("old_selector", "new_selector"),
         [
-            ("--gateway-name gw-a", "--gateway-name gw-b"),
-            ("--gateway gw-a", "--gateway gw-b"),
-            ("--name mybox", "--name otherbox"),
-            ("--sandbox mybox", "--sandbox otherbox"),
-            ("--workspace default", "--workspace other"),
-            ("--session mybox", "--session otherbox"),
+            (
+                "--gateway-name gw-a --name mybox",
+                "--gateway-name gw-b --name mybox",
+            ),
+            ("--gateway gw-a --name mybox", "--gateway gw-b --name mybox"),
+            ("--gateway gw-a --name mybox", "--gateway gw-a --name otherbox"),
+            ("--gateway gw-a --sandbox mybox", "--gateway gw-a --sandbox otherbox"),
+            (
+                "--gateway gw-a --name mybox --workspace default",
+                "--gateway gw-a --name mybox --workspace other",
+            ),
+            (
+                "--gateway gw-a --name mybox --session mybox",
+                "--gateway gw-a --name mybox --session otherbox",
+            ),
         ],
     )
     def test_different_route_selector_is_refused(
@@ -1385,12 +1394,14 @@ class TestSshRouteConflictGuard:
         original = (
             "Host openshell-job.default\n"
             "  # sandboxctl-managed-sandbox: job\n"
-            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw-a.example:8443 --session job\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw-a.example:8443 "
+            "--name job --session job\n"
         )
         config_path = self._write(tmp_path, original)
         snippet = (
             "Host openshell-job.default\n"
-            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw-b.example:8443 --session job\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw-b.example:8443 "
+            "--name job --session job\n"
         )
 
         with (
@@ -1407,12 +1418,14 @@ class TestSshRouteConflictGuard:
         original = (
             "Host openshell-job.default\n"
             "  # sandboxctl-managed-sandbox: job\n"
-            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw.example:8443 --session job\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw.example:8443 "
+            "--name job --session job\n"
         )
         config_path = self._write(tmp_path, original)
         snippet = (
             "Host openshell-job.default\n"
-            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw.example:8443 --session job "
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw.example:8443 "
+            "--name job --session job "
             "--known-hosts /home/test/.config/openshell/known_hosts/openshell/openshell-job.default\n"
         )
 
@@ -1428,12 +1441,14 @@ class TestSshRouteConflictGuard:
         original = (
             "Host openshell-job.default\n"
             "  # sandboxctl-managed-sandbox: job\n"
-            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw-a --session job\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw-a "
+            "--name job --session job\n"
         )
         config_path = self._write(tmp_path, original)
         snippet = (
             "Host openshell-job.default\n"
-            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw-a --session job --endpoint other\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw-a "
+            "--name job --session job --endpoint other\n"
         )
 
         with (
@@ -1449,8 +1464,9 @@ class TestSshRouteConflictGuard:
     @pytest.mark.parametrize(
         "proxy",
         [
-            "/usr/local/bin/proxy ssh-proxy --server https://gw-a --session job",
-            "/usr/local/bin/openshell tunnel --server https://gw-a --session job",
+            "/usr/local/bin/proxy ssh-proxy --server https://gw-a --name job --session job",
+            "/usr/local/bin/not-openshell ssh-proxy --server https://gw-a --name job --session job",
+            "/usr/local/bin/openshell tunnel --server https://gw-a --name job --session job",
         ],
     )
     def test_non_openshell_ssh_proxy_fails_closed(self, tmp_path: Path, proxy: str) -> None:
@@ -1458,7 +1474,8 @@ class TestSshRouteConflictGuard:
         config_path = self._write(tmp_path, original)
         snippet = (
             "Host openshell-job.default\n"
-            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw-a --session job\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw-a "
+            "--name job --session job\n"
         )
 
         with (
@@ -1470,6 +1487,58 @@ class TestSshRouteConflictGuard:
         assert changed is False
         assert aliases == ()
         assert config_path.read_text() == original
+
+    @pytest.mark.parametrize(
+        "proxy",
+        [
+            # The same selector twice with different values is not last-wins
+            # comparable: the proxy's effective target is unprovable.
+            "/usr/local/bin/openshell ssh-proxy --gateway-name gw-a --gateway-name gw-b --name job",
+            # Scope without a name cannot identify the sandbox.
+            "/usr/local/bin/openshell ssh-proxy --gateway-name gw-a --workspace default",
+            # A name without a scope cannot identify the gateway/workspace.
+            "/usr/local/bin/openshell ssh-proxy --name job",
+            "/usr/local/bin/openshell ssh-proxy --sandbox job",
+        ],
+    )
+    def test_incomplete_or_conflicting_route_fails_closed(self, tmp_path: Path, proxy: str) -> None:
+        original = f"Host openshell-job.default\n  # sandboxctl-managed-sandbox: job\n  ProxyCommand {proxy}\n"
+        config_path = self._write(tmp_path, original)
+        snippet = (
+            "Host openshell-job.default\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway-name gw-a --name job\n"
+        )
+
+        with (
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            pytest.warns(UserWarning, match="cannot be compared"),
+        ):
+            changed, aliases = apply_local_ssh_config("job", snippet)
+
+        assert changed is False
+        assert aliases == ()
+        assert config_path.read_text() == original
+
+    def test_server_name_and_workspace_is_a_complete_comparable_route(self, tmp_path: Path) -> None:
+        original = (
+            "Host openshell-job.default\n"
+            "  # sandboxctl-managed-sandbox: job\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --server https://gw.example:8443 "
+            "--name job --workspace default\n"
+        )
+        config_path = self._write(tmp_path, original)
+        snippet = (
+            "Host openshell-job.default\n"
+            "  ProxyCommand /opt/homebrew/bin/openshell ssh-proxy --server https://gw.example:8443 "
+            "--name job --workspace default\n"
+        )
+
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            changed, aliases = apply_local_ssh_config("job", snippet)
+
+        assert changed is True
+        assert aliases == ("openshell-job.default",)
+        assert "/opt/homebrew/bin/openshell" in config_path.read_text()
 
     def test_equals_and_space_option_forms_are_the_same_route(self, tmp_path: Path) -> None:
         original = (
@@ -1803,6 +1872,8 @@ class TestSshSnippetPinsHostKey:
             "Host openshell-foo\n"
             f"  StrictHostKeyChecking {strict}\n"
             "  UserKnownHostsFile ~/.config/openshell/known_hosts/openshell/openshell-foo\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway gw-a --name foo "
+            f"--known-hosts {self._MANAGED_STORE}\n"
         )
         settings = {**self._PINNED, "stricthostkeychecking": strict.lower()}
         with patch("sandboxctl.openshell.ssh_effective_settings", return_value=settings):
@@ -1941,7 +2012,13 @@ class TestSshSnippetPinsHostKey:
         ):
             assert ssh_snippet_pins_host_key(block, "foo") is False
 
-    def test_default_then_managed_store_passes_without_a_proxy_pin(self) -> None:
+    def test_no_proxy_pin_is_rejected_even_with_a_managed_effective_store(self) -> None:
+        """The default store is always included, so a managed path proves nothing.
+
+        Without an explicit proxy ``--known-hosts`` pin, auto-trust would
+        accept a host key SSH read from ``~/.ssh/known_hosts`` (or a stale
+        entry), so the fallback must refuse rather than guess.
+        """
         block = "Host openshell-foo\n  HostName 10.0.0.1\n"
         with patch(
             "sandboxctl.openshell.ssh_effective_settings",
@@ -1950,15 +2027,30 @@ class TestSshSnippetPinsHostKey:
                 "userknownhostsfile": f"/home/test/.ssh/known_hosts {self._MANAGED_STORE}",
             },
         ):
-            assert ssh_snippet_pins_host_key(block, "foo") is True
+            assert ssh_snippet_pins_host_key(block, "foo") is False
+
+    def test_proxy_without_a_known_hosts_pin_is_rejected(self) -> None:
+        block = (
+            "Host openshell-foo\n"
+            "  StrictHostKeyChecking yes\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway gw-a --name foo\n"
+        )
+        with patch(
+            "sandboxctl.openshell.ssh_effective_settings",
+            return_value={**self._PINNED, "userknownhostsfile": self._MANAGED_STORE},
+        ):
+            assert ssh_snippet_pins_host_key(block, "foo") is False
 
     @pytest.mark.skipif(shutil.which("ssh") is None, reason="ssh is not installed")
     def test_real_ssh_g_output_pins_the_managed_store(self) -> None:
         """Regression: real ``ssh -G`` prints ``true`` for ``StrictHostKeyChecking yes``."""
+        managed = "~/.config/openshell/known_hosts/openshell/openshell-test"
         block = (
             "Host openshell-test\n"
             "  StrictHostKeyChecking yes\n"
-            "  UserKnownHostsFile ~/.config/openshell/known_hosts/openshell/openshell-test\n"
+            f"  UserKnownHostsFile {managed}\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway gw-a --name test "
+            f"--known-hosts {managed}\n"
         )
         asserts = ssh_snippet_pins_host_key(block, "test")
         assert asserts is True
@@ -1972,6 +2064,17 @@ class TestSshSnippetPinsHostKey:
     @pytest.mark.skipif(shutil.which("ssh") is None, reason="ssh is not installed")
     def test_real_ssh_g_default_store_is_not_pinned(self) -> None:
         block = "Host openshell-test\n  StrictHostKeyChecking yes\n  UserKnownHostsFile ~/.ssh/known_hosts\n"
+        assert ssh_snippet_pins_host_key(block, "test") is False
+
+    @pytest.mark.skipif(shutil.which("ssh") is None, reason="ssh is not installed")
+    def test_real_ssh_g_default_then_managed_store_without_a_pin_is_rejected(self) -> None:
+        """A default entry ahead of a managed path must not authorize TOFU."""
+        block = (
+            "Host openshell-test\n"
+            "  StrictHostKeyChecking yes\n"
+            "  UserKnownHostsFile ~/.ssh/known_hosts "
+            "~/.config/openshell/known_hosts/openshell/openshell-test\n"
+        )
         assert ssh_snippet_pins_host_key(block, "test") is False
 
 

@@ -54,9 +54,13 @@ def _strip_ansi(text: str) -> str:
 
 runner = CliRunner()
 
+_MANAGED_KH = "/home/test/.config/openshell/known_hosts/openshell/openshell-mybox"
+
 _PINNED_SNIPPET = (
     "Host openshell-mybox\n"
     "  HostName 127.0.0.1\n"
+    "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway gw-a --name mybox "
+    f"--known-hosts {_MANAGED_KH}\n"
     "  StrictHostKeyChecking yes\n"
     "  UserKnownHostsFile ~/.config/openshell/known_hosts/openshell/openshell-mybox\n"
 )
@@ -2601,6 +2605,7 @@ class TestInboundSsh:
             "  HostName 127.0.0.1\n"
             "  Port 2222\n"
             "  User sandbox\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway gw-a --name mybox\n"
             "  StrictHostKeyChecking no\n"
             "\n"
             "Host unrelated\n"
@@ -2612,6 +2617,8 @@ class TestInboundSsh:
             "  HostName 127.0.0.1\n"
             "  Port 2222\n"
             "  User sandbox\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway gw-a --name mybox "
+            f"--known-hosts {_MANAGED_KH}\n"
             "  StrictHostKeyChecking yes\n"
             "  UserKnownHostsFile ~/.config/openshell/known_hosts/openshell/openshell-mybox.default\n"
         )
@@ -2644,14 +2651,16 @@ class TestInboundSsh:
         original_block = (
             "Host openshell-mybox.default\n"
             "  # sandboxctl-managed-sandbox: mybox\n"
-            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway gw-a --session mybox\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway gw-a --name mybox "
+            f"--known-hosts {_MANAGED_KH}\n"
             "  StrictHostKeyChecking yes\n"
             "  UserKnownHostsFile ~/.config/openshell/known_hosts/openshell/openshell-mybox.default\n"
         )
         config_path.write_text(original_block)
         snippet = (
             "Host openshell-mybox.default\n"
-            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway gw-b --session mybox\n"
+            "  ProxyCommand /usr/local/bin/openshell ssh-proxy --gateway gw-b --name mybox "
+            f"--known-hosts {_MANAGED_KH}\n"
             "  StrictHostKeyChecking yes\n"
             "  UserKnownHostsFile ~/.config/openshell/known_hosts/openshell/openshell-mybox.default\n"
         )
@@ -2679,7 +2688,7 @@ class TestInboundSsh:
             "Host openshell-mybox.default\n"
             "  HostName 127.0.0.1\n"
             "  Port 2222\n"
-            "  ProxyCommand /Users/old/.local/bin/openshell ssh-proxy --session mybox\n"
+            "  ProxyCommand /Users/old/.local/bin/openshell ssh-proxy --gateway gw-a --name mybox\n"
             "  StrictHostKeyChecking no\n"
             "  UserKnownHostsFile /dev/null\n"
         )
@@ -2687,7 +2696,8 @@ class TestInboundSsh:
             "Host openshell-mybox.default\n"
             "  HostName 127.0.0.1\n"
             "  Port 2222\n"
-            "  ProxyCommand /opt/homebrew/bin/openshell ssh-proxy --session mybox\n"
+            "  ProxyCommand /opt/homebrew/bin/openshell ssh-proxy --gateway gw-a --name mybox "
+            f"--known-hosts {_MANAGED_KH}\n"
             "  StrictHostKeyChecking yes\n"
             "  UserKnownHostsFile ~/.config/openshell/known_hosts/openshell/openshell-mybox.default\n"
         )
@@ -2808,6 +2818,47 @@ class TestInboundSsh:
             patch("sandboxctl.openshell.sandbox_names", return_value=["box-a"]),
         ):
             assert repair_targets(MagicMock()) == [(None, "box-a")]
+
+    @pytest.mark.parametrize(
+        "listings",
+        [
+            [["job", "unique"], ["job"]],
+            [["job"], ["job", "unique"]],
+        ],
+    )
+    def test_repair_targets_exclude_names_claimed_by_multiple_gateways(
+        self,
+        listings: list[list[str]],
+    ) -> None:
+        """A duplicate name is excluded before either gateway can claim its alias."""
+        excluded: set[str] = set()
+        with (
+            patch("sandboxctl.gateways.gateway_targets", return_value=[None, "gw2"]),
+            patch("sandboxctl.openshell.sandbox_names", side_effect=listings),
+        ):
+            targets = repair_targets(MagicMock(), excluded=excluded)
+
+        expected_gateway = None if "unique" in listings[0] else "gw2"
+        assert targets == [(expected_gateway, "unique")]
+        assert excluded == {"job"}
+        assert "job" not in {name for _gateway, name in targets}
+
+    def test_repair_targets_exclude_a_name_listed_by_each_gateway(self) -> None:
+        """Every pair for a duplicated name is dropped, leaving nothing to write."""
+        excluded: set[str] = set()
+        with (
+            patch("sandboxctl.gateways.gateway_targets", return_value=[None, "gw2"]),
+            patch("sandboxctl.openshell.sandbox_names", side_effect=[["job"], ["job"]]),
+        ):
+            assert repair_targets(MagicMock(), excluded=excluded) == []
+        assert excluded == {"job"}
+
+    def test_repair_targets_excluded_is_optional(self) -> None:
+        with (
+            patch("sandboxctl.gateways.gateway_targets", return_value=[None, "gw2"]),
+            patch("sandboxctl.openshell.sandbox_names", side_effect=[["job"], ["job"]]),
+        ):
+            assert repair_targets(MagicMock()) == []
 
     def test_live_sandbox_names_unions_gateways(self) -> None:
         with (
@@ -3013,6 +3064,48 @@ class TestInboundSsh:
         assert "Skipped SSH repair" in result.output
         assert "other-workspace-box" in result.output
         assert "Stale SSH blocks are not pruned automatically" in result.output
+
+    @pytest.mark.parametrize(
+        "listings",
+        [
+            [["job", "unique"], ["job"]],
+            [["job"], ["job", "unique"]],
+        ],
+    )
+    def test_doctor_cli_all_fix_skips_ambiguous_fleet_targets(
+        self,
+        tmp_path: Path,
+        listings: list[list[str]],
+    ) -> None:
+        """A name on two gateways is never repaired (either gateway order)."""
+        with (
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
+            patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
+            patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
+            patch("sandboxctl.openshell.sandbox_list", return_value=[]),
+            patch("sandboxctl.gateways.gateway_targets", return_value=[None, "gw2"]),
+            patch(
+                "sandboxctl.openshell.sandbox_names",
+                side_effect=listings,
+            ),
+            patch("sandboxctl.doctor.fix_sandbox_credentials", return_value=[]),
+            patch(
+                "sandboxctl.doctor.fix_policy_drift",
+                return_value=FixResult(success=True, name="policy", details="ok"),
+            ),
+            patch(
+                "sandboxctl.doctor.fix_inbound_ssh",
+                return_value=FixResult(success=True, name="Inbound SSH", details="ok"),
+            ) as mock_fix,
+            patch("sandboxctl.doctor.live_sandbox_names", return_value=None),
+        ):
+            result = runner.invoke(app, ["doctor", "--all", "--fix"])
+
+        assert result.exit_code == 0
+        assert "Skipped SSH repair for sandbox(es) listed by more than one gateway" in result.output
+        assert "job" in result.output
+        assert [fix_call.args[0] for fix_call in mock_fix.call_args_list] == ["unique"]
+        assert all(fix_call.args[0] != "job" for fix_call in mock_fix.call_args_list)
 
     def test_doctor_cli_all_fix_falls_back_when_inventory_is_incomplete(self, tmp_path: Path) -> None:
         """Admin-denied ``--all-workspaces`` repairs a best-effort subset."""

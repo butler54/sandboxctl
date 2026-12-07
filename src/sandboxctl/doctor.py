@@ -1410,7 +1410,11 @@ def live_sandbox_names(config: SandboxctlConfig) -> frozenset[str] | None:
     return frozenset(counts)
 
 
-def repair_targets(config: SandboxctlConfig) -> list[tuple[str | None, str]]:
+def repair_targets(
+    config: SandboxctlConfig,
+    *,
+    excluded: set[str] | None = None,
+) -> list[tuple[str | None, str]]:
     """Gateway-scoped sandbox targets for the fleet SSH repair sweep.
 
     A gateway snippet is rendered in the gateway's active/default workspace,
@@ -1419,6 +1423,13 @@ def repair_targets(config: SandboxctlConfig) -> list[tuple[str | None, str]]:
     block matches, the route guard would never run. Each pair is
     ``(gateway_target, sandbox_name)`` exactly as listed in the scope used to
     fetch that snippet.
+
+    A name reported by more than one gateway is excluded entirely: its
+    ``openshell-<name>`` alias cannot be attributed to a single route, and
+    repairing the first one would claim the alias before the route guard could
+    reject the second. (A name repeated inside one gateway's listing collapses
+    to one deduped pair and stays repairable there.) Excluded names are added
+    to ``excluded`` when supplied so the caller can report the skip.
 
     Unreachable gateways and subprocess failures are skipped; the caller keeps
     the per-gateway best-effort inventory and must not treat it as a complete
@@ -1439,7 +1450,14 @@ def repair_targets(config: SandboxctlConfig) -> list[tuple[str | None, str]]:
                 continue
             seen.add(pair)
             targets.append(pair)
-    return targets
+
+    counts: dict[str, int] = {}
+    for _target, name in targets:
+        counts[name] = counts.get(name, 0) + 1
+    ambiguous = {name for name, count in counts.items() if count > 1}
+    if ambiguous and excluded is not None:
+        excluded.update(ambiguous)
+    return [pair for pair in targets if pair[1] not in ambiguous]
 
 
 def fix_inbound_ssh(

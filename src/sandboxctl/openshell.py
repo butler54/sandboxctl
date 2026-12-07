@@ -77,9 +77,9 @@ class SshAliasAmbiguityError(SandboxError):
         super().__init__(
             f"SSH alias for sandbox '{name}' is ambiguous: {reason}.\n"
             "  Refusing to use it because it may connect to a different sandbox.\n"
-            f"  Fix: edit ~/.config/openshell/ssh_config and remove the ambiguous Host block, "
-            "or add a '# sandboxctl-managed-sandbox: <name>' ownership marker to claim it "
-            f"(see 'openshell sandbox ssh-config {name}').\n"
+            f"  Fix: run 'sandboxctl doctor {name} --fix' (migrates pre-2.x blocks and adds the "
+            "'# sandboxctl-managed-sandbox: <name>' ownership marker when no colliding sandbox exists), "
+            "or edit ~/.config/openshell/ssh_config manually.\n"
             "  Alternatively, connect with an explicit SSH alias of your own."
         )
 
@@ -1005,6 +1005,15 @@ def _sandbox_names(gateway: str | None) -> list[str]:
     return names
 
 
+def sandbox_names(gateway: str | None = None) -> list[str]:
+    """Names of all sandboxes on a gateway (strict, paginated).
+
+    Public wrapper over the provider-attachment listing so SSH migration can
+    build the live-name union without a second parser.
+    """
+    return _sandbox_names(gateway)
+
+
 def _sandbox_attached_providers(sandbox_name: str, *, gateway: str | None) -> list[dict]:
     return _json_pages(
         ["openshell", "sandbox", "provider", "list", sandbox_name, "--output", "json"],
@@ -1460,6 +1469,12 @@ def sandbox_ssh_config(name: str, *, gateway: str | None = None) -> str:
         check=False,
         env=_cli_env(_target_gateway(name, gateway)),
     )
+    if result.returncode != 0:
+        details = result.stderr.strip() or result.stdout.strip()
+        message = f"sandbox ssh-config failed for '{name}' (exit {result.returncode})"
+        if details:
+            message = f"{message}: {details}"
+        raise SandboxError(message)
     return result.stdout
 
 
@@ -1636,10 +1651,32 @@ class _SshConfigUpdatePlan:
     refusal: str | None = None
 
 
+def _unattributable_alias(
+    pattern: str,
+    name: str,
+    live_names: frozenset[str] | None,
+) -> bool:
+    """Whether an unmarked matched alias still needs an ownership marker.
+
+    A dotted ``openshell-<a>.<b>`` can be sandbox ``<a>``'s workspace alias or
+    the bare alias of a sandbox literally named ``<a>.<b>``. The live sandbox
+    set resolves that collision when the *other* candidate does not exist on
+    any gateway (#365); None keeps the historical fail-closed behavior.
+    """
+    bare_alias = f"openshell-{name}"
+    if not _alias_is_dotted(pattern):
+        return pattern != bare_alias
+    suffix = pattern.removeprefix("openshell-")
+    candidates = {suffix, suffix.split(".", 1)[0]} - {name}
+    return bool(candidates) and (live_names is None or bool(candidates & live_names))
+
+
 def _plan_managed_ssh_update(
     lines: list[str],
     name: str,
     managed_aliases: frozenset[str],
+    *,
+    live_names: frozenset[str] | None = None,
 ) -> _SshConfigUpdatePlan:
     """Classify existing blocks without writing anything.
 
@@ -1647,9 +1684,11 @@ def _plan_managed_ssh_update(
     confidence (using it could connect to another sandbox) and the caller must
     abort. ``refusal`` means the update cannot proceed safely for a different
     reason (an unrelated pattern mixed into the block) and the caller should
-    leave the file untouched.
+    leave the file untouched. ``live_names`` (the union of sandbox names
+    across configured gateways) resolves an unmarked dotted alias when its
+    colliding ``<name>.<workspace>`` name does not exist; None keeps the
+    historical fail-closed behavior.
     """
-    bare_alias = f"openshell-{name}"
     managed: list[_SshConfigBlock] = []
     # Scan every block before deciding. A generic refusal (an unrelated
     # pattern mixed into a block) must never hide a later ambiguity: callers
@@ -1686,11 +1725,10 @@ def _plan_managed_ssh_update(
             continue
         if not matched:
             continue
-        # Legacy unmarked block. Only an un-dotted bare alias identifies a
-        # single sandbox; a dotted alias may be another sandbox's bare alias
-        # or workspace-scoped alias, whichever name we are updating. Marker
-        # ownership is required before a dotted alias can be replaced.
-        ambiguous = [pattern for pattern in matched if pattern != bare_alias or _alias_is_dotted(pattern)]
+        # Legacy unmarked block. A bare alias identifies one sandbox; a dotted
+        # alias is only replaced when the live sandbox set proves there is no
+        # colliding `<name>.<workspace>` sandbox, or when a marker claims it.
+        ambiguous = [pattern for pattern in matched if _unattributable_alias(pattern, name, live_names)]
         if ambiguous:
             ambiguity = ambiguity or (
                 f"alias(es) {', '.join(ambiguous)} for sandbox '{name}' are ambiguous "
@@ -1759,21 +1797,27 @@ def ssh_alias_ambiguity(name: str) -> str | None:
     return _update_plan_for_config(lines, name).ambiguity
 
 
-def update_local_ssh_config(name: str, *, gateway: str | None = None) -> None:
+def update_local_ssh_config(
+    name: str,
+    *,
+    gateway: str | None = None,
+    live_names: frozenset[str] | None = None,
+) -> tuple[bool, tuple[str, ...]]:
     """Add or refresh the OpenShell-managed SSH block for ``name``.
 
     Replaces the exact managed Host block for the sandbox when one exists,
-    appends it when absent, and leaves unrelated entries untouched.
+    appends it when absent, and leaves unrelated entries untouched. Returns
+    ``(changed, snippet_aliases)`` so the callers that populate host keys can
+    use the same gateway snippet.
 
     Ownership is explicit: every block written carries a
     ``# sandboxctl-managed-sandbox: <name>`` marker, so one sandbox's update
     never has to guess whether ``openshell-foo.default`` belongs to sandbox
     ``foo`` (canonical workspace alias) or to sandbox ``foo.default`` (bare
-    alias). The collision is symmetric, so an unmarked dotted alias is
-    ambiguous in both directions: an unmarked legacy block is only replaced
-    through the un-dotted bare alias ``openshell-<name>``, which uniquely
-    names one sandbox. An unmarked dotted alias is refused for ``foo`` and for
-    ``foo.default`` alike.
+    alias). A caller that supplies ``live_names`` (the union across configured
+    gateways) lets an unmarked dotted alias be attributed when no colliding
+    ``<name>.<workspace>`` sandbox exists (#365); without it the historical
+    fail-closed behavior is preserved.
 
     Ambiguity is distinct from a generic refusal: it raises
     :class:`SshAliasAmbiguityError` so callers cannot proceed with the old
@@ -1786,7 +1830,7 @@ def update_local_ssh_config(name: str, *, gateway: str | None = None) -> None:
 
     new_block = sandbox_ssh_config(name, gateway=gateway)
     if not isinstance(new_block, str) or not new_block.strip():
-        return
+        return False, ()
     if not new_block.endswith("\n"):
         new_block = f"{new_block}\n"
     snippet_aliases = _managed_aliases_from_snippet(new_block, name)
@@ -1795,7 +1839,8 @@ def update_local_ssh_config(name: str, *, gateway: str | None = None) -> None:
             f"Refusing to update ~/.config/openshell/ssh_config: gateway snippet for sandbox '{name}' "
             "does not contain a recognizable managed Host block"
         )
-        return
+        return False, ()
+    aliases = tuple(sorted(snippet_aliases))
 
     bare_alias = f"openshell-{name}"
     # Only the snippet's aliases and the unambiguous bare alias may be claimed
@@ -1806,15 +1851,15 @@ def update_local_ssh_config(name: str, *, gateway: str | None = None) -> None:
     existing = ssh_config_path.read_text() if ssh_config_path.exists() else ""
     if not existing.strip():
         ssh_config_path.write_text(marked_block)
-        return
+        return True, aliases
 
     lines = existing.splitlines(keepends=True)
-    plan = _plan_managed_ssh_update(lines, name, managed_aliases)
+    plan = _plan_managed_ssh_update(lines, name, managed_aliases, live_names=live_names)
     if plan.ambiguity is not None:
         raise SshAliasAmbiguityError(name, plan.ambiguity)
     if plan.refusal is not None:
         _warn_ssh_config(f"Refusing to update ~/.config/openshell/ssh_config: {plan.refusal}")
-        return
+        return False, ()
     managed = list(plan.managed)
 
     if not managed:
@@ -1822,7 +1867,7 @@ def update_local_ssh_config(name: str, *, gateway: str | None = None) -> None:
             if existing and not existing.endswith("\n"):
                 f.write("\n")
             f.write(marked_block)
-        return
+        return True, aliases
 
     block = managed[0]
     # Keep trailing blank lines/comments that precede the next block — they
@@ -1834,7 +1879,10 @@ def update_local_ssh_config(name: str, *, gateway: str | None = None) -> None:
     ):
         remove_end -= 1
 
+    if "".join(lines[block.start : remove_end]) == marked_block:
+        return False, aliases
     ssh_config_path.write_text("".join([*lines[: block.start], marked_block, *lines[remove_end:]]))
+    return True, aliases
 
 
 def ensure_ssh_keepalive() -> None:
@@ -1877,6 +1925,137 @@ def ensure_ssh_keepalive() -> None:
         if existing and not existing.endswith("\n"):
             f.write("\n")
         f.write(keepalive_block)
+
+
+def tofu_ssh_host_keys(aliases: Iterable[str], *, timeout: int = 10) -> tuple[bool, str]:
+    """Trust and verify a sandbox's SSH host key on first connect.
+
+    Runs ``ssh -o StrictHostKeyChecking=accept-new <alias> echo ok`` for each
+    gateway-snippet alias (workspace-scoped first, matching
+    :func:`sandboxctl.health.resolve_ssh_host`), then a strict probe without
+    the override. The snippet's ``UserKnownHostsFile`` receives the key, so
+    only the managed per-sandbox known-hosts file is touched. The command is
+    non-interactive (``BatchMode=yes``) and bounded by ``timeout``.
+    """
+    candidates = sorted(set(aliases), key=lambda alias: "." not in alias)
+    last_error = "no alias to verify"
+    connect_timeout = min(timeout, 5)
+    for alias in candidates:
+        accept = [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            f"ConnectTimeout={connect_timeout}",
+            alias,
+            "echo",
+            "ok",
+        ]
+        try:
+            result = subprocess.run(accept, capture_output=True, text=True, timeout=timeout, check=False)
+        except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+            last_error = f"ssh unavailable or timed out for {alias}: {exc}"
+            continue
+        if result.returncode != 0 or "ok" not in result.stdout:
+            details = result.stderr.strip() or result.stdout.strip() or "ssh failed"
+            last_error = f"host-key trust failed for {alias}: {details}"
+            continue
+        strict = [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            f"ConnectTimeout={connect_timeout}",
+            alias,
+            "echo",
+            "ok",
+        ]
+        try:
+            verified = subprocess.run(strict, capture_output=True, text=True, timeout=timeout, check=False)
+        except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+            last_error = f"strict probe could not run for {alias}: {exc}"
+            continue
+        if verified.returncode == 0 and "ok" in verified.stdout:
+            return True, f"host key verified for {alias}"
+        details = verified.stderr.strip() or verified.stdout.strip() or "ssh failed"
+        last_error = f"strict host-key verification failed for {alias}: {details}"
+    return False, last_error
+
+
+def _ssh_block_candidates(patterns: tuple[str, ...]) -> set[str] | None:
+    """Sandbox names a block's Host patterns could belong to, or None if unsafe.
+
+    A bare ``openshell-<name>`` names one sandbox; a dotted
+    ``openshell-<name>.<workspace>`` could belong to ``<name>`` or to a sandbox
+    literally named ``<name>.<workspace>``. Wildcards and non-OpenShell hosts
+    are not attributable.
+    """
+    candidates: set[str] = set()
+    for pattern in patterns:
+        if "*" in pattern or not pattern.startswith("openshell-"):
+            return None
+        suffix = pattern.removeprefix("openshell-")
+        if not suffix:
+            return None
+        candidates.add(suffix)
+        if "." in suffix:
+            candidates.add(suffix.split(".", 1)[0])
+    return candidates
+
+
+def prune_stale_ssh_blocks(live_names: frozenset[str]) -> tuple[str, ...]:
+    """Remove managed SSH blocks whose sandbox no longer exists.
+
+    Only attributable blocks are considered: an ownership marker, or Host
+    patterns shaped like ``openshell-<name>`` / ``openshell-<name>.<ws>``.
+    Wildcard (keepalive), ``Match``, unparsable, mixed/unrelated, and blocks
+    with any live candidate are left untouched. Returns the removed Host
+    patterns. Callers must pass the union across every configured gateway and
+    skip the call when any listing is unavailable (fail closed).
+    """
+    ssh_config_path = Path.home() / ".config" / "openshell" / "ssh_config"
+    if not ssh_config_path.exists():
+        return ()
+    try:
+        lines = ssh_config_path.read_text().splitlines(keepends=True)
+    except (OSError, UnicodeDecodeError):
+        return ()
+
+    removals: list[tuple[int, int, tuple[str, ...]]] = []
+    for block in _parse_ssh_config_blocks(lines):
+        if block.patterns is None or block.unparsable or not block.patterns:
+            continue
+        candidates = _ssh_block_candidates(block.patterns)
+        if candidates is None:
+            continue
+        owner = _block_owner(lines, block)
+        # The marker is explicit ownership; the Host alias may be an old shape
+        # or a renamed alias. A live candidate always wins, even in a marked
+        # block, so pruning never removes a host that still belongs to one.
+        if owner is not None:
+            if owner in live_names or candidates & live_names:
+                continue
+            removals.append((block.start, block.end, block.patterns))
+            continue
+        if not candidates or candidates & live_names:
+            continue
+        removals.append((block.start, block.end, block.patterns))
+
+    if not removals:
+        return ()
+    removed: list[str] = []
+    for start, end, patterns in reversed(removals):
+        remove_end = end
+        while remove_end > start + 1 and (
+            not lines[remove_end - 1].strip() or lines[remove_end - 1].lstrip().startswith("#")
+        ):
+            remove_end -= 1
+        del lines[start:remove_end]
+        removed.extend(patterns)
+    ssh_config_path.write_text("".join(lines))
+    return tuple(removed)
 
 
 def settings_set(key: str, value: str, *, gateway: str | None = None) -> None:

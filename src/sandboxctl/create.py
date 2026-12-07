@@ -5365,8 +5365,9 @@ def preflight_ssh_alias(name: str, profile_name: str, *, retry_command: str | No
     retry = retry_command or f"sandboxctl create --profile {profile_name} --name {name}"
     raise SandboxError(
         f"SSH alias for sandbox '{name}' is ambiguous: {ambiguity}. "
-        "Resolve the conflicting Host block in ~/.config/openshell/ssh_config "
-        "(remove it, or add a '# sandboxctl-managed-sandbox: <name>' ownership marker), "
+        "Resolve the conflicting Host block in ~/.config/openshell/ssh_config: "
+        "run 'sandboxctl doctor --all --fix' to migrate pre-2.x blocks and prune stale ones, "
+        "or add a '# sandboxctl-managed-sandbox: <name>' ownership marker manually, "
         f"then retry '{retry}'."
     )
 
@@ -5729,7 +5730,7 @@ def create_sandbox(
         ssh_config_updated = False
         typer.echo(f"  WARNING: SSH config not updated: {exc}")
         typer.echo(
-            f"  The sandbox is fully configured; fix ~/.config/openshell/ssh_config, then run 'sandboxctl open {name}'."
+            f"  The sandbox is fully configured; run 'sandboxctl doctor {name} --fix', then 'sandboxctl open {name}'."
         )
 
     post_launch_setup(name, profile, config)

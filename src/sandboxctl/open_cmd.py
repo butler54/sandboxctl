@@ -302,8 +302,8 @@ def _resolve_ssh_host_with_resync(name: str) -> str:
     typer.echo(
         f"WARNING: no SSH alias for sandbox '{name}' resolved after re-sync; "
         f"falling back to 'openshell-{name}'.\n"
-        f"  Fix: run 'openshell sandbox ssh-config {name}' and make sure your "
-        "~/.ssh/config includes '~/.config/openshell/ssh_config' "
+        f"  Fix: run 'sandboxctl doctor {name} --fix' (regenerates the block and trusts the host key), "
+        "and make sure your ~/.ssh/config includes '~/.config/openshell/ssh_config' "
         "(Include directive).\n"
         f"  Diagnose with: sandboxctl doctor {name}"
     )

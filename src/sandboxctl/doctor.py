@@ -1349,8 +1349,9 @@ def check_inbound_ssh(sandbox_name: str) -> CheckResult:
             name="Inbound SSH",
             details=str(exc),
             fix_hint=(
-                "Remove the ambiguous Host block or add a "
-                "'# sandboxctl-managed-sandbox: <name>' ownership marker in ~/.config/openshell/ssh_config"
+                f"Run: sandboxctl doctor {sandbox_name} --fix (regenerates the block and adds the "
+                "ownership marker when no colliding sandbox exists); if a sandbox with the colliding "
+                "name exists, add the marker manually"
             ),
         )
     if alias is not None:
@@ -1366,14 +1367,39 @@ def check_inbound_ssh(sandbox_name: str) -> CheckResult:
             f"No SSH alias for sandbox '{sandbox_name}' resolved "
             "(neither openshell-<name> nor openshell-<name>.<workspace> is reachable)"
         ),
-        fix_hint=f"Run: sandboxctl doctor {sandbox_name} --fix (re-syncs ~/.config/openshell/ssh_config)",
+        fix_hint=(
+            f"Run: sandboxctl doctor {sandbox_name} --fix (regenerates ~/.config/openshell/ssh_config, "
+            "trusts the host key on first connect, and prunes stale blocks)"
+        ),
     )
 
 
-def fix_inbound_ssh(sandbox_name: str) -> FixResult:
-    """Re-sync the local SSH config and keepalive block for a sandbox."""
+def live_sandbox_names(config: SandboxctlConfig) -> frozenset[str] | None:
+    """All sandbox names across configured gateways, or None if any listing fails.
+
+    Migration/pruning must fail closed: an unreachable gateway could hide a
+    sandbox whose name collides with a dotted alias, so an incomplete union
+    never authorizes attribution or removal.
+    """
+    from sandboxctl import gateways
+
+    names: set[str] = set()
     try:
-        osh.update_local_ssh_config(sandbox_name)
+        for target in gateways.gateway_targets(config):
+            names.update(osh.sandbox_names(target))
+    except osh.SandboxError:
+        return None
+    return frozenset(names)
+
+
+def fix_inbound_ssh(
+    sandbox_name: str,
+    *,
+    live_names: frozenset[str] | None = None,
+) -> FixResult:
+    """Regenerate the SSH block, trust the host key, and verify the alias."""
+    try:
+        changed, aliases = osh.update_local_ssh_config(sandbox_name, live_names=live_names)
         osh.ensure_ssh_keepalive()
     except osh.SshAliasAmbiguityError as exc:
         return FixResult(
@@ -1388,25 +1414,36 @@ def fix_inbound_ssh(sandbox_name: str) -> FixResult:
             details=f"SSH config re-sync failed: {exc}",
         )
 
+    if not aliases:
+        return FixResult(
+            success=False,
+            name="Inbound SSH",
+            details="SSH config re-sync produced no usable alias (see the warning)",
+        )
+    verified, detail = osh.tofu_ssh_host_keys(aliases)
+    state = "updated" if changed else "already current"
+    if not verified:
+        return FixResult(success=False, name="Inbound SSH", details=f"SSH config {state}; {detail}")
+
     from sandboxctl.health import resolve_ssh_host
 
     try:
         alias = resolve_ssh_host(sandbox_name)
     except osh.SshAliasAmbiguityError as exc:
         return FixResult(success=False, name="Inbound SSH", details=str(exc))
-    if alias is not None:
+    if alias is None:
         return FixResult(
-            success=True,
+            success=False,
             name="Inbound SSH",
-            details=f"SSH config re-synced (keepalive ensured); alias resolved: {alias}",
+            details=(
+                f"SSH config {state} and {detail}, but no alias resolved — check that "
+                "~/.ssh/config Includes ~/.config/openshell/ssh_config"
+            ),
         )
     return FixResult(
-        success=False,
+        success=True,
         name="Inbound SSH",
-        details=(
-            "SSH config re-synced and keepalive ensured, but no alias resolved — "
-            "the sandbox may be unreachable over SSH; see docs/troubleshooting-ssh.md"
-        ),
+        details=f"SSH config {state}; {detail}; alias resolved: {alias}",
     )
 
 

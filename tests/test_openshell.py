@@ -18,6 +18,7 @@ from sandboxctl.openshell import (
     provider_create,
     provider_identity_from_adc_profile,
     provider_profile_import,
+    prune_stale_ssh_blocks,
     sandbox_create,
     sandbox_delete,
     sandbox_exec,
@@ -28,6 +29,7 @@ from sandboxctl.openshell import (
     sandbox_ssh_config,
     sandbox_wait_deleted,
     ssh_alias_ambiguity,
+    tofu_ssh_host_keys,
     update_local_ssh_config,
     verify_provider_reuse,
 )
@@ -236,7 +238,7 @@ class TestGatewayStatus:
 class TestSandboxSshConfig:
     def test_returns_config(self) -> None:
         with patch("sandboxctl.openshell._run") as mock_run:
-            mock_run.return_value = MagicMock(stdout="Host openshell-test\n  HostName 127.0.0.1\n")
+            mock_run.return_value = MagicMock(returncode=0, stdout="Host openshell-test\n  HostName 127.0.0.1\n")
             result = sandbox_ssh_config("test")
             cmd = mock_run.call_args[0][0]
             assert cmd == ["openshell", "sandbox", "ssh-config", "test"]
@@ -807,6 +809,207 @@ class TestUpdateLocalSshConfig:
             update_local_ssh_config("test")
 
         assert config_path.read_text() == original
+
+
+class TestUpdateLocalSshConfigWithLiveNames:
+    """#365: the live sandbox set resolves a legacy dotted alias collision."""
+
+    @staticmethod
+    def _write(tmp_path: Path, text: str) -> Path:
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True, exist_ok=True)
+        path = config_dir / "ssh_config"
+        path.write_text(text)
+        return path
+
+    def test_attributes_unmarked_dotted_alias_when_no_collision(self, tmp_path: Path) -> None:
+        config_path = self._write(
+            tmp_path,
+            "Host openshell-foo.default\n  HostName 10.0.0.9\n  Port 9999\n",
+        )
+        snippet = "Host openshell-foo.default\n  HostName 127.0.0.1\n  Port 2222\n"
+        with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=snippet),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+        ):
+            changed, aliases = update_local_ssh_config("foo", live_names=frozenset({"foo"}))
+
+        assert changed is True
+        assert aliases == ("openshell-foo.default",)
+        content = config_path.read_text()
+        assert "Port 9999" not in content
+        assert "Port 2222" in content
+        assert "# sandboxctl-managed-sandbox: foo" in content
+
+    def test_refuses_unmarked_dotted_alias_when_collision_exists(self, tmp_path: Path) -> None:
+        original = "Host openshell-foo.default\n  HostName 10.0.0.9\n  Port 9999\n"
+        config_path = self._write(tmp_path, original)
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-foo.default\n  HostName 127.0.0.1\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+            pytest.raises(SshAliasAmbiguityError, match="ambiguous"),
+        ):
+            update_local_ssh_config("foo", live_names=frozenset({"foo", "foo.default"}))
+        assert config_path.read_text() == original
+
+    def test_attributes_the_dotted_sandbox_side_when_no_collision(self, tmp_path: Path) -> None:
+        config_path = self._write(
+            tmp_path,
+            "Host openshell-foo.default\n  HostName 10.0.0.9\n  Port 9999\n",
+        )
+        with (
+            patch(
+                "sandboxctl.openshell.sandbox_ssh_config",
+                return_value="Host openshell-foo.default\n  HostName 127.0.0.2\n  Port 2222\n",
+            ),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+        ):
+            changed, aliases = update_local_ssh_config("foo.default", live_names=frozenset({"foo.default"}))
+
+        assert changed is True
+        assert aliases == ("openshell-foo.default",)
+        content = config_path.read_text()
+        assert "Port 9999" not in content
+        assert "# sandboxctl-managed-sandbox: foo.default" in content
+
+    def test_second_update_is_unchanged(self, tmp_path: Path) -> None:
+        config_path = self._write(tmp_path, "")
+        snippet = "Host openshell-foo.default\n  HostName 127.0.0.1\n  Port 2222\n"
+        with (
+            patch("sandboxctl.openshell.sandbox_ssh_config", return_value=snippet),
+            patch("sandboxctl.openshell.Path.home", return_value=tmp_path),
+        ):
+            first_changed, first_aliases = update_local_ssh_config("foo", live_names=frozenset({"foo"}))
+            first_content = config_path.read_text()
+            second_changed, second_aliases = update_local_ssh_config("foo", live_names=frozenset({"foo"}))
+            second_content = config_path.read_text()
+
+        assert first_changed is True
+        assert first_aliases == second_aliases
+        assert second_changed is False
+        assert first_content == second_content
+
+
+class TestTofuSshHostKeys:
+    """#365: first-connect host-key trust uses the managed known-hosts file."""
+
+    def test_accepts_then_strict_verifies(self) -> None:
+        calls: list[list[str]] = []
+
+        def run(cmd: list[str], **kwargs: object) -> MagicMock:
+            calls.append(cmd)
+            return MagicMock(returncode=0, stdout="ok\n", stderr="")
+
+        with patch("sandboxctl.openshell.subprocess.run", side_effect=run):
+            ok, detail = tofu_ssh_host_keys(["openshell-foo", "openshell-foo.default"])
+
+        assert ok is True
+        assert "openshell-foo.default" in detail
+        assert len(calls) == 2
+        assert "StrictHostKeyChecking=accept-new" in calls[0]
+        assert "StrictHostKeyChecking=accept-new" not in calls[1]
+        assert calls[0][-3:] == ["openshell-foo.default", "echo", "ok"]
+
+    def test_falls_back_to_the_next_alias(self) -> None:
+        calls: list[list[str]] = []
+
+        def run(cmd: list[str], **kwargs: object) -> MagicMock:
+            calls.append(cmd)
+            if len(calls) == 1:
+                return MagicMock(returncode=255, stdout="", stderr="first failed")
+            return MagicMock(returncode=0, stdout="ok\n", stderr="")
+
+        with patch("sandboxctl.openshell.subprocess.run", side_effect=run):
+            ok, detail = tofu_ssh_host_keys(["openshell-foo", "openshell-foo.default"])
+
+        assert ok is True
+        assert "openshell-foo" in detail
+        assert len(calls) == 3
+
+    def test_reports_the_failure_detail(self) -> None:
+        with patch(
+            "sandboxctl.openshell.subprocess.run",
+            return_value=MagicMock(returncode=255, stdout="", stderr="Host key verification failed"),
+        ):
+            ok, detail = tofu_ssh_host_keys(["openshell-foo"])
+        assert ok is False
+        assert "Host key verification failed" in detail
+
+    def test_missing_ssh_is_reported(self) -> None:
+        with patch("sandboxctl.openshell.subprocess.run", side_effect=FileNotFoundError("ssh")):
+            ok, detail = tofu_ssh_host_keys(["openshell-foo"])
+        assert ok is False
+        assert "ssh unavailable" in detail
+
+
+class TestPruneStaleSshBlocks:
+    """#365: stale managed blocks are removed without touching live/special ones."""
+
+    @staticmethod
+    def _write(tmp_path: Path, text: str) -> Path:
+        config_dir = tmp_path / ".config" / "openshell"
+        config_dir.mkdir(parents=True, exist_ok=True)
+        path = config_dir / "ssh_config"
+        path.write_text(text)
+        return path
+
+    def test_prunes_stale_and_keeps_live_wildcard_and_unrelated(self, tmp_path: Path) -> None:
+        config_path = self._write(
+            tmp_path,
+            "Host openshell-gone\n  HostName 10.0.0.1\n\n"
+            "Host openshell-live\n  HostName 10.0.0.2\n\n"
+            "Host openshell-dotted.default\n  HostName 10.0.0.3\n\n"
+            "Host openshell-stale.default\n  HostName 10.0.0.4\n\n"
+            "Host openshell-* openshell-*.*\n  ServerAliveInterval 60\n\n"
+            "Host unrelated\n  HostName 10.0.0.5\n",
+        )
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            removed = prune_stale_ssh_blocks(frozenset({"live", "dotted"}))
+
+        assert "openshell-gone" in removed
+        assert "openshell-stale.default" in removed
+        content = config_path.read_text()
+        assert "openshell-live" in content
+        assert "openshell-dotted.default" in content
+        assert "openshell-* openshell-*.*" in content
+        assert "Host unrelated" in content
+        assert "openshell-gone" not in content
+        assert "openshell-stale.default" not in content
+
+    def test_marked_blocks_follow_the_marker(self, tmp_path: Path) -> None:
+        config_path = self._write(
+            tmp_path,
+            "Host openshell-a\n  # sandboxctl-managed-sandbox: live\n  HostName 10.0.0.1\n\n"
+            "Host openshell-b\n  # sandboxctl-managed-sandbox: gone\n  HostName 10.0.0.2\n",
+        )
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            removed = prune_stale_ssh_blocks(frozenset({"live"}))
+
+        assert removed == ("openshell-b",)
+        content = config_path.read_text()
+        assert "openshell-a" in content
+        assert "openshell-b" not in content
+
+    def test_marked_block_with_unrelated_pattern_is_left_alone(self, tmp_path: Path) -> None:
+        original = "Host openshell-a otherhost\n  # sandboxctl-managed-sandbox: gone\n  HostName 10.0.0.1\n"
+        config_path = self._write(tmp_path, original)
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            assert prune_stale_ssh_blocks(frozenset({"live"})) == ()
+        assert config_path.read_text() == original
+
+    def test_missing_file_is_a_noop(self, tmp_path: Path) -> None:
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            assert prune_stale_ssh_blocks(frozenset()) == ()
+
+    def test_no_stale_blocks_is_a_noop(self, tmp_path: Path) -> None:
+        config_path = self._write(tmp_path, "Host openshell-live\n  HostName 10.0.0.1\n")
+        before = config_path.read_text()
+        with patch("sandboxctl.openshell.Path.home", return_value=tmp_path):
+            assert prune_stale_ssh_blocks(frozenset({"live"})) == ()
+        assert config_path.read_text() == before
 
 
 class TestSshAliasAmbiguityDetection:

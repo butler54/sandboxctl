@@ -87,14 +87,25 @@ or a failure with the fix hint:
 --- Inbound SSH ---
   ✗ my-project: No SSH alias for sandbox 'my-project' resolved (neither
     openshell-<name> nor openshell-<name>.<workspace> is reachable)
-    Fix: Run: sandboxctl doctor my-project --fix (re-syncs ~/.config/openshell/ssh_config)
+    Fix: Run: sandboxctl doctor my-project --fix (regenerates
+    ~/.config/openshell/ssh_config, trusts the host key on first connect,
+    and prunes stale blocks)
 ```
 
-To re-sync the SSH config and re-ensure the keepalive block:
+To repair the SSH config, trust the host key, and remove stale blocks:
 
 ```bash
 sandboxctl doctor <name> --fix
 ```
+
+`--fix` handles the three pre-2.x failure layers: it regenerates the block
+from `openshell sandbox ssh-config` (live binary path and host-key
+directives), adds the ownership marker when the live sandbox set proves there
+is no colliding name, TOFU-trusts the host key into the per-sandbox
+`UserKnownHostsFile`, and prunes blocks for deleted sandboxes. When a
+colliding sandbox name exists, it refuses the aliased block and asks for a
+manual marker. If any configured gateway's sandbox list is unreadable,
+pruning is skipped (fail closed).
 
 Manual fix, step by step:
 
@@ -105,7 +116,10 @@ openshell sandbox ssh-config <name>
 # 2. Verify your ~/.ssh/config includes the OpenShell-managed file
 grep -i "^Include .*openshell/ssh_config" ~/.ssh/config
 
-# 3. Probe both alias shapes
+# 3. Trust the host key on first connect (writes the block's known-hosts file)
+ssh -o StrictHostKeyChecking=accept-new openshell-<name>.default echo ok
+
+# 4. Probe both alias shapes strictly
 ssh -o ConnectTimeout=3 openshell-<name>.default echo ok
 ssh -o ConnectTimeout=3 openshell-<name> echo ok
 ```

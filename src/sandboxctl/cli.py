@@ -1125,7 +1125,7 @@ def doctor(
         help="Sandbox name (omit to check host only).",
         callback=lambda v: _validate_name(v) if v else v,
     ),
-    fix: bool = typer.Option(False, "--fix", help="Re-inject credentials into running sandbox(es)."),
+    fix: bool = typer.Option(False, "--fix", help="Repair credentials and inbound SSH for running sandbox(es)."),
     no_recover: bool = typer.Option(False, "--no-recover", help="Skip auto-recovery, diagnose only."),
     all_sandboxes: bool = typer.Option(False, "--all", help="Check/fix all running sandboxes."),
     storage: bool = typer.Option(False, "--storage", help="Show read-only Podman and sandbox volume usage."),
@@ -1348,13 +1348,27 @@ def doctor(
     # Section 5: --fix mode
     if fix:
         if sandbox_names:
-            from sandboxctl.doctor import fix_inbound_ssh
+            from sandboxctl.doctor import fix_inbound_ssh, live_sandbox_names
 
+            live_names = live_sandbox_names(cfg)
             typer.echo("\n--- Fix: Inbound SSH ---")
+            if live_names is None:
+                typer.echo(
+                    "  ! Could not read every configured gateway's sandbox list; legacy dotted "
+                    "aliases will not be auto-attributed."
+                )
             for sname in sandbox_names:
-                ssh_fix = fix_inbound_ssh(sname)
+                ssh_fix = fix_inbound_ssh(sname, live_names=live_names)
                 symbol = "✓" if ssh_fix.success else "✗"
                 typer.echo(f"  {symbol} {sname}: {ssh_fix.details}")
+            if live_names is None:
+                typer.echo("  ! Stale SSH blocks not pruned: could not read every configured gateway's sandbox list.")
+            else:
+                pruned = osh.prune_stale_ssh_blocks(live_names)
+                if pruned:
+                    typer.echo(f"  ✓ Removed stale SSH block(s): {', '.join(pruned)}")
+                else:
+                    typer.echo("  ✓ No stale SSH blocks.")
 
         # Remote MCP auth has no automated fix (the OAuth handshake needs a
         # browser); --fix surfaces the exact command instead.

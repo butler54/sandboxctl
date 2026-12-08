@@ -1921,7 +1921,11 @@ class TestProfileReadinessPi:
     def test_literal_host_api_key_is_ignored_not_copied(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """A literal host key never reaches generated config or readiness output."""
         models = json.dumps(
-            {"providers": {"enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "sk-CANARY-123"}}}
+            {
+                "providers": {
+                    "enmaas": {"baseUrl": "https://api.enmaas.devshift.net/v1", "apiKey": "sk-EXAMPLE-CANARY-123"}
+                }
+            }
         )
         home = _fake_pi_home(tmp_path, models)
         monkeypatch.setenv("HOME", str(home))
@@ -1931,7 +1935,7 @@ class TestProfileReadinessPi:
         readiness = check_profile_readiness(_pi_readiness_config(tmp_path))
 
         assert readiness["dev"] == []
-        assert "sk-CANARY-123" not in str(readiness)
+        assert "sk-EXAMPLE-CANARY-123" not in str(readiness)
 
     def test_unrelated_host_provider_does_not_block_readiness(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2150,7 +2154,9 @@ class TestProfileReadinessPi:
             base_url="https://acme.example/v1",
             api_key_env="ACME_KEY",
         )
-        models = json.dumps({"providers": {"acme": {"baseUrl": "https://acme.example/v1", "apiKey": "sk-CANARY-789"}}})
+        models = json.dumps(
+            {"providers": {"acme": {"baseUrl": "https://acme.example/v1", "apiKey": "sk-EXAMPLE-CANARY-789"}}}
+        )
         home = _fake_pi_home(tmp_path, models)
         monkeypatch.setenv("HOME", str(home))
         monkeypatch.setattr("sandboxctl.doctor.ALL_CHECKS", [])
@@ -2159,7 +2165,7 @@ class TestProfileReadinessPi:
         readiness = check_profile_readiness(_pi_readiness_config(tmp_path, {"acme": acme}))
 
         assert readiness["dev"] == ["pi-models-acme"]
-        assert "sk-CANARY-789" not in str(readiness)
+        assert "sk-EXAMPLE-CANARY-789" not in str(readiness)
 
     def test_one_provider_without_models_fails_per_provider(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

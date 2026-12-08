@@ -36,6 +36,7 @@ from sandboxctl.doctor import (
 from sandboxctl.herdr import CliHerdrClient, HerdrVersionError, ServerStatus
 from sandboxctl.herdr_workspace import (
     ensure_herdr_workspace,
+    herdr_identity_token,
     record_herdr_workspace,
     sandboxes_with_herdr_workspaces,
 )
@@ -565,7 +566,9 @@ class TestHerdrAgentSummary:
 
     def test_summary_when_herdr_is_absent(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("PATH", "/nonexistent-herdr-path")
-        record_herdr_workspace(_config(tmp_path), "mybox", workspace_id="ws-1", token="sandbox=_active/mybox")
+        record_herdr_workspace(
+            _config(tmp_path), "mybox", workspace_id="ws-1", token=herdr_identity_token(None, "mybox")
+        )
         lines = herdr_agent_summary(_config(tmp_path), "mybox")
         assert lines[0].severity == "warn"
         assert "herdr is unavailable" in lines[0].message
@@ -654,18 +657,20 @@ class TestHerdrAgentSummary:
         config = _config(tmp_path)
         agent_pane, _shell_pane = _seed_cockpit(tmp_path, config, state)
         payload = json.loads(state.read_text())
-        payload["agents"]["ag-1"]["conclusion"] = "confirmed: process env carried OPENAI_API_KEY=sk-live-explain"
+        payload["agents"]["ag-1"]["conclusion"] = (
+            "confirmed: process env carried OPENAI_API_KEY=sk-live-EXAMPLE-explain"
+        )
         payload["agents"]["ag-1"]["steps"] = [
             "pane process started (pid 4801)",
-            "argv echoed api_key: sk-live-step-secret",
+            "argv echoed api_key: sk-live-EXAMPLE-step-secret",
         ]
         state.write_text(json.dumps(payload))
 
         lines = herdr_agent_summary(config, "mybox")
 
         messages = _messages(lines)
-        assert "sk-live-explain" not in messages
-        assert "sk-live-step-secret" not in messages
+        assert "sk-live-EXAMPLE-explain" not in messages
+        assert "sk-live-EXAMPLE-step-secret" not in messages
         assert "<redacted>" in messages
         assert f"pane {agent_pane}: detection:" in messages
 
@@ -682,7 +687,7 @@ class TestHerdrAgentSummary:
         lines = herdr_agent_summary(config, "mybox")
 
         messages = _messages(lines)
-        assert "sk-live-fake-herdr" not in messages
+        assert "sk-live-EXAMPLE-herdr" not in messages
         assert "api_key" not in messages
         assert "OPENAI_API_KEY" not in messages
         assert "could not be read" in messages
@@ -714,8 +719,8 @@ class TestHerdrAgentSummary:
 
         config = _config(tmp_path)
         assert sandboxes_with_herdr_workspaces(config) == []
-        record_herdr_workspace(config, "zeta", workspace_id="ws-2", token="sandbox=_active/zeta")
-        record_herdr_workspace(config, "alpha", workspace_id="ws-1", token="sandbox=_active/alpha")
+        record_herdr_workspace(config, "zeta", workspace_id="ws-2", token=herdr_identity_token(None, "zeta"))
+        record_herdr_workspace(config, "alpha", workspace_id="ws-1", token=herdr_identity_token(None, "alpha"))
         # A sandbox with associations but no herdr mapping stays excluded.
         store = associations.load(config)
         store["plain"] = {"gateway": "k8s"}
@@ -777,7 +782,7 @@ class TestDoctorHerdrFlag:
         state = _expose_fake_herdr(tmp_path, monkeypatch)
         config = _config(tmp_path)
         _seed_cockpit(tmp_path, config, state)
-        record_herdr_workspace(config, "other", workspace_id="ws-9", token="sandbox=_active/other")
+        record_herdr_workspace(config, "other", workspace_id="ws-9", token=herdr_identity_token(None, "other"))
         health_report = MagicMock(healthy=True, details=[], recovery_action="none")
 
         with (

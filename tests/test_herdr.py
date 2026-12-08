@@ -18,6 +18,7 @@ import pytest
 
 from sandboxctl import herdr
 from sandboxctl.herdr import CliHerdrClient
+from sandboxctl.herdr_workspace import herdr_identity_token
 
 FIXTURES_DIR = Path(__file__).parent / "data" / "herdr"
 FAKE_HERDR = FIXTURES_DIR / "fake-herdr"
@@ -454,7 +455,12 @@ class TestWorkspaceLifecycleVerbs:
             raise AssertionError("json.loads must not be called for payload-free verbs")
 
         monkeypatch.setattr(herdr.json, "loads", _forbidden)
-        assert client.workspace_report_metadata("ws-7f3a2b", source="sandboxctl", token="sandbox=k8s-prod/mybox") == 0
+        assert (
+            client.workspace_report_metadata(
+                "ws-7f3a2b", source="sandboxctl", token=herdr_identity_token("k8s-prod", "mybox")
+            )
+            == 0
+        )
         assert calls == [
             [
                 "herdr",
@@ -464,7 +470,7 @@ class TestWorkspaceLifecycleVerbs:
                 "--source",
                 "sandboxctl",
                 "--token",
-                "sandbox=k8s-prod/mybox",
+                herdr_identity_token("k8s-prod", "mybox"),
             ]
         ]
 
@@ -666,13 +672,13 @@ class TestAgentVerbs:
 
     def test_agent_get_malformed_json_is_unparsable_and_leaks_nothing(self) -> None:
         """A malformed payload carrying secrets must not reach the message."""
-        secret_stdout = 'herdr: {"api_key": "sk-live-abc", "OPENAI_API_KEY": "sk-live-xyz" not json{'
+        secret_stdout = 'herdr: {"api_key": "sk-live-EXAMPLE-abc", "OPENAI_API_KEY": "sk-live-EXAMPLE-xyz" not json{'
         client = CliHerdrClient(runner=_fake_runner(stdout=secret_stdout))
         with pytest.raises(herdr.HerdrUnparsableOutputError) as excinfo:
             client.agent_get("pane-1")
         assert excinfo.value.code == herdr.HERDR_UNPARSABLE_OUTPUT
-        assert "sk-live-abc" not in excinfo.value.message
-        assert "sk-live-xyz" not in excinfo.value.message
+        assert "sk-live-EXAMPLE-abc" not in excinfo.value.message
+        assert "sk-live-EXAMPLE-xyz" not in excinfo.value.message
         assert "api_key" not in excinfo.value.message
 
     def test_agent_explain_parses_the_live_shape(self) -> None:
@@ -958,7 +964,12 @@ class TestFakeHerdrScript:
         workspace_id = created["id"]
         assert client.workspace_get(workspace_id)["id"] == workspace_id
         assert client.pane_process_info(created["panes"][0]["id"]).alive is True
-        assert client.workspace_report_metadata(workspace_id, source="sandboxctl", token="sandbox=k8s/mybox") == 0
+        assert (
+            client.workspace_report_metadata(
+                workspace_id, source="sandboxctl", token=herdr_identity_token("k8s", "mybox")
+            )
+            == 0
+        )
         assert client.workspace_close(workspace_id) == 0
 
         with pytest.raises(herdr.HerdrError) as excinfo:
@@ -977,7 +988,7 @@ class TestFakeHerdrScript:
         created = client.workspace_create("mybox")
         workspace_id = created["id"]
         pane_id = created["panes"][0]["id"]
-        client.workspace_report_metadata(workspace_id, source="sandboxctl", token="sandbox=k8s/mybox")
+        client.workspace_report_metadata(workspace_id, source="sandboxctl", token=herdr_identity_token("k8s", "mybox"))
         state = json.loads(state_file.read_text())
         state["dead_panes"] = [pane_id]
         state_file.write_text(json.dumps(state))
@@ -985,7 +996,7 @@ class TestFakeHerdrScript:
         assert client.pane_process_info(pane_id).alive is False
         assert json.loads(state_file.read_text())["metadata"][workspace_id] == {
             "source": "sandboxctl",
-            "token": "sandbox=k8s/mybox",
+            "token": herdr_identity_token("k8s", "mybox"),
         }
 
     def test_stateless_mode_keeps_fixture_answers(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

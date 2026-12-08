@@ -1082,7 +1082,7 @@ class TestOpenCodeServerMode:
         report = MagicMock(healthy=True)
         config = MagicMock()
         run_mock = MagicMock(return_value=MagicMock(returncode=0, stderr=""))
-        secret = "s3cret-hunter2"
+        secret = "s3cret-EXAMPLE-hunter2"
 
         def fake_pipe(name: str, script: str) -> str:
             assert secret not in script, "password must not appear in any sandbox exec script"
@@ -1207,7 +1207,7 @@ class TestOpenCodeServerReadiness:
     ) -> None:
         """Configured password → probe sends the CALLER credential via stdin,
         never from the sandbox's cached .bashrc, and never in the script/output."""
-        secret = "s3cret-hunter2"
+        secret = "s3cret-EXAMPLE-hunter2"
         monkeypatch.setenv("OPENCODE_SERVER_PASSWORD", secret)
         result = MagicMock(return_value=ExecOutcome(exit_code=0, stdout="200", stderr=""))
         with patch("sandboxctl.open_cmd.osh.sandbox_exec_pipe_result", result):
@@ -1313,7 +1313,7 @@ class TestOpenCodeServerReadiness:
     ) -> None:
         """Readiness failure kills the daemon this launch started and the log
         tail is redacted — the generated/configured password never prints."""
-        secret = "s3cret-hunter2"
+        secret = "s3cret-EXAMPLE-hunter2"
         monkeypatch.setenv("OPENCODE_SERVER_PASSWORD", secret)
         report = MagicMock(healthy=True)
         config = MagicMock()

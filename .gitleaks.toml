@@ -1,0 +1,5 @@
+[allowlist]
+description = "Non-secret herdr identity tokens (sandbox=<gateway>/<name>) in tests"
+regexes = [
+  '''sandbox=(?:_active|[A-Za-z0-9_.-]+)/[A-Za-z0-9_.-]+''',
+]

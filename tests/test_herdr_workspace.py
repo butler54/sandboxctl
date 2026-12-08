@@ -122,16 +122,22 @@ class TestMappingStore:
 
     def test_record_and_lookup_round_trip(self, tmp_path: Path) -> None:
         config = _config(tmp_path)
-        record_herdr_workspace(config, "mybox", gateway="k8s-prod", workspace_id="ws-1", token="sandbox=k8s-prod/mybox")
+        record_herdr_workspace(
+            config, "mybox", gateway="k8s-prod", workspace_id="ws-1", token=herdr_identity_token("k8s-prod", "mybox")
+        )
         mapping = lookup_herdr_workspace(config, "mybox", gateway="k8s-prod")
         assert mapping is not None
         assert mapping.workspace_id == "ws-1"
-        assert mapping.token == "sandbox=k8s-prod/mybox"
+        assert mapping.token == herdr_identity_token("k8s-prod", "mybox")
 
     def test_same_name_on_two_gateways_is_distinct(self, tmp_path: Path) -> None:
         config = _config(tmp_path)
-        record_herdr_workspace(config, "mybox", gateway="gw-a", workspace_id="ws-a", token="sandbox=gw-a/mybox")
-        record_herdr_workspace(config, "mybox", gateway="gw-b", workspace_id="ws-b", token="sandbox=gw-b/mybox")
+        record_herdr_workspace(
+            config, "mybox", gateway="gw-a", workspace_id="ws-a", token=herdr_identity_token("gw-a", "mybox")
+        )
+        record_herdr_workspace(
+            config, "mybox", gateway="gw-b", workspace_id="ws-b", token=herdr_identity_token("gw-b", "mybox")
+        )
         assert lookup_herdr_workspace(config, "mybox", gateway="gw-a").workspace_id == "ws-a"
         assert lookup_herdr_workspace(config, "mybox", gateway="gw-b").workspace_id == "ws-b"
         store = json.loads((tmp_path / "sandboxes.json").read_text())
@@ -150,11 +156,13 @@ class TestMappingStore:
 
     def test_unscoped_mapping_uses_suffixless_fields(self, tmp_path: Path) -> None:
         config = _config(tmp_path)
-        record_herdr_workspace(config, "mybox", gateway=None, workspace_id="ws-1", token="sandbox=_active/mybox")
+        record_herdr_workspace(
+            config, "mybox", gateway=None, workspace_id="ws-1", token=herdr_identity_token(None, "mybox")
+        )
         store = json.loads((tmp_path / "sandboxes.json").read_text())
         assert store["sandboxes"]["mybox"] == {
             "herdr_workspace": "ws-1",
-            "herdr_token": "sandbox=_active/mybox",
+            "herdr_token": herdr_identity_token(None, "mybox"),
         }
 
     def test_missing_fields_mean_no_workspace(self, tmp_path: Path) -> None:
@@ -198,7 +206,9 @@ class TestMappingStore:
         """#350: a mapping recorded before a gateway association existed is
         adopted under the resolved scope instead of being orphaned by it."""
         config = _config(tmp_path)
-        record_herdr_workspace(config, "mybox", gateway=None, workspace_id="ws-1", token="sandbox=_active/mybox")
+        record_herdr_workspace(
+            config, "mybox", gateway=None, workspace_id="ws-1", token=herdr_identity_token(None, "mybox")
+        )
         record_gateway_association(config, "mybox", "k8s-prod")
 
         mapping = lookup_herdr_workspace(config, "mybox")  # resolves k8s-prod now
@@ -250,12 +260,12 @@ class TestEnsureHerdrWorkspace:
 
         assert result.created is True
         assert result.workspace_id == "ws-1"
-        assert result.token == "sandbox=k8s-prod/mybox"
+        assert result.token == herdr_identity_token("k8s-prod", "mybox")
         assert result.panes == ("pane-1",)
         # The workspace is stamped server-side with the identity token.
         assert _load_state(state)["metadata"]["ws-1"] == {
             "source": "sandboxctl",
-            "token": "sandbox=k8s-prod/mybox",
+            "token": herdr_identity_token("k8s-prod", "mybox"),
         }
         # And the mapping is gateway-scoped in the association store.
         mapping = lookup_herdr_workspace(config, "mybox", gateway="k8s-prod")
@@ -271,8 +281,8 @@ class TestEnsureHerdrWorkspace:
         b = ensure_herdr_workspace("mybox", config, gateway="gw-b", client=client)
 
         assert a.workspace_id != b.workspace_id
-        assert a.token == "sandbox=gw-a/mybox"
-        assert b.token == "sandbox=gw-b/mybox"
+        assert a.token == herdr_identity_token("gw-a", "mybox")
+        assert b.token == herdr_identity_token("gw-b", "mybox")
 
     def test_live_workspace_is_reused_without_create(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         config = _config(tmp_path)
@@ -667,7 +677,7 @@ class TestHerdrCli:
         assert result.exit_code == 0
         assert "ws-1" in result.output
         assert "1/1 alive" in result.output
-        assert "sandbox=k8s-prod/mybox" in result.output
+        assert herdr_identity_token("k8s-prod", "mybox") in result.output
 
     def test_status_no_workspace_recorded(self, herdr_env: tuple[SandboxctlConfig, Path]) -> None:
         result = runner.invoke(app, ["herdr", "status", "mybox", "--gateway", "k8s-prod"])
@@ -999,7 +1009,11 @@ class TestScopeResolution:
             profiles_dir=tmp_path / "profiles",
             gateways={"gw-a": GatewayEntry(), "gw-b": GatewayEntry()},
         )
-        record_herdr_workspace(config, "mybox", gateway="gw-a", workspace_id="ws-a", token="sandbox=gw-a/mybox")
-        record_herdr_workspace(config, "mybox", gateway="gw-b", workspace_id="ws-b", token="sandbox=gw-b/mybox")
+        record_herdr_workspace(
+            config, "mybox", gateway="gw-a", workspace_id="ws-a", token=herdr_identity_token("gw-a", "mybox")
+        )
+        record_herdr_workspace(
+            config, "mybox", gateway="gw-b", workspace_id="ws-b", token=herdr_identity_token("gw-b", "mybox")
+        )
         assert lookup_herdr_workspace(config, "mybox", gateway="gw-a").workspace_id == "ws-a"
         assert lookup_herdr_workspace(config, "mybox", gateway="gw-b").workspace_id == "ws-b"

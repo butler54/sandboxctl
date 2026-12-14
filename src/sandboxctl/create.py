@@ -4956,14 +4956,16 @@ def post_launch_setup(
     # them. OpenShell 0.1 no longer mounts /etc/openshell-tls in all images.
     # Public roots are sourced from the per-cert stores (/etc/ssl/certs/*.pem
     # and /usr/share/ca-certificates/mozilla/*.crt) as well as the merged
-    # ca-certificates.crt, exactly matching the doctor freshness probe
+    # ca-certificates.crt, and the supervisor material includes both
+    # ca-bundle.crt and ca.crt, exactly matching the doctor freshness probe
     # (sandboxctl.doctor._CA_BUNDLE_PROBE_SCRIPT) and the --fix rebuild
     # (doctor.build_and_inject_ca_bundle): the probe requires every parseable
     # certificate in /etc/ssl/certs/*.pem to verify against the bundle, so a
     # creation-time bundle drawn from ca-certificates.crt alone would flag
     # false drift (probe exit 6) on a freshly created sandbox whose store
-    # holds entries the merged file lacks (e.g. ssl-cert-snakeoil.pem)
-    # (#375 review).
+    # holds entries the merged file lacks (e.g. ssl-cert-snakeoil.pem), and a
+    # creation-time composition missing ca-bundle.crt would silently drop
+    # platform CAs the --fix rebuild includes (#375 review).
     osh.sandbox_exec_pipe(
         name,
         ": > /sandbox/.ca-bundle.pem; "
@@ -4971,6 +4973,7 @@ def post_launch_setup(
         "/usr/share/ca-certificates/mozilla/*.crt "
         ">> /sandbox/.ca-bundle.pem 2>/dev/null || true; "
         "cat /run/openshell-supervisor-ca/material/ca.crt "
+        "/run/openshell-supervisor-ca/material/ca-bundle.crt "
         "/etc/openshell-tls/ca-bundle.pem /etc/openshell-tls/openshell-ca.pem "
         ">> /sandbox/.ca-bundle.pem 2>/dev/null || true; "
         'echo "CA bundle: system + OpenShell CAs"',

@@ -745,6 +745,51 @@ class TestCABundleCheck:
         assert "/etc/ssl/certs/*.pem" in script
         assert "openssl verify -no_check_time" in script
 
+    def test_probe_script_gates_on_no_check_time_support(self) -> None:
+        """A build lacking -no_check_time must degrade to indeterminate, not drift (#375 review).
+
+        The per-cert public-root loop records any `openssl verify` failure as
+        missing roots; on a build that rejects the flag every store cert
+        would fail with 'unknown option' and fake confirmed drift (exit 6),
+        triggering the destructive platform-only rebuild. The probe therefore
+        checks the flag up front and exits 5 (indeterminate) when unsupported.
+        """
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=5, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome) as mock_probe:
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        assert result.passed is True
+        assert result.indeterminate is True
+        assert "-no_check_time" in result.details
+        script = mock_probe.call_args[0][1]
+        assert "openssl verify -help 2>&1 | grep -q no_check_time || exit 5" in script
+        # The gate runs before the per-cert loop can record false drift.
+        assert script.index("openssl verify -help") < script.index("for f in /etc/ssl/certs/*.pem")
+
+    def test_probe_script_runs_roots_check_without_supervisor_ca(self) -> None:
+        """A missing supervisor CA must not short-circuit the public-root check (#375 review).
+
+        The #374 follow-up scenario is repairable root loss with no supervisor
+        CA present: the probe records the absence (sup_missing) instead of
+        exiting early, so the roots loop still runs and exit 6 remains a
+        confirmed-drift signal the pre-gate rebuild can act on.
+        """
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=6, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome) as mock_probe:
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        assert result.passed is False
+        assert result.fix_hint == "Run: sandboxctl doctor mybox --fix"
+        script = mock_probe.call_args[0][1]
+        # The supervisor-CA absence is recorded, never a short-circuit exit.
+        assert "[ -r /run/openshell-supervisor-ca/material/ca.crt ] || sup_missing=1" in script
+        assert "[ -r /run/openshell-supervisor-ca/material/ca.crt ] || exit 3" not in script
+        # The roots loop runs after the supervisor-CA branch, and exit 3 is
+        # reached only once the roots have verified present.
+        assert script.index("for f in /etc/ssl/certs/*.pem") < script.index("|| exit 3")
+
     def test_check_sandbox_freshness_reports_missing_public_roots(self) -> None:
         """A bundle without the sandbox's public roots is drift (#374 follow-up).
 
@@ -783,7 +828,12 @@ class TestCABundleCheck:
         assert "supervisor CA is trusted by the bundle" in result.details
 
     def test_check_sandbox_freshness_no_supervisor_ca_is_indeterminate(self) -> None:
-        """No supervisor CA inside the sandbox is benign but unverifiable."""
+        """No supervisor CA inside the sandbox is benign but unverifiable.
+
+        The public roots are still verified on this path (exit 3 is reached
+        only after the roots loop found no missing root), so the report says
+        so instead of implying the whole probe was skipped (#375 review).
+        """
         cfg = _make_config(ca_bundle=None, ca_paths=[])
         chk = CABundleCheck()
         outcome = MagicMock(exit_code=3, stdout="", stderr="")
@@ -792,9 +842,16 @@ class TestCABundleCheck:
         assert result.passed is True
         assert result.indeterminate is True
         assert "no OpenShell supervisor CA is present" in result.details
+        assert "public roots" in result.details
+        assert "were verified present" in result.details
 
     def test_check_sandbox_freshness_missing_openssl_is_indeterminate(self) -> None:
-        """A sandbox without openssl renders as indeterminate, never as a pass."""
+        """A sandbox without usable openssl renders as indeterminate, never as a pass.
+
+        Exit 5 covers both a missing binary and a verify command that lacks
+        -no_check_time: neither may be acted on as confirmed drift (#375
+        review).
+        """
         cfg = _make_config(ca_bundle=None, ca_paths=[])
         chk = CABundleCheck()
         outcome = MagicMock(exit_code=5, stdout="", stderr="")
@@ -803,6 +860,7 @@ class TestCABundleCheck:
         assert result.passed is True
         assert result.indeterminate is True
         assert "openssl unavailable inside the sandbox" in result.details
+        assert "-no_check_time" in result.details
 
     def test_check_sandbox_freshness_empty_public_root_store_is_indeterminate(self) -> None:
         """An empty/unreadable per-cert store cannot verify roots: `?`, not ✓.
@@ -1339,6 +1397,42 @@ class TestOrchestration:
         assert "could not be verified" in result.details
         assert not any("/etc/ssl/certs/ca-certificates.crt" in s for s in scripts)
 
+    def test_fix_pre_gate_resync_rebuilds_on_missing_roots_without_supervisor_ca(self, tmp_path: Path) -> None:
+        """Root loss is repaired even when the supervisor CA is absent (#375 review).
+
+        The #374 maintainer-follow-up scenario (supervisor replaced the
+        merged roots file) is repairable root loss, and it can occur on a
+        sandbox with no supervisor CA present: the probe runs the
+        public-root check independently of the supervisor-CA presence, so
+        exit 6 must trigger the platform-only rebuild — which tolerates a
+        missing supervisor CA — instead of being masked by the absence.
+        """
+        cfg = SandboxctlConfig(config_dir=tmp_path)
+        scripts: list[str] = []
+
+        def fake_exec(_name: str, script: str) -> str:
+            scripts.append(script)
+            return "opencode"
+
+        def fake_exec_result(_name: str, script: str) -> MagicMock:
+            scripts.append(script)
+            if "openssl verify -CAfile /sandbox/.ca-bundle.pem" in script:
+                # Confirmed drift (missing public roots) even though the
+                # supervisor CA is absent: the rebuild must still run.
+                return MagicMock(exit_code=6, stdout="", stderr="")
+            return MagicMock(exit_code=0, stdout="", stderr="")
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec_result),
+        ):
+            result = _pre_gate_ca_resync("mybox", cfg)
+
+        assert result.success is True
+        assert "deferred until the provider gates pass" in result.details
+        # The roots-driven rebuild ran despite the missing supervisor CA.
+        assert any("/etc/ssl/certs/ca-certificates.crt" in s for s in scripts)
+
     def test_fix_pre_gate_resync_no_removal_note_when_bundle_lacks_host_cas(self, tmp_path: Path) -> None:
         """No removal is claimed when the bundle never carried the host CAs (#375 review).
 
@@ -1379,6 +1473,52 @@ class TestOrchestration:
         assert "deferred until the provider gates pass" in result.details
         assert "removed the host CA contents" not in result.details
         assert "recreate the sandbox" not in result.details
+
+    def test_fix_pre_gate_resync_reports_removal_when_bundle_carries_subset_of_grown_host_cas(
+        self, tmp_path: Path
+    ) -> None:
+        """A grown host CA set does not suppress the removal note (#375 review).
+
+        The bundle carries the host material from sandbox creation, but a
+        new ca_paths entry was configured afterwards: an all-or-nothing
+        containment check would report False and suppress the removal note
+        even though the rebuild demonstrably strips previously-present
+        material. The check must trigger on any intersection.
+        """
+        old_ca = tmp_path / "old-ca.pem"
+        old_ca.write_text("-----BEGIN CERTIFICATE-----\nb2xkLWhvc3QtY2E=\n-----END CERTIFICATE-----\n")
+        new_ca = tmp_path / "new-ca.pem"
+        new_ca.write_text("-----BEGIN CERTIFICATE-----\nbmV3LWhvc3QtY2E=\n-----END CERTIFICATE-----\n")
+        cfg = SandboxctlConfig(config_dir=tmp_path, tls=TlsConfig(ca_paths=[old_ca, new_ca]))
+        scripts: list[str] = []
+
+        def fake_exec(_name: str, script: str) -> str:
+            scripts.append(script)
+            if script.startswith("cat /sandbox/.ca-bundle.pem"):
+                # The live bundle carries only the older host CA (appended
+                # verbatim at sandbox creation); new-ca.pem was configured
+                # afterwards.
+                return old_ca.read_text()
+            return "opencode"
+
+        def fake_exec_result(_name: str, script: str) -> MagicMock:
+            scripts.append(script)
+            if "openssl verify -CAfile /sandbox/.ca-bundle.pem" in script:
+                # Confirmed drift (stale supervisor CA): the rebuild runs.
+                return MagicMock(exit_code=1, stdout="", stderr="")
+            return MagicMock(exit_code=0, stdout="", stderr="")
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec_result),
+        ):
+            result = _pre_gate_ca_resync("mybox", cfg)
+
+        assert result.success is True
+        assert any("/etc/ssl/certs/ca-certificates.crt" in s for s in scripts)
+        # The rebuild strips previously-present host CA material: the
+        # removal note must still be emitted.
+        assert "removed the host CA contents" in result.details
 
     def test_fix_pre_gate_resync_hedged_removal_note_when_host_material_unverifiable(self, tmp_path: Path) -> None:
         """An unverifiable pre-rebuild bundle gets a hedged note, not a claim (#375 review).

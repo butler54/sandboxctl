@@ -2271,6 +2271,9 @@ class TestPostLaunchSetup:
         assert "/etc/ssl/certs/*.pem" in script
         assert "/usr/share/ca-certificates/mozilla/*.crt" in script
         assert "/run/openshell-supervisor-ca/material/ca.crt" in script
+        # The supervisor material includes ca-bundle.crt too, matching the
+        # --fix rebuild (build_and_inject_ca_bundle) exactly (#375 review).
+        assert "/run/openshell-supervisor-ca/material/ca-bundle.crt" in script
         # The composition must not be a plain truncation: an unreadable
         # source is tolerated (|| true), never an empty fatal bundle.
         assert "|| true" in script

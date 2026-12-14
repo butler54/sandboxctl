@@ -697,10 +697,20 @@ class CABundleCheck(CredentialCheck):
 #: ``_sandbox_ca_bundle_status`` for the exit-code contract).
 _CA_BUNDLE_PROBE_SCRIPT = (
     "[ -r /sandbox/.ca-bundle.pem ] || exit 4; "
-    "[ -r /run/openshell-supervisor-ca/material/ca.crt ] || exit 3; "
     "command -v openssl >/dev/null 2>&1 || exit 5; "
+    # A build whose verify command rejects -no_check_time would fail every
+    # per-cert check below with 'unknown option' and fake confirmed drift
+    # (exit 6); degrade to the indeterminate exit 5 instead (#375 review).
+    "openssl verify -help 2>&1 | grep -q no_check_time || exit 5; "
+    # The supervisor-CA absence is recorded, not short-circuited: the
+    # public-root check below still runs so a missing supervisor CA
+    # cannot mask repairable root loss (#375 review).
+    "sup_missing=0; "
+    "[ -r /run/openshell-supervisor-ca/material/ca.crt ] || sup_missing=1; "
+    'if [ "$sup_missing" -eq 0 ]; then '
     "openssl verify -CAfile /sandbox/.ca-bundle.pem "
     "/run/openshell-supervisor-ca/material/ca.crt >/dev/null 2>&1 || exit 1; "
+    "fi; "
     "ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || exit 7; "
     "roots_missing=0; "
     "for f in /etc/ssl/certs/*.pem; do "
@@ -708,7 +718,10 @@ _CA_BUNDLE_PROBE_SCRIPT = (
     'openssl verify -no_check_time -CAfile /sandbox/.ca-bundle.pem "$f" '
     ">/dev/null 2>&1 || roots_missing=1; "
     "done; "
-    '[ "${roots_missing:-0}" -eq 0 ] || exit 6'
+    '[ "${roots_missing:-0}" -eq 0 ] || exit 6; '
+    # Reached only with the public roots verified present; a missing
+    # supervisor CA makes supervisor-CA freshness unverifiable (exit 3).
+    '[ "$sup_missing" -eq 0 ] || exit 3'
 )
 
 
@@ -744,13 +757,18 @@ def _sandbox_ca_bundle_status(sandbox_name: str, host_result: CheckResult) -> Ch
     Probe exit codes:
       0 — the supervisor CA is trusted and the public roots are present
       1 — the supervisor CA does not verify (stale bundle)
-      3 — no supervisor CA file inside the sandbox (nothing to re-sync
-          against; indeterminate — the host result is returned with a note)
+      3 — no supervisor CA file inside the sandbox, with the public roots
+          verified present (indeterminate for supervisor-CA freshness —
+          nothing to re-sync against; the host result is returned with a
+          note; the roots check still runs so a missing supervisor CA
+          cannot mask root loss)
       4 — the bundle is missing inside the sandbox (drift; ``--fix`` rebuilds)
-      5 — openssl unavailable inside the sandbox (indeterminate: freshness
-          cannot be verified; reported as indeterminate, never as a pass)
+      5 — openssl unavailable inside the sandbox, or its verify command
+          lacks ``-no_check_time`` (indeterminate: freshness cannot be
+          verified; reported as indeterminate, never as a pass)
       6 — the bundle is missing one or more of the sandbox's public roots
-          (drift)
+          (drift; reported and repairable even when the supervisor CA is
+          absent — the probe only short-circuits *after* the roots check)
       7 — the per-cert public-root store is empty or unreadable inside the
           sandbox (indeterminate: public-root presence cannot be verified;
           reported as indeterminate, never as a pass)
@@ -778,7 +796,8 @@ def _sandbox_ca_bundle_status(sandbox_name: str, host_result: CheckResult) -> Ch
             indeterminate=True,
             details=(
                 f"{host_result.details}; no OpenShell supervisor CA is present inside the "
-                "sandbox (nothing to re-sync against; supervisor-CA drift cannot occur)"
+                "sandbox (supervisor-CA drift cannot occur); the bundle's public roots "
+                "were verified present"
             ),
         )
     if outcome.exit_code == 5:
@@ -787,7 +806,8 @@ def _sandbox_ca_bundle_status(sandbox_name: str, host_result: CheckResult) -> Ch
             indeterminate=True,
             details=(
                 f"{host_result.details}; sandbox CA freshness could not be verified "
-                "(openssl unavailable inside the sandbox)"
+                "(openssl unavailable inside the sandbox, or its verify command does "
+                "not support -no_check_time)"
             ),
         )
     if outcome.exit_code == 7:
@@ -976,8 +996,11 @@ _CA_DRIFT_EXIT_CODES = frozenset({1, 4, 6})
 #: Why an indeterminate freshness probe could not verify the bundle, keyed
 #: by probe exit code. Unexpected codes get a generic note at the call site.
 _CA_PROBE_INDETERMINATE_NOTES = {
-    3: "no OpenShell supervisor CA is present inside the sandbox (nothing to re-sync against)",
-    5: "openssl unavailable inside the sandbox",
+    3: (
+        "no OpenShell supervisor CA is present inside the sandbox (supervisor-CA "
+        "drift cannot occur; the bundle's public roots were verified present)"
+    ),
+    5: ("openssl unavailable inside the sandbox, or its verify command does not support -no_check_time"),
     7: "the sandbox's per-cert public-root store (/etc/ssl/certs/*.pem) is empty or unreadable",
 }
 
@@ -994,17 +1017,19 @@ def _normalized_cert_payloads(text: str) -> set[str]:
 
 
 def _sandbox_bundle_carries_host_cas(sandbox_name: str, config: SandboxctlConfig) -> bool | None:
-    """Whether the sandbox's live bundle carries the host-configured CA material.
+    """Whether the sandbox's live bundle carries any host-configured CA material.
 
     The host ``ca_bundle``/``ca_paths`` contents are appended to the bundle
-    verbatim at sandbox creation, so presence is a containment comparison:
-    True when every host certificate is found in the live bundle, False when
-    any is missing (or no host CA sources are configured), and None when the
-    comparison could not be established (unreadable/unparseable host material,
+    verbatim at sandbox creation, so presence is an intersection comparison:
+    True when the bundle carries *any* of the host certificates (the host CA
+    set may have grown after sandbox creation — previously-present material
+    being stripped must still be reported), False when the bundle verifiably
+    carries none of it (or no host CA sources are configured), and None when
+    presence could not be established (unreadable/unparseable host material,
     or the bundle could not be fetched from the sandbox). Used by
     ``_pre_gate_ca_resync`` so the removal note is emitted only when the
-    pre-rebuild bundle verifiably carried the host CA material — a bundle
-    that never carried it (the sources were configured after sandbox
+    pre-rebuild bundle carried host CA material — a bundle that never
+    carried any of it (none of the sources were configured at sandbox
     creation) must not be reported as losing it (#375 review).
     """
     ca_sources: list[Path] = []
@@ -1023,15 +1048,15 @@ def _sandbox_bundle_carries_host_cas(sandbox_name: str, config: SandboxctlConfig
             return None
     if not host_payloads:
         # No parseable PEM certificate blocks in the host material: the
-        # containment comparison cannot establish presence either way.
+        # intersection comparison cannot establish presence either way.
         return None
     try:
         bundle_text = osh.sandbox_exec_pipe(sandbox_name, "cat /sandbox/.ca-bundle.pem 2>/dev/null")
     except Exception:  # noqa: BLE001 — an unfetchable bundle is unknown, not
         # verifiably free of the host material
-        logger.warning("Could not read the CA bundle of %r for the host-CA containment check", sandbox_name)
+        logger.warning("Could not read the CA bundle of %r for the host-CA carriage check", sandbox_name)
         return None
-    return host_payloads <= _normalized_cert_payloads(bundle_text)
+    return bool(host_payloads & _normalized_cert_payloads(bundle_text))
 
 
 def _ca_resync_skipped_result(reason: str) -> FixResult:
@@ -1061,14 +1086,20 @@ def _pre_gate_ca_resync(sandbox_name: str, config: SandboxctlConfig) -> FixResul
     from a sandbox whose trust state is unverified remains the rule;
     stripping already-installed material is the regression the freshness
     probe here prevents — the rebuild runs only when the probe *confirms*
-    drift (exit 1/4/6). A healthy bundle (exit 0) is left untouched, and so
-    is every indeterminate state (exit 3/5/7, unexpected codes, a probe
-    failure): the read-only report renders those as ``?`` (never a pass),
-    and ``--fix`` must not act on them as confirmed drift either (#375
-    review). When drift is confirmed and host CA sources are configured,
-    the removal note is emitted only when the pre-rebuild bundle verifiably
-    carried the host CA material, so the result never claims a removal
-    that never happened.
+    drift (exit 1/4/6). Exit 6 (missing public roots) is confirmed drift
+    even when the supervisor CA is absent: the probe runs the public-root
+    check independently of the supervisor-CA presence (#375 review), and
+    the platform-only rebuild does not require the supervisor CA (its
+    sources are tolerated with ``|| true``), so a missing supervisor CA
+    no longer masks a repairable root loss. A healthy bundle (exit 0) is
+    left untouched, and so is every indeterminate state (exit 3/5/7,
+    unexpected codes, a probe failure): the read-only report renders
+    those as ``?`` (never a pass), and ``--fix`` must not act on them as
+    confirmed drift either (#375 review). When drift is confirmed and
+    host CA sources are configured, the removal note is emitted only when
+    the pre-rebuild bundle carried any of the host CA material (an
+    intersection check — the host CA set may have grown after sandbox
+    creation), so the result never claims a removal that never happened.
     """
     try:
         outcome = osh.sandbox_exec_pipe_result(sandbox_name, _CA_BUNDLE_PROBE_SCRIPT)
@@ -1093,8 +1124,8 @@ def _pre_gate_ca_resync(sandbox_name: str, config: SandboxctlConfig) -> FixResul
         )
         return _ca_resync_skipped_result(note)
     # Drift confirmed (exit 1/4/6): the removal note below must reflect what
-    # the pre-rebuild bundle actually carried, so the host-CA containment
-    # check runs before the rebuild truncates the bundle.
+    # the pre-rebuild bundle actually carried, so the host-CA carriage check
+    # runs before the rebuild truncates the bundle.
     carries_host_cas = _sandbox_bundle_carries_host_cas(sandbox_name, config)
     result = build_and_inject_ca_bundle(sandbox_name, config, include_host_cas=False)
     if not result.success:

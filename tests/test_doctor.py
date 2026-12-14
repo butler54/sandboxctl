@@ -32,6 +32,7 @@ from sandboxctl.doctor import (
     MCPOAuthCheck,
     RemoteMcpStatus,
     SSHKeyCheck,
+    build_and_inject_ca_bundle,
     check_host_credentials,
     check_inbound_ssh,
     check_profile_readiness,
@@ -646,6 +647,41 @@ class TestCABundleCheck:
         assert "/run/openshell-supervisor-ca/material/ca.crt" in script
         assert "GH_SSL_CAINFO=/sandbox/.ca-bundle.pem" in script
 
+    def test_ca_fix_sources_public_roots_from_surviving_stores(self, tmp_path: Path) -> None:
+        """The rebuild keeps the Mozilla public roots after a rotation (#374).
+
+        The supervisor replaces /etc/ssl/certs/ca-certificates.crt inside
+        existing sandboxes with an internal-only bundle, so the rebuild must
+        source public roots from the per-cert stores it does not replace.
+        """
+        ca = tmp_path / "custom-ca.pem"
+        ca.write_text("-----BEGIN CERTIFICATE-----\n...")
+        cfg = _make_config(ca_paths=[ca])
+        chk = CABundleCheck()
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe:
+            result = chk.fix("mybox", cfg)
+        assert result.success is True
+        script = mock_pipe.call_args[0][1]
+        assert "/etc/ssl/certs/ca-certificates.crt" in script
+        assert "/etc/ssl/certs/*.pem" in script
+        assert "/usr/share/ca-certificates/mozilla/*.crt" in script
+        assert "/run/openshell-supervisor-ca/material/ca.crt" in script
+
+    def test_ca_fix_platform_only_resync_defers_host_material(self, tmp_path: Path) -> None:
+        """include_host_cas=False omits host CA data and the .bashrc mutation."""
+        ca = tmp_path / "custom-ca.pem"
+        ca.write_text("-----BEGIN CERTIFICATE-----\n...")
+        cfg = _make_config(ca_paths=[ca])
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe:
+            result = build_and_inject_ca_bundle("mybox", cfg, include_host_cas=False)
+        assert result.success is True
+        script = mock_pipe.call_args[0][1]
+        assert "/run/openshell-supervisor-ca/material/ca.crt" in script
+        # The host CA file is not base64-embedded and .bashrc is untouched.
+        assert "base64 -d" not in script
+        assert "GIT_SSL_CAINFO" not in script
+        assert ".bashrc" not in script
+
     def test_ca_fix_env_block_is_idempotent(self, tmp_path: Path) -> None:
         """The TLS env-var block is guarded so re-running the re-sync is safe."""
         ca = tmp_path / "custom-ca.pem"
@@ -674,6 +710,24 @@ class TestCABundleCheck:
         script = mock_probe.call_args[0][1]
         assert "openssl verify -CAfile /sandbox/.ca-bundle.pem" in script
         assert "/run/openshell-supervisor-ca/material/ca.crt" in script
+        # The probe also sanity-checks public-root presence (#374 follow-up).
+        assert "/etc/ssl/certs/*.pem" in script
+
+    def test_check_with_sandbox_name_reports_missing_public_roots(self) -> None:
+        """A bundle without the sandbox's public roots is drift (#374 follow-up).
+
+        A re-sync that trusts a replaced /etc/ssl/certs/ca-certificates.crt
+        verifies the supervisor CA yet drops the ~120 public roots; the
+        probe must not render that state green.
+        """
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=6, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
+            result = chk.check(cfg, sandbox_name="mybox")
+        assert result.passed is False
+        assert "public CA roots" in result.details
+        assert result.fix_hint == "Run: sandboxctl doctor mybox --fix"
 
     def test_check_with_sandbox_name_reports_missing_bundle(self) -> None:
         """A missing sandbox trust bundle is drift: egress TLS cannot work."""
@@ -696,15 +750,27 @@ class TestCABundleCheck:
         assert result.passed is True
         assert "supervisor CA is trusted by the bundle" in result.details
 
-    def test_check_with_sandbox_name_indeterminate_probe_stays_green(self) -> None:
-        """No supervisor CA / openssl inside the sandbox is not a failure."""
+    def test_check_with_sandbox_name_no_supervisor_ca_is_indeterminate(self) -> None:
+        """No supervisor CA inside the sandbox is benign but unverifiable."""
         cfg = _make_config(ca_bundle=None, ca_paths=[])
         chk = CABundleCheck()
         outcome = MagicMock(exit_code=3, stdout="", stderr="")
         with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
             result = chk.check(cfg, sandbox_name="mybox")
         assert result.passed is True
-        assert "could not be determined" in result.details
+        assert result.indeterminate is True
+        assert "no OpenShell supervisor CA is present" in result.details
+
+    def test_check_with_sandbox_name_missing_openssl_is_indeterminate(self) -> None:
+        """A sandbox without openssl renders as indeterminate, never as a pass."""
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=5, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
+            result = chk.check(cfg, sandbox_name="mybox")
+        assert result.passed is True
+        assert result.indeterminate is True
+        assert "openssl unavailable inside the sandbox" in result.details
 
     def test_check_with_sandbox_name_unreachable_sandbox_stays_green(self) -> None:
         """A probe failure must not crash the read-only doctor report."""
@@ -716,6 +782,7 @@ class TestCABundleCheck:
         ):
             result = chk.check(cfg, sandbox_name="mybox")
         assert result.passed is True
+        assert result.indeterminate is True
         assert "could not be probed" in result.details
 
     def test_check_host_failure_returned_before_probe(self, tmp_path: Path) -> None:
@@ -930,7 +997,9 @@ class TestOrchestration:
         Sandboxes created before the provider-attachment-record feature always
         fail the fail-closed provider identity gate; their trust bundle must
         still be refreshed so gateway-inspected TLS egress keeps working —
-        and it must run exactly once, not again in the check loop.
+        and it must run exactly once, not again in the check loop. The
+        pre-gate re-sync is platform-only: host CA sources and the .bashrc
+        env-var block stay deferred while the gate refuses.
         """
         provider = CustomProviderConfig(
             base_url="https://gateway.example/v1",
@@ -971,6 +1040,10 @@ class TestOrchestration:
         # The re-sync executed exactly once (skipped in the check loop).
         ca_scripts = [s for s in scripts if "/run/openshell-supervisor-ca/material/ca.crt" in s]
         assert len(ca_scripts) == 1
+        # The pre-gate re-sync is platform-only: no .bashrc mutation and no
+        # host CA material may reach a sandbox the gate refuses.
+        assert not any("GIT_SSL_CAINFO" in s for s in scripts)
+        assert not any("bashrc" in s for s in scripts)
         # No config publish escaped the failed gate.
         assert not any("OPENCODE_CONFIG_CONTENT" in s for s in scripts)
 
@@ -1347,11 +1420,11 @@ class TestProviderCredentialReconcile:
 
         check.fix.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT" in script for script in scripts)
-        # The unconditional CA-bundle re-sync (#374) legitimately writes the
-        # TLS env-var block to /sandbox/.bashrc; no provider credential
-        # script may appear.
-        credential_scripts = [s for s in scripts if "GIT_SSL_CAINFO" not in s]
-        assert not any("BETA_KEY" in s or "bashrc" in s for s in credential_scripts)
+        # The pre-gate CA re-sync (#374) is platform-only: it must not write
+        # the TLS env-var block or any other host material to .bashrc when
+        # the gate refuses, and no provider credential script may appear.
+        assert not any("GIT_SSL_CAINFO" in s for s in scripts)
+        assert not any("BETA_KEY" in s or "bashrc" in s for s in scripts)
         assert len(results) == 2
         assert results[0].name == "CA bundle"
         assert results[0].success is True
@@ -1460,11 +1533,11 @@ class TestProviderCredentialReconcile:
         ):
             results = fix_sandbox_credentials("mybox", cfg, checks=[CustomProvidersCheck()])
 
-        # The unconditional CA-bundle re-sync (#374) legitimately writes the
-        # TLS env-var block to /sandbox/.bashrc; no provider credential
-        # script may appear.
-        credential_scripts = [s for s in scripts if "GIT_SSL_CAINFO" not in s]
-        assert not any("SHARED_KEY" in s or "bashrc" in s for s in credential_scripts)
+        # The pre-gate CA re-sync (#374) is platform-only: it must not write
+        # the TLS env-var block or any other host material to .bashrc when
+        # the gate refuses, and no provider credential script may appear.
+        assert not any("GIT_SSL_CAINFO" in s for s in scripts)
+        assert not any("SHARED_KEY" in s or "bashrc" in s for s in scripts)
         assert len(results) == 2
         assert results[0].name == "CA bundle"
         assert results[0].success is True
@@ -3062,6 +3135,33 @@ class TestInboundSsh:
         assert "mybox" in result.output
         assert "stale" in result.output.lower()
         assert "Run: sandboxctl doctor mybox --fix" in result.output
+
+    def test_doctor_cli_renders_indeterminate_ca_bundle_with_question_mark(self, tmp_path: Path) -> None:
+        """An unverifiable CA bundle renders as '?', never as a green check (#374)."""
+        health_report = MagicMock(
+            healthy=True,
+            details=["Gateway: running", "Container: running"],
+            recovery_action="none",
+        )
+        with (
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
+            patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
+            patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
+            patch("sandboxctl.health.diagnose", return_value=health_report),
+            patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox.default"),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=5, stdout="", stderr=""),
+            ),
+        ):
+            result = runner.invoke(app, ["doctor", "mybox"])
+        assert result.exit_code == 0
+        assert "--- CA Bundle ---" in result.output
+        ca_section = result.output.split("--- CA Bundle ---", 1)[1]
+        ca_section = ca_section.split("--- ", 1)[0] if "--- " in ca_section else ca_section
+        assert "? mybox:" in ca_section
+        assert "openssl unavailable inside the sandbox" in ca_section
+        assert "✓ mybox" not in ca_section
 
     def test_doctor_cli_fix_runs_inbound_ssh_fix(self, tmp_path: Path) -> None:
         health_report = MagicMock(healthy=True, details=[], recovery_action="none")

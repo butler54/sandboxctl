@@ -1138,6 +1138,7 @@ def doctor(
     """Diagnose sandbox health, credentials, and profile readiness."""
     from sandboxctl import openshell as osh
     from sandboxctl.doctor import (
+        CABundleCheck,
         RemoteMcpStatus,
         check_herdr,
         check_host_credentials,
@@ -1271,6 +1272,20 @@ def doctor(
             typer.echo(f"  {symbol} {sname}: {ssh_result.details}")
             if not ssh_result.passed and ssh_result.fix_hint:
                 typer.echo(f"    Fix: {ssh_result.fix_hint}")
+
+    # Section 2c-1: CA bundle staleness (#374) — the sandbox trust bundle is
+    # composed once at creation; a supervisor CA rotation afterwards leaves
+    # the sandbox trusting the old generation, breaking gateway-inspected
+    # TLS egress while the host-side CA check stays green.
+    if sandbox_names:
+        typer.echo("\n--- CA Bundle ---")
+        ca_check = CABundleCheck()
+        for sname in sandbox_names:
+            ca_result = ca_check.check(cfg, sandbox_name=sname)
+            symbol = "✓" if ca_result.passed else "✗"
+            typer.echo(f"  {symbol} {sname}: {ca_result.details}")
+            if not ca_result.passed and ca_result.fix_hint:
+                typer.echo(f"    Fix: {ca_result.fix_hint}")
 
     # Section 2d: Remote MCP auth status (#239/#242) — advisory only; a
     # declared-but-not-connected server never fails the doctor run (the

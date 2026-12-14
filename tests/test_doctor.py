@@ -646,6 +646,89 @@ class TestCABundleCheck:
         assert "/run/openshell-supervisor-ca/material/ca.crt" in script
         assert "GH_SSL_CAINFO=/sandbox/.ca-bundle.pem" in script
 
+    def test_ca_fix_env_block_is_idempotent(self, tmp_path: Path) -> None:
+        """The TLS env-var block is guarded so re-running the re-sync is safe."""
+        ca = tmp_path / "custom-ca.pem"
+        ca.write_text("-----BEGIN CERTIFICATE-----\n...")
+        cfg = _make_config(ca_paths=[ca])
+        chk = CABundleCheck()
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe:
+            first = chk.fix("mybox", cfg)
+            second = chk.fix("mybox", cfg)
+        assert first.success is True
+        assert second.success is True
+        script = mock_pipe.call_args[0][1]
+        assert "grep -q GIT_SSL_CAINFO /sandbox/.bashrc" in script
+
+    def test_check_with_sandbox_name_reports_stale_bundle(self, tmp_path: Path) -> None:
+        """A supervisor CA the bundle does not trust is reported as drift (#374)."""
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=1, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome) as mock_probe:
+            result = chk.check(cfg, sandbox_name="mybox")
+        assert result.passed is False
+        assert "stale" in result.details.lower()
+        assert "supervisor CA" in result.details
+        assert result.fix_hint == "Run: sandboxctl doctor mybox --fix"
+        script = mock_probe.call_args[0][1]
+        assert "openssl verify -CAfile /sandbox/.ca-bundle.pem" in script
+        assert "/run/openshell-supervisor-ca/material/ca.crt" in script
+
+    def test_check_with_sandbox_name_reports_missing_bundle(self) -> None:
+        """A missing sandbox trust bundle is drift: egress TLS cannot work."""
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=4, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
+            result = chk.check(cfg, sandbox_name="mybox")
+        assert result.passed is False
+        assert "missing" in result.details.lower()
+        assert result.fix_hint == "Run: sandboxctl doctor mybox --fix"
+
+    def test_check_with_sandbox_name_current_bundle_passes(self) -> None:
+        """A bundle trusting the live supervisor CA passes with a note."""
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=0, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
+            result = chk.check(cfg, sandbox_name="mybox")
+        assert result.passed is True
+        assert "supervisor CA is trusted by the bundle" in result.details
+
+    def test_check_with_sandbox_name_indeterminate_probe_stays_green(self) -> None:
+        """No supervisor CA / openssl inside the sandbox is not a failure."""
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=3, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
+            result = chk.check(cfg, sandbox_name="mybox")
+        assert result.passed is True
+        assert "could not be determined" in result.details
+
+    def test_check_with_sandbox_name_unreachable_sandbox_stays_green(self) -> None:
+        """A probe failure must not crash the read-only doctor report."""
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        with patch(
+            "sandboxctl.doctor.osh.sandbox_exec_pipe_result",
+            side_effect=SandboxError("sandbox unreachable"),
+        ):
+            result = chk.check(cfg, sandbox_name="mybox")
+        assert result.passed is True
+        assert "could not be probed" in result.details
+
+    def test_check_host_failure_returned_before_probe(self, tmp_path: Path) -> None:
+        """A host-side CA file failure wins; the sandbox probe never runs."""
+        missing_ca = tmp_path / "nonexistent-ca.pem"
+        cfg = _make_config(ca_paths=[missing_ca])
+        chk = CABundleCheck()
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result") as mock_probe:
+            result = chk.check(cfg, sandbox_name="mybox")
+        mock_probe.assert_not_called()
+        assert result.passed is False
+        assert "Missing CA files" in result.details
+
 
 # =========================================================================
 # TestMCPOAuthCheck
@@ -832,11 +915,64 @@ class TestOrchestration:
         ):
             results = fix_sandbox_credentials("mybox", cfg, checks=[ok_check, fail_check])
 
-        # The two checks plus the opencode-config re-injection step.
-        assert len(results) == 3
+        # The unconditional CA-bundle re-sync (#374), the two checks, plus
+        # the opencode-config re-injection step.
+        assert len(results) == 4
+        assert results[0].name == "CA bundle"
         assert results[0].success is True
+        assert results[1].success is True
+        assert results[2].success is False
+        assert "injection error" in results[2].details
+
+    def test_fix_resyncs_ca_bundle_before_provider_gate(self, tmp_path: Path) -> None:
+        """The ambient CA re-sync runs even when the provider gate refuses (#374).
+
+        Sandboxes created before the provider-attachment-record feature always
+        fail the fail-closed provider identity gate; their trust bundle must
+        still be refreshed so gateway-inspected TLS egress keeps working —
+        and it must run exactly once, not again in the check loop.
+        """
+        provider = CustomProviderConfig(
+            base_url="https://gateway.example/v1",
+            models=["m"],
+            api_key_env="GATEWAY_KEY",
+            keychain_service="sandboxctl-gateway-key",
+        )
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": provider}),
+        )
+        profile = Profile(name="mybox", agent="opencode")
+        scripts: list[str] = []
+
+        def fake_exec(_name: str, script: str) -> str:
+            scripts.append(script)
+            return "opencode"
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="secret"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout=json.dumps({"status": "absent"}), stderr=""),
+            ),
+            patch("sandboxctl.doctor._probe_sandbox_agent", return_value="opencode"),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[CABundleCheck(), CustomProvidersCheck()])
+
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "provider identity"
         assert results[1].success is False
-        assert "injection error" in results[1].details
+        # The re-sync executed exactly once (skipped in the check loop).
+        ca_scripts = [s for s in scripts if "/run/openshell-supervisor-ca/material/ca.crt" in s]
+        assert len(ca_scripts) == 1
+        # No config publish escaped the failed gate.
+        assert not any("OPENCODE_CONFIG_CONTENT" in s for s in scripts)
 
     def _capture_reinjected_patch(self, tmp_dir: Path, sandbox: str) -> tuple[dict | None, list[str], list[FixResult]]:
         """Run the real re-injection path and decode the injected patch.
@@ -1211,10 +1347,16 @@ class TestProviderCredentialReconcile:
 
         check.fix.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT" in script for script in scripts)
-        assert not any("BETA_KEY" in script or "bashrc" in script for script in scripts)
-        assert len(results) == 1
-        assert results[0].name == "Custom providers"
-        assert results[0].success is False
+        # The unconditional CA-bundle re-sync (#374) legitimately writes the
+        # TLS env-var block to /sandbox/.bashrc; no provider credential
+        # script may appear.
+        credential_scripts = [s for s in scripts if "GIT_SSL_CAINFO" not in s]
+        assert not any("BETA_KEY" in s or "bashrc" in s for s in credential_scripts)
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "Custom providers"
+        assert results[1].success is False
 
     def test_partial_injection_aborts_before_config_push_and_revocation(self, tmp_path: Path) -> None:
         """A failed provider injection must not push config or revoke old keys."""
@@ -1318,11 +1460,17 @@ class TestProviderCredentialReconcile:
         ):
             results = fix_sandbox_credentials("mybox", cfg, checks=[CustomProvidersCheck()])
 
-        assert not any("SHARED_KEY" in script or "bashrc" in script for script in scripts)
-        assert len(results) == 1
-        assert results[0].name == "provider credential isolation"
-        assert results[0].success is False
-        assert "reused by configured providers" in results[0].details
+        # The unconditional CA-bundle re-sync (#374) legitimately writes the
+        # TLS env-var block to /sandbox/.bashrc; no provider credential
+        # script may appear.
+        credential_scripts = [s for s in scripts if "GIT_SSL_CAINFO" not in s]
+        assert not any("SHARED_KEY" in s or "bashrc" in s for s in credential_scripts)
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "provider credential isolation"
+        assert results[1].success is False
+        assert "reused by configured providers" in results[1].details
 
     def test_unresolved_profile_never_injects_provider_secrets(self, tmp_path: Path) -> None:
         """H2: unknown scope must not fall back to injecting every provider key."""
@@ -2890,6 +3038,31 @@ class TestInboundSsh:
         assert "Inbound SSH" in result.output
         assert "openshell-mybox.default" in result.output
 
+    def test_doctor_cli_shows_ca_bundle_staleness(self, tmp_path: Path) -> None:
+        """The read-only report flags a stale sandbox trust bundle (#374)."""
+        health_report = MagicMock(
+            healthy=True,
+            details=["Gateway: running", "Container: running"],
+            recovery_action="none",
+        )
+        with (
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
+            patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
+            patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
+            patch("sandboxctl.health.diagnose", return_value=health_report),
+            patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox.default"),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=1, stdout="", stderr=""),
+            ),
+        ):
+            result = runner.invoke(app, ["doctor", "mybox"])
+        assert result.exit_code == 0
+        assert "--- CA Bundle ---" in result.output
+        assert "mybox" in result.output
+        assert "stale" in result.output.lower()
+        assert "Run: sandboxctl doctor mybox --fix" in result.output
+
     def test_doctor_cli_fix_runs_inbound_ssh_fix(self, tmp_path: Path) -> None:
         health_report = MagicMock(healthy=True, details=[], recovery_action="none")
         with (
@@ -3399,11 +3572,13 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, scripts, upsert, refresh = self._fix(tmp_path, new, live, cfg=cfg)
 
-        assert len(results) == 1
-        assert results[0].success is False
-        assert results[0].name == "provider identity"
-        assert "changes endpoint" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].success is False
+        assert results[1].name == "provider identity"
+        assert "changes endpoint" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         # No credential upsert and no OPENCODE_CONFIG_CONTENT publish.
         upsert.assert_not_called()
         refresh.assert_not_called()
@@ -3435,10 +3610,12 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, scripts, upsert, refresh = self._fix(tmp_path, provider, live)
 
-        assert len(results) == 1
-        assert results[0].name == "provider identity"
-        assert "owned by live provider 'old-provider'" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "provider identity"
+        assert "owned by live provider 'old-provider'" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -3454,8 +3631,9 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, _, upsert, _ = self._fix(tmp_path, provider, live, cfg=cfg)
 
-        assert results[0].success is True
-        assert "SHARED_KEY" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].success is True
+        assert "SHARED_KEY" in results[1].details
         upsert.assert_called()
 
     def test_unreadable_live_identity_fails_closed(self, tmp_path: Path) -> None:
@@ -3484,10 +3662,11 @@ class TestOpenCodeProviderIdentityTransition:
         ):
             results = fix_sandbox_credentials("mybox", cfg, checks=[CustomProvidersCheck()])
 
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "unknown" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "unknown" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
 
@@ -3522,11 +3701,13 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, scripts, upsert, refresh = self._fix(tmp_path, second, live, cfg=cfg)
 
-        assert len(results) == 1
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "added second" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "added second" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -3543,10 +3724,12 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, scripts, upsert, refresh = self._fix(tmp_path, gateway, live, cfg=cfg)
 
-        assert results[0].success is False
-        assert results[0].name == "provider identity"
-        assert "added gateway" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].success is False
+        assert results[1].name == "provider identity"
+        assert "added gateway" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -3571,8 +3754,9 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, _, upsert, refresh = self._fix(tmp_path, new, live, cfg=cfg)
 
-        assert results[0].success is False
-        assert "changes endpoint" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].success is False
+        assert "changes endpoint" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
 
@@ -3602,8 +3786,9 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, _, upsert, refresh = self._fix(tmp_path, gateway, live, cfg=cfg)
 
-        assert results[0].success is False
-        assert "removed second" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].success is False
+        assert "removed second" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
 
@@ -3636,11 +3821,13 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, scripts, upsert, refresh = self._fix(tmp_path, provider, None)
 
-        assert len(results) == 1
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "no trusted creation-time" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "no trusted creation-time" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -3658,9 +3845,10 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, scripts, upsert, refresh = self._fix(tmp_path, provider, live, cfg=cfg, checks=[])
 
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "collides with the provider id generated" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "collides with the provider id generated" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -3721,9 +3909,10 @@ class TestOpenCodeProviderIdentityTransition:
             profile=profile,
         )
 
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "collides with the provider id generated" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "collides with the provider id generated" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -3736,11 +3925,13 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, scripts, upsert, refresh = self._fix(tmp_path, gateway, live, cfg=cfg)
 
-        assert len(results) == 1
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "gateway that this push would remove" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "gateway that this push would remove" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -3774,12 +3965,14 @@ class TestOpenCodeProviderIdentityTransition:
             live_scope={"enabled": None, "disabled": ["gateway"]},
         )
 
-        assert len(results) == 1
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "would remove or disable" in results[0].details
-        assert "gateway" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "would remove or disable" in results[1].details
+        assert "gateway" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -3826,12 +4019,14 @@ class TestOpenCodeProviderIdentityTransition:
             live_scope={"enabled": None, "disabled": ["gateway"]},
         )
 
-        assert len(results) == 1
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "attachment state is unknown" in results[0].details
-        assert "would remove or disable" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "attachment state is unknown" in results[1].details
+        assert "would remove or disable" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -3861,9 +4056,10 @@ class TestOpenCodeProviderIdentityTransition:
             live_scope={"enabled": None, "disabled": ["gateway"]},
         )
 
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "removed gateway" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "removed gateway" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
 
@@ -3937,12 +4133,14 @@ class TestOpenCodeProviderIdentityTransition:
             live_scope=live_scope,
         )
 
-        assert len(results) == 1
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "no trusted creation-time" in results[0].details
-        assert "Declared provider blocks and the live provider scope are not attachment evidence" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "no trusted creation-time" in results[1].details
+        assert "Declared provider blocks and the live provider scope are not attachment evidence" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         refresh.assert_not_called()
 
     def test_no_trusted_record_requires_recreation_even_with_identical_live_identity(self, tmp_path: Path) -> None:
@@ -4132,11 +4330,12 @@ class TestOpenCodeProviderIdentityTransition:
             cfg=cfg,
         )
 
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "untrusted schema" in results[0].details
-        assert "attachment state is unknown" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "untrusted schema" in results[1].details
+        assert "attachment state is unknown" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
 
@@ -4172,11 +4371,12 @@ class TestOpenCodeProviderIdentityTransition:
             cfg=cfg,
         )
 
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "attachment state is unknown" in results[0].details
-        assert "gateway that this push would remove" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "attachment state is unknown" in results[1].details
+        assert "gateway that this push would remove" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -4202,10 +4402,11 @@ class TestOpenCodeProviderIdentityTransition:
             profile=profile,
         )
 
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "baseURL/endpoint" in results[0].details
-        assert "No credentials were changed" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "baseURL/endpoint" in results[1].details
+        assert "No credentials were changed" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -4254,10 +4455,11 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, _, upsert, refresh = self._fix(tmp_path, gateway, live)
 
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "no trusted creation-time" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "no trusted creation-time" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
 

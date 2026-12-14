@@ -2870,6 +2870,10 @@ class TestDoctorAgentAwarePush:
         inject_kwargs: dict = {"side_effect": inject_side_effect} if inject_side_effect else {}
         with (
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
+            patch(
+                "sandboxctl.doctor.build_and_inject_ca_bundle",
+                return_value=FixResult(success=True, name="CA bundle", details="re-synced"),
+            ),
             patch("sandboxctl.openshell.sandbox_exec_pipe", **probe_kwargs),
             patch("sandboxctl.create._plan_pi_staging", return_value=MagicMock()),
             patch("sandboxctl.create._assert_pi_live_transition_safe"),
@@ -2976,17 +2980,24 @@ class TestDoctorAgentAwarePush:
             patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
             patch("sandboxctl.profile.load_profile", return_value=profile),
             patch("sandboxctl.doctor.lookup_policy_agent", return_value=None),
+            patch(
+                "sandboxctl.doctor.build_and_inject_ca_bundle",
+                return_value=FixResult(success=True, name="CA bundle", details="re-synced"),
+            ),
         ):
             results = fix_sandbox_credentials("mybox", cfg, checks=[check])
 
         check.fix.assert_not_called()
         mock_push.assert_not_called()
         mock_refresh.assert_not_called()
-        assert len(results) == 1
-        assert results[0].name == "agent identity"
-        assert results[0].success is False
-        assert "explicit OpenCode markers" in results[0].details
-        assert "No credentials were changed" in results[0].details
+        # The CA bundle re-sync runs before the fail-closed gates (#374).
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "agent identity"
+        assert results[1].success is False
+        assert "explicit OpenCode markers" in results[1].details
+        assert "No credentials were changed" in results[1].details
 
     def test_doctor_passes_detected_pi_version_to_repush(self) -> None:
         """A detected release is forwarded explicitly, never re-derived."""
@@ -3030,9 +3041,11 @@ class TestDoctorAgentAwarePush:
 
         results, mock_push, mock_inject, mock_refresh = self._run_fix(cfg, probe="opencode", profile=profile)
 
-        assert len(results) == 1
-        assert results[0].name == "provider credential isolation"
-        assert "reused by configured providers" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "provider credential isolation"
+        assert "reused by configured providers" in results[1].details
         mock_push.assert_not_called()
         mock_inject.assert_not_called()
         mock_refresh.assert_not_called()
@@ -3050,10 +3063,12 @@ class TestDoctorAgentAwarePush:
         mock_push.assert_not_called()
         mock_inject.assert_not_called()
         mock_refresh.assert_not_called()
-        assert len(results) == 1
-        assert results[0].name == "agent identity"
-        assert "contradicts" in results[0].details
-        assert "No credentials were changed" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "agent identity"
+        assert "contradicts" in results[1].details
+        assert "No credentials were changed" in results[1].details
 
     def test_pi_auth_store_conflict_aborts_before_credential_fix(self, tmp_path: Path) -> None:
         """A stored pi credential must fail the fix before any key is injected."""
@@ -3081,11 +3096,13 @@ class TestDoctorAgentAwarePush:
             results = fix_sandbox_credentials("mybox", cfg, checks=[])
 
         mock_push.assert_not_called()
-        assert len(results) == 1
-        assert results[0].name == "pi config"
-        assert results[0].success is False
-        assert "precedence" in results[0].details
-        assert "sk-stored-secret" not in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "pi config"
+        assert results[1].success is False
+        assert "precedence" in results[1].details
+        assert "sk-stored-secret" not in results[1].details
 
     def test_recorded_pi_identity_blocks_profile_flip_to_opencode(self, tmp_path: Path) -> None:
         """The reverse edit (pi → opencode) also fails closed before any mutation."""
@@ -3100,9 +3117,11 @@ class TestDoctorAgentAwarePush:
         mock_push.assert_not_called()
         mock_inject.assert_not_called()
         mock_refresh.assert_not_called()
-        assert len(results) == 1
-        assert results[0].name == "agent identity"
-        assert "contradicts" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "agent identity"
+        assert "contradicts" in results[1].details
 
     def test_conflicting_persisted_opencode_and_pi_files_fails_closed(self) -> None:
         """A persisted OpenCode profile contradicted by pi files changes nothing."""
@@ -3122,17 +3141,23 @@ class TestDoctorAgentAwarePush:
             patch("sandboxctl.create._refresh_opencode_configuration") as mock_refresh,
             patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
             patch("sandboxctl.profile.load_profile", return_value=profile),
+            patch(
+                "sandboxctl.doctor.build_and_inject_ca_bundle",
+                return_value=FixResult(success=True, name="CA bundle", details="re-synced"),
+            ),
         ):
             results = fix_sandbox_credentials("mybox", cfg, checks=[check])
 
         check.fix.assert_not_called()
         mock_push.assert_not_called()
         mock_refresh.assert_not_called()
-        assert len(results) == 1
-        assert results[0].name == "agent identity"
-        assert results[0].success is False
-        assert "ambiguous" in results[0].details
-        assert "No credentials were changed" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "agent identity"
+        assert results[1].success is False
+        assert "ambiguous" in results[1].details
+        assert "No credentials were changed" in results[1].details
 
     def test_doctor_provider_env_collision_skips_credential_fixes(self, tmp_path: Path) -> None:
         """doctor must not overwrite GITLAB_TOKEN with a provider key (or vice versa)."""
@@ -3153,15 +3178,23 @@ class TestDoctorAgentAwarePush:
 
         from sandboxctl.doctor import fix_sandbox_credentials
 
-        with patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)):
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch(
+                "sandboxctl.doctor.build_and_inject_ca_bundle",
+                return_value=FixResult(success=True, name="CA bundle", details="re-synced"),
+            ),
+        ):
             results = fix_sandbox_credentials("mybox", cfg, checks=[check])
 
         check.fix.assert_not_called()
-        assert len(results) == 1
-        assert results[0].name == "provider credential isolation"
-        assert results[0].success is False
-        assert "GITLAB_TOKEN" in results[0].details
-        assert "No credentials were changed" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "provider credential isolation"
+        assert results[1].success is False
+        assert "GITLAB_TOKEN" in results[1].details
+        assert "No credentials were changed" in results[1].details
 
     def test_probe_failure_falls_back_to_profile(self) -> None:
         """Exec failure reads as unknown → the persisted profile agent wins."""
@@ -3188,17 +3221,23 @@ class TestDoctorAgentAwarePush:
 
         with (
             patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch(
+                "sandboxctl.doctor.build_and_inject_ca_bundle",
+                return_value=FixResult(success=True, name="CA bundle", details="re-synced"),
+            ),
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=""),
             patch("sandboxctl.policy.resolve_policy_profile", side_effect=FileNotFoundError("no profile")),
         ):
             results = fix_sandbox_credentials("mybox", cfg, checks=[check])
 
         check.fix.assert_not_called()
-        assert len(results) == 1
-        assert results[0].name == "agent identity"
-        assert results[0].success is False
-        assert "ambiguous" in results[0].details
-        assert "No credentials were changed" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "agent identity"
+        assert results[1].success is False
+        assert "ambiguous" in results[1].details
+        assert "No credentials were changed" in results[1].details
 
     def test_probe_substring_does_not_match_pi(self) -> None:
         """A probe line like "pip 24.3" must NOT read as the pi agent — the
@@ -3366,6 +3405,10 @@ class TestDoctorAgentAwarePush:
         with (
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
+            patch(
+                "sandboxctl.doctor.build_and_inject_ca_bundle",
+                return_value=FixResult(success=True, name="CA bundle", details="re-synced"),
+            ),
             patch("sandboxctl.create._plan_pi_staging", return_value=MagicMock()),
             patch("sandboxctl.create._assert_pi_live_transition_safe"),
             patch("sandboxctl.create._require_pi_openai_account_credential"),
@@ -3377,8 +3420,10 @@ class TestDoctorAgentAwarePush:
             results = fix_sandbox_credentials("mybox", cfg, checks=[check])
 
         check.fix.assert_called_once_with("mybox", cfg, profile)
+        assert results[0].name == "CA bundle"
         assert results[0].success is True
-        assert results[0].name == "Custom providers"
+        assert results[1].success is True
+        assert results[1].name == "Custom providers"
 
     def test_invalid_pi_plan_aborts_before_credential_mutation(self) -> None:
         """An invalid pi plan must not let credential fixes overwrite secrets."""
@@ -3397,6 +3442,10 @@ class TestDoctorAgentAwarePush:
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
             patch(
+                "sandboxctl.doctor.build_and_inject_ca_bundle",
+                return_value=FixResult(success=True, name="CA bundle", details="re-synced"),
+            ),
+            patch(
                 "sandboxctl.create._plan_pi_staging",
                 side_effect=PiProviderError(
                     "env var SHARED_KEY would be owned by multiple providers", ["pi-env-a", "pi-env-b"]
@@ -3413,11 +3462,13 @@ class TestDoctorAgentAwarePush:
         check.fix.assert_not_called()
         mock_push.assert_not_called()
         mock_inject.assert_not_called()
-        assert len(results) == 1
-        assert results[0].success is False
-        assert results[0].name == "pi config"
-        assert "No credentials were changed" in results[0].details
-        assert "SHARED_KEY" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].success is False
+        assert results[1].name == "pi config"
+        assert "No credentials were changed" in results[1].details
+        assert "SHARED_KEY" in results[1].details
 
     def test_missing_pi_openai_credential_aborts_before_credential_mutation(self) -> None:
         """A missing scoped OpenAI key is a plan failure, not a post-mutation surprise."""
@@ -3435,6 +3486,10 @@ class TestDoctorAgentAwarePush:
         with (
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
+            patch(
+                "sandboxctl.doctor.build_and_inject_ca_bundle",
+                return_value=FixResult(success=True, name="CA bundle", details="re-synced"),
+            ),
             patch("sandboxctl.create._plan_pi_staging", return_value=MagicMock()),
             patch("sandboxctl.create._assert_pi_live_transition_safe"),
             patch(
@@ -3451,10 +3506,13 @@ class TestDoctorAgentAwarePush:
         check.fix.assert_not_called()
         mock_push.assert_not_called()
         mock_inject.assert_not_called()
-        assert results[0].success is False
-        assert results[0].name == "pi config"
-        assert "No credentials were changed" in results[0].details
-        assert "credential not found" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].success is False
+        assert results[1].name == "pi config"
+        assert "No credentials were changed" in results[1].details
+        assert "credential not found" in results[1].details
 
 
 # ---------------------------------------------------------------------------

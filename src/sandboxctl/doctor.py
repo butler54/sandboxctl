@@ -629,7 +629,20 @@ class CABundleCheck(CredentialCheck):
     def check_name(self) -> str:
         return "CA bundle"
 
-    def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
+    def check(
+        self,
+        config: SandboxctlConfig,
+        profile: Profile | None = None,
+        *,
+        sandbox_name: str | None = None,
+    ) -> CheckResult:
+        """Validate CA certificate files and, optionally, sandbox trust freshness.
+
+        ``sandbox_name`` (#374): when given, the sandbox's trust bundle is
+        additionally probed against its live supervisor CA so staleness is
+        visible in the read-only report. Host-side validation always runs
+        first; a host failure is returned unchanged.
+        """
         missing: list[str] = []
         if config.ca_bundle and not config.ca_bundle.exists():
             missing.append(str(config.ca_bundle))
@@ -648,16 +661,20 @@ class CABundleCheck(CredentialCheck):
             sources.append(str(config.ca_bundle))
         sources.extend(str(p) for p in config.ca_paths)
         if not sources:
-            return CheckResult(
+            host_result = CheckResult(
                 passed=True,
                 name=self.check_name,
                 details="No custom CA files configured (will use OpenShell default CAs)",
             )
-        return CheckResult(
-            passed=True,
-            name=self.check_name,
-            details=f"{len(sources)} CA source(s) present",
-        )
+        else:
+            host_result = CheckResult(
+                passed=True,
+                name=self.check_name,
+                details=f"{len(sources)} CA source(s) present",
+            )
+        if sandbox_name is None:
+            return host_result
+        return _sandbox_ca_bundle_status(sandbox_name, host_result)
 
     def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
         return build_and_inject_ca_bundle(sandbox_name, config)
@@ -669,6 +686,72 @@ class CABundleCheck(CredentialCheck):
 # ---------------------------------------------------------------------------
 # Shared CA bundle builder
 # ---------------------------------------------------------------------------
+
+
+def _sandbox_ca_bundle_status(sandbox_name: str, host_result: CheckResult) -> CheckResult:
+    """Probe a sandbox's CA bundle for supervisor-CA drift (#374).
+
+    ``/sandbox/.ca-bundle.pem`` is composed once at sandbox creation. When the
+    OpenShell supervisor CA rotates afterwards (host reboot / upgrade), the
+    sandbox keeps trusting the old generation and every gateway-inspected TLS
+    connection fails verification while the host-side check stays green. The
+    probe asks the sandbox to verify its current supervisor CA
+    (``/run/openshell-supervisor-ca/material/ca.crt``) against the bundle; a
+    verification failure means the bundle is stale.
+
+    Probe exit codes:
+      0 — the supervisor CA is trusted by the bundle (current)
+      3 — indeterminate (no supervisor CA file or no openssl inside the
+          sandbox); the host result is returned with a note
+      4 — the bundle is missing inside the sandbox (drift; ``--fix`` rebuilds)
+      anything else — the supervisor CA does not verify (stale bundle)
+    """
+    script = (
+        "[ -r /sandbox/.ca-bundle.pem ] || exit 4; "
+        "[ -r /run/openshell-supervisor-ca/material/ca.crt ] || exit 3; "
+        "command -v openssl >/dev/null 2>&1 || exit 3; "
+        "openssl verify -CAfile /sandbox/.ca-bundle.pem "
+        "/run/openshell-supervisor-ca/material/ca.crt >/dev/null 2>&1"
+    )
+    try:
+        outcome = osh.sandbox_exec_pipe_result(sandbox_name, script)
+    except Exception as exc:  # noqa: BLE001 — the probe is advisory: an
+        # unreachable sandbox (or a gateway-resolution failure) must not abort
+        # the read-only doctor report
+        logger.warning("CA bundle freshness probe failed for %r: %s", sandbox_name, exc)
+        return replace(
+            host_result,
+            details=f"{host_result.details}; sandbox CA freshness could not be probed ({exc})",
+        )
+    if outcome.exit_code == 0:
+        return replace(
+            host_result,
+            details=f"{host_result.details}; sandbox supervisor CA is trusted by the bundle",
+        )
+    if outcome.exit_code == 3:
+        return replace(
+            host_result,
+            details=(
+                f"{host_result.details}; sandbox CA freshness could not be determined "
+                "(supervisor CA or openssl unavailable inside the sandbox)"
+            ),
+        )
+    if outcome.exit_code == 4:
+        return CheckResult(
+            passed=False,
+            name=host_result.name,
+            details="Sandbox trust bundle /sandbox/.ca-bundle.pem is missing",
+            fix_hint=f"Run: sandboxctl doctor {sandbox_name} --fix",
+        )
+    return CheckResult(
+        passed=False,
+        name=host_result.name,
+        details=(
+            "Sandbox trust bundle is stale: the current OpenShell supervisor CA is not "
+            "trusted by /sandbox/.ca-bundle.pem (likely rotated after sandbox creation)"
+        ),
+        fix_hint=f"Run: sandboxctl doctor {sandbox_name} --fix",
+    )
 
 
 def build_and_inject_ca_bundle(
@@ -2436,6 +2519,23 @@ def fix_sandbox_credentials(
             )
         ]
 
+    # The CA bundle is ambient trust material — system roots plus the
+    # sandbox's live OpenShell supervisor CA and host CAs — not a provider
+    # secret, so it is re-synced unconditionally before the fail-closed
+    # provider gates below (the same category as the inbound-SSH repair in
+    # cli.py's --fix flow). Sandboxes created before the
+    # provider-attachment-record feature always fail those gates, and a
+    # supervisor CA rotation after sandbox creation leaves the bundle
+    # trusting the old generation, breaking every gateway-inspected TLS
+    # connection (#374). The result is reported first in every return path
+    # below so the re-sync is visible even when a gate then refuses the
+    # credential fixes.
+    try:
+        ca_result = build_and_inject_ca_bundle(sandbox_name, config)
+    except Exception as exc:  # noqa: BLE001 — a failed re-sync must not abort
+        # the remaining credential fixes
+        ca_result = FixResult(success=False, name="CA bundle", details=f"Injection failed: {exc}")
+
     target_checks = checks if checks is not None else ALL_CHECKS
 
     # Resolve the profile the same way `open` does (#247): sandboxes
@@ -2509,11 +2609,12 @@ def fix_sandbox_credentials(
         )
     except Exception as exc:  # noqa: BLE001 — import failure must not mutate credentials
         return [
+            ca_result,
             FixResult(
                 success=False,
                 name="agent config",
                 details=f"agent config validation unavailable: {exc}",
-            )
+            ),
         ]
 
     # A provider/account credential may not alias a sandboxctl-managed env var
@@ -2524,6 +2625,7 @@ def fix_sandbox_credentials(
         _validate_provider_env_collisions(config, _effective_custom_providers(config, profile))
     except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix
         return [
+            ca_result,
             FixResult(
                 success=False,
                 name="provider credential isolation",
@@ -2531,7 +2633,7 @@ def fix_sandbox_credentials(
                     f"provider credential isolation is invalid: {exc}. No credentials were "
                     "changed; give the provider a dedicated api_key_env and retry."
                 ),
-            )
+            ),
         ]
 
     # Resolve the persisted agent identity (association/profile), using the
@@ -2542,6 +2644,7 @@ def fix_sandbox_credentials(
     agent, identity_error = _resolve_sandbox_agent(profile, probe_result, recorded_agent)
     if agent is None:
         return [
+            ca_result,
             FixResult(
                 success=False,
                 name="agent identity",
@@ -2551,7 +2654,7 @@ def fix_sandbox_credentials(
                     "(`sandboxctl policy sync <name> --profile <profile>`) or recreate it, "
                     "then retry `doctor --fix`."
                 ),
-            )
+            ),
         ]
 
     # Validate the complete pi staging plan (credential isolation, provider
@@ -2587,6 +2690,7 @@ def fix_sandbox_credentials(
             _assert_pi_auth_store_safe(sandbox_name, _pi_generated_provider_ids(config, profile))
         except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix
             return [
+                ca_result,
                 FixResult(
                     success=False,
                     name="pi config",
@@ -2594,7 +2698,7 @@ def fix_sandbox_credentials(
                         f"pi agent config plan is invalid: {exc}. "
                         "No credentials were changed; fix the pi/provider config and retry."
                     ),
-                )
+                ),
             ]
 
     # The gateway attached the sandbox's providers and egress rules at
@@ -2621,6 +2725,7 @@ def fix_sandbox_credentials(
                 _assert_opencode_live_transition_safe(sandbox_name, config, profile)
         except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix
             return [
+                ca_result,
                 FixResult(
                     success=False,
                     name="provider identity",
@@ -2629,7 +2734,7 @@ def fix_sandbox_credentials(
                         "recreate the sandbox (or correct the provider configuration), then "
                         "re-run `sandboxctl doctor --fix`."
                     ),
-                )
+                ),
             ]
 
     # Validate every in-scope custom-provider credential before any check
@@ -2642,6 +2747,7 @@ def fix_sandbox_credentials(
         _keys, missing_provider_credentials = _scoped_provider_credentials(config, profile)
         if missing_provider_credentials:
             return [
+                ca_result,
                 FixResult(
                     success=False,
                     name="Custom providers",
@@ -2651,12 +2757,16 @@ def fix_sandbox_credentials(
                         "No credentials were changed and no agent config was pushed; "
                         "run: sandboxctl setup"
                     ),
-                )
+                ),
             ]
 
-    results: list[FixResult] = []
+    results: list[FixResult] = [ca_result]
     failed_checks: list[CredentialCheck] = []
     for chk in target_checks:
+        if isinstance(chk, CABundleCheck):
+            # Already re-synced above, before the fail-closed provider gates
+            # (#374); skip the duplicate injection.
+            continue
         # A provider-scoped fix with no resolved profile would read the scope
         # as "everything configured" (profile=None) and inject a broader
         # credential set than the sandbox is entitled to. Refuse instead and

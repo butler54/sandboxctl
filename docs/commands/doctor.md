@@ -249,7 +249,9 @@ Possible outcomes per sandbox:
 - `?` — indeterminate: the sandbox has no supervisor CA to compare against
   (the public roots are still verified — only supervisor-CA freshness is
   unverifiable), lacks `openssl` or its `verify` command does not support
-  `-no_check_time`, or has an empty/unreadable per-cert public-root store,
+  `-no_check_time` (only the public-roots check needs the flag — the
+  supervisor-CA check runs first, so a stale supervisor CA is still
+  reported as `✗`), or has an empty/unreadable per-cert public-root store,
   so freshness cannot be verified. The check still passes
   (the report is advisory) but is rendered with a distinct symbol so an
   unverifiable bundle is never mistaken for a verified-current one. An

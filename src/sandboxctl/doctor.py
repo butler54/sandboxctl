@@ -698,19 +698,26 @@ class CABundleCheck(CredentialCheck):
 _CA_BUNDLE_PROBE_SCRIPT = (
     "[ -r /sandbox/.ca-bundle.pem ] || exit 4; "
     "command -v openssl >/dev/null 2>&1 || exit 5; "
-    # A build whose verify command rejects -no_check_time would fail every
-    # per-cert check below with 'unknown option' and fake confirmed drift
-    # (exit 6); degrade to the indeterminate exit 5 instead (#375 review).
-    "openssl verify -help 2>&1 | grep -q no_check_time || exit 5; "
     # The supervisor-CA absence is recorded, not short-circuited: the
     # public-root check below still runs so a missing supervisor CA
-    # cannot mask repairable root loss (#375 review).
+    # cannot mask repairable root loss (#375 review). This verify uses
+    # only -CAfile, so it deliberately runs ahead of the -no_check_time
+    # capability gate below: a build whose verify command lacks the flag
+    # still confirms supervisor-CA drift (exit 1) instead of degrading to
+    # the all-indeterminate exit 5 (#375 review).
     "sup_missing=0; "
     "[ -r /run/openshell-supervisor-ca/material/ca.crt ] || sup_missing=1; "
     'if [ "$sup_missing" -eq 0 ]; then '
     "openssl verify -CAfile /sandbox/.ca-bundle.pem "
     "/run/openshell-supervisor-ca/material/ca.crt >/dev/null 2>&1 || exit 1; "
     "fi; "
+    # A build whose verify command rejects -no_check_time would fail every
+    # per-cert check below with 'unknown option' and fake confirmed drift
+    # (exit 6); degrade to the indeterminate exit 5 instead (#375 review).
+    # The gate sits after the supervisor-CA branch — exit 1 short-circuits
+    # first — so a flag-less build still reports confirmed supervisor-CA
+    # drift rather than an all-indeterminate probe.
+    "openssl verify -help 2>&1 | grep -q no_check_time || exit 5; "
     "ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || exit 7; "
     "roots_missing=0; "
     "for f in /etc/ssl/certs/*.pem; do "
@@ -763,9 +770,11 @@ def _sandbox_ca_bundle_status(sandbox_name: str, host_result: CheckResult) -> Ch
           note; the roots check still runs so a missing supervisor CA
           cannot mask root loss)
       4 — the bundle is missing inside the sandbox (drift; ``--fix`` rebuilds)
-      5 — openssl unavailable inside the sandbox, or its verify command
-          lacks ``-no_check_time`` (indeterminate: freshness cannot be
-          verified; reported as indeterminate, never as a pass)
+      5 — openssl unavailable inside the sandbox, or — once the
+          supervisor-CA check ran (exit 1 short-circuits first) — its
+          verify command lacks ``-no_check_time`` (indeterminate: the
+          public-roots check cannot run; reported as indeterminate, never
+          as a pass)
       6 — the bundle is missing one or more of the sandbox's public roots
           (drift; reported and repairable even when the supervisor CA is
           absent — the probe only short-circuits *after* the roots check)
@@ -805,9 +814,10 @@ def _sandbox_ca_bundle_status(sandbox_name: str, host_result: CheckResult) -> Ch
             host_result,
             indeterminate=True,
             details=(
-                f"{host_result.details}; sandbox CA freshness could not be verified "
-                "(openssl unavailable inside the sandbox, or its verify command does "
-                "not support -no_check_time)"
+                f"{host_result.details}; the sandbox's public-root presence could not "
+                "be verified (openssl unavailable inside the sandbox, or its verify "
+                "command does not support -no_check_time — only the public-roots check "
+                "needs the flag, so a stale supervisor CA is still reported as drift)"
             ),
         )
     if outcome.exit_code == 7:
@@ -1000,7 +1010,11 @@ _CA_PROBE_INDETERMINATE_NOTES = {
         "no OpenShell supervisor CA is present inside the sandbox (supervisor-CA "
         "drift cannot occur; the bundle's public roots were verified present)"
     ),
-    5: ("openssl unavailable inside the sandbox, or its verify command does not support -no_check_time"),
+    5: (
+        "openssl unavailable inside the sandbox, or its verify command does not "
+        "support -no_check_time (only the public-roots check needs the flag; a stale "
+        "supervisor CA is still reported as drift)"
+    ),
     7: "the sandbox's per-cert public-root store (/etc/ssl/certs/*.pem) is empty or unreadable",
 }
 

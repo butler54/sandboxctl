@@ -752,7 +752,10 @@ class TestCABundleCheck:
         missing roots; on a build that rejects the flag every store cert
         would fail with 'unknown option' and fake confirmed drift (exit 6),
         triggering the destructive platform-only rebuild. The probe therefore
-        checks the flag up front and exits 5 (indeterminate) when unsupported.
+        gates on the flag before the per-cert loop and exits 5 (indeterminate)
+        when unsupported. The gate sits *after* the supervisor-CA branch:
+        that verify uses only -CAfile, so a flag-less build still confirms
+        supervisor-CA drift (exit 1) instead of degrading to exit 5.
         """
         cfg = _make_config(ca_bundle=None, ca_paths=[])
         chk = CABundleCheck()
@@ -766,6 +769,10 @@ class TestCABundleCheck:
         assert "openssl verify -help 2>&1 | grep -q no_check_time || exit 5" in script
         # The gate runs before the per-cert loop can record false drift.
         assert script.index("openssl verify -help") < script.index("for f in /etc/ssl/certs/*.pem")
+        # The gate also runs after the supervisor-CA verify, which needs no
+        # flag: a flag-less build still reports a stale supervisor CA via
+        # exit 1 instead of an all-indeterminate probe.
+        assert script.index("openssl verify -help") > script.index("openssl verify -CAfile /sandbox/.ca-bundle.pem")
 
     def test_probe_script_runs_roots_check_without_supervisor_ca(self) -> None:
         """A missing supervisor CA must not short-circuit the public-root check (#375 review).

@@ -3084,6 +3084,10 @@ class TestDoctorAgentAwarePush:
         with (
             patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
             patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="pi"),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="", stderr=""),
+            ),
             patch("sandboxctl.create._detect_pi_version", return_value=None),
             patch("sandboxctl.create._plan_pi_staging", return_value=MagicMock()),
             patch("sandboxctl.create._assert_pi_live_transition_safe"),

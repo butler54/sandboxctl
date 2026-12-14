@@ -18,7 +18,7 @@ import pytest
 from typer.testing import CliRunner
 
 from sandboxctl.cli import app
-from sandboxctl.config import CustomProviderConfig, OpencodeConfig, SandboxctlConfig, load_config
+from sandboxctl.config import CustomProviderConfig, OpencodeConfig, SandboxctlConfig, TlsConfig, load_config
 from sandboxctl.doctor import (
     ALL_CHECKS,
     CABundleCheck,
@@ -639,7 +639,8 @@ class TestCABundleCheck:
         ca.write_text("-----BEGIN CERTIFICATE-----\n...")
         cfg = _make_config(ca_paths=[ca])
         chk = CABundleCheck()
-        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe:
+        outcome = MagicMock(exit_code=0, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome) as mock_pipe:
             result = chk.fix("mybox", cfg)
         assert result.success is True
         script = mock_pipe.call_args[0][1]
@@ -658,7 +659,8 @@ class TestCABundleCheck:
         ca.write_text("-----BEGIN CERTIFICATE-----\n...")
         cfg = _make_config(ca_paths=[ca])
         chk = CABundleCheck()
-        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe:
+        outcome = MagicMock(exit_code=0, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome) as mock_pipe:
             result = chk.fix("mybox", cfg)
         assert result.success is True
         script = mock_pipe.call_args[0][1]
@@ -672,7 +674,8 @@ class TestCABundleCheck:
         ca = tmp_path / "custom-ca.pem"
         ca.write_text("-----BEGIN CERTIFICATE-----\n...")
         cfg = _make_config(ca_paths=[ca])
-        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe:
+        outcome = MagicMock(exit_code=0, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome) as mock_pipe:
             result = build_and_inject_ca_bundle("mybox", cfg, include_host_cas=False)
         assert result.success is True
         script = mock_pipe.call_args[0][1]
@@ -682,13 +685,40 @@ class TestCABundleCheck:
         assert "GIT_SSL_CAINFO" not in script
         assert ".bashrc" not in script
 
+    def test_ca_fix_reports_in_sandbox_failure(self, tmp_path: Path) -> None:
+        """A failed injection must surface, never report success (#374 review).
+
+        The rebuild script truncates the bundle first; if the sandbox cannot
+        write it (read-only mount, full disk) the result must be a failed
+        FixResult instead of a green "bundle built".
+        """
+        ca = tmp_path / "custom-ca.pem"
+        ca.write_text("-----BEGIN CERTIFICATE-----\n...")
+        cfg = _make_config(ca_paths=[ca])
+        outcome = MagicMock(exit_code=3, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
+            result = build_and_inject_ca_bundle("mybox", cfg)
+        assert result.success is False
+        assert "failed inside the sandbox" in result.details
+        assert "could not truncate" in result.details
+
+    def test_ca_fix_reports_empty_rebuild_as_failure(self, tmp_path: Path) -> None:
+        """A rebuilt bundle with no certificates is a failure, not success."""
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        outcome = MagicMock(exit_code=4, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
+            result = build_and_inject_ca_bundle("mybox", cfg, include_host_cas=False)
+        assert result.success is False
+        assert "empty" in result.details
+
     def test_ca_fix_env_block_is_idempotent(self, tmp_path: Path) -> None:
         """The TLS env-var block is guarded so re-running the re-sync is safe."""
         ca = tmp_path / "custom-ca.pem"
         ca.write_text("-----BEGIN CERTIFICATE-----\n...")
         cfg = _make_config(ca_paths=[ca])
         chk = CABundleCheck()
-        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe:
+        outcome = MagicMock(exit_code=0, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome) as mock_pipe:
             first = chk.fix("mybox", cfg)
             second = chk.fix("mybox", cfg)
         assert first.success is True
@@ -696,13 +726,13 @@ class TestCABundleCheck:
         script = mock_pipe.call_args[0][1]
         assert "grep -q GIT_SSL_CAINFO /sandbox/.bashrc" in script
 
-    def test_check_with_sandbox_name_reports_stale_bundle(self, tmp_path: Path) -> None:
+    def test_check_sandbox_freshness_reports_stale_bundle(self, tmp_path: Path) -> None:
         """A supervisor CA the bundle does not trust is reported as drift (#374)."""
         cfg = _make_config(ca_bundle=None, ca_paths=[])
         chk = CABundleCheck()
         outcome = MagicMock(exit_code=1, stdout="", stderr="")
         with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome) as mock_probe:
-            result = chk.check(cfg, sandbox_name="mybox")
+            result = chk.check_sandbox_freshness(cfg, "mybox")
         assert result.passed is False
         assert "stale" in result.details.lower()
         assert "supervisor CA" in result.details
@@ -710,10 +740,11 @@ class TestCABundleCheck:
         script = mock_probe.call_args[0][1]
         assert "openssl verify -CAfile /sandbox/.ca-bundle.pem" in script
         assert "/run/openshell-supervisor-ca/material/ca.crt" in script
-        # The probe also sanity-checks public-root presence (#374 follow-up).
+        # The probe also verifies public-root presence by identity (#374 follow-up).
         assert "/etc/ssl/certs/*.pem" in script
+        assert "openssl verify -no_check_time" in script
 
-    def test_check_with_sandbox_name_reports_missing_public_roots(self) -> None:
+    def test_check_sandbox_freshness_reports_missing_public_roots(self) -> None:
         """A bundle without the sandbox's public roots is drift (#374 follow-up).
 
         A re-sync that trusts a replaced /etc/ssl/certs/ca-certificates.crt
@@ -724,55 +755,85 @@ class TestCABundleCheck:
         chk = CABundleCheck()
         outcome = MagicMock(exit_code=6, stdout="", stderr="")
         with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
-            result = chk.check(cfg, sandbox_name="mybox")
+            result = chk.check_sandbox_freshness(cfg, "mybox")
         assert result.passed is False
         assert "public CA roots" in result.details
         assert result.fix_hint == "Run: sandboxctl doctor mybox --fix"
 
-    def test_check_with_sandbox_name_reports_missing_bundle(self) -> None:
+    def test_check_sandbox_freshness_reports_missing_bundle(self) -> None:
         """A missing sandbox trust bundle is drift: egress TLS cannot work."""
         cfg = _make_config(ca_bundle=None, ca_paths=[])
         chk = CABundleCheck()
         outcome = MagicMock(exit_code=4, stdout="", stderr="")
         with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
-            result = chk.check(cfg, sandbox_name="mybox")
+            result = chk.check_sandbox_freshness(cfg, "mybox")
         assert result.passed is False
         assert "missing" in result.details.lower()
         assert result.fix_hint == "Run: sandboxctl doctor mybox --fix"
 
-    def test_check_with_sandbox_name_current_bundle_passes(self) -> None:
+    def test_check_sandbox_freshness_current_bundle_passes(self) -> None:
         """A bundle trusting the live supervisor CA passes with a note."""
         cfg = _make_config(ca_bundle=None, ca_paths=[])
         chk = CABundleCheck()
         outcome = MagicMock(exit_code=0, stdout="", stderr="")
         with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
-            result = chk.check(cfg, sandbox_name="mybox")
+            result = chk.check_sandbox_freshness(cfg, "mybox")
         assert result.passed is True
         assert "supervisor CA is trusted by the bundle" in result.details
 
-    def test_check_with_sandbox_name_no_supervisor_ca_is_indeterminate(self) -> None:
+    def test_check_sandbox_freshness_no_supervisor_ca_is_indeterminate(self) -> None:
         """No supervisor CA inside the sandbox is benign but unverifiable."""
         cfg = _make_config(ca_bundle=None, ca_paths=[])
         chk = CABundleCheck()
         outcome = MagicMock(exit_code=3, stdout="", stderr="")
         with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
-            result = chk.check(cfg, sandbox_name="mybox")
+            result = chk.check_sandbox_freshness(cfg, "mybox")
         assert result.passed is True
         assert result.indeterminate is True
         assert "no OpenShell supervisor CA is present" in result.details
 
-    def test_check_with_sandbox_name_missing_openssl_is_indeterminate(self) -> None:
+    def test_check_sandbox_freshness_missing_openssl_is_indeterminate(self) -> None:
         """A sandbox without openssl renders as indeterminate, never as a pass."""
         cfg = _make_config(ca_bundle=None, ca_paths=[])
         chk = CABundleCheck()
         outcome = MagicMock(exit_code=5, stdout="", stderr="")
         with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
-            result = chk.check(cfg, sandbox_name="mybox")
+            result = chk.check_sandbox_freshness(cfg, "mybox")
         assert result.passed is True
         assert result.indeterminate is True
         assert "openssl unavailable inside the sandbox" in result.details
 
-    def test_check_with_sandbox_name_unreachable_sandbox_stays_green(self) -> None:
+    def test_check_sandbox_freshness_empty_public_root_store_is_indeterminate(self) -> None:
+        """An empty/unreadable per-cert store cannot verify roots: `?`, not ✓.
+
+        A count-style control would pass vacuously here (#374 review);
+        the identity-based probe reports it as indeterminate instead.
+        """
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=7, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        assert result.passed is True
+        assert result.indeterminate is True
+        assert "per-cert public-root store" in result.details
+
+    def test_check_sandbox_freshness_unexpected_exit_code_is_indeterminate(self) -> None:
+        """An undocumented probe exit code is inconclusive, never rotation drift.
+
+        Only exit code 1 may claim the bundle is stale; anything outside the
+        documented set must not assert supervisor-CA distrust (#374 review).
+        """
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=9, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        assert result.passed is True
+        assert result.indeterminate is True
+        assert "unexpected code 9" in result.details
+
+    def test_check_sandbox_freshness_unreachable_sandbox_stays_green(self) -> None:
         """A probe failure must not crash the read-only doctor report."""
         cfg = _make_config(ca_bundle=None, ca_paths=[])
         chk = CABundleCheck()
@@ -780,7 +841,7 @@ class TestCABundleCheck:
             "sandboxctl.doctor.osh.sandbox_exec_pipe_result",
             side_effect=SandboxError("sandbox unreachable"),
         ):
-            result = chk.check(cfg, sandbox_name="mybox")
+            result = chk.check_sandbox_freshness(cfg, "mybox")
         assert result.passed is True
         assert result.indeterminate is True
         assert "could not be probed" in result.details
@@ -791,7 +852,7 @@ class TestCABundleCheck:
         cfg = _make_config(ca_paths=[missing_ca])
         chk = CABundleCheck()
         with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result") as mock_probe:
-            result = chk.check(cfg, sandbox_name="mybox")
+            result = chk.check_sandbox_freshness(cfg, "mybox")
         mock_probe.assert_not_called()
         assert result.passed is False
         assert "Missing CA files" in result.details
@@ -950,6 +1011,10 @@ class TestOrchestration:
             patch("sandboxctl.doctor.get_credential", return_value=None),
             patch("sandboxctl.doctor.osh.sandbox_exec_pipe"),
             patch("sandboxctl.doctor.osh.sandbox_upload"),
+            patch(
+                "sandboxctl.doctor.osh.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="", stderr=""),
+            ),
             patch("sandboxctl.doctor.list_profiles", return_value=[]),
             patch("sandboxctl.create.get_credential", return_value=None),
             patch("sandboxctl.openshell.sandbox_exec_pipe"),
@@ -978,6 +1043,10 @@ class TestOrchestration:
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.create.get_credential", return_value=None),
             patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="", stderr=""),
+            ),
             patch("sandboxctl.doctor._probe_sandbox_agent", return_value="opencode"),
         ):
             results = fix_sandbox_credentials("mybox", cfg, checks=[ok_check, fail_check])
@@ -1018,14 +1087,19 @@ class TestOrchestration:
             scripts.append(script)
             return "opencode"
 
+        def fake_exec_result(_name: str, script: str) -> MagicMock:
+            scripts.append(script)
+            if "openssl verify -CAfile /sandbox/.ca-bundle.pem" in script:
+                # The freshness probe sees a stale bundle: the pre-gate
+                # re-sync must run.
+                return MagicMock(exit_code=1, stdout="", stderr="")
+            return MagicMock(exit_code=0, stdout=json.dumps({"status": "absent"}), stderr="")
+
         with (
             patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
             patch("sandboxctl.doctor.get_credential", return_value="secret"),
             patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
-            patch(
-                "sandboxctl.openshell.sandbox_exec_pipe_result",
-                return_value=MagicMock(exit_code=0, stdout=json.dumps({"status": "absent"}), stderr=""),
-            ),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec_result),
             patch("sandboxctl.doctor._probe_sandbox_agent", return_value="opencode"),
             patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
             patch("sandboxctl.profile.load_profile", return_value=profile),
@@ -1038,14 +1112,165 @@ class TestOrchestration:
         assert results[1].name == "provider identity"
         assert results[1].success is False
         # The re-sync executed exactly once (skipped in the check loop).
-        ca_scripts = [s for s in scripts if "/run/openshell-supervisor-ca/material/ca.crt" in s]
+        ca_scripts = [s for s in scripts if "/etc/ssl/certs/ca-certificates.crt" in s]
         assert len(ca_scripts) == 1
         # The pre-gate re-sync is platform-only: no .bashrc mutation and no
         # host CA material may reach a sandbox the gate refuses.
         assert not any("GIT_SSL_CAINFO" in s for s in scripts)
-        assert not any("bashrc" in s for s in scripts)
+        assert not any("bashrc" in s for s in ca_scripts)
         # No config publish escaped the failed gate.
-        assert not any("OPENCODE_CONFIG_CONTENT" in s for s in scripts)
+        assert not any(
+            "OPENCODE_CONFIG_CONTENT" in s and "sandboxctl-opencode-identity-probe" not in s for s in scripts
+        )
+
+    def test_fix_skips_ca_resync_when_bundle_healthy(self, tmp_path: Path) -> None:
+        """A healthy bundle is left untouched by the pre-gate re-sync (#374 review).
+
+        The platform-only rebuild truncates /sandbox/.ca-bundle.pem; for a
+        sandbox the provider gates always refuse (pre-attachment-record
+        sandboxes) that would permanently strip the host CA material carried
+        since creation while .bashrc keeps pointing the TLS env vars at the
+        bundle. A bundle that verifies the live supervisor CA and the
+        public roots must therefore not be rebuilt.
+        """
+        provider = CustomProviderConfig(
+            base_url="https://gateway.example/v1",
+            models=["m"],
+            api_key_env="GATEWAY_KEY",
+            keychain_service="sandboxctl-gateway-key",
+        )
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": provider}),
+        )
+        profile = Profile(name="mybox", agent="opencode")
+        scripts: list[str] = []
+
+        def fake_exec(_name: str, script: str) -> str:
+            scripts.append(script)
+            return "opencode"
+
+        def fake_exec_result(_name: str, script: str) -> MagicMock:
+            scripts.append(script)
+            return MagicMock(exit_code=0, stdout=json.dumps({"status": "absent"}), stderr="")
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="secret"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec_result),
+            patch("sandboxctl.doctor._probe_sandbox_agent", return_value="opencode"),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[CABundleCheck(), CustomProvidersCheck()])
+
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert "left untouched" in results[0].details
+        # No rebuild ran: only the read-only probe touched the bundle.
+        assert not any("/etc/ssl/certs/ca-certificates.crt" in s for s in scripts)
+        assert not any("ca-bundle.pem" in s and "openssl verify" not in s for s in scripts)
+
+    def test_fix_pre_gate_resync_reports_host_ca_removal(self, tmp_path: Path) -> None:
+        """When drift forces a platform-only rebuild, the removal is reported (#374 review).
+
+        Host CA sources are configured and the bundle is stale, so the
+        rebuild drops previously-present host CA material; the result must
+        say so instead of implying a plain deferral.
+        """
+        provider = CustomProviderConfig(
+            base_url="https://gateway.example/v1",
+            models=["m"],
+            api_key_env="GATEWAY_KEY",
+            keychain_service="sandboxctl-gateway-key",
+        )
+        ca = tmp_path / "custom-ca.pem"
+        ca.write_text("-----BEGIN CERTIFICATE-----\n...")
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": provider}),
+            tls=TlsConfig(ca_paths=[ca]),
+        )
+        profile = Profile(name="mybox", agent="opencode")
+        scripts: list[str] = []
+
+        def fake_exec(_name: str, script: str) -> str:
+            scripts.append(script)
+            return "opencode"
+
+        def fake_exec_result(_name: str, script: str) -> MagicMock:
+            scripts.append(script)
+            if "openssl verify -CAfile /sandbox/.ca-bundle.pem" in script:
+                return MagicMock(exit_code=1, stdout="", stderr="")
+            return MagicMock(exit_code=0, stdout=json.dumps({"status": "absent"}), stderr="")
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="secret"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec_result),
+            patch("sandboxctl.doctor._probe_sandbox_agent", return_value="opencode"),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[CABundleCheck(), CustomProvidersCheck()])
+
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert "deferred until the provider gates pass" in results[0].details
+        assert "removed the host CA contents" in results[0].details
+
+    def test_fix_resyncs_ca_bundle_fully_after_gates_pass(self, tmp_path: Path) -> None:
+        """Once all fail-closed gates pass, the full CA re-sync runs (#374 review).
+
+        The pre-gate pass is platform-only; the post-gate rebuild must add
+        the host-configured ca_bundle/ca_paths contents and the
+        /sandbox/.bashrc TLS env-var block, and the reported CA result must
+        reflect the full injection rather than the pre-gate one.
+        """
+        ca = tmp_path / "custom-ca.pem"
+        ca.write_text("-----BEGIN CERTIFICATE-----\n...")
+        cfg = SandboxctlConfig(config_dir=tmp_path, tls=TlsConfig(ca_paths=[ca]))
+        profile = Profile(name="mybox", agent="opencode")
+        scripts: list[str] = []
+
+        def fake_exec(_name: str, script: str) -> str:
+            scripts.append(script)
+            return "opencode"
+
+        def fake_exec_result(_name: str, script: str) -> MagicMock:
+            scripts.append(script)
+            if "openssl verify -CAfile /sandbox/.ca-bundle.pem" in script:
+                # Stale bundle: the pre-gate platform-only rebuild runs.
+                return MagicMock(exit_code=1, stdout="", stderr="")
+            return MagicMock(exit_code=0, stdout=json.dumps({"status": "absent"}), stderr="")
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="secret"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec_result),
+            patch("sandboxctl.doctor._probe_sandbox_agent", return_value="opencode"),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[CABundleCheck()])
+
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        # The reported result reflects the final (full) injection.
+        assert "1 host CA source" in results[0].details
+        assert "env vars set" in results[0].details
+        # The rebuild ran twice: platform-only before the gates, then the
+        # full injection after they passed.
+        ca_scripts = [s for s in scripts if "/etc/ssl/certs/ca-certificates.crt" in s]
+        assert len(ca_scripts) == 2
+        pre_gate, post_gate = ca_scripts
+        assert "base64 -d" not in pre_gate
+        assert "GIT_SSL_CAINFO" not in pre_gate
+        assert "base64 -d" in post_gate
+        assert "GIT_SSL_CAINFO=/sandbox/.ca-bundle.pem" in post_gate
 
     def _capture_reinjected_patch(self, tmp_dir: Path, sandbox: str) -> tuple[dict | None, list[str], list[FixResult]]:
         """Run the real re-injection path and decode the injected patch.
@@ -1528,6 +1753,10 @@ class TestProviderCredentialReconcile:
             patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
             patch("sandboxctl.doctor.get_credential", return_value="secret"),
             patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout=json.dumps({"status": "absent"}), stderr=""),
+            ),
             patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
             patch("sandboxctl.profile.load_profile", return_value=profile),
         ):

@@ -242,20 +242,26 @@ Possible outcomes per sandbox:
   the public roots;
 - `✗` — drift: the bundle is missing, stale (supervisor CA no longer
   trusted), or missing its public roots, each with a `--fix` hint;
-- `?` — indeterminate: the sandbox has no supervisor CA to compare against
-  or lacks `openssl`, so freshness cannot be verified. The check still passes
+- `?` — indeterminate: the sandbox has no supervisor CA to compare
+  against, lacks `openssl`, or has an empty/unreadable per-cert public-root
+  store, so freshness cannot be verified. The check still passes
   (the report is advisory) but is rendered with a distinct symbol so an
   unverifiable bundle is never mistaken for a verified-current one. An
   unreachable sandbox degrades to a note the same way.
 
-`doctor --fix` re-syncs the bundle unconditionally before the fail-closed
+`doctor --fix` re-syncs the bundle before the fail-closed
 provider-identity/attachment gates, so sandboxes those gates refuse (for
-example sandboxes created before the provider-attachment-record feature) are
-still repaired. Least-privilege ordering: the unconditional pre-gate re-sync
-rebuilds the bundle from the platform components only (system public roots +
-supervisor CA + `/etc/openshell-tls`); the host-configured `ca_bundle` /
-`ca_paths` contents and the `/sandbox/.bashrc` TLS env-var block are only
-injected after the gates pass. The re-sync sources public roots from the
+example sandboxes created before the provider-attachment-record feature)
+are still repaired when their bundle has actually drifted: a bundle that
+still verifies the live supervisor CA and the public roots is left
+untouched, so a sandbox the gates refuse keeps the host CA material it
+has carried since creation. Least-privilege ordering: when drift forces a
+pre-gate re-sync it rebuilds the bundle from the platform components only
+(system public roots + supervisor CA + `/etc/openshell-tls`); the
+host-configured `ca_bundle` / `ca_paths` contents and the
+`/sandbox/.bashrc` TLS env-var block are only injected after the gates
+pass — and a drift repair that removes previously-present host CA
+territory says so in its result. The re-sync sources public roots from the
 per-cert stores (`/etc/ssl/certs/*.pem`,
 `/usr/share/ca-certificates/mozilla/*.crt`) as well as
 `/etc/ssl/certs/ca-certificates.crt`, because the supervisor may have

@@ -1281,7 +1281,7 @@ def doctor(
         typer.echo("\n--- CA Bundle ---")
         ca_check = CABundleCheck()
         for sname in sandbox_names:
-            ca_result = ca_check.check(cfg, sandbox_name=sname)
+            ca_result = ca_check.check_sandbox_freshness(cfg, sname)
             if ca_result.indeterminate:
                 symbol = "?"
             elif ca_result.passed:

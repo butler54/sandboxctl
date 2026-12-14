@@ -47,23 +47,23 @@ Read the response:
 
 ### Step 3: CA bundle check
 
-The CA bundle at `/sandbox/.ca-bundle.pem` must contain:
-1. The system CA bundle from `/etc/openshell-tls/ca-bundle.pem`
-2. The OpenShell proxy CA from `/etc/openshell-tls/openshell-ca.pem`
-3. Any custom CAs (e.g. Red Hat internal CAs)
+The CA bundle at `/sandbox/.ca-bundle.pem` is composed by `sandboxctl` from:
+1. System public roots — `/etc/ssl/certs/ca-certificates.crt` plus the per-cert stores (`/etc/ssl/certs/*.pem` and `/usr/share/ca-certificates/mozilla/*.crt`)
+2. OpenShell platform CAs — the live supervisor CA (`/run/openshell-supervisor-ca/material/ca.crt` and `ca-bundle.crt`) plus `/etc/openshell-tls/ca-bundle.pem` and `/etc/openshell-tls/openshell-ca.pem`
+3. Any host-configured custom CAs (`ca_bundle` / `ca_paths` in config.toml)
 
-The bundle is lost on every container restart. Diagnose:
+The bundle can go stale after creation: a supervisor CA rotation leaves it trusting the old generation, and the supervisor may replace `/etc/ssl/certs/ca-certificates.crt` inside existing sandboxes with an internal-only bundle (the per-cert stores survive and must be re-added). Diagnose:
 
 ```bash
 openshell sandbox exec --name <SANDBOX> -- bash -c \
-  'grep -c "BEGIN CERTIFICATE" /sandbox/.ca-bundle.pem; grep -c "OpenShell" /sandbox/.ca-bundle.pem'
+  'grep -c "BEGIN CERTIFICATE" /sandbox/.ca-bundle.pem; openssl verify -CAfile /sandbox/.ca-bundle.pem /run/openshell-supervisor-ca/material/ca.crt'
 ```
 
-If the OpenShell CA count is 0, rebuild with `sandboxctl doctor --fix <SANDBOX>`. If doctor doesn't fix it (e.g. custom CAs not in config), rebuild manually:
+If the verification fails or the certificate count looks low, rebuild with `sandboxctl doctor --fix <SANDBOX>` — it re-composes the bundle from all the sources above and sets the TLS env vars. If doctor doesn't fix it (e.g. custom CAs not in config), rebuild manually with the same sources:
 
 ```bash
 openshell sandbox exec --name <SANDBOX> -- bash -c \
-  'cat /etc/openshell-tls/ca-bundle.pem > /sandbox/.ca-bundle.pem; cat /etc/openshell-tls/openshell-ca.pem >> /sandbox/.ca-bundle.pem'
+  'cat /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/*.pem /usr/share/ca-certificates/mozilla/*.crt /run/openshell-supervisor-ca/material/ca.crt /run/openshell-supervisor-ca/material/ca-bundle.crt /etc/openshell-tls/ca-bundle.pem /etc/openshell-tls/openshell-ca.pem > /sandbox/.ca-bundle.pem 2>/dev/null'
 ```
 
 Then upload custom CAs via `openshell sandbox upload` and append them.

@@ -733,9 +733,13 @@ def _sandbox_ca_bundle_status(sandbox_name: str, host_result: CheckResult) -> Ch
     bundle. This is an identity check, not a count comparison — a bundle
     padded with unrelated certificates cannot mask a missing public root,
     and a healthy bundle is never flagged merely because the store holds
-    extra entries. Entries that are not parseable certificates are
-    skipped; ``-no_check_time`` keeps expired-but-present roots from
-    producing false drift.
+    extra entries (the creation-time bundle, ``create.post_launch_setup``,
+    composes the bundle from these same public-root stores, so a store
+    entry absent from ``/etc/ssl/certs/ca-certificates.crt`` — for example
+    Debian's ``ssl-cert-snakeoil.pem`` — is carried from creation and does
+    not render a freshly created sandbox stale). Entries that are not
+    parseable certificates are skipped; ``-no_check_time`` keeps
+    expired-but-present roots from producing false drift.
 
     Probe exit codes:
       0 — the supervisor CA is trusted and the public roots are present
@@ -960,31 +964,120 @@ def build_and_inject_ca_bundle(
     )
 
 
+#: Probe exit codes that *confirm* bundle drift (see
+#: ``_sandbox_ca_bundle_status`` for the full exit-code contract). Only
+#: these authorize the destructive platform-only rebuild in
+#: ``_pre_gate_ca_resync`` (#375 review): every other outcome — the
+#: indeterminate codes 3/5/7, unexpected codes, and probe failures — is
+#: unverifiable state, and unverifiable state must not strip the host CA
+#: contents the bundle may carry.
+_CA_DRIFT_EXIT_CODES = frozenset({1, 4, 6})
+
+#: Why an indeterminate freshness probe could not verify the bundle, keyed
+#: by probe exit code. Unexpected codes get a generic note at the call site.
+_CA_PROBE_INDETERMINATE_NOTES = {
+    3: "no OpenShell supervisor CA is present inside the sandbox (nothing to re-sync against)",
+    5: "openssl unavailable inside the sandbox",
+    7: "the sandbox's per-cert public-root store (/etc/ssl/certs/*.pem) is empty or unreadable",
+}
+
+_PEM_CERTIFICATE_BLOCK_RE = re.compile(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.DOTALL)
+
+
+def _normalized_cert_payloads(text: str) -> set[str]:
+    """Whitespace-normalized PEM certificate blocks contained in ``text``.
+
+    Stripping all whitespace makes the containment comparison robust to
+    differing base64 line-wrapping between a host CA file and the bundle.
+    """
+    return {re.sub(r"\s+", "", block) for block in _PEM_CERTIFICATE_BLOCK_RE.findall(text)}
+
+
+def _sandbox_bundle_carries_host_cas(sandbox_name: str, config: SandboxctlConfig) -> bool | None:
+    """Whether the sandbox's live bundle carries the host-configured CA material.
+
+    The host ``ca_bundle``/``ca_paths`` contents are appended to the bundle
+    verbatim at sandbox creation, so presence is a containment comparison:
+    True when every host certificate is found in the live bundle, False when
+    any is missing (or no host CA sources are configured), and None when the
+    comparison could not be established (unreadable/unparseable host material,
+    or the bundle could not be fetched from the sandbox). Used by
+    ``_pre_gate_ca_resync`` so the removal note is emitted only when the
+    pre-rebuild bundle verifiably carried the host CA material — a bundle
+    that never carried it (the sources were configured after sandbox
+    creation) must not be reported as losing it (#375 review).
+    """
+    ca_sources: list[Path] = []
+    if config.ca_bundle and config.ca_bundle.exists():
+        ca_sources.append(config.ca_bundle)
+    for ca_path in config.ca_paths:
+        if ca_path.exists():
+            ca_sources.append(ca_path)
+    if not ca_sources:
+        return False
+    host_payloads: set[str] = set()
+    for src in ca_sources:
+        try:
+            host_payloads |= _normalized_cert_payloads(src.read_text())
+        except OSError:
+            return None
+    if not host_payloads:
+        # No parseable PEM certificate blocks in the host material: the
+        # containment comparison cannot establish presence either way.
+        return None
+    try:
+        bundle_text = osh.sandbox_exec_pipe(sandbox_name, "cat /sandbox/.ca-bundle.pem 2>/dev/null")
+    except Exception:  # noqa: BLE001 — an unfetchable bundle is unknown, not
+        # verifiably free of the host material
+        logger.warning("Could not read the CA bundle of %r for the host-CA containment check", sandbox_name)
+        return None
+    return host_payloads <= _normalized_cert_payloads(bundle_text)
+
+
+def _ca_resync_skipped_result(reason: str) -> FixResult:
+    """FixResult for a pre-gate CA re-sync skipped on unverifiable state (#375 review)."""
+    return FixResult(
+        success=True,
+        name="CA bundle",
+        details=(
+            f"Sandbox CA freshness could not be verified ({reason}); "
+            "/sandbox/.ca-bundle.pem was left untouched — the pre-gate re-sync "
+            "rebuilds only on confirmed drift (probe exit 1/4/6), so an "
+            "unverifiable bundle cannot lose the host CA contents it carries"
+        ),
+    )
+
+
 def _pre_gate_ca_resync(sandbox_name: str, config: SandboxctlConfig) -> FixResult:
     """Platform-only CA re-sync ahead of the fail-closed provider gates (#374).
 
     The platform-only rebuild truncates ``/sandbox/.ca-bundle.pem`` and
     rebuilds it without the host-configured ``ca_bundle``/``ca_paths``
-    material, so it must not run on a healthy bundle: a sandbox the gates
-    refuse (pre-provider-attachment-record sandboxes always refuse) would
-    otherwise permanently lose the host CA contents it has carried since
-    creation, while ``/sandbox/.bashrc`` still points the TLS env vars at
-    the bundle. Withholding *new* host material from a sandbox whose trust
-    state is unverified remains the rule; stripping already-installed
-    material is the regression the freshness probe here prevents — when the
-    bundle already verifies the live supervisor CA and the public roots
-    (probe exit 0) it is left untouched. When the probe does show drift,
-    the platform-only rebuild runs and, if host CA sources are configured,
-    the result states plainly that the previously-present host CA contents
-    were removed and only return if the gates pass.
+    material, so it must not run on a bundle whose health cannot be
+    established: a sandbox the gates refuse (pre-provider-attachment-record
+    sandboxes always refuse) would otherwise permanently lose the host CA
+    contents it has carried since creation, while ``/sandbox/.bashrc`` still
+    points the TLS env vars at the bundle. Withholding *new* host material
+    from a sandbox whose trust state is unverified remains the rule;
+    stripping already-installed material is the regression the freshness
+    probe here prevents — the rebuild runs only when the probe *confirms*
+    drift (exit 1/4/6). A healthy bundle (exit 0) is left untouched, and so
+    is every indeterminate state (exit 3/5/7, unexpected codes, a probe
+    failure): the read-only report renders those as ``?`` (never a pass),
+    and ``--fix`` must not act on them as confirmed drift either (#375
+    review). When drift is confirmed and host CA sources are configured,
+    the removal note is emitted only when the pre-rebuild bundle verifiably
+    carried the host CA material, so the result never claims a removal
+    that never happened.
     """
     try:
         outcome = osh.sandbox_exec_pipe_result(sandbox_name, _CA_BUNDLE_PROBE_SCRIPT)
-    except Exception:  # noqa: BLE001 — an unreachable probe must not block
-        # the staleness repair; fall through to the rebuild
-        logger.debug("CA freshness probe failed for %r; re-syncing anyway", sandbox_name)
-        outcome = None
-    if outcome is not None and outcome.exit_code == 0:
+    except Exception as exc:  # noqa: BLE001 — an unreachable probe must not
+        # trigger the destructive rebuild: unverifiable state must not strip
+        # the host CA contents the bundle may carry
+        logger.warning("CA freshness probe failed for %r: %s", sandbox_name, exc)
+        return _ca_resync_skipped_result(f"the freshness probe could not run ({exc})")
+    if outcome.exit_code == 0:
         return FixResult(
             success=True,
             name="CA bundle",
@@ -993,13 +1086,20 @@ def _pre_gate_ca_resync(sandbox_name: str, config: SandboxctlConfig) -> FixResul
                 "the sandbox's public roots; left untouched (host CA sources preserved)"
             ),
         )
+    if outcome.exit_code not in _CA_DRIFT_EXIT_CODES:
+        note = _CA_PROBE_INDETERMINATE_NOTES.get(
+            outcome.exit_code,
+            f"the freshness probe exited with unexpected code {outcome.exit_code}",
+        )
+        return _ca_resync_skipped_result(note)
+    # Drift confirmed (exit 1/4/6): the removal note below must reflect what
+    # the pre-rebuild bundle actually carried, so the host-CA containment
+    # check runs before the rebuild truncates the bundle.
+    carries_host_cas = _sandbox_bundle_carries_host_cas(sandbox_name, config)
     result = build_and_inject_ca_bundle(sandbox_name, config, include_host_cas=False)
     if not result.success:
         return result
-    host_ca_configured = bool(
-        (config.ca_bundle and config.ca_bundle.exists()) or any(ca_path.exists() for ca_path in config.ca_paths)
-    )
-    if host_ca_configured:
+    if carries_host_cas is True:
         result = FixResult(
             success=True,
             name="CA bundle",
@@ -1010,6 +1110,19 @@ def _pre_gate_ca_resync(sandbox_name: str, config: SandboxctlConfig) -> FixResul
                 "provider attachment recording always fail them (re-associate a profile "
                 "via `sandboxctl policy sync` or recreate the sandbox to recover the "
                 "host CAs)"
+            ),
+        )
+    elif carries_host_cas is None:
+        result = FixResult(
+            success=True,
+            name="CA bundle",
+            details=(
+                f"{result.details}; note: whether the bundle carried the host-configured "
+                "CA contents before the rebuild could not be verified — if it did, they "
+                "were removed and are restored only if the fail-closed provider gates "
+                "pass, and sandboxes created before provider attachment recording always "
+                "fail them (re-associate a profile via `sandboxctl policy sync` or "
+                "recreate the sandbox to recover the host CAs)"
             ),
         )
     return result

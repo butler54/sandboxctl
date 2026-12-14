@@ -2243,6 +2243,38 @@ class TestPostLaunchSetup:
         assert any("/run/openshell-supervisor-ca/material/ca.crt" in str(call) for call in mock_pipe.call_args_list)
         assert "GH_SSL_CAINFO=/sandbox/.ca-bundle.pem" in script
 
+    def test_creation_ca_bundle_sources_per_cert_stores(self, tmp_path: Path) -> None:
+        """Creation composes the bundle from the same public-root stores as the probe (#375 review).
+
+        doctor's freshness probe requires every parseable certificate in
+        /etc/ssl/certs/*.pem to verify against /sandbox/.ca-bundle.pem, and
+        the --fix rebuild sources the per-cert stores; a creation-time bundle
+        drawn from ca-certificates.crt alone would flag false drift (probe
+        exit 6) on a freshly created sandbox whose store holds entries the
+        merged file lacks (e.g. ssl-cert-snakeoil.pem).
+        """
+        config = self._make_config(tmp_path)
+        profile = Profile(name="test", mlflow=False)
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.create.get_credential", return_value=None),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        compose_calls = [c for c in mock_pipe.call_args_list if "ca-certificates.crt" in str(c)]
+        assert len(compose_calls) == 1
+        script = compose_calls[0][0][1]
+        assert "/etc/ssl/certs/ca-certificates.crt" in script
+        assert "/etc/ssl/certs/*.pem" in script
+        assert "/usr/share/ca-certificates/mozilla/*.crt" in script
+        assert "/run/openshell-supervisor-ca/material/ca.crt" in script
+        # The composition must not be a plain truncation: an unreadable
+        # source is tolerated (|| true), never an empty fatal bundle.
+        assert "|| true" in script
+
     def test_gws_credentials_exported_when_gws_installed(self, tmp_path: Path) -> None:
         config = self._make_config(tmp_path)
         profile = Profile(name="test", mlflow=False)

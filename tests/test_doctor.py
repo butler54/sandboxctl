@@ -32,6 +32,7 @@ from sandboxctl.doctor import (
     MCPOAuthCheck,
     RemoteMcpStatus,
     SSHKeyCheck,
+    _pre_gate_ca_resync,
     build_and_inject_ca_bundle,
     check_host_credentials,
     check_inbound_ssh,
@@ -1175,9 +1176,10 @@ class TestOrchestration:
     def test_fix_pre_gate_resync_reports_host_ca_removal(self, tmp_path: Path) -> None:
         """When drift forces a platform-only rebuild, the removal is reported (#374 review).
 
-        Host CA sources are configured and the bundle is stale, so the
-        rebuild drops previously-present host CA material; the result must
-        say so instead of implying a plain deferral.
+        Host CA sources are configured and the bundle is stale and verifiably
+        carries the host CA material, so the rebuild drops
+        previously-present host CA material; the result must say so instead
+        of implying a plain deferral.
         """
         provider = CustomProviderConfig(
             base_url="https://gateway.example/v1",
@@ -1186,7 +1188,7 @@ class TestOrchestration:
             keychain_service="sandboxctl-gateway-key",
         )
         ca = tmp_path / "custom-ca.pem"
-        ca.write_text("-----BEGIN CERTIFICATE-----\n...")
+        ca.write_text("-----BEGIN CERTIFICATE-----\naG9zdC1jYQ==\n-----END CERTIFICATE-----\n")
         cfg = SandboxctlConfig(
             config_dir=tmp_path,
             opencode=OpencodeConfig(custom_providers={"gateway": provider}),
@@ -1197,6 +1199,10 @@ class TestOrchestration:
 
         def fake_exec(_name: str, script: str) -> str:
             scripts.append(script)
+            if script.startswith("cat /sandbox/.ca-bundle.pem"):
+                # The live bundle carries the host CA material (appended
+                # verbatim at sandbox creation).
+                return ca.read_text()
             return "opencode"
 
         def fake_exec_result(_name: str, script: str) -> MagicMock:
@@ -1271,6 +1277,139 @@ class TestOrchestration:
         assert "GIT_SSL_CAINFO" not in pre_gate
         assert "base64 -d" in post_gate
         assert "GIT_SSL_CAINFO=/sandbox/.ca-bundle.pem" in post_gate
+
+    def test_fix_pre_gate_resync_skips_rebuild_on_indeterminate_probe(self, tmp_path: Path) -> None:
+        """Indeterminate probe states leave the bundle untouched (#375 review).
+
+        The pre-gate rebuild truncates /sandbox/.ca-bundle.pem, so it may
+        run only on confirmed drift (probe exit 1/4/6). The indeterminate
+        codes (3 = no supervisor CA, 5 = openssl unavailable, 7 = unreadable
+        per-cert store) and unexpected codes are rendered '?' by the
+        read-only report — --fix must not act on them as drift either, or a
+        gate-refused sandbox loses host CA material that may be healthy.
+        """
+        cfg = SandboxctlConfig(config_dir=tmp_path)
+        scripts: list[str] = []
+        for probe_exit in (3, 5, 7, 9):
+            scripts.clear()
+
+            def fake_exec(_name: str, script: str) -> str:
+                scripts.append(script)
+                return "opencode"
+
+            outcome = MagicMock(exit_code=probe_exit, stdout="", stderr="")
+            with (
+                patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+                patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=outcome),
+            ):
+                result = _pre_gate_ca_resync("mybox", cfg)
+
+            assert result.success is True
+            assert "left untouched" in result.details
+            assert "could not be verified" in result.details
+            # No rebuild ran: only the read-only probe touched the sandbox.
+            assert not any("/etc/ssl/certs/ca-certificates.crt" in s for s in scripts)
+            assert not any("ca-bundle.pem" in s and "openssl verify" not in s for s in scripts)
+
+    def test_fix_pre_gate_resync_skips_rebuild_when_probe_raises(self, tmp_path: Path) -> None:
+        """A failed probe leaves the bundle untouched (#375 review).
+
+        An unreachable probe must not trigger the destructive platform-only
+        rebuild: unverifiable state must not strip the host CA contents the
+        bundle may carry.
+        """
+        cfg = SandboxctlConfig(config_dir=tmp_path)
+        scripts: list[str] = []
+
+        def fake_exec(_name: str, script: str) -> str:
+            scripts.append(script)
+            return "opencode"
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                side_effect=RuntimeError("gateway down"),
+            ),
+        ):
+            result = _pre_gate_ca_resync("mybox", cfg)
+
+        assert result.success is True
+        assert "left untouched" in result.details
+        assert "could not be verified" in result.details
+        assert not any("/etc/ssl/certs/ca-certificates.crt" in s for s in scripts)
+
+    def test_fix_pre_gate_resync_no_removal_note_when_bundle_lacks_host_cas(self, tmp_path: Path) -> None:
+        """No removal is claimed when the bundle never carried the host CAs (#375 review).
+
+        ca_paths configured after sandbox creation never reached the
+        bundle; the drift repair must not report a removal that never
+        happened, nor direct the user to "recover" material that was never
+        installed.
+        """
+        ca = tmp_path / "custom-ca.pem"
+        ca.write_text("-----BEGIN CERTIFICATE-----\naG9zdC1jYQ==\n-----END CERTIFICATE-----\n")
+        cfg = SandboxctlConfig(config_dir=tmp_path, tls=TlsConfig(ca_paths=[ca]))
+        scripts: list[str] = []
+
+        def fake_exec(_name: str, script: str) -> str:
+            scripts.append(script)
+            if script.startswith("cat /sandbox/.ca-bundle.pem"):
+                # The live bundle carries a platform root only — the host
+                # CA was configured after sandbox creation.
+                return "-----BEGIN CERTIFICATE-----\ncGxhdGZvcm0=\n-----END CERTIFICATE-----\n"
+            return "opencode"
+
+        def fake_exec_result(_name: str, script: str) -> MagicMock:
+            scripts.append(script)
+            if "openssl verify -CAfile /sandbox/.ca-bundle.pem" in script:
+                # Confirmed drift (stale supervisor CA): the rebuild runs.
+                return MagicMock(exit_code=1, stdout="", stderr="")
+            return MagicMock(exit_code=0, stdout="", stderr="")
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec_result),
+        ):
+            result = _pre_gate_ca_resync("mybox", cfg)
+
+        assert result.success is True
+        # The rebuild ran (platform-only) but no removal is claimed.
+        assert any("/etc/ssl/certs/ca-certificates.crt" in s for s in scripts)
+        assert "deferred until the provider gates pass" in result.details
+        assert "removed the host CA contents" not in result.details
+        assert "recreate the sandbox" not in result.details
+
+    def test_fix_pre_gate_resync_hedged_removal_note_when_host_material_unverifiable(self, tmp_path: Path) -> None:
+        """An unverifiable pre-rebuild bundle gets a hedged note, not a claim (#375 review).
+
+        The host CA material holds no parseable PEM certificate block, so
+        whether the bundle carried it cannot be established; the result must
+        hedge instead of asserting a removal.
+        """
+        ca = tmp_path / "custom-ca.pem"
+        ca.write_text("not-a-pem-certificate\n")
+        cfg = SandboxctlConfig(config_dir=tmp_path, tls=TlsConfig(ca_paths=[ca]))
+
+        def fake_exec(_name: str, script: str) -> str:
+            return "opencode"
+
+        def fake_exec_result(_name: str, script: str) -> MagicMock:
+            if "openssl verify -CAfile /sandbox/.ca-bundle.pem" in script:
+                # Confirmed drift (stale supervisor CA): the rebuild runs.
+                return MagicMock(exit_code=1, stdout="", stderr="")
+            return MagicMock(exit_code=0, stdout="", stderr="")
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec_result),
+        ):
+            result = _pre_gate_ca_resync("mybox", cfg)
+
+        assert result.success is True
+        assert "could not be verified" in result.details
+        assert "if it did, they were removed" in result.details
+        assert "removed the host CA contents" not in result.details
 
     def _capture_reinjected_patch(self, tmp_dir: Path, sandbox: str) -> tuple[dict | None, list[str], list[FixResult]]:
         """Run the real re-injection path and decode the injected patch.

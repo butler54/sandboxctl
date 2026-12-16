@@ -2,6 +2,41 @@
 
 <!-- version list -->
 
+## v2.13.9 (2026-12-16)
+
+### Bug Fixes
+
+- **doctor**: Address CA probe edge cases from #375 review
+  ([#375](https://github.com/butler54/sandboxctl/pull/375),
+  [`d3ad198`](https://github.com/butler54/sandboxctl/commit/d3ad198710ed73c5f80d70795a6e6a2c5fd32fff))
+
+- **doctor**: Harden CA bundle re-sync and freshness probe
+  ([#375](https://github.com/butler54/sandboxctl/pull/375),
+  [`d3ad198`](https://github.com/butler54/sandboxctl/commit/d3ad198710ed73c5f80d70795a6e6a2c5fd32fff))
+
+- **doctor**: Harden CA bundle re-sync, probe, and reporting (#375 review)
+  ([#375](https://github.com/butler54/sandboxctl/pull/375),
+  [`d3ad198`](https://github.com/butler54/sandboxctl/commit/d3ad198710ed73c5f80d70795a6e6a2c5fd32fff))
+
+- **doctor**: Re-sync CA bundle before fail-closed provider gate
+  ([#375](https://github.com/butler54/sandboxctl/pull/375),
+  [`d3ad198`](https://github.com/butler54/sandboxctl/commit/d3ad198710ed73c5f80d70795a6e6a2c5fd32fff))
+
+- **doctor**: Rebuild pre-gate CA bundle only on confirmed drift
+  ([#375](https://github.com/butler54/sandboxctl/pull/375),
+  [`d3ad198`](https://github.com/butler54/sandboxctl/commit/d3ad198710ed73c5f80d70795a6e6a2c5fd32fff))
+
+- **doctor**: Run -no_check_time gate after the supervisor-CA probe branch (#375 review)
+  ([#375](https://github.com/butler54/sandboxctl/pull/375),
+  [`d3ad198`](https://github.com/butler54/sandboxctl/commit/d3ad198710ed73c5f80d70795a6e6a2c5fd32fff))
+
+### Chores
+
+- Bump the github-actions group across 1 directory with 8 updates
+  ([#376](https://github.com/butler54/sandboxctl/pull/376),
+  [`b19cf53`](https://github.com/butler54/sandboxctl/commit/b19cf53f0c91838172d9291f8a8f80040db58b4e))
+
+
 ## v2.13.8 (2026-12-16)
 
 ### Bug Fixes

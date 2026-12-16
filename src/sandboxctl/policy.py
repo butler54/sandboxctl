@@ -622,12 +622,21 @@ def render_policy(path: Path, profiles_dir: Path) -> str:
 
 @dataclasses.dataclass
 class CheckResult:
-    """Outcome of a single host-side check."""
+    """Outcome of a single host-side check.
+
+    ``indeterminate`` (#374): the check could not verify one of its aspects
+    (for example the sandbox CA-freshness probe when the sandbox lacks the
+    probe tooling or has no supervisor CA to compare against). The result
+    still passes — the doctor report is advisory — but renderers show a
+    distinct symbol (``?``) so an unverifiable state is never visually
+    indistinguishable from a verified one.
+    """
 
     passed: bool
     name: str
     details: str
     fix_hint: str | None = None
+    indeterminate: bool = False
 
 
 @dataclasses.dataclass

@@ -33,16 +33,16 @@ connectivity_test:
 
 ca_bundle:
   inspect:
-    description: Count certificates and check for OpenShell CA presence
+    description: Count certificates and verify the live supervisor CA against the bundle
     command: |
       openshell sandbox exec --name <SANDBOX> -- bash -c \
-        'grep -c "BEGIN CERTIFICATE" /sandbox/.ca-bundle.pem; echo "OpenShell CA:"; grep -c "OpenShell" /sandbox/.ca-bundle.pem'
+        'grep -c "BEGIN CERTIFICATE" /sandbox/.ca-bundle.pem; openssl verify -CAfile /sandbox/.ca-bundle.pem /run/openshell-supervisor-ca/material/ca.crt'
 
   rebuild_fix:
-    description: "[FIX] Rebuild CA bundle with OpenShell CAs"
+    description: "[FIX] Rebuild CA bundle with public roots and OpenShell CAs (prefer sandboxctl doctor --fix, which also sets the TLS env vars)"
     command: |
       openshell sandbox exec --name <SANDBOX> -- bash -c \
-        'cat /etc/openshell-tls/ca-bundle.pem > /sandbox/.ca-bundle.pem; cat /etc/openshell-tls/openshell-ca.pem >> /sandbox/.ca-bundle.pem'
+        'cat /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/*.pem /usr/share/ca-certificates/mozilla/*.crt /run/openshell-supervisor-ca/material/ca.crt /run/openshell-supervisor-ca/material/ca-bundle.crt /etc/openshell-tls/ca-bundle.pem /etc/openshell-tls/openshell-ca.pem > /sandbox/.ca-bundle.pem 2>/dev/null'
 
   append_custom_fix:
     description: "[FIX] Upload and append custom CAs (e.g. Red Hat internal)"

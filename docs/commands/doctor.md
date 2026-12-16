@@ -18,7 +18,7 @@ sandboxctl doctor NAME [OPTIONS]
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `--fix` | Re-inject credentials, repair inbound SSH, and hot-reload drifted network policy. Filesystem-policy drift requires `sandboxctl restart`. | `False` |
+| `--fix` | Re-inject credentials, repair inbound SSH, re-sync the sandbox CA trust bundle, and hot-reload drifted network policy. Filesystem-policy drift requires `sandboxctl restart`. | `False` |
 | `--no-recover` | Skip auto-recovery, diagnose only. | `False` |
 | `--all` | Check or fix every running sandbox. | `False` |
 | `--herdr` | Add Herdr cockpit diagnostics: per-pane agent detection summary and agent-manifest parity for every sandbox with a recorded workspace (or `NAME` when given). | `False` |
@@ -213,6 +213,78 @@ An unmarked dotted alias is still refused when a colliding sandbox name
 exists; add the ownership marker manually in that case. See
 [SSH troubleshooting](../troubleshooting-ssh.md) for the full alias chain and
 manual fix steps.
+
+## CA Bundle
+
+For every checked sandbox, doctor reports a *CA Bundle* section covering the
+sandbox's trust bundle, `/sandbox/.ca-bundle.pem`. The bundle is composed once
+at sandbox creation from the system public roots (`/etc/ssl/certs/ca-certificates.crt`
+plus the per-cert stores `/etc/ssl/certs/*.pem` and
+`/usr/share/ca-certificates/mozilla/*.crt`), the sandbox's then-current
+OpenShell supervisor CA material (`/run/openshell-supervisor-ca/material/ca.crt`
+and `ca-bundle.crt`), the
+`/etc/openshell-tls` CAs, and the host-configured `[paths] ca_bundle` /
+`[tls] ca_paths` files — the same composition as the `doctor --fix` rebuild.
+When the supervisor CA rotates afterwards (host
+reboot / OpenShell upgrade), existing sandboxes keep trusting the old
+generation, so gateway-inspected TLS egress fails verification while the
+host-side check stays green (#374).
+
+The section combines two validations:
+
+- a **host-side check** that the configured `ca_bundle` / `ca_paths` files
+  exist, and
+- a **sandbox freshness probe** that runs inside the sandbox and verifies
+  the current supervisor CA against the bundle, and that the bundle still
+  carries the sandbox's public CA roots (after a rotation the supervisor can
+  replace `/etc/ssl/certs/ca-certificates.crt` with an internal-only bundle,
+  which would silently break public passthrough egress).
+
+Possible outcomes per sandbox:
+
+- `✓` — the bundle is present, trusts the current supervisor CA, and retains
+  the public roots;
+- `✗` — drift: the bundle is missing, stale (supervisor CA no longer
+  trusted), or missing its public roots, each with a `--fix` hint;
+- `?` — indeterminate: the sandbox has no supervisor CA to compare against
+  (the public roots are still verified — only supervisor-CA freshness is
+  unverifiable), lacks `openssl` or its `verify` command does not support
+  `-no_check_time` (only the public-roots check needs the flag — the
+  supervisor-CA check runs first, so a stale supervisor CA is still
+  reported as `✗`), or has an empty/unreadable per-cert public-root store,
+  so freshness cannot be verified. The check still passes
+  (the report is advisory) but is rendered with a distinct symbol so an
+  unverifiable bundle is never mistaken for a verified-current one. An
+  unreachable sandbox degrades to a note the same way.
+
+`doctor --fix` re-syncs the bundle before the fail-closed
+provider-identity/attachment gates, so sandboxes those gates refuse (for
+example sandboxes created before the provider-attachment-record feature)
+are still repaired when their bundle has actually drifted: a bundle that
+still verifies the live supervisor CA and the public roots is left
+untouched, and so is a bundle whose freshness could not be verified
+(indeterminate probe states — no supervisor CA, missing `openssl`,
+unreadable public-root store, an unexpected probe code, or a failed
+probe) — the pre-gate rebuild runs only on confirmed drift, so a sandbox
+the gates refuse keeps the host CA material it has carried since creation
+unless drift is established. Missing public roots is confirmed drift even
+when the supervisor CA is absent — the public-root check runs
+independently of the supervisor-CA presence, and the rebuild does not
+require the supervisor CA. Least-privilege ordering: when drift forces a
+pre-gate re-sync it rebuilds the bundle from the platform components only
+(system public roots + supervisor CA + `/etc/openshell-tls`); the
+host-configured `ca_bundle` / `ca_paths` contents and the
+`/sandbox/.bashrc` TLS env-var block are only injected after the gates
+pass — and a drift repair that removed previously-present host CA
+territory says so in its result (checked against the pre-rebuild bundle,
+so a bundle that verifiably carried none of the host-configured material — for
+example because `ca_paths` was configured after sandbox creation — is not
+reported as losing it; a bundle that carried *any* of it, even an older
+subset of a since-grown host CA set, is). The re-sync sources public
+roots from the per-cert stores (`/etc/ssl/certs/*.pem`,
+`/usr/share/ca-certificates/mozilla/*.crt`) as well as
+`/etc/ssl/certs/ca-certificates.crt`, because the supervisor may have
+replaced the latter.
 
 ## Remote MCP
 

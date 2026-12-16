@@ -20,11 +20,13 @@ the build performs land in the copy, so the real
 ``~/.config/sandboxctl`` is only ever read and the smoke is safe to run
 while a real cockpit is in use. The flow: a server is started (readiness
 re-read as *data*, never exit codes), ``server agent-manifests`` parity is
-verified for every agent in :data:`SUPPORTED_AGENTS`, the cockpit is
+verified for every agent in :data:`SUPPORTED_AGENTS`, both layouts are
 built against the configured sandbox with ``attach_on_open=False``
 (forced interactive; never through ``sandboxctl open``, which is inert
-without a TTY), the two panes and the confirmed agent kind are asserted,
-and the teardown closes the workspace and stops the session's server so
+without a TTY) — the 2-pane cockpit via :func:`open_herdr_cockpit` and
+the default single-pane workspace via :func:`open_herdr_pane` — each
+asserting its pane count and the confirmed agent kind, and the teardown
+closes each workspace and stops the session's server so
 nothing is left behind.
 
 :class:`TestStopSessionServer` rehearses that teardown and
@@ -51,7 +53,7 @@ from sandboxctl import herdr_workspace
 from sandboxctl.config import HerdrConfig, SandboxctlConfig
 from sandboxctl.health import diagnose
 from sandboxctl.herdr import CliHerdrClient, HerdrClient, HerdrError, HerdrVersionError
-from sandboxctl.herdr_cockpit import ensure_herdr_server, open_herdr_cockpit
+from sandboxctl.herdr_cockpit import ensure_herdr_server, open_herdr_cockpit, open_herdr_pane
 from sandboxctl.herdr_workspace import herdr_client_kwargs
 from sandboxctl.models import SUPPORTED_AGENTS
 
@@ -686,3 +688,61 @@ class TestLiveHerdrSmoke:
         with pytest.raises(HerdrError) as excinfo:
             live_server.workspace_get(workspace_id)
         assert excinfo.value.code == "workspace_not_found", "the cockpit workspace was not closed"
+
+    def test_pane_builds_and_detects_the_recorded_agent(
+        self,
+        live_server: CliHerdrClient,
+        live_sandbox: str,
+        live_config: SandboxctlConfig,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Build the default single-pane workspace, see the agent confirmed, tear it down.
+
+        The live smoke for the layout `open --herdr` now builds by default
+        (#378), mirroring the cockpit smoke above: the build goes through
+        :func:`open_herdr_pane` directly (never ``sandboxctl open``, which
+        is inert without a TTY) with ``attach_on_open=False``, against the
+        throwaway config copy. The workspace's root pane is its only pane,
+        so the smoke asserts exactly one pane, the confirmed agent kind on
+        that pane, and a clean teardown.
+        """
+        _force_interactive(monkeypatch)
+        config = live_config
+        agent = _recorded_agent(config, live_sandbox)
+        workspace_id = ""
+        try:
+            exit_code = open_herdr_pane(
+                live_sandbox,
+                config,
+                agent=agent,
+                attach_on_open=False,
+                client=live_server,
+                echo=print,
+            )
+            assert exit_code == 0
+
+            mapping = herdr_workspace.lookup_herdr_workspace(config, live_sandbox)
+            assert mapping is not None, "the single-pane build recorded no workspace mapping"
+            workspace_id = mapping.workspace_id
+            envelope = live_server.workspace_get(workspace_id)
+            pane_ids = herdr_workspace._pane_ids(envelope)
+            assert pane_ids is not None, f"workspace {workspace_id} envelope has no usable panes list"
+            assert len(pane_ids) == 1, f"single-pane workspace {workspace_id} has panes {pane_ids}, expected one"
+
+            # The agent wrapper runs in the workspace's root pane (the only
+            # one); herdr's detection reads its exec-time environment, so a
+            # confirmed kind lands a moment after the pane command runs.
+            detected = _await_agent_kind(live_server, pane_ids[0])
+            assert detected == agent, (
+                f"agent list reported {detected!r} (confirmed) for pane {pane_ids[0]}; expected the "
+                f"sandbox's recorded agent {agent!r}"
+            )
+        finally:
+            # Always runs, before any teardown assertion: close the
+            # workspace and clear the mapping in the throwaway config.
+            herdr_workspace.release_herdr_workspace(live_sandbox, config, client=live_server, warn=print)
+        # Teardown verification (skipped when the build itself failed, so
+        # the build error is never masked): the workspace must be gone.
+        with pytest.raises(HerdrError) as excinfo:
+            live_server.workspace_get(workspace_id)
+        assert excinfo.value.code == "workspace_not_found", "the single-pane workspace was not closed"

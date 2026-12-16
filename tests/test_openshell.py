@@ -175,6 +175,19 @@ class TestSandboxExecInteractive:
         assert "--env" not in cmd
         assert cmd == ["openshell", "sandbox", "exec", "-n", "test", "--tty", "--", "bash", "-lc", "opencode"]
 
+    def test_empty_string_vars_add_no_env_flags(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Empty-string values (some terminal multiplexers export TERM="") are dropped too."""
+        monkeypatch.setenv("TERM", "")
+        monkeypatch.setenv("TERM_PROGRAM", "")
+        monkeypatch.delenv("COLORTERM", raising=False)
+        monkeypatch.delenv("TERM_PROGRAM_VERSION", raising=False)
+        with patch("sandboxctl.openshell.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            sandbox_exec_interactive("test", "opencode")
+        cmd = mock_run.call_args[0][0]
+        assert "--env" not in cmd
+        assert cmd == ["openshell", "sandbox", "exec", "-n", "test", "--tty", "--", "bash", "-lc", "opencode"]
+
     def test_only_allowlisted_vars_are_forwarded(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Non-allowlisted (secret-bearing) host env must never transit --env."""
         for key in TERMINAL_IDENTITY_ENV_VARS:

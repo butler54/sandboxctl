@@ -44,7 +44,7 @@ app.add_typer(extensions_app, name="extensions")
 policy_app = typer.Typer(help="Show and reconcile sandbox policies.")
 app.add_typer(policy_app, name="policy")
 
-herdr_app = typer.Typer(help="Inspect and manage a sandbox's Herdr cockpit workspace.")
+herdr_app = typer.Typer(help="Inspect and manage a sandbox's Herdr workspace.")
 app.add_typer(herdr_app, name="herdr")
 
 app.add_typer(mlflow_app, name="mlflow")
@@ -452,14 +452,21 @@ def open_cmd(
         # `\[herdr]` escapes Rich markup: the app renders help with
         # rich_markup_mode="rich", where a bare "[herdr]" would be parsed
         # as a tag and vanish from the output (#317 review).
-        help="Open in a Herdr cockpit (live-validated against herdr 0.9.5): "
-        "the coding agent in one pane, a sandbox shell in the other. Beats \\[herdr] enabled and env switches.",
+        help="Open in a Herdr workspace (live-validated against herdr 0.9.5): the coding agent "
+        "alone in a pane by default; add --herdr-cockpit for the 2-pane cockpit with a sandbox "
+        "shell. Beats \\[herdr] enabled and env switches.",
+    ),
+    herdr_cockpit: bool = typer.Option(
+        False,
+        "--herdr-cockpit",
+        help="Open in the 2-pane Herdr cockpit (coding agent left, sandbox shell right) instead of "
+        "the single-pane workspace \\[herdr] layout selects. Implies --herdr.",
     ),
     no_herdr: bool = typer.Option(
         False,
         "--no-herdr",
-        help="Never open the Herdr cockpit — always wins over --herdr, \\[herdr] enabled, and "
-        "SANDBOXCTL_HERDR_ENABLED.",
+        help="Never open a Herdr workspace — always wins over --herdr, --herdr-cockpit, \\[herdr] "
+        "enabled, and SANDBOXCTL_HERDR_ENABLED.",
     ),
 ) -> None:
     """Open a sandbox (default: the recorded coding agent, resuming the most recent session)."""
@@ -487,8 +494,12 @@ def open_cmd(
 
     # Tri-state plumbing (#317): both flags reach open_sandbox, which
     # resolves them against [herdr] enabled and the SANDBOXCTL_* env
-    # switches (config < env < CLI, --no-herdr always wins).
-    open_sandbox(name, cfg, mode=mode, new_session=new_session, herdr=herdr, no_herdr=no_herdr)
+    # switches (config < env < CLI, --no-herdr always wins). The layout
+    # flag (#378) rides along: --herdr-cockpit implies --herdr and selects
+    # the 2-pane cockpit over the single-pane default.
+    open_sandbox(
+        name, cfg, mode=mode, new_session=new_session, herdr=herdr, no_herdr=no_herdr, herdr_cockpit=herdr_cockpit
+    )
 
 
 @app.command("delete")
@@ -1000,7 +1011,7 @@ def herdr_status_cmd(
         typer.echo(f"  Identity token: {status.token}")
     if status.mapping is None:
         typer.echo("  Workspace:      none recorded")
-        typer.echo("  (a workspace is created when the sandbox opens with its herdr cockpit)")
+        typer.echo("  (a workspace is created when the sandbox opens with its herdr integration)")
         raise typer.Exit(1)
     typer.echo(f"  Workspace ID:   {status.mapping.workspace_id}")
     if status.unavailable is not None or status.liveness is None:

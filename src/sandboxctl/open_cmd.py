@@ -689,29 +689,40 @@ def open_sandbox(
     new_session: bool = False,
     herdr: bool = False,
     no_herdr: bool = False,
+    herdr_cockpit: bool = False,
 ) -> None:
-    # ── Herdr cockpit resolution (#317) ───────────────────────────────────────
+    # ── Herdr integration resolution (#317, #378) ────────────────────────────
     # Decide before any herdr or health side effect: the tri-state
     # precedence is [herdr] enabled < SANDBOXCTL_HERDR_ENABLED /
-    # SANDBOXCTL_NO_HERDR < --herdr / --no-herdr (the opt-out always wins).
-    # A requested cockpit is inert (with a printed note, emitted later once
-    # the mode is known) in non-TTY/CI contexts — a herdr server is never
-    # spawned there.
+    # SANDBOXCTL_NO_HERDR < HERDR_ENV=1 (in-pane auto-detection, agent modes
+    # only) < --herdr / --no-herdr (the opt-out always wins). The layout
+    # dimension (#378) — --herdr-cockpit over [herdr] layout — picks the
+    # single-pane or the cockpit flow. A requested workspace build is inert
+    # (with a printable note, emitted later once the mode is known) in
+    # non-TTY/CI contexts — a herdr server is never spawned there.
+    from sandboxctl.herdr_cockpit import is_agent_mode
+
+    agent_mode = mode is None or is_agent_mode(mode)
     try:
-        herdr_decision = resolve_herdr_enabled(config, herdr, no_herdr)
+        herdr_decision = resolve_herdr_enabled(
+            config,
+            herdr,
+            no_herdr,
+            cli_cockpit=herdr_cockpit,
+            agent_mode=agent_mode,
+        )
     except ValueError as exc:
         typer.echo(f"ERROR: {exc}")
         raise typer.Exit(1) from None
 
-    # --herdr cockpit (#314): reject combinations that fight the cockpit's
-    # own pane management before any health check or herdr call runs. The
-    # check keys on the requested flag (--no-herdr still wins silently) and
-    # is future-mode-proof: any non-agent mode — the four today or one a
-    # later release adds — is rejected, never silently downgraded to a
-    # plain open (#317 review).
-    from sandboxctl.herdr_cockpit import is_agent_mode
-
-    if herdr and not no_herdr and mode is not None and not is_agent_mode(mode):
+    # --herdr / --herdr-cockpit (#314, #378): reject combinations that fight
+    # the workspace's own pane management before any health check or herdr
+    # call runs. The check keys on the requested flags (--no-herdr still
+    # wins silently) and is future-mode-proof: any non-agent mode — the
+    # four today or one a later release adds — is rejected, never silently
+    # downgraded to a plain open (#317 review).
+    herdr_flag = "--herdr-cockpit" if herdr_cockpit else "--herdr"
+    if (herdr or herdr_cockpit) and not no_herdr and mode is not None and not is_agent_mode(mode):
         flags = {
             "shell": "--shell",
             "code": "--code-only",
@@ -720,8 +731,8 @@ def open_sandbox(
         }
         target = flags.get(mode, f"open mode '{mode}'")
         typer.echo(
-            f"ERROR: --herdr cannot be combined with {target} — the cockpit manages its own "
-            "panes (coding agent + sandbox shell)."
+            f"ERROR: {herdr_flag} cannot be combined with {target} — the herdr workspace "
+            "manages its own panes (the coding agent, plus a sandbox shell in the cockpit layout)."
         )
         raise typer.Exit(1)
 
@@ -780,42 +791,69 @@ def open_sandbox(
     if mode is None:
         mode = agent
 
-    # ── Herdr cockpit (#314, #317) ────────────────────────────────────────────
-    # The agent was resolved above exactly like the non-cockpit modes: the
+    # ── Herdr workspace (#314, #317, #378) ───────────────────────────────────
+    # The agent was resolved above exactly like the non-herdr modes: the
     # recorded agent by default, an explicit --pi-only/--claude-only
     # override otherwise (opencode needs no flag — it is the profile
-    # default). HERDR_AGENT is derived from that same resolution and set
-    # inline on the agent pane's wrapper command inside the cockpit.
-    # The cockpit runs for an explicit --herdr and for the config/env
-    # auto-activation — but only in an agent mode: --shell, --code, and
-    # --opencode-server keep their own behavior when [herdr] enabled.
+    # default). HERDR_AGENT is derived from that same resolution: inline on
+    # the agent pane's wrapper command for both workspace layouts, or set
+    # via the one-shot re-exec for an in-pane single-pane open.
+    # The workspace runs for an explicit --herdr/--herdr-cockpit and for the
+    # config/env/HERDR_ENV auto-activation — but only in an agent mode:
+    # --shell, --code, and --opencode-server keep their own behavior when
+    # [herdr] enabled.
     if herdr_decision.enabled and is_agent_mode(mode):
         from sandboxctl.associations import AssociationStoreError
         from sandboxctl.herdr import HerdrError
-        from sandboxctl.herdr_cockpit import HerdrCockpitError, open_herdr_cockpit
+        from sandboxctl.herdr_cockpit import (
+            HERDR_ENV_VAR,
+            HerdrCockpitError,
+            open_herdr_cockpit,
+            open_herdr_pane,
+            reexec_with_agent_hint,
+        )
         from sandboxctl.herdr_workspace import HerdrIdentityError
 
-        try:
-            attach_exit = open_herdr_cockpit(
-                name,
-                config,
-                agent=mode,
-                new_session=new_session,
-                right_ratio=config.herdr.right_ratio,
-                attach_on_open=config.herdr.attach_on_open,
-            )
-        except (HerdrError, HerdrCockpitError, HerdrIdentityError, AssociationStoreError) as exc:
-            typer.echo(f"✗ {exc}")
-            raise typer.Exit(1) from None
-        if attach_exit:
-            # The attached TUI's exit status is this command's exit status.
-            raise typer.Exit(attach_exit)
-        return
+        inpane = os.environ.get(HERDR_ENV_VAR) == "1"
+        if inpane and herdr_decision.layout == "pane":
+            # Single-pane in-pane open (#378): the agent runs in the
+            # CURRENT pane — no split, no workspace, no mapping, no focus,
+            # no attach (the TUI is already running). The only herdr work
+            # is the detection hint: re-exec once with HERDR_AGENT set
+            # (an immediate no-op when it is present, so the re-exec'd run
+            # cannot loop), then fall through to the plain agent open.
+            reexec_with_agent_hint(mode)
+        else:
+            try:
+                if herdr_decision.layout == "cockpit":
+                    attach_exit = open_herdr_cockpit(
+                        name,
+                        config,
+                        agent=mode,
+                        new_session=new_session,
+                        right_ratio=config.herdr.right_ratio,
+                        attach_on_open=config.herdr.attach_on_open,
+                    )
+                else:
+                    attach_exit = open_herdr_pane(
+                        name,
+                        config,
+                        agent=mode,
+                        new_session=new_session,
+                        attach_on_open=config.herdr.attach_on_open,
+                    )
+            except (HerdrError, HerdrCockpitError, HerdrIdentityError, AssociationStoreError) as exc:
+                typer.echo(f"✗ {exc}")
+                raise typer.Exit(1) from None
+            if attach_exit:
+                # The attached TUI's exit status is this command's exit status.
+                raise typer.Exit(attach_exit)
+            return
 
     # The inert-context note fires only when this open could have hosted a
-    # cockpit — a plain agent open whose cockpit was suppressed by the
+    # workspace — a plain agent open whose build was suppressed by the
     # non-TTY/CI gate. A --shell/--code open was never going to build one,
-    # so printing a cockpit note there would be misleading (#317 review).
+    # so printing a herdr note there would be misleading (#317 review).
     if herdr_decision.note is not None and is_agent_mode(mode):
         typer.echo(herdr_decision.note)
 

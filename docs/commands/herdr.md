@@ -1,8 +1,9 @@
 # sandboxctl herdr
 
-Inspect and manage a sandbox's Herdr cockpit workspace.
+Inspect and manage a sandbox's Herdr workspace.
 
-Herdr (https://herdr.dev/tui/) workspaces used as sandbox cockpits are
+Herdr (https://herdr.dev/tui/) workspaces used by sandboxctl (the default
+single-pane layout and the cockpit layout) are
 identified deterministically by `(gateway, sandbox name)`, so the same
 sandbox name on two gateways never shares a workspace. `delete` and
 `restart` close and forget the workspace automatically; these commands
@@ -11,15 +12,16 @@ exist for inspection and manual cleanup.
 Requires the Herdr TUI (`herdr` >= 0.9.5) with its server running. For
 installing and validating the right herdr product, an end-to-end walkthrough,
 and the known limitations, see the
-[Herdr cockpit guide](../herdr.md).
+[Herdr guide](../herdr.md).
 
 ## Sessions
 
-All sandboxctl↔herdr traffic — these commands, the `open --herdr` cockpit,
+All sandboxctl↔herdr traffic — these commands, the `open --herdr` workspace,
 and the `delete`/`restart` lifecycle hooks — runs on the dedicated named
 session `sandboxctl` (socket under
 `~/.config/herdr/sessions/sandboxctl/herdr.sock`), so a bare `herdr` (the
-default session) never shows a cockpit. Prefix every cockpit-state command
+default session) never shows a sandboxctl workspace. Prefix every
+workspace-state command
 with it:
 
 ```bash
@@ -30,9 +32,9 @@ herdr --session sandboxctl agent list   # and every other herdr verb
 `open --herdr` starts that session's server when it is down (the bare
 foreground verb `herdr --session sandboxctl server`, spawned detached) and,
 with `[herdr] attach_on_open = true` (the default), attaches the TUI and
-exits with its status. Non-TTY or CI contexts never build a cockpit, so
+exits with its status. Non-TTY or CI contexts never build a workspace, so
 these commands and the server are never spawned there. An in-pane open
-splits the current herdr pane instead and records no mapping — see
+runs the agent in the current herdr pane and records no mapping — see
 [Sessions, attach, and in-pane opens](../herdr.md#sessions-attach-and-in-pane-opens).
 
 ## status
@@ -92,7 +94,7 @@ presence, version floor, server state, install channel) that is advisory
 and never changes the doctor exit status; `sandboxctl doctor --herdr`
 adds the per-pane agent detection summary and agent-manifest parity
 described in [doctor](doctor.md#herdr). Use them to check detection
-health before opening a cockpit.
+health before opening a herdr workspace.
 
 ## Configuration
 
@@ -100,14 +102,16 @@ The `[herdr]` section tunes every sandboxctl↔herdr interaction, not just
 the cockpit: `binary` replaces PATH discovery and `min_version` raises the
 version floor for `herdr status` and `herdr close` as well (once a
 workspace is recorded) — both commands gate on the same availability check
-as the cockpit, so an absent or below-floor herdr fails with the
+as the workspace build, so an absent or below-floor herdr fails with the
 actionable install/upgrade message, and `close` still keeps the mapping so
 it can be retried. `right_ratio` and `attach_on_open` only affect the
-cockpit build. `extra_panes` is a deferred future key — it is accepted by
-the schema but ignored with a warning at config load. Full reference:
-[configuration](../configuration/index.md#herdr-cockpit); the cockpit
+workspace build (`right_ratio` only in the cockpit layout). `extra_panes`
+is a deferred future key — it is accepted by
+the schema but ignored with a warning at config load (when implemented it
+folds into `layout`). Full reference:
+[configuration](../configuration/index.md#herdr-cockpit); the
 mechanics and install discipline are in the
-[Herdr cockpit guide](../herdr.md#configuration).
+[Herdr guide](../herdr.md#configuration).
 
 ## Live smoke tests
 

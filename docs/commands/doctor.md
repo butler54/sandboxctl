@@ -21,7 +21,7 @@ sandboxctl doctor NAME [OPTIONS]
 | `--fix` | Re-inject credentials, repair inbound SSH, and hot-reload drifted network policy. Filesystem-policy drift requires `sandboxctl restart`. | `False` |
 | `--no-recover` | Skip auto-recovery, diagnose only. | `False` |
 | `--all` | Check or fix every running sandbox. | `False` |
-| `--herdr` | Add Herdr cockpit diagnostics: per-pane agent detection summary and agent-manifest parity for every sandbox with a recorded workspace (or `NAME` when given). | `False` |
+| `--herdr` | Add Herdr workspace diagnostics: per-pane agent detection summary and agent-manifest parity for every sandbox with a recorded workspace (or `NAME` when given). | `False` |
 
 `doctor --fix` re-reads credentials from the host store and replaces existing
 exports in the sandbox profile, so rotated credentials are refreshed without
@@ -267,7 +267,7 @@ Every doctor run includes a *Herdr* section for the
 per-sandbox agent summary. The section is **advisory**: herdr is optional,
 so no herdr state — absent binary, below-floor version, or a down server —
 changes the doctor exit status. See the
-[Herdr cockpit guide](../herdr.md) for installing and validating the right
+[Herdr guide](../herdr.md) for installing and validating the right
 herdr product and the channel-correct update discipline behind the guidance
 below.
 
@@ -310,15 +310,15 @@ With `--herdr`, doctor adds a *Herdr Agents* section. It first reports
 **agent-manifest parity** — a host-level check that renders even on a
 fresh machine with no recorded workspaces: `herdr --session sandboxctl
 server agent-manifests --json` is compared against the agent kinds
-sandboxctl cockpits launch (`pi` and `opencode`), so a missing manifest
-(detection for that kind cannot work) is visible before the first cockpit
-is ever opened.
+sandboxctl workspaces launch (`pi` and `opencode`), so a missing manifest
+(detection for that kind cannot work) is visible before the first herdr
+workspace is ever opened.
 
 Then, for `NAME` when given, otherwise for **every sandbox with a
-recorded herdr workspace** (running or not), it reports each cockpit
+recorded herdr workspace** (running or not), it reports each workspace
 pane's detected agent. The verbs are pane-keyed (`herdr --session
 sandboxctl agent get <pane>` / `agent explain <pane>`, matching the [open
-documentation](open.md#herdr-cockpit-herdr)): the agent kind, the
+documentation](open.md#herdr-integration-herdr-herdr-cockpit)): the agent kind, the
 detection state machine's final state, and the manifest source/version
 from `agent get` (falling back to the `agent explain` object when the live
 `AgentInfo` omits it), plus the detection trail from `agent explain`.

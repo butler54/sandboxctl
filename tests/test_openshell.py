@@ -19,6 +19,7 @@ from sandboxctl.openshell import (
     _alias_candidates,
     _atomic_write,
     _sandbox_exec_env_flag_supported,
+    _sandbox_terminfo_available,
     _unattributable_alias,
     apply_local_ssh_config,
     ensure_ssh_keepalive,
@@ -148,6 +149,7 @@ class TestSandboxExecInteractive:
     @pytest.fixture(autouse=True)
     def _reset_env_flag_probe_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("sandboxctl.openshell._sandbox_exec_env_support", None)
+        monkeypatch.setattr("sandboxctl.openshell._terminfo_probe_cache", {})
 
     def test_forwards_terminal_identity_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("sandboxctl.openshell._sandbox_exec_env_support", True)
@@ -252,6 +254,95 @@ class TestSandboxExecInteractive:
         cmd = mock_run.call_args[0][0]
         assert cmd[6:8] == ["--env", "TERM=xterm-256color"]
 
+    def test_term_dropped_when_sandbox_lacks_terminfo_entry(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """#382: a host TERM the sandbox terminfo database has no entry for is
+        not forwarded (ncurses fallback-shell safety); the capability vars
+        still are, and the launch itself runs untouched."""
+        monkeypatch.setattr("sandboxctl.openshell._sandbox_exec_env_support", True)
+        monkeypatch.setenv("TERM", "xterm-ghostty")
+        monkeypatch.setenv("COLORTERM", "truecolor")
+        monkeypatch.setenv("TERM_PROGRAM", "herdr")
+        monkeypatch.delenv("TERM_PROGRAM_VERSION", raising=False)
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> MagicMock:
+            if "infocmp" in cmd:
+                return MagicMock(returncode=1, stdout="", stderr="infocmp: unknown terminal")
+            return MagicMock(returncode=0)
+
+        with patch("sandboxctl.openshell.subprocess.run", side_effect=fake_run) as mock_run:
+            with pytest.warns(UserWarning, match="not forwarding TERM=xterm-ghostty"):
+                assert sandbox_exec_interactive("test", "opencode") == 0
+        probe_calls = [call for call in mock_run.call_args_list if "infocmp" in call[0][0]]
+        assert len(probe_calls) == 1
+        probe_cmd = probe_calls[0][0][0]
+        # The probe must not recurse into identity forwarding or a TTY.
+        assert probe_cmd[:5] == ["openshell", "sandbox", "exec", "-n", "test"]
+        assert "--tty" not in probe_cmd
+        assert "--env" not in probe_cmd
+        assert probe_cmd[-2:] == ["infocmp", "xterm-ghostty"]
+        launch_calls = [call for call in mock_run.call_args_list if "bash" in call[0][0]]
+        assert len(launch_calls) == 1
+        cmd = launch_calls[0][0][0]
+        assert "TERM=xterm-ghostty" not in cmd
+        assert cmd[6:10] == ["--env", "COLORTERM=truecolor", "--env", "TERM_PROGRAM=herdr"]
+        assert cmd[10:] == ["--", "bash", "-lc", "opencode"]
+
+    def test_term_forwarded_when_sandbox_has_terminfo_entry(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The guard is transparent when the sandbox carries the entry: the
+        probe runs once, TERM rides --env exactly as before the guard."""
+        monkeypatch.setattr("sandboxctl.openshell._sandbox_exec_env_support", True)
+        monkeypatch.setenv("TERM", "xterm-ghostty")
+        monkeypatch.delenv("COLORTERM", raising=False)
+        monkeypatch.delenv("TERM_PROGRAM", raising=False)
+        monkeypatch.delenv("TERM_PROGRAM_VERSION", raising=False)
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> MagicMock:
+            if "infocmp" in cmd:
+                return MagicMock(returncode=0)
+            return MagicMock(returncode=0)
+
+        with patch("sandboxctl.openshell.subprocess.run", side_effect=fake_run) as mock_run:
+            assert sandbox_exec_interactive("test", "opencode") == 0
+        assert len([call for call in mock_run.call_args_list if "infocmp" in call[0][0]]) == 1
+        launch_cmd = [call for call in mock_run.call_args_list if "bash" in call[0][0]][0][0][0]
+        assert launch_cmd[6:8] == ["--env", "TERM=xterm-ghostty"]
+
+    def test_term_dropped_when_terminfo_probe_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Fail-safe: a probe that cannot run at all (timeout, missing binary)
+        drops TERM instead of forwarding it blind — the launch never breaks."""
+        monkeypatch.setattr("sandboxctl.openshell._sandbox_exec_env_support", True)
+        monkeypatch.setenv("TERM", "xterm-ghostty")
+        monkeypatch.delenv("COLORTERM", raising=False)
+        monkeypatch.delenv("TERM_PROGRAM", raising=False)
+        monkeypatch.delenv("TERM_PROGRAM_VERSION", raising=False)
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> MagicMock:
+            if "infocmp" in cmd:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+            return MagicMock(returncode=0)
+
+        with patch("sandboxctl.openshell.subprocess.run", side_effect=fake_run) as mock_run:
+            with pytest.warns(UserWarning, match="not forwarding TERM"):
+                assert sandbox_exec_interactive("test", "opencode") == 0
+        launch_calls = [call for call in mock_run.call_args_list if "bash" in call[0][0]]
+        assert len(launch_calls) == 1
+        assert "--env" not in launch_calls[0][0][0]
+
+    def test_term_equal_to_sandbox_default_skips_terminfo_probe(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """xterm-256color is the sandbox PTY default: forwarding it is a no-op
+        either way, so the common case pays no extra sandbox exec."""
+        monkeypatch.setattr("sandboxctl.openshell._sandbox_exec_env_support", True)
+        monkeypatch.setenv("TERM", "xterm-256color")
+        monkeypatch.delenv("COLORTERM", raising=False)
+        monkeypatch.delenv("TERM_PROGRAM", raising=False)
+        monkeypatch.delenv("TERM_PROGRAM_VERSION", raising=False)
+        with patch("sandboxctl.openshell.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            sandbox_exec_interactive("test", "opencode")
+        mock_run.assert_called_once()
+        cmd = mock_run.call_args[0][0]
+        assert cmd[6:8] == ["--env", "TERM=xterm-256color"]
+
     def test_returns_child_exit_code(self, monkeypatch: pytest.MonkeyPatch) -> None:
         for key in TERMINAL_IDENTITY_ENV_VARS:
             monkeypatch.delenv(key, raising=False)
@@ -272,6 +363,7 @@ class TestSandboxExecEnvFlagProbe:
     @pytest.fixture(autouse=True)
     def _reset_env_flag_probe_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("sandboxctl.openshell._sandbox_exec_env_support", None)
+        monkeypatch.setattr("sandboxctl.openshell._terminfo_probe_cache", {})
 
     @staticmethod
     def _help_result(help_text: str) -> MagicMock:
@@ -367,6 +459,130 @@ class TestSandboxExecEnvFlagProbe:
             mock_run.return_value = MagicMock(returncode=0)
             sandbox_exec_interactive("test", "opencode")
         mock_run.assert_called_once()
+
+
+class TestSandboxExecTerminfoProbe:
+    """Runtime terminfo detection inside the target sandbox (#382).
+
+    A forwarded host TERM such as ``xterm-ghostty`` regresses ncurses
+    programs on the ``bash -lc`` fallback path when the sandbox terminfo
+    database has no entry for it, so the entry's presence is probed with
+    ``infocmp`` over a non-interactive exec — every failure mode counts as
+    "no entry", the fail-safe direction.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _reset_terminfo_probe_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("sandboxctl.openshell._terminfo_probe_cache", {})
+
+    def test_probe_runs_infocmp_non_interactively(self) -> None:
+        with patch("sandboxctl.openshell.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            assert _sandbox_terminfo_available("test", "xterm-ghostty") is True
+        cmd = mock_run.call_args[0][0]
+        assert cmd[:5] == ["openshell", "sandbox", "exec", "-n", "test"]
+        assert "--tty" not in cmd
+        assert "--env" not in cmd
+        assert cmd[-2:] == ["infocmp", "xterm-ghostty"]
+        # The probe is bounded so a hung gateway cannot hang the launch.
+        assert mock_run.call_args[1]["timeout"] == 10
+
+    def test_probe_false_when_terminfo_entry_is_missing(self) -> None:
+        """infocmp exits nonzero when the database lacks the entry."""
+        with patch("sandboxctl.openshell.subprocess.run", return_value=MagicMock(returncode=1)):
+            assert _sandbox_terminfo_available("test", "xterm-ghostty") is False
+
+    def test_probe_false_when_binary_missing(self) -> None:
+        with patch("sandboxctl.openshell.subprocess.run", side_effect=FileNotFoundError("openshell")):
+            assert _sandbox_terminfo_available("test", "xterm-ghostty") is False
+
+    def test_probe_false_on_timeout(self) -> None:
+        with patch(
+            "sandboxctl.openshell.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd="openshell", timeout=10),
+        ):
+            assert _sandbox_terminfo_available("test", "xterm-ghostty") is False
+
+    def test_probe_result_is_cached_across_calls(self) -> None:
+        with patch(
+            "sandboxctl.openshell.subprocess.run",
+            return_value=MagicMock(returncode=0),
+        ) as mock_run:
+            assert _sandbox_terminfo_available("test", "xterm-ghostty") is True
+            assert _sandbox_terminfo_available("test", "xterm-ghostty") is True
+        assert mock_run.call_count == 1
+
+    def test_probe_cache_is_scoped_per_term_value(self) -> None:
+        """A cached answer for one TERM must not answer for another."""
+        with patch(
+            "sandboxctl.openshell.subprocess.run",
+            side_effect=[MagicMock(returncode=1), MagicMock(returncode=0)],
+        ) as mock_run:
+            assert _sandbox_terminfo_available("test", "xterm-ghostty") is False
+            assert _sandbox_terminfo_available("test", "xterm-kitty") is True
+        assert mock_run.call_count == 2
+
+    def test_probe_cache_is_scoped_per_sandbox(self) -> None:
+        """Different sandboxes may carry different terminfo databases."""
+        with patch(
+            "sandboxctl.openshell.subprocess.run",
+            side_effect=[MagicMock(returncode=1), MagicMock(returncode=0)],
+        ) as mock_run:
+            assert _sandbox_terminfo_available("one", "xterm-ghostty") is False
+            assert _sandbox_terminfo_available("two", "xterm-ghostty") is True
+        assert mock_run.call_count == 2
+
+    def test_probe_cache_is_scoped_per_gateway(self) -> None:
+        """Explicit gateways may serve the same-named sandbox with different
+        terminfo databases — same shape as the per-sandbox scope."""
+        with patch(
+            "sandboxctl.openshell.subprocess.run",
+            side_effect=[MagicMock(returncode=1), MagicMock(returncode=0)],
+        ) as mock_run:
+            assert _sandbox_terminfo_available("test", "xterm-ghostty", gateway="gw-one") is False
+            assert _sandbox_terminfo_available("test", "xterm-ghostty", gateway="gw-two") is True
+        assert mock_run.call_count == 2
+
+    def test_probe_cache_key_uses_resolved_gateway(self) -> None:
+        """The cache key must carry the gateway actually resolved, not the raw
+        caller argument: two gateway=None calls resolving to different
+        gateways must not share a cache entry, and a later call resolving to
+        an already-probed gateway must reuse the cached answer instead of
+        probing again."""
+        with (
+            patch("sandboxctl.config.load_config", return_value=MagicMock()),
+            patch(
+                "sandboxctl.gateways.resolve_gateway_for_sandbox",
+                side_effect=["gw-a", "gw-b", "gw-a"],
+            ),
+            patch(
+                "sandboxctl.openshell.subprocess.run",
+                side_effect=[MagicMock(returncode=1), MagicMock(returncode=0)],
+            ) as mock_run,
+        ):
+            assert _sandbox_terminfo_available("test", "xterm-ghostty") is False
+            assert _sandbox_terminfo_available("test", "xterm-ghostty") is True
+            assert _sandbox_terminfo_available("test", "xterm-ghostty") is False
+        assert mock_run.call_count == 2
+
+    def test_probe_false_when_gateway_resolution_fails(self) -> None:
+        """A gateway-resolution failure counts as \"no entry\" instead of
+        breaking the launch the probe guards — and probes nothing."""
+        with patch("sandboxctl.config.load_config", side_effect=RuntimeError("unreadable config")):
+            with patch("sandboxctl.openshell.subprocess.run") as mock_run:
+                assert _sandbox_terminfo_available("test", "xterm-ghostty") is False
+        mock_run.assert_not_called()
+
+    def test_probe_env_selects_non_active_gateway(self) -> None:
+        """Targeting a non-active gateway routes the probe through
+        OPENSHELL_GATEWAY (_cli_env), not the ambient active gateway."""
+        with patch.dict("os.environ", {"OPENSHELL_GATEWAY": "gw-active"}):
+            with patch(
+                "sandboxctl.openshell.subprocess.run",
+                return_value=MagicMock(returncode=0),
+            ) as mock_run:
+                assert _sandbox_terminfo_available("test", "xterm-ghostty", gateway="gw-other") is True
+        assert mock_run.call_args[1]["env"]["OPENSHELL_GATEWAY"] == "gw-other"
 
 
 class TestSandboxDelete:

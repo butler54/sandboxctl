@@ -375,6 +375,13 @@ def _exec_outcome(
 TERMINAL_IDENTITY_ENV_VARS = ("TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION")
 
 
+#: The TERM value the remote PTY hardcodes for interactive sandbox execs.
+#: Every sandbox image is expected to carry its terminfo entry, so a host
+#: TERM that already matches it needs no terminfo probe (#382): forwarding it
+#: is a no-op and the launch command line stays byte-identical to today's.
+_SANDBOX_DEFAULT_TERM = "xterm-256color"
+
+
 #: Control characters the remote ``--env KEY=VALUE`` parser cannot carry: a
 #: newline or carriage return would corrupt the parsed value on the far side,
 #: and the remaining C0 controls plus DEL are pathological in terminal-identity
@@ -427,6 +434,99 @@ def _sandbox_exec_env_flag_supported() -> bool:
     if _sandbox_exec_env_support is None:
         _sandbox_exec_env_support = _probe_sandbox_exec_env_flag()
     return _sandbox_exec_env_support
+
+
+#: Cached terminfo probe results (#382), keyed by (resolved gateway,
+#: sandbox name, TERM value). Module-level so one process probes each
+#: (gateway, sandbox, TERM) triple at most once, however many launches run
+#: — the same pattern as :data:`_sandbox_exec_env_support` above.
+_terminfo_probe_cache: dict[tuple[str | None, str, str], bool] = {}
+
+#: Bound for the terminfo probe exec so a hung gateway cannot hang a launch.
+_TERMINFO_PROBE_TIMEOUT_SECONDS = 10
+
+
+def _probe_sandbox_terminfo(name: str, term: str, *, gateway: str | None = None) -> bool:
+    """Probe whether the sandbox carries a terminfo entry for ``term`` (#382).
+
+    ``gateway`` is the target gateway already resolved by
+    :func:`_target_gateway`, not the raw caller argument. Runs
+    ``infocmp <term>`` as a non-interactive sandbox exec (no ``--env``, no
+    ``--tty``): exit code 0 means the entry exists, anything else —
+    missing entry, missing ``infocmp``, sandbox error, timeout — counts as
+    "no entry", the fail-safe direction. Like
+    :func:`_probe_sandbox_exec_env_flag`, the probe must never break the
+    launch it guards, so every failure path returns ``False``.
+    """
+    try:
+        result = _run(
+            ["openshell", "sandbox", "exec", "-n", name, "--", "infocmp", term],
+            check=False,
+            capture=True,
+            timeout=_TERMINFO_PROBE_TIMEOUT_SECONDS,
+            env=_cli_env(gateway),
+        )
+    except Exception:  # noqa: BLE001 — any probe failure means "no entry"
+        return False
+    return result.returncode == 0
+
+
+def _sandbox_terminfo_available(name: str, term: str, *, gateway: str | None = None) -> bool:
+    """``True`` when the sandbox's terminfo database has an entry for ``term``.
+
+    Probes at most once per process per (gateway, sandbox, TERM) and caches
+    the answer, so the extra sandbox exec costs nothing on repeat launches.
+    The cache key carries the gateway as actually resolved by
+    :func:`_target_gateway` — not the raw caller argument — so two calls
+    resolving to different gateways never share a stale entry, and two
+    calls resolving to the same gateway never duplicate the probe. A
+    gateway-resolution failure counts as "no entry" (fail-safe, not cached):
+    the probe must never break the launch it guards.
+    """
+    try:
+        resolved_gateway = _target_gateway(name, gateway)
+    except Exception:  # noqa: BLE001 — resolution failure means "no entry"
+        return False
+    key = (resolved_gateway, name, term)
+    cached = _terminfo_probe_cache.get(key)
+    if cached is None:
+        cached = _probe_sandbox_terminfo(name, term, gateway=resolved_gateway)
+        _terminfo_probe_cache[key] = cached
+    return cached
+
+
+def _drop_unknown_terminfo_term(name: str, env_args: list[str], *, gateway: str | None = None) -> list[str]:
+    """Drop the ``TERM`` pair from ``env_args`` when the sandbox lacks its entry.
+
+    #382: a forwarded host TERM such as ``xterm-ghostty`` regresses
+    ncurses-based programs (the ``bash -lc`` interactive fallback, ``less``,
+    ``vim``) when the sandbox terminfo database has no matching entry. The
+    capability variables (``COLORTERM``, ``TERM_PROGRAM``,
+    ``TERM_PROGRAM_VERSION``) carry no terminfo dependency and are kept, so
+    TUIs still detect the host terminal. A host TERM equal to the sandbox
+    default (:data:`_SANDBOX_DEFAULT_TERM`) skips the probe entirely —
+    forwarding it is a no-op either way. Any probe failure also drops ``TERM``
+    (fail-safe): the launch itself must never break because of the guard.
+    """
+    for i in range(0, len(env_args), 2):
+        if env_args[i] != "--env":
+            continue
+        key, _, value = env_args[i + 1].partition("=")
+        if key != "TERM" or value == _SANDBOX_DEFAULT_TERM:
+            continue
+        if _sandbox_terminfo_available(name, value, gateway=gateway):
+            return env_args
+        warnings.warn(
+            f"not forwarding TERM={value}: the sandbox terminfo database has no entry"
+            " for it, so the sandbox keeps its default TERM and ncurses programs keep"
+            " working; COLORTERM, TERM_PROGRAM and TERM_PROGRAM_VERSION are still"
+            " forwarded (install the terminfo entry in the sandbox image to forward"
+            " TERM too)",
+            UserWarning,
+            stacklevel=2,
+        )
+        return env_args[:i] + env_args[i + 2 :]
+    return env_args
 
 
 def _terminal_identity_env_args(env: Mapping[str, str] | None = None) -> list[str]:
@@ -499,6 +599,12 @@ def sandbox_exec_interactive(name: str, command: str, *, gateway: str | None = N
             stacklevel=2,
         )
         env_args = []
+    # Terminfo guard (#382): only run after the --env support check so a
+    # build without --env never pays for the extra sandbox exec. Runs before
+    # the launch so a missing terminfo entry drops just TERM, keeping the
+    # launch and the capability variables intact.
+    if env_args:
+        env_args = _drop_unknown_terminfo_term(name, env_args, gateway=gateway)
     cmd.extend(env_args)
     cmd.extend(
         [

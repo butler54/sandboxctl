@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v2.13.8 (2026-12-16)
+
+### Bug Fixes
+
+- **#382**: Guard forwarded TERM on sandbox terminfo availability
+  ([#383](https://github.com/butler54/sandboxctl/pull/383),
+  [`8061f43`](https://github.com/butler54/sandboxctl/commit/8061f438dfc859ea191a00c1c3d7595a16b91663))
+
+- **#382**: Key the terminfo probe cache on the resolved gateway
+  ([#383](https://github.com/butler54/sandboxctl/pull/383),
+  [`8061f43`](https://github.com/butler54/sandboxctl/commit/8061f438dfc859ea191a00c1c3d7595a16b91663))
+
+
 ## v2.13.7 (2026-12-16)
 
 ### Bug Fixes

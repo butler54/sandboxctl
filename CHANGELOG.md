@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v3.0.1 (2026-12-16)
+
+### Bug Fixes
+
+- **herdr**: Detect in-pane opens via TERM_PROGRAM=herdr (#387)
+  ([#388](https://github.com/butler54/sandboxctl/pull/388),
+  [`20db5ba`](https://github.com/butler54/sandboxctl/commit/20db5baf5cd76d6aec268c3bd5f0b3b63af1474c))
+
+
 ## v3.0.0 (2026-12-16)
 
 ### Bug Fixes

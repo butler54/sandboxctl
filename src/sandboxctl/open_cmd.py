@@ -682,6 +682,38 @@ def _open_opencode_server(name: str) -> None:
                 _terminate_tunnel(host_port, sandbox_port)
 
 
+# ── Herdr migration notice (#378 review) ──────────────────────────────────
+#: Marker file (under the sandboxctl config dir) whose presence means the
+#: one-time `--herdr` layout-flip notice has already been shown.
+_HERDR_LAYOUT_FLIP_NOTICE = "herdr-single-pane-noticed"
+
+
+def _herdr_layout_flip_notice(config: SandboxctlConfig, *, echo: typer.echo = typer.echo) -> None:
+    """Disclose the `--herdr` default-layout flip once per machine.
+
+    `--herdr` used to build the 2-pane cockpit; since #378 it builds the
+    single-pane workspace (the cockpit is opt-in via `--herdr-cockpit` /
+    `[herdr] layout = "cockpit"`). A one-time notice — recorded by a marker
+    file in the config dir — points users who want the old behavior at the
+    opt-in instead of silently changing their layout. The marker is
+    best-effort: an unwritable config dir means the notice may repeat, which
+    beats failing an otherwise healthy open.
+    """
+    marker = config.config_dir / _HERDR_LAYOUT_FLIP_NOTICE
+    try:
+        if marker.exists():
+            return
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    except OSError:
+        pass
+    echo(
+        "NOTE: `--herdr` now opens the single-pane workspace (the coding agent alone) by "
+        "default; previously it built the 2-pane cockpit. Add `--herdr-cockpit` (or set "
+        '[herdr] layout = "cockpit") for the cockpit layout. This notice is shown once.'
+    )
+
+
 def open_sandbox(
     name: str,
     config: SandboxctlConfig,
@@ -693,13 +725,16 @@ def open_sandbox(
 ) -> None:
     # ── Herdr integration resolution (#317, #378) ────────────────────────────
     # Decide before any herdr or health side effect: the tri-state
-    # precedence is [herdr] enabled < SANDBOXCTL_HERDR_ENABLED /
-    # SANDBOXCTL_NO_HERDR < HERDR_ENV=1 (in-pane auto-detection, agent modes
-    # only) < --herdr / --no-herdr (the opt-out always wins). The layout
-    # dimension (#378) — --herdr-cockpit over [herdr] layout — picks the
-    # single-pane or the cockpit flow. A requested workspace build is inert
-    # (with a printable note, emitted later once the mode is known) in
-    # non-TTY/CI contexts — a herdr server is never spawned there.
+    # precedence is [herdr] enabled < SANDBOXCTL_HERDR_ENABLED=1 /
+    # SANDBOXCTL_NO_HERDR < HERDR_ENV=1 (in-pane auto-detection, agent
+    # modes only) < --herdr / --no-herdr (the opt-out always wins); an
+    # explicit SANDBOXCTL_HERDR_ENABLED=0 also opts out of the in-pane
+    # auto-detection. The layout dimension (#378) — --herdr-cockpit over
+    # [herdr] layout — picks the single-pane or the cockpit flow. Every
+    # on decision — the HERDR_ENV layer included — is inert (with a
+    # printable note, emitted later once the mode is known) in non-TTY/CI
+    # contexts: a herdr server is never spawned and the in-pane re-exec
+    # never runs there.
     from sandboxctl.herdr_cockpit import is_agent_mode
 
     agent_mode = mode is None or is_agent_mode(mode)
@@ -735,6 +770,28 @@ def open_sandbox(
             "manages its own panes (the coding agent, plus a sandbox shell in the cockpit layout)."
         )
         raise typer.Exit(1)
+
+    # One-time migration notice (#378 review): `--herdr` silently changed
+    # meaning — it used to build the 2-pane cockpit. Disclose the flip (and
+    # the `--herdr-cockpit` opt-in) whenever the flag actually builds a
+    # single-pane workspace; an inert (non-TTY/CI) decision already prints
+    # its own note instead.
+    if herdr and not herdr_cockpit and not no_herdr and herdr_decision.enabled and herdr_decision.layout == "pane":
+        _herdr_layout_flip_notice(config)
+
+    # In-pane detection hint, before any side effect (#378 review): the
+    # one-shot re-exec restarts the whole `open` command, so it must run
+    # before the side-effectful prelude below (container-death recovery,
+    # SSH alias resync, policy-drift warnings, keepalive) — otherwise every
+    # one of those runs twice: once here and again in the re-exec'd run
+    # before it reaches its loop-guard no-op. The hint needs only the open
+    # mode, which `_resolve_default_mode` derives from the recorded
+    # association without any health check. The loop guard inside
+    # `reexec_with_agent_hint` makes this block a no-op in the re-exec'd run.
+    if herdr_decision.enabled and herdr_decision.layout == "pane" and agent_mode and os.environ.get("HERDR_ENV") == "1":
+        from sandboxctl.herdr_cockpit import reexec_with_agent_hint
+
+        reexec_with_agent_hint(mode if mode is not None else _resolve_default_mode(name, config))
 
     # VSCODE-04 Layer 2: Container-death recovery
     report = diagnose(name, auto_recover=True)
@@ -797,58 +854,50 @@ def open_sandbox(
     # override otherwise (opencode needs no flag — it is the profile
     # default). HERDR_AGENT is derived from that same resolution: inline on
     # the agent pane's wrapper command for both workspace layouts, or set
-    # via the one-shot re-exec for an in-pane single-pane open.
+    # via the one-shot re-exec (which already ran above, before the prelude)
+    # for an in-pane single-pane open.
     # The workspace runs for an explicit --herdr/--herdr-cockpit and for the
     # config/env/HERDR_ENV auto-activation — but only in an agent mode:
     # --shell, --code, and --opencode-server keep their own behavior when
-    # [herdr] enabled.
-    if herdr_decision.enabled and is_agent_mode(mode):
+    # [herdr] enabled. An in-pane single-pane open never builds anything —
+    # the agent runs in the current pane (the re-exec block above already
+    # set the detection hint) — so it falls through to the plain open.
+    inpane = os.environ.get("HERDR_ENV") == "1"
+    if herdr_decision.enabled and is_agent_mode(mode) and not (inpane and herdr_decision.layout == "pane"):
         from sandboxctl.associations import AssociationStoreError
         from sandboxctl.herdr import HerdrError
         from sandboxctl.herdr_cockpit import (
-            HERDR_ENV_VAR,
             HerdrCockpitError,
             open_herdr_cockpit,
             open_herdr_pane,
-            reexec_with_agent_hint,
         )
         from sandboxctl.herdr_workspace import HerdrIdentityError
 
-        inpane = os.environ.get(HERDR_ENV_VAR) == "1"
-        if inpane and herdr_decision.layout == "pane":
-            # Single-pane in-pane open (#378): the agent runs in the
-            # CURRENT pane — no split, no workspace, no mapping, no focus,
-            # no attach (the TUI is already running). The only herdr work
-            # is the detection hint: re-exec once with HERDR_AGENT set
-            # (an immediate no-op when it is present, so the re-exec'd run
-            # cannot loop), then fall through to the plain agent open.
-            reexec_with_agent_hint(mode)
-        else:
-            try:
-                if herdr_decision.layout == "cockpit":
-                    attach_exit = open_herdr_cockpit(
-                        name,
-                        config,
-                        agent=mode,
-                        new_session=new_session,
-                        right_ratio=config.herdr.right_ratio,
-                        attach_on_open=config.herdr.attach_on_open,
-                    )
-                else:
-                    attach_exit = open_herdr_pane(
-                        name,
-                        config,
-                        agent=mode,
-                        new_session=new_session,
-                        attach_on_open=config.herdr.attach_on_open,
-                    )
-            except (HerdrError, HerdrCockpitError, HerdrIdentityError, AssociationStoreError) as exc:
-                typer.echo(f"✗ {exc}")
-                raise typer.Exit(1) from None
-            if attach_exit:
-                # The attached TUI's exit status is this command's exit status.
-                raise typer.Exit(attach_exit)
-            return
+        try:
+            if herdr_decision.layout == "cockpit":
+                attach_exit = open_herdr_cockpit(
+                    name,
+                    config,
+                    agent=mode,
+                    new_session=new_session,
+                    right_ratio=config.herdr.right_ratio,
+                    attach_on_open=config.herdr.attach_on_open,
+                )
+            else:
+                attach_exit = open_herdr_pane(
+                    name,
+                    config,
+                    agent=mode,
+                    new_session=new_session,
+                    attach_on_open=config.herdr.attach_on_open,
+                )
+        except (HerdrError, HerdrCockpitError, HerdrIdentityError, AssociationStoreError) as exc:
+            typer.echo(f"✗ {exc}")
+            raise typer.Exit(1) from None
+        if attach_exit:
+            # The attached TUI's exit status is this command's exit status.
+            raise typer.Exit(attach_exit)
+        return
 
     # The inert-context note fires only when this open could have hosted a
     # workspace — a plain agent open whose build was suppressed by the

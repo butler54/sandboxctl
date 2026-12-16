@@ -1108,11 +1108,13 @@ class TestOpenCli:
         _force_interactive(monkeypatch)
         monkeypatch.setattr(herdr_cockpit, "inpane_herdr_client", lambda *args, **kwargs: client)
         monkeypatch.setenv("HERDR_ENV", "1")
-        reexec = MagicMock()
+        order: list[str] = []
+        reexec = MagicMock(side_effect=lambda agent: order.append("reexec"))
         monkeypatch.setattr(herdr_cockpit, "reexec_with_agent_hint", reexec)
         report = MagicMock(healthy=True)
+        diagnose = MagicMock(side_effect=lambda *args, **kwargs: (order.append("diagnose"), report)[1])
         monkeypatch.setattr("sandboxctl.cli.load_config", lambda: config)
-        monkeypatch.setattr("sandboxctl.open_cmd.diagnose", MagicMock(return_value=report))
+        monkeypatch.setattr("sandboxctl.open_cmd.diagnose", diagnose)
         monkeypatch.setattr("sandboxctl.open_cmd.osh.ensure_ssh_keepalive", MagicMock())
         exec_interactive = MagicMock(return_value=0)
         monkeypatch.setattr("sandboxctl.open_cmd.osh.sandbox_exec_interactive", exec_interactive)
@@ -1126,6 +1128,10 @@ class TestOpenCli:
         exec_interactive.assert_called_once()
         # The detection hint was requested for the recorded agent...
         reexec.assert_called_once_with("opencode")
+        # ...and it ran BEFORE the side-effectful recovery prelude, so the
+        # re-exec'd run never repeats it (container-death recovery, SSH
+        # resync, drift warnings, keepalive all run once, not twice).
+        assert order == ["reexec", "diagnose"]
         # ...and nothing else herdr-related happened: no split, no server
         # gating, no cockpit session, no workspace verbs, no focus.
         assert [call for call in calls if call[:2] == ["pane", "split"]] == []
@@ -1135,6 +1141,37 @@ class TestOpenCli:
         assert [call for call in calls if call[:2] == ["workspace", "create"]] == []
         assert [call for call in calls if call[:2] == ["workspace", "focus"]] == []
         assert herdr_workspace.lookup_herdr_workspace(config, "mybox") is None
+
+    def test_herdr_env_inpane_is_inert_without_a_tty(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A stray HERDR_ENV=1 in a non-TTY context never triggers the
+        re-exec: the decision is inert like every other *on* layer, the note
+        explains why, and the plain agent open proceeds."""
+        config = _config(tmp_path)
+        client, state = _fake_herdr(tmp_path, monkeypatch, session=None)
+        _seed_workspace(state, "ws-9", "pane-9")
+        monkeypatch.delenv("CI", raising=False)
+        monkeypatch.setattr(herdr_cockpit, "inpane_herdr_client", lambda *args, **kwargs: client)
+        monkeypatch.setenv("HERDR_ENV", "1")
+        reexec = MagicMock()
+        monkeypatch.setattr(herdr_cockpit, "reexec_with_agent_hint", reexec)
+        report = MagicMock(healthy=True)
+        monkeypatch.setattr("sandboxctl.cli.load_config", lambda: config)
+        monkeypatch.setattr("sandboxctl.open_cmd.diagnose", MagicMock(return_value=report))
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.ensure_ssh_keepalive", MagicMock())
+        exec_interactive = MagicMock(return_value=0)
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.sandbox_exec_interactive", exec_interactive)
+
+        result = runner.invoke(app, ["open", "mybox"])
+
+        assert result.exit_code == 0, result.output
+        assert "no interactive terminal" in result.output
+        reexec.assert_not_called()
+        exec_interactive.assert_called_once()
+        assert _verbs(tmp_path) == []
 
     def test_herdr_env_inpane_cockpit_flag_splits_the_current_pane(
         self,
@@ -1249,6 +1286,54 @@ class TestHerdrConfigActivation:
         assert result.exit_code == 0, result.output
         assert "Herdr cockpit for 'mybox' ready" in result.output
         assert ["pane", "split", "pane-1", "--direction", "right", "--ratio", "0.38", "--no-focus"] in (env.verbs())
+
+    def test_herdr_flag_prints_the_migration_notice_once(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """#378 flipped what `--herdr` builds (cockpit → single-pane), so the
+        first `--herdr` open discloses the flip and the `--herdr-cockpit`
+        opt-in; a marker in the config dir keeps it one-time."""
+        from sandboxctl.open_cmd import _HERDR_LAYOUT_FLIP_NOTICE
+
+        env = _CliEnv(tmp_path, monkeypatch)
+
+        first = runner.invoke(app, ["open", "mybox", "--herdr"])
+
+        assert first.exit_code == 0, first.output
+        assert "now opens the single-pane workspace" in first.output
+        assert "--herdr-cockpit" in first.output
+        marker = env.config.config_dir / _HERDR_LAYOUT_FLIP_NOTICE
+        assert marker.exists()
+
+        second = runner.invoke(app, ["open", "mybox", "--herdr"])
+
+        assert second.exit_code == 0, second.output
+        assert "now opens the single-pane workspace" not in second.output
+
+    def test_herdr_cockpit_flag_never_prints_the_migration_notice(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The notice is about the pane-layout flip: an explicit
+        --herdr-cockpit gets the old layout, so there is nothing to flip."""
+        from sandboxctl.open_cmd import _HERDR_LAYOUT_FLIP_NOTICE
+
+        env = _CliEnv(tmp_path, monkeypatch)
+
+        result = runner.invoke(app, ["open", "mybox", "--herdr-cockpit"])
+
+        assert result.exit_code == 0, result.output
+        assert "now opens the single-pane workspace" not in result.output
+        assert not (env.config.config_dir / _HERDR_LAYOUT_FLIP_NOTICE).exists()
+
+    def test_enabled_config_plain_open_never_prints_the_migration_notice(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The notice is scoped to the explicit `--herdr` flag; the
+        config-side flip is disclosed by the load-time warning instead."""
+        _CliEnv(tmp_path, monkeypatch, herdr_config=HerdrConfig(enabled=True))
+
+        result = runner.invoke(app, ["open", "mybox"])
+
+        assert result.exit_code == 0, result.output
+        assert "now opens the single-pane workspace" not in result.output
 
     def test_disabled_config_plain_open_changes_nothing(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         env = _CliEnv(tmp_path, monkeypatch)  # [herdr] enabled = false (default)

@@ -149,10 +149,12 @@ class HerdrConfig(_SubConfig):
     ``SANDBOXCTL_NO_HERDR`` < ``--herdr`` / ``--no-herdr`` (the explicit
     ``--no-herdr`` always wins) — plus a ``HERDR_ENV=1`` auto-detection
     layer (#378) that activates integration for an agent-mode open run
-    inside a herdr pane regardless of this flag. The ``layout`` key picks
-    which layout an integration-on open builds: ``"pane"`` (the default,
-    #378) puts the agent alone in the workspace's root pane; ``"cockpit"``
-    keeps the 2-pane agent + sandbox shell layout (#314).
+    inside a herdr pane regardless of this flag (an explicit
+    ``SANDBOXCTL_HERDR_ENABLED=0`` still opts out of it). The ``layout``
+    key picks which layout an integration-on open builds: ``"pane"``
+    (the default, #378) puts the agent alone in the workspace's root
+    pane; ``"cockpit"`` keeps the 2-pane agent + sandbox shell layout
+    (#314).
     """
 
     # Auto-activate herdr integration for a plain `open <name>` in an agent
@@ -171,7 +173,7 @@ class HerdrConfig(_SubConfig):
     # Fraction of the terminal width given to the right-hand (shell) pane.
     right_ratio: float = 0.38
     # Attach the herdr TUI (the bare `herdr --session sandboxctl`) in the
-    # current terminal after building/focusing the cockpit.
+    # current terminal after building/focusing the workspace.
     attach_on_open: bool = True
     # Deferred future key (#317 review): extra panes beyond the layout's
     # fixed panes. Accepted by the schema so a config carrying it keeps
@@ -196,6 +198,19 @@ class HerdrConfig(_SubConfig):
             raise ValueError(
                 f"herdr.min_version must be a dotted version with at least two components "
                 f"(e.g. '0.9.5'), got {self.min_version!r}"
+            )
+        if self.enabled and "layout" not in self.model_fields_set:
+            # Migration notice (#378): before the single-pane workspace became
+            # the default, `[herdr] enabled = true` built the 2-pane cockpit —
+            # and `right_ratio` sized its shell pane. A config that enabled
+            # herdr without naming a layout silently changes shape, so the
+            # flip is disclosed at load time with the way to keep the cockpit.
+            warnings.warn(
+                "herdr.enabled = true now builds the single-pane workspace (the agent alone "
+                'by default; it used to build the 2-pane cockpit) — set herdr.layout = "cockpit" '
+                "to keep the cockpit layout",
+                UserWarning,
+                stacklevel=2,
             )
         if self.binary:
             if any(character in self.binary for character in "\x00\n\r\t"):
@@ -595,11 +610,11 @@ HERDR_ENV_VAR = "HERDR_ENV"
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSEY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
 
-#: The note printed when a requested cockpit was suppressed because the
-#: context is non-interactive: the cockpit never spawns a herdr server there.
+#: The note printed when a requested workspace was suppressed because the
+#: context is non-interactive: a workspace is never spawned there.
 HERDR_INERT_NOTE = (
-    "NOTE: the Herdr cockpit was not started — no interactive terminal was detected "
-    "(non-TTY or CI context), and a cockpit is never spawned there. "
+    "NOTE: the Herdr workspace was not started — no interactive terminal was detected "
+    "(non-TTY or CI context), and a workspace is never spawned there. "
     "Run `sandboxctl open <name> --herdr` from an interactive terminal to use it."
 )
 
@@ -622,7 +637,7 @@ class HerdrOpenDecision:
 
     enabled: bool
     source: str
-    #: Set when a requested cockpit was suppressed by the non-TTY/CI gate:
+    #: Set when a requested workspace was suppressed by the non-TTY/CI gate:
     #: the caller prints it so the silence is explained, never mysterious.
     note: str | None = None
     #: ``"pane"`` or ``"cockpit"`` — which layout an integration-on open
@@ -718,18 +733,23 @@ def resolve_herdr_enabled(
     1. ``--no-herdr`` — the explicit opt-out, always wins;
     2. ``--herdr`` / ``--herdr-cockpit`` — the explicit opt-ins (beat every
        env switch);
-    3. ``SANDBOXCTL_NO_HERDR`` — the env kill-switch (beats 4 and 5);
-    4. ``HERDR_ENV=1`` — auto-detection (#378): agent-mode only, and never
-       gated on an interactive context (the caller is already inside a
-       herdr pane — its server is up and the flow never attaches);
-    5. ``SANDBOXCTL_HERDR_ENABLED`` — the env enable-switch;
-    6. ``[herdr] enabled`` — the config default.
+    3. ``SANDBOXCTL_NO_HERDR`` — the env kill-switch;
+    4. ``SANDBOXCTL_HERDR_ENABLED=0`` — an explicit env opt-out, which also
+       beats the in-pane auto-detection below (a user who forced herdr off
+       for their shell/profile meant it there too);
+    5. ``HERDR_ENV=1`` — auto-detection (#378): agent-mode only, inside a
+       herdr pane;
+    6. ``SANDBOXCTL_HERDR_ENABLED=1`` — the env enable-switch;
+    7. ``[herdr] enabled`` — the config default.
 
-    Any layer other than 4 that resolves *on* is then gated on an
-    interactive context (stdout **and** stdin must both be TTYs): non-TTY or
-    CI stays inert (``enabled=False`` plus a printable ``note``) and never
-    spawns a herdr server. Raises ``ValueError`` for an unparseable runtime
-    env value so a mistyped switch fails loudly.
+    Every layer that resolves *on* — the ``HERDR_ENV`` auto-detection
+    included — is then gated on an interactive context (stdout **and**
+    stdin must both be TTYs, and no CI environment may be detected):
+    non-TTY or CI stays inert (``enabled=False`` plus a printable
+    ``note``) and never spawns a herdr server or re-execs for the
+    detection hint. An open inside a real herdr pane is interactive, so
+    the in-pane flow is unchanged there. Raises ``ValueError`` for an
+    unparseable runtime env value so a mistyped switch fails loudly.
 
     The layout dimension (#378): ``"cockpit"`` when ``--herdr-cockpit`` is
     given or ``[herdr] layout = "cockpit"``, else ``"pane"`` — the flag
@@ -742,16 +762,22 @@ def resolve_herdr_enabled(
         return _gate_herdr_interactive(is_tty, ci, "cli-herdr", layout=layout)
     if _env_bool(HERDR_ENV_KILL_SWITCH) is True:
         return HerdrOpenDecision(False, "env-kill-switch", layout=layout)
+    env_enabled = _env_bool(HERDR_ENV_ENABLED_SWITCH)
+    if env_enabled is False:
+        # An explicit env opt-out beats the in-pane auto-detection below:
+        # `SANDBOXCTL_HERDR_ENABLED=0` is the documented force-off switch,
+        # so silently ignoring it inside a herdr pane would strand a user
+        # who cannot reach for --no-herdr there.
+        return HerdrOpenDecision(False, "env", layout=layout)
     if agent_mode and os.environ.get(HERDR_ENV_VAR) == "1":
         # Inside a herdr pane (#378): integration is free — the server is
         # up and an in-pane open never spawns or attaches anything — so it
-        # auto-activates regardless of [herdr] enabled and bypasses the
-        # interactive gate. The explicit opt-outs above still win.
-        return HerdrOpenDecision(True, "herdr-env", layout=layout)
-    env_enabled = _env_bool(HERDR_ENV_ENABLED_SWITCH)
+        # auto-activates regardless of [herdr] enabled. It passes through
+        # the interactive gate like every other *on* layer, so a stray
+        # HERDR_ENV=1 in a non-TTY/CI context can never trigger the
+        # downstream re-exec either; a real herdr pane is interactive.
+        return _gate_herdr_interactive(is_tty, ci, "herdr-env", layout=layout)
     if env_enabled is not None:
-        if not env_enabled:
-            return HerdrOpenDecision(False, "env", layout=layout)
         return _gate_herdr_interactive(is_tty, ci, "env", layout=layout)
     if config.herdr.enabled:
         return _gate_herdr_interactive(is_tty, ci, "config", layout=layout)
@@ -819,7 +845,8 @@ CONFIG_TEMPLATE = """\
 # Precedence for whether `open` activates it: [herdr] enabled <
 # SANDBOXCTL_HERDR_ENABLED / SANDBOXCTL_NO_HERDR < --herdr / --no-herdr
 # (--no-herdr always wins). Inside a herdr pane (HERDR_ENV=1) an agent-mode
-# open auto-activates regardless. Non-TTY/CI contexts never build one.
+# open auto-activates regardless (SANDBOXCTL_HERDR_ENABLED=0 still opts
+# out). Non-TTY/CI contexts never activate one.
 # enabled = false          # auto-activate herdr for a plain `open <name>` in an agent mode
 # layout = "pane"          # "pane" (agent alone, default) or "cockpit" (agent + sandbox shell)
 # binary = ""              # explicit herdr binary path (default: discover `herdr` on PATH)

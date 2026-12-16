@@ -460,7 +460,9 @@ def open_cmd(
         False,
         "--herdr-cockpit",
         help="Open in the 2-pane Herdr cockpit (coding agent left, sandbox shell right) instead of "
-        "the single-pane workspace \\[herdr] layout selects. Implies --herdr.",
+        "the single-pane workspace \\[herdr] layout selects. Implies --herdr. The layout applies to a "
+        "fresh build — a ready workspace of the other layout is focused as-is; run "
+        "`sandboxctl herdr close NAME` first to switch.",
     ),
     no_herdr: bool = typer.Option(
         False,

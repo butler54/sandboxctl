@@ -355,18 +355,23 @@ is perfectly healthy.
   focused, and no attach (the TUI is already up). Because herdr reads the
   agent kind from the host-side process's exec-time environment, `open`
   re-execs itself once with `HERDR_AGENT=<kind>` set when the hint is
-  absent (never twice — the re-exec'd run finds it present).
-  `--no-herdr`/`SANDBOXCTL_NO_HERDR` still opt out. An explicit cockpit
+  absent (never twice — the re-exec'd run finds it present; the re-exec
+  happens before `open`'s recovery and SSH prelude, so no side effect
+  runs twice). `--no-herdr`/`SANDBOXCTL_NO_HERDR` and an explicit
+  `SANDBOXCTL_HERDR_ENABLED=0` still opt out. An explicit cockpit
   request inside a pane (`--herdr-cockpit`, or `[herdr] layout =
   "cockpit"`) instead splits the current pane into the 2-pane cockpit:
   the split goes to the session that owns the current pane (herdr's
   default socket, or the session herdr exposes as `HERDR_SESSION`) — never
   the `sandboxctl` session.
-- **Non-TTY / CI**: any *on* decision — an explicit `--herdr` included — is
+- **Non-TTY / CI**: any *on* decision — an explicit `--herdr` included, and
+  the in-pane `HERDR_ENV=1` auto-detection too — is
   inert when `stdout` or `stdin` is not a TTY, or a CI environment is
   detected (truthy `CI`/`GITLAB_CI`/`GITHUB_ACTIONS`; `CI=0` or
   `CI=false` means *not* CI). `open` prints a note and continues with the
-  plain open; a herdr server is never force-spawned under CI.
+  plain open; a herdr server is never force-spawned under CI. An open
+  inside a real herdr pane is interactive, so in-pane auto-detection
+  activates there.
 
 ## Configuration
 
@@ -389,7 +394,9 @@ attach_on_open = true    # attach `herdr --session sandboxctl` after opening
 - `layout` selects which layout an integration-on open builds: `"pane"`
   puts the agent alone in the workspace's root pane; `"cockpit"` keeps the
   2-pane agent + shell split. The `--herdr-cockpit` flag overrides it per
-  invocation (it implies `--herdr`).
+  invocation (it implies `--herdr`). The layout applies to a fresh build —
+  a ready workspace recorded from the other layout is reused and focused
+  as-is, so run `sandboxctl herdr close NAME` first to switch layouts.
 - `binary` and `min_version` gate every herdr consumer that actually talks
   to herdr: `open --herdr`, `sandboxctl herdr status`/`close` once a
   workspace is recorded, and the doctor Herdr section.
@@ -404,9 +411,11 @@ attach_on_open = true    # attach `herdr --session sandboxctl` after opening
 
 Whether one `open` activates herdr integration is resolved before any
 health check or herdr call, with the precedence `--no-herdr` (always wins)
-> `--herdr`/`--herdr-cockpit` > `SANDBOXCTL_NO_HERDR` > `HERDR_ENV=1`
-(agent-mode auto-detection inside a herdr pane) >
-`SANDBOXCTL_HERDR_ENABLED` > `[herdr] enabled`. The runtime switches
+> `--herdr`/`--herdr-cockpit` > `SANDBOXCTL_NO_HERDR` >
+`SANDBOXCTL_HERDR_ENABLED=0` (an explicit off, which also beats in-pane
+detection) > `HERDR_ENV=1` (agent-mode auto-detection inside a herdr pane)
+> `SANDBOXCTL_HERDR_ENABLED=1` > `[herdr] enabled`. Every *on* decision is
+gated on an interactive context. The runtime switches
 toggle integration per invocation without touching `config.toml`.
 
 ## Detection guarantees
@@ -494,7 +503,7 @@ Other limitations:
 | `herdr 0.9.4 is older than the required floor 0.9.5` | below-floor binary | Update through the install channel: `brew upgrade herdr` / `mise upgrade herdr` / `nix profile upgrade --all`; only a direct install may use `herdr update` |
 | `the herdr server did not come up ...` or doctor reports `herdr server is not running` | the session's server is down and the auto-start failed | `herdr --session sandboxctl server` (foreground, second terminal), then retry; re-read `herdr --session sandboxctl status server --json` and its `running` field, never the exit code |
 | `herdr status server` or `herdr agent get` says `server_not_running` / `agent_not_found` while the cockpit is up | the command ran without `--session sandboxctl`, so it inspected the default session | Prefix every cockpit-state command with `--session sandboxctl` |
-| `NOTE: the Herdr cockpit was not started — no interactive terminal was detected` | non-TTY or CI context | Expected: the cockpit is intentionally inert there. Run `sandboxctl open <name> --herdr` from an interactive terminal |
+| `NOTE: the Herdr workspace was not started — no interactive terminal was detected` | non-TTY or CI context | Expected: the workspace is intentionally inert there. Run `sandboxctl open <name> --herdr` from an interactive terminal |
 | `ERROR: SSH alias for sandbox '...' is ambiguous` | a conflicting `Host` block in `~/.config/openshell/ssh_config` | Remove the conflicting block or add the `# sandboxctl-managed-sandbox: <name>` marker ([create's preflight checks](commands/create.md#preflight-checks)). The cockpit's pane commands run a full `open`, so they hit the same wall |
 | `open --herdr` split your current pane instead of opening a workspace | invoked from inside a herdr pane (`HERDR_ENV=1`) with the cockpit layout requested (`--herdr-cockpit` or `[herdr] layout = "cockpit"`) | Expected in-pane cockpit behavior: the split went to the session owning that pane. Run `open --herdr` from inside the pane (or from a plain terminal) for the single-pane layout instead |
 | a bare `herdr` shows no cockpits | wrong session | `herdr --session sandboxctl` — cockpits live on the `sandboxctl` session, never the default one |

@@ -138,7 +138,7 @@ config-file values — they are not mapped into `config.toml` sections.
 | Variable | Values | Effect |
 |----------|--------|--------|
 | `SANDBOXCTL_OPENSHELL_BACKEND` | `auto` (default), `cli` | Selects the backend for non-interactive gateway operations (script execution, delete). `auto` uses the [openshell Python SDK](https://pypi.org/project/openshell/) when installed (enable with `pip install sandboxctl[sdk]`), falling back to the `openshell` CLI; `cli` always uses the CLI — useful for diagnostics and rollback. The choice is made once per invocation. |
-| `SANDBOXCTL_HERDR_ENABLED` | boolean | Force the [Herdr workspace](#herdr-cockpit) on (`1`/`true`) or off (`0`/`false`) for `open`, without touching `config.toml`. Beats `[herdr] enabled`; loses to `--herdr`/`--no-herdr` and to `SANDBOXCTL_NO_HERDR`. |
+| `SANDBOXCTL_HERDR_ENABLED` | boolean | Force the [Herdr workspace](#herdr-cockpit) on (`1`/`true`) or off (`0`/`false`) for `open`, without touching `config.toml`. Beats `[herdr] enabled`; loses to `--herdr`/`--no-herdr` and to `SANDBOXCTL_NO_HERDR`. An explicit `0` also opts out of the `HERDR_ENV=1` in-pane auto-detection — inside a herdr pane, `SANDBOXCTL_HERDR_ENABLED=0` (like `--no-herdr`/`SANDBOXCTL_NO_HERDR`) is the way to keep a plain open. |
 | `SANDBOXCTL_NO_HERDR` | boolean | Herdr kill-switch: when truthy, `open` never activates herdr integration, beating `[herdr] enabled`, `SANDBOXCTL_HERDR_ENABLED`, and the `HERDR_ENV=1` in-pane auto-detection. An explicit `--herdr` still wins (a human typing it is the strongest signal); `--no-herdr` always wins regardless. |
 
 See the [installation section](../../README.md#optional-openshell-sdk-backend) for
@@ -334,6 +334,13 @@ on the right in the 2-pane cockpit (`layout = "cockpit"`) (see
 [Herdr guide](../herdr.md) for installing herdr, the end-to-end
 walkthrough, and the known limitations).
 
+> **Migration note (#378):** the default herdr layout flipped. Before the
+> single-pane workspace, `[herdr] enabled = true` (and `--herdr`) built the
+> 2-pane cockpit, so `right_ratio` sized its shell pane. They now build the
+> single-pane workspace; set `layout = "cockpit"` to keep the cockpit. A
+> config that enables herdr without an explicit `layout` key emits a
+> one-time-per-load warning naming the flip.
+
 ```toml
 [herdr]
 enabled = false          # auto-activate herdr for a plain `open <name>` in an agent mode
@@ -362,12 +369,19 @@ check or herdr call, with this precedence (highest first):
 2. **`--herdr` / `--herdr-cockpit`** — the explicit opt-ins; beat every env
    switch (`--herdr-cockpit` implies `--herdr` and selects the cockpit
    layout);
-3. **`SANDBOXCTL_NO_HERDR`** — the env kill-switch (beats 4 and 5);
-4. **`HERDR_ENV=1`** — auto-detection inside a herdr pane (agent modes
+3. **`SANDBOXCTL_NO_HERDR`** — the env kill-switch;
+4. **`SANDBOXCTL_HERDR_ENABLED=0`** — an explicit env opt-out, which also
+   beats the in-pane auto-detection below (a user who forced herdr off for
+   their shell/profile meant it there too);
+5. **`HERDR_ENV=1`** — auto-detection inside a herdr pane (agent modes
    only): the open runs where herdr is already running, so integration is
-   free and never gated on a TTY;
-5. **`SANDBOXCTL_HERDR_ENABLED`** — the env enable-switch;
-6. **`[herdr] enabled`** — the config default.
+   free;
+6. **`SANDBOXCTL_HERDR_ENABLED=1`** — the env enable-switch;
+7. **`[herdr] enabled`** — the config default.
+
+Every *on* decision — the `HERDR_ENV=1` auto-detection included — is gated
+on an interactive context (see below); an open inside a real herdr pane is
+interactive, so the in-pane flow is unchanged there.
 
 | `[herdr] enabled` | `SANDBOXCTL_HERDR_ENABLED` | `SANDBOXCTL_NO_HERDR` | `HERDR_ENV` | CLI flags | Workspace? |
 |---|---|---|---|---|---|
@@ -375,9 +389,11 @@ check or herdr call, with this precedence (highest first):
 | `true` | – | – | – | – | **yes** |
 | `false` | – | – | – | `--herdr` | **yes** |
 | `false` | – | – | – | `--herdr-cockpit` | **yes** (cockpit layout) |
-| `false` | – | – | `1` | – | **yes** (agent modes, in-pane) |
+| `false` | – | – | `1` | – | **yes** (agent modes, in-pane, interactive contexts) |
 | `false` | `1` | – | – | – | **yes** |
+| `false` | `0` | – | `1` | – | no (an explicit off beats in-pane detection) |
 | `true` | `0` | – | – | – | no |
+| `true` | `0` | – | `1` | – | no (an explicit off beats in-pane detection) |
 | `true` | – | `1` | – | – | no |
 | `true` | `1` | `1` | – | – | no (kill-switch beats the enable-switch) |
 | any | any | `1` | `1` | – | no (kill-switch beats in-pane detection) |
@@ -401,7 +417,10 @@ When inert, `open` prints a note and continues with the plain (non-herdr)
 open: sandboxctl never force-spawns a herdr server under CI. The note fires
 only for opens that could have hosted a workspace (a plain agent open) — a
 `--shell`/`--code` open prints nothing. The in-pane `HERDR_ENV=1` layer is
-the exception: it never builds or attaches anything, so it is never gated.
+gated the same way as every other *on* decision: an open inside a real
+herdr pane is interactive (both streams are TTYs, no CI), so auto-detection
+activates there, while a stray `HERDR_ENV=1` in a script or CI context
+stays inert — no workspace, no server, and no detection-hint re-exec.
 The workspace's own
 pane commands carry `--no-herdr`, so the opens running inside its panes
 never re-activate integration even with `enabled = true`.

@@ -22,12 +22,15 @@ activates herdr integration is resolved by
 health side effect*: ``[herdr] enabled`` < ``SANDBOXCTL_HERDR_ENABLED`` /
 ``SANDBOXCTL_NO_HERDR`` < ``HERDR_ENV=1`` (agent-mode auto-detection
 inside a herdr pane) < ``--herdr`` / ``--no-herdr`` (the opt-out always
-wins). A plain ``open <name>`` in an agent mode auto-activates when the
-resolved setting is on; non-TTY/CI contexts stay inert (the ``HERDR_ENV``
-layer excepted — its flow never spawns or attaches anything). The layout
-dimension picks between this module's two flows: ``--herdr-cockpit`` or
-``[herdr] layout = "cockpit"`` builds the 2-pane cockpit, everything else
-the single-pane workspace. The ``[herdr]`` section also tunes them:
+wins; an explicit ``SANDBOXCTL_HERDR_ENABLED=0`` also opts out of the
+in-pane auto-detection). A plain ``open <name>`` in an agent mode
+auto-activates when the resolved setting is on; non-TTY/CI contexts stay
+inert for every *on* layer — the ``HERDR_ENV`` layer included — so a
+workspace is never built, a server is never spawned, and the in-pane
+re-exec never runs there. The layout dimension picks between this
+module's two flows: ``--herdr-cockpit`` or ``[herdr] layout = "cockpit"``
+builds the 2-pane cockpit, everything else the single-pane workspace.
+The ``[herdr]`` section also tunes them:
 ``binary`` and ``min_version`` ride on the client, ``right_ratio`` sizes
 the cockpit split (cockpit layout only), and ``attach_on_open`` attaches
 the TUI below.

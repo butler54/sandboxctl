@@ -33,7 +33,7 @@ sandboxctl open NAME [--new] [--shell | --code-only | --claude-only | --pi-only 
 | `--code` | Open VS Code and the sandbox's recorded coding agent (OpenCode by default; pi for pi sandboxes) |
 | `--opencode-server` | Start the OpenCode server (waits for an authenticated 2xx) and set up an SSH port-forward; requires `OPENCODE_SERVER_PASSWORD` on OpenCode v2 |
 | `--herdr` | Open in a [Herdr](https://herdr.dev/tui/) workspace: the recorded coding agent alone in a pane (the default single-pane layout). Beats `[herdr] enabled` and the `SANDBOXCTL_*` env switches |
-| `--herdr-cockpit` | Open in the 2-pane Herdr cockpit instead: coding agent left, interactive sandbox shell right. Implies `--herdr` and overrides `[herdr] layout` |
+| `--herdr-cockpit` | Open in the 2-pane Herdr cockpit instead: coding agent left, interactive sandbox shell right. Implies `--herdr` and overrides `[herdr] layout`. The layout applies to a fresh build — a ready workspace of the other layout is focused as-is (run `sandboxctl herdr close NAME` first to switch) |
 | `--no-herdr` | Never open a Herdr workspace — always wins over `--herdr`, `--herdr-cockpit`, `[herdr] enabled`, and `SANDBOXCTL_HERDR_ENABLED` |
 
 ## Session behavior
@@ -155,14 +155,19 @@ resolved exactly like the default
   herdr workspace with no flag. Whether integration activates resolves
   before any health check or herdr call, with the precedence `--no-herdr`
   (always wins) > `--herdr`/`--herdr-cockpit` > `SANDBOXCTL_NO_HERDR` >
-  `HERDR_ENV=1` (see in-pane below) > `SANDBOXCTL_HERDR_ENABLED` >
-  `[herdr] enabled`. Auto-activation is agent-mode only — `--shell`,
-  `--code`, `--code-only`, and `--opencode-server` keep their own behavior.
+  `SANDBOXCTL_HERDR_ENABLED=0` (an explicit off also beats the in-pane
+  auto-detection) > `HERDR_ENV=1` (see in-pane below) >
+  `SANDBOXCTL_HERDR_ENABLED=1` > `[herdr] enabled`. Auto-activation is
+  agent-mode only — `--shell`, `--code`, `--code-only`, and
+  `--opencode-server` keep their own behavior.
 - **Layout choice**: `--herdr-cockpit` overrides `[herdr] layout` per
   invocation; the default `"pane"` builds the single-pane workspace
   (`workspace create --no-focus` → `pane run` the agent wrapper in the
   root pane → focus), while `"cockpit"` keeps the 2-pane split. The
-  `[herdr] right_ratio` key applies only in the cockpit layout.
+  `[herdr] right_ratio` key applies only in the cockpit layout. The
+  layout applies to a **fresh build**: a ready workspace recorded from the
+  other layout is reused and focused as-is — run `sandboxctl herdr close
+  NAME` first to switch layouts.
 - **Attach (`attach_on_open`)**: after building (or re-verifying and
   focusing) the workspace, `open` attaches the TUI in the current terminal
   (the bare `herdr --session sandboxctl`) and exits with the TUI's exit
@@ -177,7 +182,11 @@ resolved exactly like the default
   `GITHUB_ACTIONS`; `CI=0`/`CI=false` means *not* CI): `open` prints a note
   and continues with the plain open. The note fires only for opens that
   could have hosted a workspace (a plain agent open) — `--shell`/`--code`
-  print nothing. A herdr server is never force-spawned under CI.
+  print nothing. The in-pane `HERDR_ENV=1` auto-detection is gated the
+  same way — an open inside a real herdr pane is interactive, so it
+  activates there, while a stray `HERDR_ENV=1` in a script or CI context
+  stays inert (no workspace, no server, no re-exec). A herdr server is
+  never force-spawned under CI.
 - **`create` never builds a workspace**: the `enabled = true` default applies
   to `sandboxctl open` only — the auto-open after `sandboxctl create` is a
   plain agent open; run `open` afterwards for the herdr workspace.
@@ -191,8 +200,10 @@ resolved exactly like the default
   change, and never an attach. Because herdr reads the agent kind from the
   host-side process's exec-time environment, `open` re-execs itself once
   with `HERDR_AGENT=<kind>` set when the hint is absent (never twice — the
-  re-exec'd run finds it present; `--no-herdr`/`SANDBOXCTL_NO_HERDR` still
-  opt out). An explicit cockpit request inside a pane (`--herdr-cockpit`
+  re-exec'd run finds it present; `--no-herdr`/`SANDBOXCTL_NO_HERDR` and
+  an explicit `SANDBOXCTL_HERDR_ENABLED=0` still opt out). The re-exec
+  happens before `open`'s recovery and SSH prelude, so none of it runs
+  twice. An explicit cockpit request inside a pane (`--herdr-cockpit`
   or `[herdr] layout = "cockpit"`) instead splits the *current* pane into
   the 2-pane cockpit: the split goes to the session that owns the current
   pane (herdr's default socket, or the session herdr exposes as
@@ -252,7 +263,7 @@ sandboxctl open my-project --no-herdr
 
 - `sandboxctl create` — creating a sandbox auto-opens it with the default
   behavior above
-- `sandboxctl herdr status` — inspect a sandbox's Herdr cockpit workspace
+- `sandboxctl herdr status` — inspect a sandbox's Herdr workspace
   (id, pane liveness, identity token)
 - [Herdr guide](../herdr.md) — install the right herdr product,
   end-to-end walkthrough, and known limitations

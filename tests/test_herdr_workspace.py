@@ -881,7 +881,7 @@ class TestLifecycleHooks:
             result = runner.invoke(app, ["delete", "mybox"], input="y\n")
 
         assert result.exit_code == 0
-        assert "Herdr cockpit workspace closed" in result.output
+        assert "Herdr workspace closed" in result.output
         assert _load_state(state)["workspaces"] == {}
         assert lookup_herdr_workspace(config, "mybox") is None
 
@@ -952,7 +952,7 @@ class TestLifecycleHooks:
             result = runner.invoke(app, ["restart", "mybox"], input="y\n")
 
         assert result.exit_code == 0
-        assert "Herdr cockpit workspace closed" in result.output
+        assert "Herdr workspace closed" in result.output
         # The stale workspace is gone and the mapping cleared: the next
         # `open --herdr` rebuilds instead of focusing dead panes.
         assert _load_state(state)["workspaces"] == {}

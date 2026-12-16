@@ -592,13 +592,13 @@ class SandboxctlConfig(BaseSettings):
 # Herdr cockpit resolution (#317)
 # ---------------------------------------------------------------------------
 
-#: Runtime kill-switch: when truthy, no `open` builds a Herdr cockpit
+#: Runtime kill-switch: when truthy, no `open` builds a Herdr workspace
 #: (beats `[herdr] enabled` and `SANDBOXCTL_HERDR_ENABLED`; the explicit
 #: ``--herdr`` CLI flag still wins — a human typing it is the strongest
 #: possible signal). A runtime switch, not a config key.
 HERDR_ENV_KILL_SWITCH = "SANDBOXCTL_NO_HERDR"
 
-#: Runtime enable-switch: force the cockpit on without touching config.toml.
+#: Runtime enable-switch: force the workspace on without touching config.toml.
 HERDR_ENV_ENABLED_SWITCH = "SANDBOXCTL_HERDR_ENABLED"
 
 #: herdr sets ``HERDR_ENV=1`` in every pane it runs (#378). An agent-mode
@@ -672,7 +672,7 @@ def _stdin_isatty() -> bool:
     return bool(sys.stdin.isatty())
 
 
-#: CI environments export these; any truthy one means "never spawn a cockpit".
+#: CI environments export these; any truthy one means "never spawn a workspace".
 _CI_ENV_VARS = ("CI", "GITLAB_CI", "GITHUB_ACTIONS")
 
 

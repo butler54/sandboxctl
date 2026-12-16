@@ -784,11 +784,22 @@ def open_sandbox(
     # before the side-effectful prelude below (container-death recovery,
     # SSH alias resync, policy-drift warnings, keepalive) — otherwise every
     # one of those runs twice: once here and again in the re-exec'd run
-    # before it reaches its loop-guard no-op. The hint needs only the open
-    # mode, which `_resolve_default_mode` derives from the recorded
-    # association without any health check. The loop guard inside
-    # `reexec_with_agent_hint` makes this block a no-op in the re-exec'd run.
-    if herdr_decision.enabled and herdr_decision.layout == "pane" and agent_mode and os.environ.get("HERDR_ENV") == "1":
+    # before it reaches this block. The hint needs only the open mode,
+    # which `_resolve_default_mode` derives from the recorded association
+    # without any health check. The block condition skips the re-exec'd
+    # run itself (it already carries HERDR_AGENT): the lookup is evaluated
+    # as the call argument below, so without that guard it — and any
+    # profile warning it prints — would run in both runs.
+    if (
+        herdr_decision.enabled
+        and herdr_decision.layout == "pane"
+        and agent_mode
+        and os.environ.get("HERDR_ENV") == "1"
+        # The re-exec'd run already carries the hint: skipping the whole
+        # block keeps the `_resolve_default_mode` argument lazy, so the
+        # lookup happens only in the pre-re-exec run.
+        and os.environ.get("HERDR_AGENT") is None
+    ):
         from sandboxctl.herdr_cockpit import reexec_with_agent_hint
 
         reexec_with_agent_hint(mode if mode is not None else _resolve_default_mode(name, config))

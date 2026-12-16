@@ -1142,6 +1142,42 @@ class TestOpenCli:
         assert [call for call in calls if call[:2] == ["workspace", "focus"]] == []
         assert herdr_workspace.lookup_herdr_workspace(config, "mybox") is None
 
+    def test_herdr_env_inpane_reexeced_run_skips_the_hint_block(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The re-exec'd run already carries HERDR_AGENT, so the hint block
+        is skipped whole: `_resolve_default_mode` (and any profile warning
+        it prints) is evaluated once — for the plain open below — never
+        again as a re-exec argument (#380 review)."""
+        config = _config(tmp_path)
+        client, state = _fake_herdr(tmp_path, monkeypatch, session=None)
+        _seed_workspace(state, "ws-9", "pane-9")
+        _force_interactive(monkeypatch)
+        monkeypatch.setattr(herdr_cockpit, "inpane_herdr_client", lambda *args, **kwargs: client)
+        monkeypatch.setenv("HERDR_ENV", "1")
+        monkeypatch.setenv("HERDR_AGENT", "opencode")
+        reexec = MagicMock()
+        monkeypatch.setattr(herdr_cockpit, "reexec_with_agent_hint", reexec)
+        resolve_default_mode = MagicMock(return_value="opencode")
+        monkeypatch.setattr("sandboxctl.open_cmd._resolve_default_mode", resolve_default_mode)
+        report = MagicMock(healthy=True)
+        monkeypatch.setattr("sandboxctl.cli.load_config", lambda: config)
+        monkeypatch.setattr("sandboxctl.open_cmd.diagnose", MagicMock(return_value=report))
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.ensure_ssh_keepalive", MagicMock())
+        exec_interactive = MagicMock(return_value=0)
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.sandbox_exec_interactive", exec_interactive)
+
+        result = runner.invoke(app, ["open", "mybox"])
+
+        assert result.exit_code == 0, result.output
+        reexec.assert_not_called()
+        # The mode resolution ran exactly once (for the plain open) — the
+        # pre-re-exec run's evaluation as the re-exec argument is gone.
+        resolve_default_mode.assert_called_once_with("mybox", config)
+        exec_interactive.assert_called_once()
+
     def test_herdr_env_inpane_is_inert_without_a_tty(
         self,
         tmp_path: Path,

@@ -544,7 +544,11 @@ def _ensure_ready_workspace(
         # older sandboxctl): rebuild instead of focusing a workspace whose
         # pane commands were never confirmed launched.
         echo(f"herdr workspace {state.workspace_id} has no completed build; rebuilding...")
-        release_herdr_workspace(name, config, client=client)
+        # A failed close while herdr is up must not be silent: the mapping
+        # is cleared regardless and the rebuild below proceeds, so without
+        # the warn hook a still-live workspace could be orphaned with no
+        # pointer to it (recoverable via `sandboxctl herdr close`).
+        release_herdr_workspace(name, config, client=client, warn=echo)
         state = ensure_herdr_workspace(name, config, client=client, no_focus=True)
     if not _cockpit_ready(config, state):
         try:
@@ -595,6 +599,16 @@ def open_herdr_pane(
     :class:`~sandboxctl.herdr_workspace.HerdrIdentityError` /
     :class:`~sandboxctl.associations.AssociationStoreError` with
     actionable messages — callers turn them into CLI failures.
+
+    Unlike :func:`open_herdr_cockpit`, this function carries no
+    ``HERDR_ENV`` in-pane branch: it always ensures a `sandboxctl`-session
+    workspace, focuses it, and (with ``attach_on_open``) attaches the
+    TUI — building a workspace from inside a herdr pane would stack a
+    second TUI over the already-running one. The caller must therefore
+    exclude in-pane invocations; ``open_sandbox``'s dispatch already
+    runs the plain in-pane open (agent in the current pane, no
+    workspace) instead of calling this when ``HERDR_ENV=1`` with the
+    pane layout.
     """
     hint = herdr_agent_hint(agent)
     if client is None:

@@ -454,7 +454,10 @@ def open_cmd(
         # as a tag and vanish from the output (#317 review).
         help="Open in a Herdr workspace (live-validated against herdr 0.9.5): the coding agent "
         "alone in a pane by default; add --herdr-cockpit for the 2-pane cockpit with a sandbox "
-        "shell. Beats \\[herdr] enabled and env switches.",
+        "shell. Beats \\[herdr] enabled and env switches. Inside a herdr pane (HERDR_ENV=1) an "
+        "agent-mode open auto-activates: the agent runs in the current pane and sandboxctl "
+        "re-execs itself once with HERDR_AGENT set for detection — keep a plain open with "
+        "--no-herdr, SANDBOXCTL_NO_HERDR, or an explicit SANDBOXCTL_HERDR_ENABLED=0.",
     ),
     herdr_cockpit: bool = typer.Option(
         False,
@@ -468,7 +471,8 @@ def open_cmd(
         False,
         "--no-herdr",
         help="Never open a Herdr workspace — always wins over --herdr, --herdr-cockpit, \\[herdr] "
-        "enabled, and SANDBOXCTL_HERDR_ENABLED.",
+        "enabled, SANDBOXCTL_HERDR_ENABLED, and the HERDR_ENV=1 in-pane auto-detection "
+        "(SANDBOXCTL_NO_HERDR and an explicit SANDBOXCTL_HERDR_ENABLED=0 do the same).",
     ),
 ) -> None:
     """Open a sandbox (default: the recorded coding agent, resuming the most recent session)."""
@@ -526,7 +530,7 @@ def delete_cmd(name: str = typer.Argument(help="Sandbox name.", callback=_valida
         typer.echo(f"✗ Could not confirm deletion of sandbox '{name}': {exc}")
         typer.echo("The sandbox may still exist; profile and gateway associations were left intact.")
         raise typer.Exit(1) from None
-    # 315: close the sandbox's herdr cockpit workspace before the gateway
+    # 315: close the sandbox's herdr workspace before the gateway
     # association goes (it scopes the mapping). Best-effort by contract: an
     # absent herdr never fails the deletion, and the mapping is cleared so
     # no workspace is left orphaned in the store.
@@ -534,7 +538,7 @@ def delete_cmd(name: str = typer.Argument(help="Sandbox name.", callback=_valida
 
     try:
         if release_herdr_workspace(name, cfg, warn=lambda message: typer.echo(f"  warning: {message}")):
-            typer.echo(f"  Herdr cockpit workspace closed for '{name}'")
+            typer.echo(f"  Herdr workspace closed for '{name}'")
     except Exception:  # noqa: BLE001, S110 — the deletion itself must stand
         pass
     try:
@@ -950,15 +954,15 @@ def restart(
     # 005: drop the gateway association before re-creating — the new sandbox's
     # gateway comes from the (possibly changed) profile, and a stale
     # association would route operations to the wrong gateway (FR-008).
-    # 315: release the herdr cockpit workspace first — its panes died with
+    # 315: release the herdr workspace first — its panes died with
     # the old container, and clearing the mapping makes the next
-    # `open --herdr` rebuild a live cockpit instead of focusing dead panes.
+    # `open --herdr` rebuild a live workspace instead of focusing dead panes.
     from sandboxctl.gateways import remove_gateway_association
     from sandboxctl.herdr_workspace import release_herdr_workspace
 
     try:
         if release_herdr_workspace(name, cfg, warn=lambda message: typer.echo(f"  warning: {message}")):
-            typer.echo(f"  Herdr cockpit workspace closed for '{name}' (will be rebuilt on next open)")
+            typer.echo(f"  Herdr workspace closed for '{name}' (will be rebuilt on next open)")
     except Exception:  # noqa: BLE001, S110 — the restart itself must stand
         pass
     try:

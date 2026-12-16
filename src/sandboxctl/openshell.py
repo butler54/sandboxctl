@@ -383,6 +383,52 @@ TERMINAL_IDENTITY_ENV_VARS = ("TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM
 _ENV_VALUE_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
+#: Matches the ``--env`` flag in ``openshell sandbox exec --help`` output. The
+#: word boundary keeps a longer flag such as ``--environment`` from counting
+#: as support.
+_ENV_FLAG_HELP_RE = re.compile(r"--env\b")
+
+
+#: Cached result of the ``--env`` support probe (``None`` = not probed yet).
+#: Module-level so one process probes at most once, however many launches run.
+_sandbox_exec_env_support: bool | None = None
+
+
+def _probe_sandbox_exec_env_flag() -> bool:
+    """Probe whether ``openshell sandbox exec`` advertises ``--env``.
+
+    The ``--env`` contract lives in the external openshell CLI, which this
+    repo neither vendors nor pins, so support is detected at runtime instead
+    of assumed: the subcommand's ``--help`` output is searched for the flag
+    (exit code is irrelevant — only the advertised options matter). Any probe
+    failure — missing binary, nonzero exit, timeout, undecodable output —
+    counts as "unsupported", the fail-safe direction.
+    """
+    try:
+        result = subprocess.run(
+            ["openshell", "sandbox", "exec", "--help"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception:  # noqa: BLE001 — any probe failure means "unsupported"
+        return False
+    return bool(_ENV_FLAG_HELP_RE.search(result.stdout or "") or _ENV_FLAG_HELP_RE.search(result.stderr or ""))
+
+
+def _sandbox_exec_env_flag_supported() -> bool:
+    """``True`` when the installed ``sandbox exec`` accepts ``--env``.
+
+    Probes at most once per process and caches the answer, so the extra
+    subprocess costs nothing on repeat launches.
+    """
+    global _sandbox_exec_env_support
+    if _sandbox_exec_env_support is None:
+        _sandbox_exec_env_support = _probe_sandbox_exec_env_flag()
+    return _sandbox_exec_env_support
+
+
 def _terminal_identity_env_args(env: Mapping[str, str] | None = None) -> list[str]:
     """``--env KEY=VALUE`` args carrying the host terminal identity (#379).
 
@@ -392,17 +438,21 @@ def _terminal_identity_env_args(env: Mapping[str, str] | None = None) -> list[st
     line byte-identical. ``env`` defaults to the process environment so
     callers cannot accidentally forward an unfiltered mapping.
 
-    ``--env`` contract (verified against openshell v0.1.13,
-    ai-openshell/openshell, ``crates/openshell-cli``): ``sandbox exec``
-    declares a repeatable ``--env KEY=VALUE`` flag accepted before the
-    ``--`` separator; each value is parsed with ``split_once('=')`` — split
-    on the first ``=`` only, value untrimmed — so values containing ``=`` or
-    whitespace round-trip intact. Keys must match ``[A-Za-z_][A-Za-z0-9_]*``
-    and may not start with ``OPENSHELL_``; the fixed allowlist satisfies both
-    by construction. Values containing control characters
-    (:data:`_ENV_VALUE_CONTROL_CHARS_RE`) cannot round-trip that parsing and
-    are dropped with a warning so the sandbox keeps its default terminal
-    identity instead of receiving a corrupted one.
+    ``--env`` contract (openshell v0.1.13, ``crates/openshell-cli``):
+    ``sandbox exec`` declares a repeatable ``--env KEY=VALUE`` flag
+    accepted before the ``--`` separator; each value is parsed with
+    ``split_once('=')`` — split on the first ``=`` only, value untrimmed —
+    so values containing ``=`` or whitespace round-trip intact. Keys must
+    match ``[A-Za-z_][A-Za-z0-9_]*`` and may not start with ``OPENSHELL_``;
+    the fixed allowlist satisfies both by construction. That contract is
+    not trusted blindly, though: callers probe the installed CLI at
+    runtime (:func:`_sandbox_exec_env_flag_supported`) and keep the legacy
+    command line when the flag is absent, so an older openshell build can
+    never turn a launch into an argument-parse failure. Values containing
+    control characters (:data:`_ENV_VALUE_CONTROL_CHARS_RE`) cannot
+    round-trip that parsing and are dropped with a warning so the sandbox
+    keeps its default terminal identity instead of receiving a corrupted
+    one.
     """
     source = os.environ if env is None else env
     args: list[str] = []
@@ -435,8 +485,21 @@ def sandbox_exec_interactive(name: str, command: str, *, gateway: str | None = N
     # Terminal-identity propagation (#379): the remote PTY resets TERM and
     # strips capability env, so TUIs inside the sandbox cannot see the host
     # terminal. Forward the allowlisted variables via the repeatable
-    # non-secret ``--env`` flag; unset variables add nothing.
-    cmd.extend(_terminal_identity_env_args())
+    # non-secret ``--env`` flag; unset variables add nothing. The flag lives
+    # in the external openshell CLI, so support is probed once at runtime —
+    # a build without ``--env`` keeps the legacy command line and only loses
+    # the identity propagation, never the launch itself.
+    env_args = _terminal_identity_env_args()
+    if env_args and not _sandbox_exec_env_flag_supported():
+        warnings.warn(
+            "openshell sandbox exec does not advertise --env; keeping the legacy command line"
+            " without the host terminal identity (upgrade openshell so agent TUIs can detect"
+            " the host terminal)",
+            UserWarning,
+            stacklevel=2,
+        )
+        env_args = []
+    cmd.extend(env_args)
     cmd.extend(
         [
             "--",

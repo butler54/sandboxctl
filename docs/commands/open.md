@@ -58,6 +58,14 @@ sandboxctl open NAME [--new] [--shell | --code-only | --claude-only | --pi-only 
 - **Failure fallback**: if OpenCode (or Claude Code, or pi) cannot start, the
   command falls back to an interactive shell and prints the command to run
   manually inside the sandbox.
+- **Terminal identity**: when the host terminal exports `TERM`, `COLORTERM`,
+  `TERM_PROGRAM`, or `TERM_PROGRAM_VERSION`, agent TUI launches forward
+  them into the sandbox via `openshell sandbox exec --env` so TUIs can
+  detect the real host terminal (clickable OSC 8 hyperlinks, true color).
+  Support is probed at runtime, not pinned: an OpenShell build without the
+  `--env` flag keeps the legacy command line — the launch still works, the
+  sandbox just keeps its default `TERM`, so upgrade OpenShell to pick the
+  propagation up.
 
 ## OpenCode server mode (`--opencode-server`)
 

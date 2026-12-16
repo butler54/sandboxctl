@@ -2227,20 +2227,24 @@ class TestPostLaunchSetup:
     def test_ca_env_vars_include_gh_ssl_cainfo(self, tmp_path: Path) -> None:
         config = self._make_config(tmp_path)
         profile = Profile(name="test", mlflow=False)
+        ok = MagicMock(exit_code=0, stdout="", stderr="")
 
         with (
-            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec_result,
             patch("sandboxctl.create.get_credential", return_value=None),
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
             patch("sandboxctl.context.restore_claude_context", return_value=False),
         ):
             post_launch_setup("mybox", profile, config)
 
-        ca_calls = [c for c in mock_pipe.call_args_list if "GIT_SSL_CAINFO" in str(c)]
+        ca_calls = [c for c in mock_exec_result.call_args_list if "GIT_SSL_CAINFO" in str(c)]
         assert len(ca_calls) == 1
         script = ca_calls[0][0][1]
-        assert any("/etc/ssl/certs/ca-certificates.crt" in str(call) for call in mock_pipe.call_args_list)
-        assert any("/run/openshell-supervisor-ca/material/ca.crt" in str(call) for call in mock_pipe.call_args_list)
+        assert any("/etc/ssl/certs/ca-certificates.crt" in str(call) for call in mock_exec_result.call_args_list)
+        assert any(
+            "/run/openshell-supervisor-ca/material/ca.crt" in str(call) for call in mock_exec_result.call_args_list
+        )
         assert "GH_SSL_CAINFO=/sandbox/.ca-bundle.pem" in script
 
     def test_creation_ca_bundle_sources_per_cert_stores(self, tmp_path: Path) -> None:
@@ -2255,16 +2259,18 @@ class TestPostLaunchSetup:
         """
         config = self._make_config(tmp_path)
         profile = Profile(name="test", mlflow=False)
+        ok = MagicMock(exit_code=0, stdout="", stderr="")
 
         with (
-            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_pipe,
+            patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=ok) as mock_exec_result,
             patch("sandboxctl.create.get_credential", return_value=None),
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
             patch("sandboxctl.context.restore_claude_context", return_value=False),
         ):
             post_launch_setup("mybox", profile, config)
 
-        compose_calls = [c for c in mock_pipe.call_args_list if "ca-certificates.crt" in str(c)]
+        compose_calls = [c for c in mock_exec_result.call_args_list if "ca-certificates.crt" in str(c)]
         assert len(compose_calls) == 1
         script = compose_calls[0][0][1]
         assert "/etc/ssl/certs/ca-certificates.crt" in script
@@ -2277,20 +2283,27 @@ class TestPostLaunchSetup:
         # The composition must not be a plain truncation: an unreadable
         # source is tolerated (|| true), never an empty fatal bundle.
         assert "|| true" in script
+        # The rebuilt bundle must carry a complete PEM certificate block
+        # before success is reported (#384): a BEGIN/END pair, not a bare
+        # BEGIN marker, and failures propagate through the exit code.
+        assert "grep -q -- '-----BEGIN CERTIFICATE-----'" in script
+        assert "grep -q -- '-----END CERTIFICATE-----'" in script
+        assert "|| exit 4" in script
 
-    def _localized_ca_exec(self, root: Path) -> Callable[..., str]:
+    def _localized_ca_exec_result(self, root: Path) -> Callable[..., MagicMock]:
         """Run CA-bundle scripts with real bash against a fake sandbox root (#384).
 
-        Non-CA scripts report a benign "ok" so the rest of
+        Non-CA scripts report a benign success outcome so the rest of
         post_launch_setup proceeds as in the mock-based tests; scripts that
         touch /sandbox/.ca-bundle.pem execute for real against seeded files,
-        exercising the guarded truncate, the tolerated source cats, and the
-        PEM-emptiness check.
+        exercising the guarded truncate, the tolerated source cats, the
+        complete-PEM gate, and the exit-code failure contract.
         """
+        ok = MagicMock(exit_code=0, stdout="ok\n", stderr="")
 
-        def _exec(_name: str, script: str) -> str:
+        def _exec(_name: str, script: str, **_kwargs: object) -> MagicMock:
             if "ca-bundle.pem" not in script:
-                return "ok"
+                return ok
             # Sentinel placeholders keep the substitution idempotent: the
             # seeded root path (under pytest's tmp dir) must not itself be
             # re-rewritten by a later pattern — e.g. a root named
@@ -2308,7 +2321,7 @@ class TestPostLaunchSetup:
                 .replace("\x00SBX\x00", str(root / "sandbox"))
             )
             result = subprocess.run(["bash", "-c", localized], capture_output=True, text=True)
-            return result.stdout
+            return MagicMock(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
 
         return _exec
 
@@ -2317,21 +2330,24 @@ class TestPostLaunchSetup:
     ) -> None:
         """A failed composition must surface, never a green success line (#384).
 
-        An injected exec failure (the composition probe reports
-        ca_compose_failed) must produce a visible WARNING — previously the
-        failures were swallowed with `2>/dev/null || true` and success was
-        echoed unconditionally.
+        An injected exec failure (the composition script exits nonzero —
+        here: the guarded truncate fails) must produce a visible WARNING —
+        previously the failures were swallowed with `2>/dev/null || true`
+        and success was echoed unconditionally. Failure detection goes
+        through sandbox_exec_pipe_result's exit code, not marker text on
+        stdout (004 FR-002).
         """
         config = self._make_config(tmp_path)
         profile = Profile(name="test", mlflow=False)
 
-        def fake_exec(_name: str, script: str) -> str:
+        def fake_exec_result(_name: str, script: str, **_kwargs: object) -> MagicMock:
             if "ca-certificates.crt" in script:
-                return "ca_compose_failed"
-            return "ok"
+                return MagicMock(exit_code=3, stdout="", stderr="truncate failed")
+            return MagicMock(exit_code=0, stdout="", stderr="")
 
         with (
-            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="ok"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec_result),
             patch("sandboxctl.create.get_credential", return_value=None),
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
             patch("sandboxctl.context.restore_claude_context", return_value=False),
@@ -2349,8 +2365,8 @@ class TestPostLaunchSetup:
         """An empty rebuilt bundle is a failure, not a green success line (#384).
 
         Runs the real generated composition script under bash against a
-        fake sandbox with no readable CA source: the PEM-emptiness check
-        must trip the failure marker.
+        fake sandbox with no readable CA source: the complete-PEM gate
+        must make the composition exit nonzero.
         """
         root = tmp_path / "sandbox-root"
         (root / "sandbox").mkdir(parents=True)
@@ -2358,7 +2374,8 @@ class TestPostLaunchSetup:
         profile = Profile(name="test", mlflow=False)
 
         with (
-            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=self._localized_ca_exec(root)),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="ok"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=self._localized_ca_exec_result(root)),
             patch("sandboxctl.create.get_credential", return_value=None),
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
             patch("sandboxctl.context.restore_claude_context", return_value=False),
@@ -2368,6 +2385,39 @@ class TestPostLaunchSetup:
         captured = capsys.readouterr()
         assert "WARNING" in captured.out
         assert "failed or was incomplete" in captured.out
+        assert "CA bundle: system + OpenShell CAs" not in captured.out
+
+    def test_creation_ca_composition_truncated_pem_is_a_visible_failure(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A bundle with a BEGIN marker but no END marker is a failure (#384).
+
+        The complete-PEM gate must require a full BEGIN/END CERTIFICATE
+        pair: a bare `grep -q BEGIN` accepted a truncated or corrupt PEM
+        block, reporting success for a bundle that carries no usable
+        certificate.
+        """
+        root = tmp_path / "sandbox-root"
+        (root / "sandbox").mkdir(parents=True)
+        certs = root / "etc/ssl/certs"
+        certs.mkdir(parents=True)
+        # BEGIN marker present, END marker missing: the old single-grep
+        # gate passed this as success.
+        (certs / "root.pem").write_text("-----BEGIN CERTIFICATE-----\ncm9vdA==\n")
+        config = self._make_config(tmp_path)
+        profile = Profile(name="test", mlflow=False)
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="ok"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=self._localized_ca_exec_result(root)),
+            patch("sandboxctl.create.get_credential", return_value=None),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        captured = capsys.readouterr()
+        assert "WARNING" in captured.out
         assert "CA bundle: system + OpenShell CAs" not in captured.out
 
     def test_creation_ca_composition_truncate_failure_is_visible(
@@ -2388,7 +2438,8 @@ class TestPostLaunchSetup:
         profile = Profile(name="test", mlflow=False)
 
         with (
-            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=self._localized_ca_exec(root)),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="ok"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=self._localized_ca_exec_result(root)),
             patch("sandboxctl.create.get_credential", return_value=None),
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
             patch("sandboxctl.context.restore_claude_context", return_value=False),
@@ -2397,6 +2448,73 @@ class TestPostLaunchSetup:
 
         captured = capsys.readouterr()
         assert "WARNING" in captured.out
+        assert "CA bundle: system + OpenShell CAs" not in captured.out
+
+    def test_creation_ca_env_write_failure_is_visible(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        """An unwritable .bashrc is a visible failure (#384).
+
+        The env-var append is the third arm of the ca_setup_failed
+        OR-chain: with /sandbox/.bashrc unwritable (here: a directory)
+        the composition script must exit 6 instead of silently losing
+        the failed append — no green success line may be printed for a
+        sandbox whose TLS env vars were never configured.
+        """
+        root = tmp_path / "sandbox-root"
+        (root / "sandbox").mkdir(parents=True)
+        certs = root / "etc/ssl/certs"
+        certs.mkdir(parents=True)
+        (certs / "root.pem").write_text("-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CERTIFICATE-----\n")
+        # Append target is a directory: `>> .bashrc` fails.
+        (root / "sandbox" / ".bashrc").mkdir()
+        config = self._make_config(tmp_path)
+        profile = Profile(name="test", mlflow=False)
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="ok"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=self._localized_ca_exec_result(root)),
+            patch("sandboxctl.create.get_credential", return_value=None),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        captured = capsys.readouterr()
+        assert "WARNING" in captured.out
+        assert "env vars unwritable" in captured.out
+        assert "CA bundle: system + OpenShell CAs" not in captured.out
+
+    def test_creation_ca_append_failure_is_visible(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        """A failed custom-CA append is a visible failure (#384).
+
+        The host-CA append is the second arm of the ca_setup_failed
+        OR-chain (the only arm that runs solely when ca_paths is
+        configured). A bundle that rejects the append (here: injected
+        nonzero exit, standing in for an unwritable bundle) must yield
+        the WARNING, never the green success line.
+        """
+        ca = tmp_path / "custom-ca.pem"
+        ca.write_text("-----BEGIN CERTIFICATE-----\naG9zdC1jYQ==\n-----END CERTIFICATE-----\n")
+        config = self._make_config(tmp_path)
+        config.ca_paths = [ca]
+        profile = Profile(name="test", mlflow=False)
+
+        def fake_exec_result(_name: str, script: str, **_kwargs: object) -> MagicMock:
+            if "base64 -d" in script:
+                return MagicMock(exit_code=5, stdout="", stderr="append failed")
+            return MagicMock(exit_code=0, stdout="", stderr="")
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="ok"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec_result),
+            patch("sandboxctl.create.get_credential", return_value=None),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        captured = capsys.readouterr()
+        assert "WARNING" in captured.out
+        assert "custom CAs unappended" in captured.out
         assert "CA bundle: system + OpenShell CAs" not in captured.out
 
     def test_creation_ca_composition_success_is_reported(
@@ -2416,7 +2534,8 @@ class TestPostLaunchSetup:
         profile = Profile(name="test", mlflow=False)
 
         with (
-            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=self._localized_ca_exec(root)),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="ok"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=self._localized_ca_exec_result(root)),
             patch("sandboxctl.create.get_credential", return_value=None),
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
             patch("sandboxctl.context.restore_claude_context", return_value=False),
@@ -2451,7 +2570,8 @@ class TestPostLaunchSetup:
         profile = Profile(name="test", mlflow=False)
 
         with (
-            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=self._localized_ca_exec(root)),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", return_value="ok"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=self._localized_ca_exec_result(root)),
             patch("sandboxctl.create.get_credential", return_value=None),
             patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
             patch("sandboxctl.context.restore_claude_context", return_value=False),

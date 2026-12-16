@@ -4969,16 +4969,20 @@ def post_launch_setup(
     #
     # Failure contract (#384): the composition honors failures like its
     # hardened counterpart build_and_inject_ca_bundle — the truncate is
-    # guarded, the rebuilt bundle must contain parseable PEM certificate
-    # material before any success is reported, and a failure surfaces as a
-    # visible WARNING instead of a green success line. Genuinely absent
-    # optional sources (the supervisor CA material) stay tolerated but are
-    # logged. The probe form (marker echoes instead of exit codes) keeps
-    # this on sandbox_exec_pipe — unchanged for every caller that mocks it
-    # — per the 004 FR-002 chmod precedent.
-    compose_result = osh.sandbox_exec_pipe(
+    # guarded, the rebuilt bundle must contain complete PEM certificate
+    # material (a BEGIN/END CERTIFICATE pair, so a truncated or corrupt
+    # PEM block cannot pass) before any success is reported, and a
+    # failure surfaces as a visible WARNING instead of a green success
+    # line. Genuinely absent optional sources (the supervisor CA
+    # material) stay tolerated but are logged. Failure detection runs
+    # through osh.sandbox_exec_pipe_result and the script's exit codes
+    # (mirroring build_and_inject_ca_bundle's 3/4/5/6): the stdout-only
+    # sandbox_exec_pipe silently discards exit codes and stderr — exactly
+    # the silent-failure class openshell.py documents the result helper
+    # as existing for (004 FR-002).
+    compose_result = osh.sandbox_exec_pipe_result(
         name,
-        ": > /sandbox/.ca-bundle.pem || echo ca_compose_failed; "
+        ": > /sandbox/.ca-bundle.pem || exit 3; "
         "cat /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/*.pem "
         "/usr/share/ca-certificates/mozilla/*.crt "
         ">> /sandbox/.ca-bundle.pem 2>/dev/null || true; "
@@ -4990,9 +4994,10 @@ def post_launch_setup(
         "/etc/openshell-tls/ca-bundle.pem /etc/openshell-tls/openshell-ca.pem "
         ">> /sandbox/.ca-bundle.pem 2>/dev/null || true; "
         "grep -q -- '-----BEGIN CERTIFICATE-----' /sandbox/.ca-bundle.pem "
-        "|| echo ca_compose_failed",
+        "&& grep -q -- '-----END CERTIFICATE-----' /sandbox/.ca-bundle.pem "
+        "|| exit 4",
     )
-    ca_setup_failed = isinstance(compose_result, str) and "ca_compose_failed" in compose_result
+    ca_setup_failed = compose_result.exit_code != 0
     # Append custom CAs from config
     ca_sources: list[Path] = []
     if config.ca_bundle and config.ca_bundle.exists():
@@ -5001,14 +5006,13 @@ def post_launch_setup(
     if ca_sources:
         combined = "\n".join(p.read_text() for p in ca_sources)
         encoded_ca = base64.b64encode(combined.encode()).decode()
-        append_result = osh.sandbox_exec_pipe(
+        append_result = osh.sandbox_exec_pipe_result(
             name,
-            f"echo {encoded_ca} | base64 -d >> /sandbox/.ca-bundle.pem "
-            "|| echo ca_compose_failed; "
+            f"echo {encoded_ca} | base64 -d >> /sandbox/.ca-bundle.pem || exit 5; "
             f'echo "CA bundle: +{len(ca_sources)} custom CA(s)"',
         )
-        ca_setup_failed = ca_setup_failed or (isinstance(append_result, str) and "ca_compose_failed" in append_result)
-    env_result = osh.sandbox_exec_pipe(
+        ca_setup_failed = ca_setup_failed or append_result.exit_code != 0
+    env_result = osh.sandbox_exec_pipe_result(
         name,
         "grep -q GIT_SSL_CAINFO /sandbox/.bashrc 2>/dev/null || "
         'echo "export GIT_SSL_CAINFO=/sandbox/.ca-bundle.pem\n'
@@ -5016,21 +5020,20 @@ def post_launch_setup(
         "export CURL_CA_BUNDLE=/sandbox/.ca-bundle.pem\n"
         "export REQUESTS_CA_BUNDLE=/sandbox/.ca-bundle.pem\n"
         'export GH_SSL_CAINFO=/sandbox/.ca-bundle.pem" >> /sandbox/.bashrc '
-        "|| echo ca_compose_failed",
+        "|| exit 6",
     )
-    ca_setup_failed = ca_setup_failed or (isinstance(env_result, str) and "ca_compose_failed" in env_result)
+    ca_setup_failed = ca_setup_failed or env_result.exit_code != 0
     if ca_setup_failed:
         typer.echo(
             f"  WARNING: CA bundle setup inside {name} failed or was incomplete "
-            "(bundle not built, empty, or env vars unwritable); TLS egress may fail "
-            f"verification — run `sandboxctl doctor {name} --fix` to re-sync"
+            "(bundle not built or empty, custom CAs unappended, or env vars unwritable); "
+            f"TLS egress may fail verification — run `sandboxctl doctor {name} --fix` to re-sync"
         )
     else:
         typer.echo("  CA bundle: system + OpenShell CAs")
-    if isinstance(compose_result, str):
-        for line in compose_result.splitlines():
-            if line.startswith("note: "):
-                typer.echo(f"  CA bundle: {line.removeprefix('note: ')}")
+    for line in compose_result.stdout.splitlines():
+        if line.startswith("note: "):
+            typer.echo(f"  CA bundle: {line.removeprefix('note: ')}")
 
     if config.vertex_project_id:
         vertex_region = config.vertex_region

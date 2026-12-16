@@ -694,29 +694,35 @@ class CABundleCheck(CredentialCheck):
 # ---------------------------------------------------------------------------
 
 #: PEM of a self-signed certificate (CN=sandboxctl-ca-probe-selftest,
-#: CA:TRUE, valid until 2126) used as the openssl verify self-test pair:
-#: it is passed to ``openssl verify`` as both the trust store and the
-#: target, so a successful self-test proves the verify subcommand is
-#: usable without depending on any sandbox state (#384).
+#: CA:TRUE) used as the openssl verify self-test pair: it is passed to
+#: ``openssl verify`` as both the trust store and the target, so a
+#: successful self-test proves the verify subcommand is usable without
+#: depending on any sandbox state (#384). The validity window is
+#: deliberately back-dated and far-future — notBefore 2020-01-01,
+#: notAfter 2126-11-22 — because the self-test omits ``-no_check_time``
+#: and ``openssl verify`` therefore enforces the window against the
+#: sandbox clock: a notBefore at generation time would make every probe
+#: indeterminate (exit 5, rendered ``?``) on any sandbox whose clock
+#: reads earlier (backward clock skew, snapshot-restored VMs, frozen CI
+#: clocks), silently disabling CA drift detection.
 _CA_PROBE_SELFTEST_CERT_PEM = """-----BEGIN CERTIFICATE-----
-MIIDMTCCAhmgAwIBAgIUBLRtAiwrKVuygUEmlY0YMrCq560wDQYJKoZIhvcNAQEL
+MIIDDjCCAfagAwIBAgICEAAwDQYJKoZIhvcNAQEL
 BQAwJzElMCMGA1UEAwwcc2FuZGJveGN0bC1jYS1wcm9iZS1zZWxmdGVzdDAgFw0y
-NjEyMTYxNDI0MTFaGA8yMTI2MTEyMjE0MjQxMVowJzElMCMGA1UEAwwcc2FuZGJv
+MDAxMDEwMDAwMDBaGA8yMTI2MTEyMjAwMDAwMFowJzElMCMGA1UEAwwcc2FuZGJv
 eGN0bC1jYS1wcm9iZS1zZWxmdGVzdDCCASIwDQYJKoZIhvcNAQEBBQADggEPADCC
-AQoCggEBAJ5V7XjZlFzVuLcWyvRBzqvXNfsQ/kpyCcE0GQNbUGfZEiRNQRE015zk
-NaL4gb30JTDteHDrOaQVE1+IXdFbqtxzMqd8gCIgH2Op94f3f0lw/QbfnN5YqTyo
-DyoXkRdVsvDQ+ugqfiVYfOk4gu8Og8diRdM5sU9B5SBrClEldvHTOWbOxpT4mZhj
-H40AJ6ooZfBEJuQpg3/iTUfrIDHcw2gOcvqQmBDwsvUFgsb/yOpDmyN9nqtNfqW1
-8QnajFctQW/t7qlBaCszshntrpG3XUCrTETgra2+UNTOgdmolq/3VwqZcAuV10pV
-oSmTHu6gvUuccnhQ1FXQoYT4qXzmslkCAwEAAaNTMFEwHQYDVR0OBBYEFLzsJjOl
-Biz/+S0MluAr6Ycr6CsLMB8GA1UdIwQYMBaAFLzsJjOlBiz/+S0MluAr6Ycr6CsL
-MA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAJ1uy7HnOI+TVrXC
-KFYA7MoTAvofPVrpotQZE+7/8h1gJtOu3ZiDqmlzPflXRSTN5j6Qm5bcYSesskbk
-MrBduP/cyUgLyWk/jgb5cdn3EC4hXA8dgMlnkgqL3ol7nBNQMRuiD6iMmIhosNre
-MEhdfqM7bdqK9LJowd1qCG3kKTAkVAKTYyWQJbKTC1M3c5MpeJ/k/I4MZ+mv5edk
-q77+72chRqxD/iSChBRW2+YLXGO/0ommgGyrAP9wgPSKBtHQrNaABvF7mhgT3/gm
-VqtrYohhgrCXhvs9Qm2KjABeGB1D86chIxBrL6XBo1S0K1ocyY6LboGFrLtyJY1M
-Bycw5Z4=
+AQoCggEBAMqj2UVJWTehzrpj9fPhZj56fiJcl9RINRFz5uMHrCYIkAOv4wzCQLKF
+FR2Qz2Aqewlfrms0/o5I7sU3Wc9qRA5wYdLMJxVthI4TAyDluY7svFSER84JlMGS
+HADzbztPLnd50YwGhBnCH6sRnGakiAg6nDUMJc9lG1T74Bm8y3cpco8OHcCrEUKv
+YdMRmec/bwf3XSvwTV0fMp9m2EUachPLBJFFovetFhHu6mB1wqEcjqNu8ouI0yN1
+scrMh4O6J6EwkReBAYnoCO3B5+zkry9kUui9RS5e6J6tSJlCuV5gbSJPpjCdyNKQ
+9quQHLwXd/rciv11xfoAct93OfYvq/0CAwEAAaNCMEAwDwYDVR0TAQH/BAUwAwEB
+/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFPFkuGu6Zvo18GE5n9Nf/JY899fh
+MA0GCSqGSIb3DQEBCwUAA4IBAQC0hAuIBGpZcjpONHhs30t3uuS6OAaMKm7ZbkII
+GY30v3Iguxc00h5Yn8fE0VQLu1tNCd6Jq5nvWlcvLAfrUB7Y1KOHWN9i18c5sXRW
+BJ9aTN31irA2Lf/V7fE0Rp278JZGBl5SGwLX6fXEcor4st1oD2xis1WvDMFzYwYK
+2/ipzRWVTo6XGAHGCvaQF9gMaLv8XhnASri/mCqL4Jho/XkYgJesQ60gQdVRP0Zl
+Sn+E3Q1MWCQpEhgjwfm6fxeun4TZekBF1rKBZD1zRBot5xLjXt7XgtvEi/EBg/qi
+Iayo4JJU8QZXdNetc3VBEPvZcDNrudCu+49cEnFUtaxBFIfr
 -----END CERTIFICATE-----
 """
 
@@ -865,9 +871,11 @@ def _sandbox_ca_bundle_status(sandbox_name: str, host_result: CheckResult) -> Ch
             indeterminate=True,
             details=(
                 f"{host_result.details}; the sandbox's trust bundle could not be verified "
-                "(openssl unavailable inside the sandbox, its verify command unusable, or it "
-                "does not support -no_check_time — only the public-roots check needs the "
-                "flag, so a stale supervisor CA is still reported as drift)"
+                "(openssl unavailable inside the sandbox, its verify command unusable, the "
+                "sandbox clock outside the embedded self-test certificate's 2020-01-01 to "
+                "2126-11-22 validity window, or it does not support -no_check_time — only the "
+                "public-roots check needs the flag, so a stale supervisor CA is still "
+                "reported as drift)"
             ),
         )
     if outcome.exit_code == 7:
@@ -973,7 +981,8 @@ def build_and_inject_ca_bundle(
         "/run/openshell-supervisor-ca/material/ca-bundle.crt "
         "/etc/openshell-tls/ca-bundle.pem /etc/openshell-tls/openshell-ca.pem "
         ">> /sandbox/.ca-bundle.pem 2>/dev/null || true; "
-        "grep -q -- '-----BEGIN CERTIFICATE-----' /sandbox/.ca-bundle.pem || exit 4",
+        "grep -q -- '-----BEGIN CERTIFICATE-----' /sandbox/.ca-bundle.pem "
+        "&& grep -q -- '-----END CERTIFICATE-----' /sandbox/.ca-bundle.pem || exit 4",
     ]
 
     # Append host-side CA files plus the idempotent TLS env-var block —
@@ -1016,7 +1025,11 @@ def build_and_inject_ca_bundle(
     if outcome.exit_code != 0:
         failure_notes = {
             3: "could not truncate /sandbox/.ca-bundle.pem (read-only mount or unwritable sandbox?)",
-            4: "the rebuilt bundle is empty — no certificate source inside the sandbox was readable",
+            4: (
+                "the rebuilt bundle is empty or carries no complete PEM certificate block "
+                "(no BEGIN/END CERTIFICATE pair) — no usable certificate source inside the "
+                "sandbox was readable"
+            ),
             5: "the host-configured CA material could not be appended",
             6: "the TLS env-var block could not be written to /sandbox/.bashrc",
         }
@@ -1062,7 +1075,9 @@ _CA_PROBE_INDETERMINATE_NOTES = {
     ),
     5: (
         "openssl unavailable inside the sandbox, its verify command unusable "
-        "(failed the functional self-test), or its verify command does not "
+        "(failed the functional self-test), the sandbox clock outside the "
+        "embedded self-test certificate's 2020-01-01 to 2126-11-22 validity "
+        "window, or its verify command does not "
         "support -no_check_time (only the public-roots check needs the flag; a stale "
         "supervisor CA is still reported as drift)"
     ),

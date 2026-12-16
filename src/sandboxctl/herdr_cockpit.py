@@ -107,6 +107,7 @@ if TYPE_CHECKING:
 __all__ = [
     "HERDR_AGENT_VAR",
     "HERDR_ENV_VAR",
+    "HERDR_REEXEC_MODE_VAR",
     "HERDR_SESSION_VAR",
     "HerdrCockpitError",
     "SHELL_PANE_DIRECTION",
@@ -130,6 +131,14 @@ __all__ = [
 
 #: The agent-kind hint herdr's detection reads from the wrapper process env.
 HERDR_AGENT_VAR = "HERDR_AGENT"
+
+#: The open mode the one-shot re-exec (:func:`reexec_with_agent_hint`)
+#: carries to its replacement process (#380 review): the pre-re-exec run
+#: already resolved it — printing any profile-mismatch warning — so the
+#: re-exec'd run reuses it instead of re-resolving, keeping the warning
+#: single-shot across the process boundary. Internal plumbing, never a
+#: documented user switch: only the re-exec itself sets it.
+HERDR_REEXEC_MODE_VAR = "SANDBOXCTL_HERDR_REEXEC_MODE"
 
 #: The session name herdr exposes to panes, when it exposes one. Honoured
 #: for in-pane opens so ``pane split --current`` reaches the server that
@@ -255,6 +264,12 @@ def reexec_with_agent_hint(agent: str, *, echo: Callable[[str], None] = typer.ec
       inside a pane sandboxctl built never activates integration and never
       reaches this re-exec — no cockpit-in-cockpit.
 
+    The replacement process also inherits ``SANDBOXCTL_HERDR_REEXEC_MODE``
+    (:data:`HERDR_REEXEC_MODE_VAR`) — the mode the caller resolved and
+    passed as ``agent`` — so its own plain-agent mode resolution reuses it
+    instead of re-resolving (the profile-mismatch warning would otherwise
+    print once per run, #380 review).
+
     Never returns when it re-execs. An impossible re-exec (an unrecognised
     ``sys.argv[0]``, an ``execve`` failure) is disclosed and the open
     proceeds without the hint — herdr then sees a plain pane instead of
@@ -272,6 +287,7 @@ def reexec_with_agent_hint(agent: str, *, echo: Callable[[str], None] = typer.ec
         return
     env = dict(os.environ)
     env[HERDR_AGENT_VAR] = hint
+    env[HERDR_REEXEC_MODE_VAR] = agent
     echo(f"Re-execing with {HERDR_AGENT_VAR}={hint} for herdr agent detection...")
     try:
         os.execve(sys.executable, [sys.executable, script, *sys.argv[1:]], env)  # noqa: S606 - fixed argv, no shell
@@ -557,9 +573,14 @@ def _ensure_ready_workspace(
             # Never leave a half-built workspace behind: the next open
             # would find live panes and report a workspace that never
             # launched anything. Release (best-effort — the build failure
-            # is the error that matters) and let it raise.
+            # is the error that matters) and let it raise. The warn hook
+            # matches the rebuild branch above: a failed close while
+            # herdr is up must not be silent — the mapping is cleared
+            # regardless, so without it a still-live workspace could be
+            # orphaned with no pointer to it (recoverable via
+            # `sandboxctl herdr close`).
             try:
-                release_herdr_workspace(name, config, client=client)
+                release_herdr_workspace(name, config, client=client, warn=echo)
             except Exception:  # noqa: BLE001, S110 — the build failure is the real error
                 pass
             raise

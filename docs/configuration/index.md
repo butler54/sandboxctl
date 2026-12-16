@@ -339,7 +339,11 @@ walkthrough, and the known limitations).
 > 2-pane cockpit, so `right_ratio` sized its shell pane. They now build the
 > single-pane workspace; set `layout = "cockpit"` to keep the cockpit. A
 > config that enables herdr without an explicit `layout` key emits a
-> one-time-per-load warning naming the flip.
+> one-time-per-load warning naming the flip. The `HERDR_ENV=1` in-pane
+> auto-activation is a related flip: an agent-mode `open` inside a herdr
+> pane now activates integration even with `enabled = false`, and the
+> first such activation prints a one-time notice naming that change and
+> every opt-out.
 
 ```toml
 [herdr]

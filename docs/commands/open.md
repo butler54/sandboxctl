@@ -203,7 +203,10 @@ resolved exactly like the default
   re-exec'd run finds it present; `--no-herdr`/`SANDBOXCTL_NO_HERDR` and
   an explicit `SANDBOXCTL_HERDR_ENABLED=0` still opt out). The re-exec
   happens before `open`'s recovery and SSH prelude, so none of it runs
-  twice. An explicit cockpit request inside a pane (`--herdr-cockpit`
+  twice; it also carries the already-resolved launch mode, so the agent
+  resolution (and any profile-mismatch warning it prints) runs once across
+  the process boundary, not once per process. An explicit cockpit request
+  inside a pane (`--herdr-cockpit`
   or `[herdr] layout = "cockpit"`) instead splits the *current* pane into
   the 2-pane cockpit: the split goes to the session that owns the current
   pane (herdr's default socket, or the session herdr exposes as

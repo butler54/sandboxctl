@@ -10,6 +10,7 @@ import socket
 import subprocess
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -682,13 +683,17 @@ def _open_opencode_server(name: str) -> None:
                 _terminate_tunnel(host_port, sandbox_port)
 
 
-# ── Herdr migration notice (#378 review) ──────────────────────────────────
+# ── Herdr migration notices (#378 review) ─────────────────────────────────
 #: Marker file (under the sandboxctl config dir) whose presence means the
 #: one-time `--herdr` layout-flip notice has already been shown.
 _HERDR_LAYOUT_FLIP_NOTICE = "herdr-single-pane-noticed"
 
+#: Marker file whose presence means the one-time `HERDR_ENV` in-pane
+#: auto-activation notice has already been shown (#380 review).
+_HERDR_ENV_ACTIVATION_NOTICE = "herdr-env-activation-noticed"
 
-def _herdr_layout_flip_notice(config: SandboxctlConfig, *, echo: typer.echo = typer.echo) -> None:
+
+def _herdr_layout_flip_notice(config: SandboxctlConfig, *, echo: Callable[[str], None] = typer.echo) -> None:
     """Disclose the `--herdr` default-layout flip once per machine.
 
     `--herdr` used to build the 2-pane cockpit; since #378 it builds the
@@ -712,6 +717,55 @@ def _herdr_layout_flip_notice(config: SandboxctlConfig, *, echo: typer.echo = ty
         "default; previously it built the 2-pane cockpit. Add `--herdr-cockpit` (or set "
         '[herdr] layout = "cockpit") for the cockpit layout. This notice is shown once.'
     )
+
+
+def _herdr_env_activation_notice(config: SandboxctlConfig, *, echo: Callable[[str], None] = typer.echo) -> None:
+    """Disclose the `HERDR_ENV=1` in-pane auto-activation once per machine (#380 review).
+
+    Before #378 an `open` inside a herdr pane stayed plain unless herdr was
+    enabled; since, the `HERDR_ENV=1` auto-detection activates integration
+    there regardless of `[herdr] enabled`. The flip is deliberate (inside a
+    pane integration is free — no server, no workspace) but must not be
+    silent: a one-time notice — recorded by a marker file in the config dir,
+    like the layout-flip notice above — names the change and every opt-out
+    (`--no-herdr`, `SANDBOXCTL_NO_HERDR`, an explicit
+    `SANDBOXCTL_HERDR_ENABLED=0`). The marker is best-effort: an unwritable
+    config dir means the notice may repeat, which beats failing an
+    otherwise healthy open.
+    """
+    marker = config.config_dir / _HERDR_ENV_ACTIVATION_NOTICE
+    try:
+        if marker.exists():
+            return
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    except OSError:
+        pass
+    echo(
+        "NOTE: inside a herdr pane (HERDR_ENV=1), `sandboxctl open <name>` now auto-activates "
+        "herdr integration even when `[herdr] enabled` is false or unset — such opens used to "
+        "stay plain. Keep a plain open with `--no-herdr`, `SANDBOXCTL_NO_HERDR`, or "
+        "`SANDBOXCTL_HERDR_ENABLED=0`. This notice is shown once."
+    )
+
+
+def _reexeced_open_mode() -> str | None:
+    """The open mode the pre-re-exec run already resolved, when this run is the re-exec'd one.
+
+    The one-shot in-pane re-exec (:func:`reexec_with_agent_hint`) re-runs
+    the same `open` command, so the plain-agent mode resolution below would
+    repeat — profile-mismatch warning included — across the process
+    boundary. The re-exec carries the mode its pre-re-exec run resolved in
+    `SANDBOXCTL_HERDR_REEXEC_MODE`; only a value that resolution could have
+    produced (an agent mode) is honored — a stray or user-set value falls
+    back to the normal resolution.
+    """
+    from sandboxctl.herdr_cockpit import HERDR_REEXEC_MODE_VAR, is_agent_mode
+
+    mode = os.environ.get(HERDR_REEXEC_MODE_VAR)
+    if mode is not None and is_agent_mode(mode):
+        return mode
+    return None
 
 
 def open_sandbox(
@@ -779,6 +833,17 @@ def open_sandbox(
     if herdr and not herdr_cockpit and not no_herdr and herdr_decision.enabled and herdr_decision.layout == "pane":
         _herdr_layout_flip_notice(config)
 
+    # One-time in-pane auto-activation notice (#380 review): the
+    # `HERDR_ENV` auto-detection activates integration for an agent-mode
+    # open inside a herdr pane even when `[herdr] enabled` is false — a
+    # user who explicitly disabled herdr in config.toml (or never enabled
+    # it) gets integration with no opt-in, so the flip is disclosed once,
+    # with every opt-out, the first time the auto-activation fires. A
+    # config that already enables herdr changes nothing for its user (the
+    # config layer would have activated anyway), so it sees no notice.
+    if herdr_decision.enabled and herdr_decision.source == "herdr-env" and not config.herdr.enabled:
+        _herdr_env_activation_notice(config)
+
     # In-pane detection hint, before any side effect (#378 review): the
     # one-shot re-exec restarts the whole `open` command, so it must run
     # before the side-effectful prelude below (container-death recovery,
@@ -788,8 +853,9 @@ def open_sandbox(
     # which `_resolve_default_mode` derives from the recorded association
     # without any health check. The block condition skips the re-exec'd
     # run itself (it already carries HERDR_AGENT): the lookup is evaluated
-    # as the call argument below, so without that guard it — and any
-    # profile warning it prints — would run in both runs.
+    # as the call argument below, and the re-exec carries its result in
+    # SANDBOXCTL_HERDR_REEXEC_MODE so the re-exec'd run's own resolution
+    # below never repeats the lookup — or the profile warning it prints.
     if (
         herdr_decision.enabled
         and herdr_decision.layout == "pane"
@@ -797,7 +863,9 @@ def open_sandbox(
         and os.environ.get("HERDR_ENV") == "1"
         # The re-exec'd run already carries the hint: skipping the whole
         # block keeps the `_resolve_default_mode` argument lazy, so the
-        # lookup happens only in the pre-re-exec run.
+        # lookup happens only in the pre-re-exec run, which passes the
+        # resolved mode to the re-exec via SANDBOXCTL_HERDR_REEXEC_MODE
+        # (see `_reexeced_open_mode`).
         and os.environ.get("HERDR_AGENT") is None
     ):
         from sandboxctl.herdr_cockpit import reexec_with_agent_hint
@@ -854,7 +922,13 @@ def open_sandbox(
     # OpenCode config), falling back to the historical OpenCode default for
     # any other or unresolved sandbox.
     agent = "opencode"
-    if mode is None or mode == "both":
+    if mode is None and (reexeced_mode := _reexeced_open_mode()) is not None:
+        # The re-exec'd in-pane run (#380 review): the pre-re-exec run
+        # already resolved the mode — and printed any profile-mismatch
+        # warning — as the re-exec's argument. Reuse it so the warning
+        # prints once across the process boundary, never once per run.
+        agent = reexeced_mode
+    elif mode is None or mode == "both":
         agent = _resolve_default_mode(name, config)
     if mode is None:
         mode = agent

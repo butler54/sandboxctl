@@ -38,6 +38,7 @@ from sandboxctl.herdr import (
 )
 from sandboxctl.herdr_cockpit import (
     HERDR_AGENT_VAR,
+    HERDR_REEXEC_MODE_VAR,
     HerdrCockpitError,
     agent_pane_command,
     ensure_herdr_server,
@@ -453,6 +454,37 @@ class TestOpenHerdrCockpitWorkspace:
         assert ["pane", "run", "pane-4", "sandboxctl", "open", "mybox", "--shell", "--no-herdr"] in calls
         assert herdr_workspace.lookup_herdr_workspace(config, "mybox").cockpit_ready is True
 
+    def test_failed_build_cleanup_warns_when_close_fails_while_herdr_is_up(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#380 review: the failed-build cleanup release passes the warn hook
+        (matching the rebuild branch above): a close that fails with a
+        non-down error while the server is up is disclosed — the mapping is
+        cleared regardless, so silence would orphan a live workspace with
+        no pointer to it."""
+        config = _config(tmp_path)
+        client, state = _fake_herdr(tmp_path, monkeypatch)
+        monkeypatch.setenv("FAKE_HERDR_PANE_RUN_FAILS", "2")
+
+        class _CloseFails:
+            """Delegates everything to the fake client; close fails with a
+            non-down error while the (fake) server is up."""
+
+            def workspace_close(self, workspace: str) -> int:
+                raise HerdrError("internal_error", "simulated close failure")
+
+            def __getattr__(self, attribute: str) -> object:
+                return getattr(client, attribute)
+
+        messages: list[str] = []
+        with pytest.raises(HerdrError):
+            open_herdr_cockpit("mybox", config, agent="opencode", client=_CloseFails(), echo=messages.append)
+
+        assert any("could not be closed" in message and "manually" in message for message in messages), messages
+        # The mapping was cleared regardless — the build failure is the
+        # error that matters, and the next open rebuilds.
+        assert herdr_workspace.lookup_herdr_workspace(config, "mybox") is None
+
     def test_new_session_is_passed_through_to_the_agent_pane(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -747,6 +779,9 @@ class TestReexecAgentHint:
         assert executable == sys.executable
         assert args == [sys.executable, script, "open", "mybox"]
         assert env["HERDR_AGENT"] == "pi"
+        # The re-exec also carries the mode its caller resolved (#380
+        # review), so the re-exec'd run never re-resolves it.
+        assert env[HERDR_REEXEC_MODE_VAR] == "pi"
         assert any("Re-execing" in message for message in messages)
 
     def test_present_hint_never_reexecs(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1148,9 +1183,47 @@ class TestOpenCli:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """The re-exec'd run already carries HERDR_AGENT, so the hint block
-        is skipped whole: `_resolve_default_mode` (and any profile warning
-        it prints) is evaluated once — for the plain open below — never
-        again as a re-exec argument (#380 review)."""
+        is skipped whole — and the mode the pre-re-exec run resolved (and
+        any profile warning it printed) is carried in the re-exec env, so
+        `_resolve_default_mode` never runs again in the re-exec'd run
+        (#380 review: the warning prints once, not once per process)."""
+        config = _config(tmp_path)
+        client, state = _fake_herdr(tmp_path, monkeypatch, session=None)
+        _seed_workspace(state, "ws-9", "pane-9")
+        _force_interactive(monkeypatch)
+        monkeypatch.setattr(herdr_cockpit, "inpane_herdr_client", lambda *args, **kwargs: client)
+        monkeypatch.setenv("HERDR_ENV", "1")
+        monkeypatch.setenv("HERDR_AGENT", "opencode")
+        monkeypatch.setenv(HERDR_REEXEC_MODE_VAR, "pi")
+        reexec = MagicMock()
+        monkeypatch.setattr(herdr_cockpit, "reexec_with_agent_hint", reexec)
+        resolve_default_mode = MagicMock(return_value="opencode")
+        monkeypatch.setattr("sandboxctl.open_cmd._resolve_default_mode", resolve_default_mode)
+        report = MagicMock(healthy=True)
+        monkeypatch.setattr("sandboxctl.cli.load_config", lambda: config)
+        monkeypatch.setattr("sandboxctl.open_cmd.diagnose", MagicMock(return_value=report))
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.ensure_ssh_keepalive", MagicMock())
+        exec_interactive = MagicMock(return_value=0)
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.sandbox_exec_interactive", exec_interactive)
+
+        result = runner.invoke(app, ["open", "mybox"])
+
+        assert result.exit_code == 0, result.output
+        reexec.assert_not_called()
+        # The mode resolution never ran: the carried mode (pi) drove the
+        # plain open, not the resolution's opencode answer.
+        resolve_default_mode.assert_not_called()
+        assert "resume pi session" in result.output
+        exec_interactive.assert_called_once()
+
+    def test_herdr_env_inpane_run_without_carried_mode_still_resolves(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A run carrying HERDR_AGENT but no carried mode (an open inside an
+        agent pane wrapper, or a re-exec from an older sandboxctl) falls
+        back to the normal single resolution."""
         config = _config(tmp_path)
         client, state = _fake_herdr(tmp_path, monkeypatch, session=None)
         _seed_workspace(state, "ws-9", "pane-9")
@@ -1173,10 +1246,80 @@ class TestOpenCli:
 
         assert result.exit_code == 0, result.output
         reexec.assert_not_called()
-        # The mode resolution ran exactly once (for the plain open) — the
-        # pre-re-exec run's evaluation as the re-exec argument is gone.
         resolve_default_mode.assert_called_once_with("mybox", config)
+        assert "resume pi session" not in result.output
         exec_interactive.assert_called_once()
+
+    def test_herdr_env_auto_activation_notice_prints_once(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """#380 review: the HERDR_ENV auto-activation changes outcomes for a
+        config that disabled (or never enabled) herdr — such opens used to
+        stay plain. The first in-pane activation discloses the flip and
+        every opt-out; a marker in the config dir keeps it one-time."""
+        from sandboxctl.open_cmd import _HERDR_ENV_ACTIVATION_NOTICE
+
+        config = _config(tmp_path)
+        client, state = _fake_herdr(tmp_path, monkeypatch, session=None)
+        _seed_workspace(state, "ws-9", "pane-9")
+        _force_interactive(monkeypatch)
+        monkeypatch.setattr(herdr_cockpit, "inpane_herdr_client", lambda *args, **kwargs: client)
+        monkeypatch.setenv("HERDR_ENV", "1")
+        monkeypatch.setattr(herdr_cockpit, "reexec_with_agent_hint", MagicMock())
+        report = MagicMock(healthy=True)
+        monkeypatch.setattr("sandboxctl.cli.load_config", lambda: config)
+        monkeypatch.setattr("sandboxctl.open_cmd.diagnose", MagicMock(return_value=report))
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.ensure_ssh_keepalive", MagicMock())
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.sandbox_exec_interactive", MagicMock(return_value=0))
+
+        first = runner.invoke(app, ["open", "mybox"])
+
+        assert first.exit_code == 0, first.output
+        assert "auto-activates herdr integration" in first.output
+        assert "--no-herdr" in first.output
+        assert "SANDBOXCTL_NO_HERDR" in first.output
+        assert "SANDBOXCTL_HERDR_ENABLED=0" in first.output
+        assert (config.config_dir / _HERDR_ENV_ACTIVATION_NOTICE).exists()
+
+        second = runner.invoke(app, ["open", "mybox"])
+
+        assert second.exit_code == 0, second.output
+        assert "auto-activates herdr integration" not in second.output
+
+    def test_herdr_env_auto_activation_notice_skipped_when_config_enables_herdr(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A config that already enables herdr sees no in-pane notice: the
+        auto-activation changes nothing for its user (the config layer
+        would have activated anyway)."""
+        from sandboxctl.open_cmd import _HERDR_ENV_ACTIVATION_NOTICE
+
+        config = SandboxctlConfig(
+            config_dir=tmp_path / "cfg",
+            profiles_dir=tmp_path / "cfg" / "profiles",
+            herdr=HerdrConfig(enabled=True),
+        )
+        client, state = _fake_herdr(tmp_path, monkeypatch, session=None)
+        _seed_workspace(state, "ws-9", "pane-9")
+        _force_interactive(monkeypatch)
+        monkeypatch.setattr(herdr_cockpit, "inpane_herdr_client", lambda *args, **kwargs: client)
+        monkeypatch.setenv("HERDR_ENV", "1")
+        monkeypatch.setattr(herdr_cockpit, "reexec_with_agent_hint", MagicMock())
+        report = MagicMock(healthy=True)
+        monkeypatch.setattr("sandboxctl.cli.load_config", lambda: config)
+        monkeypatch.setattr("sandboxctl.open_cmd.diagnose", MagicMock(return_value=report))
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.ensure_ssh_keepalive", MagicMock())
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.sandbox_exec_interactive", MagicMock(return_value=0))
+
+        result = runner.invoke(app, ["open", "mybox"])
+
+        assert result.exit_code == 0, result.output
+        assert "auto-activates herdr integration" not in result.output
+        assert not (config.config_dir / _HERDR_ENV_ACTIVATION_NOTICE).exists()
 
     def test_herdr_env_inpane_is_inert_without_a_tty(
         self,

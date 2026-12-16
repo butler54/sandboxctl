@@ -66,6 +66,15 @@ sandboxctl open NAME [--new] [--shell | --code-only | --claude-only | --pi-only 
   `--env` flag keeps the legacy command line — the launch still works, the
   sandbox just keeps its default `TERM`, so upgrade OpenShell to pick the
   propagation up.
+  `TERM` itself is guarded: before forwarding a host value such as
+  `xterm-ghostty` the sandbox is probed for that terminfo entry, and when
+  the entry is missing (or the probe cannot run) the sandbox keeps its
+  default `TERM` (`xterm-256color`) so ncurses programs on the fallback
+  shell path (`bash -lc`, `less`, `vim`) cannot fail with `unknown terminal
+  type` — the capability variables (`COLORTERM`, `TERM_PROGRAM`,
+  `TERM_PROGRAM_VERSION`) are still forwarded, since they carry no
+  terminfo dependency. To have an exotic host `TERM` forwarded, install
+  its terminfo entry in the sandbox image.
 
 ## OpenCode server mode (`--opencode-server`)
 

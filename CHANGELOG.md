@@ -2,6 +2,43 @@
 
 <!-- version list -->
 
+## v2.13.7 (2026-12-16)
+
+### Bug Fixes
+
+- Forward terminal identity env over interactive sandbox execs
+  ([#381](https://github.com/butler54/sandboxctl/pull/381),
+  [`2cefbe3`](https://github.com/butler54/sandboxctl/commit/2cefbe3f6dea12699d4628fe2f2241dde9ffc380))
+
+- Guard --env values against non-round-trippable control chars
+  ([#381](https://github.com/butler54/sandboxctl/pull/381),
+  [`2cefbe3`](https://github.com/butler54/sandboxctl/commit/2cefbe3f6dea12699d4628fe2f2241dde9ffc380))
+
+- Probe openshell --env support at launch ([#381](https://github.com/butler54/sandboxctl/pull/381),
+  [`2cefbe3`](https://github.com/butler54/sandboxctl/commit/2cefbe3f6dea12699d4628fe2f2241dde9ffc380))
+
+- **#379**: Forward terminal identity env over interactive sandbox execs
+  ([#381](https://github.com/butler54/sandboxctl/pull/381),
+  [`2cefbe3`](https://github.com/butler54/sandboxctl/commit/2cefbe3f6dea12699d4628fe2f2241dde9ffc380))
+
+### Chores
+
+- Initialize fullsend per-repo installation
+  ([#371](https://github.com/butler54/sandboxctl/pull/371),
+  [`fa3aabc`](https://github.com/butler54/sandboxctl/commit/fa3aabc023e9a32d9f8729a9422b50174be4d73e))
+
+- Update fullsend per-repo installation ([#373](https://github.com/butler54/sandboxctl/pull/373),
+  [`32a5a9a`](https://github.com/butler54/sandboxctl/commit/32a5a9a3a6c240b45f90cfc407d0230f1b311421))
+
+### Testing
+
+- Avoid generic-secret false positives ([#370](https://github.com/butler54/sandboxctl/pull/370),
+  [`3e230aa`](https://github.com/butler54/sandboxctl/commit/3e230aacd445a433f3563d275ef5b446cf23a52a))
+
+- Cover empty-string terminal identity env ([#381](https://github.com/butler54/sandboxctl/pull/381),
+  [`2cefbe3`](https://github.com/butler54/sandboxctl/commit/2cefbe3f6dea12699d4628fe2f2241dde9ffc380))
+
+
 ## v2.13.6 (2026-12-07)
 
 ### Bug Fixes

@@ -58,6 +58,27 @@ sandboxctl open NAME [--new] [--shell | --code-only | --claude-only | --pi-only 
 - **Failure fallback**: if OpenCode (or Claude Code, or pi) cannot start, the
   command falls back to an interactive shell and prints the command to run
   manually inside the sandbox.
+- **Terminal identity**: when the host terminal exports `TERM`, `COLORTERM`,
+  `TERM_PROGRAM`, or `TERM_PROGRAM_VERSION`, agent TUI launches forward
+  them into the sandbox via `openshell sandbox exec --env` so TUIs can
+  detect the real host terminal (clickable OSC 8 hyperlinks, true color).
+  Support is probed at runtime, not pinned: an OpenShell build without the
+  `--env` flag keeps the legacy command line — the launch still works, the
+  sandbox just keeps its default `TERM`, so upgrade OpenShell to pick the
+  propagation up.
+  `TERM` itself is guarded: before forwarding a host value such as
+  `xterm-ghostty` the sandbox is probed for that terminfo entry, and when
+  the entry is missing (or the probe cannot run) the sandbox keeps its
+  default `TERM` (`xterm-256color`) so ncurses programs on the fallback
+  shell path (`bash -lc`, `less`, `vim`) cannot fail with `unknown terminal
+  type` — the capability variables (`COLORTERM`, `TERM_PROGRAM`,
+  `TERM_PROGRAM_VERSION`) are still forwarded, since they carry no
+  terminfo dependency. To have an exotic host `TERM` forwarded, install
+  its terminfo entry in the sandbox image — and make sure the `infocmp`
+  utility itself (e.g. the `ncurses-tools` / `ncurses-bin` package) is
+  present in the sandbox too: the probe runs `infocmp` inside the sandbox,
+  so an image with the terminfo entry but no `infocmp` binary still keeps
+  the default `TERM`.
 
 ## OpenCode server mode (`--opencode-server`)
 

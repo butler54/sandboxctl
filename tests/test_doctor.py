@@ -171,6 +171,14 @@ def _write_openssl_stub(bin_dir: Path, *, mode: str) -> None:
     confirmed drift. ``flagless-verify``: verify works but rejects
     -no_check_time and does not advertise it in -help — supervisor-CA drift
     must still be confirmed (exit 1) while only the per-root check degrades.
+    ``skewed-clock-selftest``: every flagless verify fails as if the sandbox
+    clock read outside the target's validity window, while -no_check_time
+    retries hit the real openssl — the self-test must degrade to its own
+    clock-specific indeterminate exit (8), never fake drift. ``skewed-clock-
+    supervisor``: only the supervisor-CA target fails flagless (a clock inside
+    the self-test certificate's 2020..2126 window but outside the supervisor
+    CA's own validity) — the supervisor check must degrade to the
+    indeterminate exit 5, never exit 1.
     """
     real = shutil.which("openssl")
     assert real is not None, "openssl is required for the probe self-test tests"
@@ -193,6 +201,37 @@ def _write_openssl_stub(bin_dir: Path, *, mode: str) -> None:
             "fi\n"
             f'exec "{real}" "$@"\n'
         )
+    elif mode == "skewed-clock-selftest":
+        body = (
+            "#!/bin/sh\n"
+            'if [ "$1" = "verify" ]; then\n'
+            "  shift\n"
+            '  for arg in "$@"; do\n'
+            '    if [ "$arg" = "-no_check_time" ]; then exec "'
+            f'{real}" verify "$@"; fi\n'
+            "  done\n"
+            '  echo "error 9 at 0 depth lookup: certificate is not yet valid" >&2; exit 1\n'
+            "fi\n"
+            f'exec "{real}" "$@"\n'
+        )
+    elif mode == "skewed-clock-supervisor":
+        body = (
+            "#!/bin/sh\n"
+            'if [ "$1" = "verify" ]; then\n'
+            "  shift\n"
+            "  for last; do :; done\n"
+            '  for arg in "$@"; do\n'
+            '    if [ "$arg" = "-no_check_time" ]; then exec "'
+            f'{real}" verify "$@"; fi\n'
+            "  done\n"
+            '  case "$last" in\n'
+            "    *ca.crt)\n"
+            '      echo "error 9 at 0 depth lookup: certificate is not yet valid" >&2; exit 1;;\n'
+            "  esac\n"
+            f'  exec "{real}" verify "$@"\n'
+            "fi\n"
+            f'exec "{real}" "$@"\n'
+        )
     else:
         raise ValueError(f"unknown openssl stub mode: {mode}")
     stub = bin_dir / "openssl"
@@ -201,12 +240,15 @@ def _write_openssl_stub(bin_dir: Path, *, mode: str) -> None:
 
 
 def _localized_probe_exec(root: Path, stub_bin: Path | None = None) -> Callable[..., MagicMock]:
-    """Run the CA-bundle freshness probe with real bash against ``root`` (#384).
+    """Run CA-bundle probe/rebuild scripts with real bash against ``root`` (#384).
 
-    The generated probe script's absolute sandbox paths are rewritten into
-    the seeded fake sandbox so the real shell logic executes — including the
+    The generated script's absolute sandbox paths are rewritten into the
+    seeded fake sandbox so the real shell logic executes — including the
     openssl verify self-test — with ``stub_bin`` (when given) prepended to
-    PATH to fake openssl capabilities.
+    PATH to fake openssl capabilities. Covers both the freshness probe and
+    ``build_and_inject_ca_bundle``'s rebuild script: every absolute source
+    path either reads is rewritten, so the rebuild cannot leak the test
+    host's real CA stores into the fake sandbox.
     """
 
     def _localize(script: str) -> str:
@@ -217,9 +259,13 @@ def _localized_probe_exec(root: Path, stub_bin: Path | None = None) -> Callable[
         return (
             script.replace("/run/openshell-supervisor-ca", "\x00RUN\x00")
             .replace("/etc/ssl/certs", "\x00CERTS\x00")
+            .replace("/etc/openshell-tls", "\x00TLS\x00")
+            .replace("/usr/share/ca-certificates", "\x00MOZ\x00")
             .replace("/sandbox", "\x00SBX\x00")
             .replace("\x00RUN\x00", str(root / "run/openshell-supervisor-ca"))
             .replace("\x00CERTS\x00", str(root / "etc/ssl/certs"))
+            .replace("\x00TLS\x00", str(root / "etc/openshell-tls"))
+            .replace("\x00MOZ\x00", str(root / "usr/share/ca-certificates"))
             .replace("\x00SBX\x00", str(root / "sandbox"))
         )
 
@@ -849,6 +895,33 @@ class TestCABundleCheck:
         assert result.success is False
         assert "empty" in result.details
 
+    def test_ca_fix_truncated_pem_rebuild_is_a_visible_failure(self, tmp_path: Path) -> None:
+        """A rebuild whose only CA source is a truncated PEM fails visibly (#384 review).
+
+        Runs the real generated rebuild script under bash against a fake
+        sandbox whose only CA source carries a BEGIN marker without an END
+        marker: the complete-PEM gate must reject it (exit 4) instead of
+        reporting success for a bundle with no usable certificate —
+        mirroring the creation-side composition test, so a regression in
+        the doctor-side script string is caught by real execution.
+        """
+        root = tmp_path / "sandbox-root"
+        (root / "sandbox").mkdir(parents=True)
+        certs = root / "etc/ssl/certs"
+        certs.mkdir(parents=True)
+        # BEGIN marker present, END marker missing: a bare `grep -q BEGIN`
+        # gate passed this as success.
+        (certs / "root.pem").write_text("-----BEGIN CERTIFICATE-----\ncm9vdA==\n")
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+
+        rebuild_exec = _localized_probe_exec(root)
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", side_effect=rebuild_exec):
+            result = build_and_inject_ca_bundle("mybox", cfg, include_host_cas=False)
+
+        assert rebuild_exec.calls[-1].exit_code == 4
+        assert result.success is False
+        assert "no complete PEM certificate block" in result.details
+
     def test_ca_fix_env_block_is_idempotent(self, tmp_path: Path) -> None:
         """The TLS env-var block is guarded so re-running the re-sync is safe."""
         ca = tmp_path / "custom-ca.pem"
@@ -1073,11 +1146,14 @@ class TestCABundleCheck:
         assert script.index('openssl verify -CAfile "$st/c.pem"') < script.index(
             "openssl verify -CAfile /sandbox/.ca-bundle.pem"
         )
-        # The self-test deliberately omits -no_check_time so a flag-less but
-        # otherwise working verify still passes it — and still confirms
-        # supervisor-CA drift in the check below.
+        # The self-test's first verify deliberately omits -no_check_time so a
+        # flag-less but otherwise working verify still passes it — and still
+        # confirms supervisor-CA drift in the check below. The flag appears
+        # only inside the failure arm, distinguishing a clock-skew failure
+        # (exit 8) from a broken verify (exit 5).
         self_test_segment = script[: script.index("sup_missing=0")]
-        assert "-no_check_time" not in self_test_segment
+        assert 'if ! openssl verify -CAfile "$st/c.pem" "$st/c.pem" >/dev/null 2>&1; then' in self_test_segment
+        assert self_test_segment.index("-no_check_time") > self_test_segment.index("if ! openssl verify")
 
     def test_probe_indeterminate_when_openssl_verify_unusable(self, tmp_path: Path) -> None:
         """A broken `openssl verify` renders as indeterminate, never as drift (#384).
@@ -1109,6 +1185,124 @@ class TestCABundleCheck:
         assert result.indeterminate is True
         assert "could not be verified" in result.details
         assert "Sandbox trust bundle is stale" not in result.details
+
+    def test_probe_indeterminate_when_supervisor_ca_clock_skew(self, tmp_path: Path) -> None:
+        """A clock outside the supervisor CA's own window is `?`, not drift (#384 review).
+
+        The supervisor-CA verify fails for non-drift reasons when the sandbox
+        clock reads outside the supervisor CA's own validity window
+        (backward skew, snapshot-restored VMs) while still inside the
+        self-test certificate's 2020..2126 window. Exit 1 would authorize
+        the destructive platform-only rebuild — which cannot fix a clock —
+        so the -no_check_time retry must degrade the probe to the
+        indeterminate exit 5 instead.
+        """
+        root = tmp_path / "sandbox-root"
+        _seed_probe_sandbox(root)
+        bin_dir = tmp_path / "stub-bin"
+        bin_dir.mkdir()
+        _write_openssl_stub(bin_dir, mode="skewed-clock-supervisor")
+
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        probe_exec = _localized_probe_exec(root, bin_dir)
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", side_effect=probe_exec):
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        # The probe really exited 5 — the -no_check_time retry confirmed a
+        # time-window failure, not a trust failure.
+        assert probe_exec.calls[-1].exit_code == 5
+        assert result.passed is True
+        assert result.indeterminate is True
+        assert "could not be verified" in result.details
+        assert "Sandbox trust bundle is stale" not in result.details
+
+    def test_probe_indeterminate_when_supervisor_ca_corrupt(self, tmp_path: Path) -> None:
+        """A readable-but-corrupt supervisor CA is `?`, not drift (#384 review).
+
+        openssl verify fails with a load error on a corrupt ca.crt — a state
+        the rebuild cannot fix (its sources are tolerated with `|| true`),
+        so confirming drift would re-trigger the destructive platform-only
+        rebuild on every `doctor --fix`. The probe must classify the failure
+        as unverifiable (exit 5). Runs against the host's real openssl.
+        """
+        root = tmp_path / "sandbox-root"
+        _seed_probe_sandbox(root)
+        # Readable, but not a parseable certificate: BEGIN without END or body.
+        (root / "run/openshell-supervisor-ca/material/ca.crt").write_text("-----BEGIN CERTIFICATE-----\ngarbage\n")
+
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        probe_exec = _localized_probe_exec(root)
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", side_effect=probe_exec):
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        assert probe_exec.calls[-1].exit_code == 5
+        assert result.passed is True
+        assert result.indeterminate is True
+        assert "could not be verified" in result.details
+        assert "Sandbox trust bundle is stale" not in result.details
+
+    def test_probe_reports_clock_skewed_self_test_as_indeterminate(self, tmp_path: Path) -> None:
+        """A clock outside the self-test window is named, not blamed on openssl (#384 review).
+
+        When the self-test fails flagless but passes with -no_check_time,
+        openssl verify is functional and only the sandbox clock is at
+        fault: the probe reports the clock-specific indeterminate exit 8
+        so an operator seeing a permanently-`?` sandbox can diagnose it —
+        never confirmed drift, and never a misleading "verify unusable".
+        """
+        root = tmp_path / "sandbox-root"
+        _seed_probe_sandbox(root)
+        bin_dir = tmp_path / "stub-bin"
+        bin_dir.mkdir()
+        _write_openssl_stub(bin_dir, mode="skewed-clock-selftest")
+
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        probe_exec = _localized_probe_exec(root, bin_dir)
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", side_effect=probe_exec):
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        assert probe_exec.calls[-1].exit_code == 8
+        assert result.passed is True
+        assert result.indeterminate is True
+        assert "2020-01-01 to 2126-11-22" in result.details
+        assert "openssl verify is functional" in result.details
+        assert "Sandbox trust bundle is stale" not in result.details
+
+    def test_pre_gate_resync_skips_rebuild_on_clock_skewed_supervisor_ca(self, tmp_path: Path) -> None:
+        """A clock-skewed supervisor-CA check must not authorize the rebuild (#384 review).
+
+        Only confirmed drift (probe exit 1/4/6) may truncate the bundle: a
+        supervisor-CA verify that failed only because the sandbox clock reads
+        outside the CA's own validity window leaves the bundle untouched —
+        the rebuild cannot fix a clock and would strip host CA material a
+        gate-refused sandbox cannot recover.
+        """
+        root = tmp_path / "sandbox-root"
+        _seed_probe_sandbox(root)
+        bin_dir = tmp_path / "stub-bin"
+        bin_dir.mkdir()
+        _write_openssl_stub(bin_dir, mode="skewed-clock-supervisor")
+        cfg = SandboxctlConfig(config_dir=tmp_path)
+        scripts: list[str] = []
+        probe_exec = _localized_probe_exec(root, bin_dir)
+
+        def fake_exec(_name: str, script: str) -> str:
+            scripts.append(script)
+            return "opencode"
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=probe_exec),
+        ):
+            result = _pre_gate_ca_resync("mybox", cfg)
+
+        assert probe_exec.calls[-1].exit_code == 5
+        assert result.success is True
+        assert "left untouched" in result.details
+        assert "could not be verified" in result.details
+        # No rebuild ran: only the read-only probe touched the sandbox.
+        assert not any("/etc/ssl/certs/ca-certificates.crt" in s for s in scripts)
+        assert not any("ca-bundle.pem" in s and "openssl verify" not in s for s in scripts)
 
     def test_pre_gate_resync_skips_rebuild_when_openssl_verify_unusable(self, tmp_path: Path) -> None:
         """An unusable verify must not authorize the destructive rebuild (#384).

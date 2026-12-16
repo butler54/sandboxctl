@@ -250,13 +250,19 @@ Possible outcomes per sandbox:
   (the public roots are still verified — only supervisor-CA freshness is
   unverifiable), lacks `openssl`, its `verify` subcommand is unusable — it
   fails the probe's functional self-test of verifying a known-good
-  self-signed certificate against itself (which also covers a sandbox
-  clock outside the embedded self-test certificate's 2020-01-01 to
-  2126-11-22 validity window) — or its `verify` command does not support
-  `-no_check_time` (only the public-roots check needs the flag — the
-  supervisor-CA check runs first, so a stale supervisor CA is still
-  reported as `✗`), or has an empty/unreadable per-cert public-root store,
-  so freshness cannot be verified. The check still passes
+  self-signed certificate against itself (on a `verify` without
+  `-no_check_time` this also covers a sandbox clock outside the embedded
+  self-test certificate's 2020-01-01 to 2126-11-22 validity window; when
+  the flag is supported the probe distinguishes that case and names the
+  clock in its note) — its `verify` command does not support
+  `-no_check_time` (only the public-roots check needs the flag as a hard
+  requirement — the supervisor-CA check runs first, so a stale supervisor
+  CA is still reported as `✗` unless its comparison was itself
+  unverifiable: a sandbox clock outside the supervisor CA's own validity
+  window or unreadable/corrupt supervisor CA material is `?` too, since
+  the `--fix` rebuild cannot fix either), or has an empty/unreadable
+  per-cert public-root store, so freshness cannot be verified. The check
+  still passes
   (the report is advisory) but is rendered with a distinct symbol so an
   unverifiable bundle is never mistaken for a verified-current one. An
   unreachable sandbox degrades to a note the same way.
@@ -269,8 +275,12 @@ still verifies the live supervisor CA and the public roots is left
 untouched, and so is a bundle whose freshness could not be verified
 (indeterminate probe states — no supervisor CA, missing or unusable
 `openssl` (`verify` fails its functional self-test), `verify` without
-`-no_check_time`, unreadable public-root store, an unexpected probe code,
-or a failed probe) — the pre-gate rebuild runs only on confirmed drift,
+`-no_check_time`, a sandbox clock outside the embedded self-test
+certificate's validity window, an unverifiable supervisor-CA comparison
+(a sandbox clock outside the supervisor CA's own validity window, or
+unreadable/corrupt supervisor CA material), unreadable public-root store,
+an unexpected probe code, or a failed probe) — the pre-gate rebuild runs
+only on confirmed drift,
 so a sandbox the gates refuse keeps the host CA material it has carried
 since creation unless drift is established. Missing public roots is confirmed drift even
 when the supervisor CA is absent — the public-root check runs

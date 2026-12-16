@@ -147,7 +147,7 @@ class HerdrConfig(_SubConfig):
     :func:`resolve_herdr_enabled` with the precedence
     ``[herdr] enabled`` < ``SANDBOXCTL_HERDR_ENABLED`` /
     ``SANDBOXCTL_NO_HERDR`` < ``--herdr`` / ``--no-herdr`` (the explicit
-    ``--no-herdr`` always wins) — plus a ``HERDR_ENV=1`` auto-detection
+    ``--no-herdr`` always wins) — plus a ``HERDR_ENV=1`` / ``TERM_PROGRAM=herdr`` auto-detection
     layer (#378) that activates integration for an agent-mode open run
     inside a herdr pane regardless of this flag (an explicit
     ``SANDBOXCTL_HERDR_ENABLED=0`` still opts out of it, as does the
@@ -161,7 +161,7 @@ class HerdrConfig(_SubConfig):
     # Auto-activate herdr integration for a plain `open <name>` in an agent
     # mode (opencode/pi/claude). Non-agent modes (--shell, --code, ...) never do.
     enabled: bool = False
-    # Persistent opt-out of the `HERDR_ENV=1` in-pane auto-detection (#380
+    # Persistent opt-out of the `HERDR_ENV=1` / `TERM_PROGRAM=herdr` in-pane auto-detection (#380
     # review): `false` keeps a plain agent-mode open inside a herdr pane
     # plain — no per-invocation env switch needed. An explicit
     # `--herdr`/`--herdr-cockpit` still works; a human typing it is the
@@ -646,11 +646,18 @@ HERDR_ENV_KILL_SWITCH = "SANDBOXCTL_NO_HERDR"
 #: Runtime enable-switch: force the workspace on without touching config.toml.
 HERDR_ENV_ENABLED_SWITCH = "SANDBOXCTL_HERDR_ENABLED"
 
-#: herdr sets ``HERDR_ENV=1`` in every pane it runs (#378). An agent-mode
-#: ``open`` that sees it is running inside a herdr pane, so herdr
+#: herdr sets ``HERDR_ENV=1`` in every pane it runs (#378), and always
+#: identifies its panes with ``TERM_PROGRAM=herdr``. An agent-mode ``open``
+#: that sees either signal is running inside a herdr pane, so herdr
 #: integration auto-activates there regardless of ``[herdr] enabled`` —
 #: the user is already inside herdr, and agent presence is free.
 HERDR_ENV_VAR = "HERDR_ENV"
+
+#: The terminal-identity signal herdr sets in its panes. Some herdr builds
+#: (0.9.5 observed) do not export ``HERDR_ENV`` to an interactive pane
+#: shell, so ``TERM_PROGRAM=herdr`` is the reliable in-pane signal (#387).
+TERM_PROGRAM_VAR = "TERM_PROGRAM"
+HERDR_TERM_PROGRAM = "herdr"
 
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSEY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
@@ -705,6 +712,23 @@ def _env_bool(name: str) -> bool | None:
     if value in _FALSEY_ENV_VALUES:
         return False
     raise ValueError(f"{name} must be a boolean (1/true/yes/on or 0/false/no/off), got {raw!r}")
+
+
+def in_herdr_pane() -> bool:
+    """Whether this process is running inside one of the user's herdr panes.
+
+    ``HERDR_ENV=1`` is herdr's documented marker, but herdr 0.9.5 does not
+    export it to an interactive pane shell in every build — the terminal
+    identity it always sets is ``TERM_PROGRAM=herdr``. Accept either, with
+    an explicit ``HERDR_ENV=0`` still winning as an opt-out (#387).
+
+    Only the host-side process matters: this is consulted by ``open``
+    before it launches anything, never inside the sandbox.
+    """
+    raw = os.environ.get(HERDR_ENV_VAR)
+    if raw is not None and raw.strip():
+        return raw.strip().lower() in _TRUTHY_ENV_VALUES
+    return os.environ.get(TERM_PROGRAM_VAR, "").strip().lower() == HERDR_TERM_PROGRAM
 
 
 def _stdout_isatty() -> bool:
@@ -782,7 +806,7 @@ def resolve_herdr_enabled(
     4. ``SANDBOXCTL_HERDR_ENABLED=0`` — an explicit env opt-out, which also
        beats the in-pane auto-detection below (a user who forced herdr off
        for their shell/profile meant it there too);
-    5. ``HERDR_ENV=1`` — auto-detection (#378): agent-mode only, inside a
+    5. ``HERDR_ENV=1`` / ``TERM_PROGRAM=herdr`` — auto-detection (#378): agent-mode only, inside a
        herdr pane; ``[herdr] auto_in_pane = false`` is the persistent
        opt-out for exactly this layer;
     6. ``SANDBOXCTL_HERDR_ENABLED=1`` — the env enable-switch;
@@ -815,7 +839,7 @@ def resolve_herdr_enabled(
         # so silently ignoring it inside a herdr pane would strand a user
         # who cannot reach for --no-herdr there.
         return HerdrOpenDecision(False, "env", layout=layout)
-    if agent_mode and config.herdr.auto_in_pane and os.environ.get(HERDR_ENV_VAR) == "1":
+    if agent_mode and config.herdr.auto_in_pane and in_herdr_pane():
         # Inside a herdr pane (#378): integration is free — the server is
         # up and an in-pane open never spawns or attaches anything — so it
         # auto-activates regardless of [herdr] enabled. It passes through
@@ -894,12 +918,13 @@ CONFIG_TEMPLATE = """\
 # (layout = "cockpit", docs/herdr.md).
 # Precedence for whether `open` activates it: [herdr] enabled <
 # SANDBOXCTL_HERDR_ENABLED / SANDBOXCTL_NO_HERDR < --herdr / --no-herdr
-# (--no-herdr always wins). Inside a herdr pane (HERDR_ENV=1) an agent-mode
+# (--no-herdr always wins). Inside a herdr pane (HERDR_ENV=1 or
+# TERM_PROGRAM=herdr) an agent-mode
 # open auto-activates regardless (SANDBOXCTL_HERDR_ENABLED=0 still opts
 # out, and auto_in_pane = false declines it persistently). Non-TTY/CI
 # contexts never activate one.
 # enabled = false          # auto-activate herdr for a plain `open <name>` in an agent mode
-# auto_in_pane = true      # HERDR_ENV=1 in-pane auto-detection; false keeps in-pane opens plain
+# auto_in_pane = true      # in-pane auto-detection; false keeps in-pane opens plain
 # layout = "pane"          # "pane" (agent alone, default) or "cockpit" (agent + sandbox shell)
 # binary = ""              # explicit herdr binary path (default: discover `herdr` on PATH)
 # min_version = "0.9.5"    # required herdr version floor

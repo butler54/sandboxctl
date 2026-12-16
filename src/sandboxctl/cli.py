@@ -454,7 +454,7 @@ def open_cmd(
         # as a tag and vanish from the output (#317 review).
         help="Open in a Herdr workspace (live-validated against herdr 0.9.5): the coding agent "
         "alone in a pane by default; add --herdr-cockpit for the 2-pane cockpit with a sandbox "
-        "shell. Beats \\[herdr] enabled and env switches. Inside a herdr pane (HERDR_ENV=1) an "
+        "shell. Beats \\[herdr] enabled and env switches. Inside a herdr pane (HERDR_ENV=1 or TERM_PROGRAM=herdr) an "
         "agent-mode open auto-activates: the agent runs in the current pane and sandboxctl "
         "re-execs itself once with HERDR_AGENT set for detection — keep a plain open with "
         "--no-herdr, SANDBOXCTL_NO_HERDR, an explicit SANDBOXCTL_HERDR_ENABLED=0, or "
@@ -472,7 +472,7 @@ def open_cmd(
         False,
         "--no-herdr",
         help="Never open a Herdr workspace — always wins over --herdr, --herdr-cockpit, \\[herdr] "
-        "enabled, SANDBOXCTL_HERDR_ENABLED, and the HERDR_ENV=1 in-pane auto-detection "
+        "enabled, SANDBOXCTL_HERDR_ENABLED, and the HERDR_ENV=1 / TERM_PROGRAM=herdr in-pane auto-detection "
         "(SANDBOXCTL_NO_HERDR and an explicit SANDBOXCTL_HERDR_ENABLED=0 do the same).",
     ),
 ) -> None:

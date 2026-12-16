@@ -55,7 +55,7 @@ session's server is down, ``open --herdr`` auto-starts it (detached bare ``herdr
 never exit codes (#313). An absent or below-floor binary is an actionable
 error naming https://herdr.dev/tui/docs/install/ (never an auto-install).
 
-**In-pane behaviour.** herdr sets ``HERDR_ENV=1`` in its panes; an agent-mode
+**In-pane behaviour.** herdr marks its panes with ``HERDR_ENV=1`` and/or ``TERM_PROGRAM=herdr``; an agent-mode
 ``open`` invoked from inside one runs the agent **in the current pane** — no
 split, no workspace, no mapping, no focus, and never an attach (the TUI is
 already running; #378). The only herdr work there is the detection hint:
@@ -96,7 +96,7 @@ from typing import TYPE_CHECKING
 
 import typer
 
-from sandboxctl.config import HERDR_ENV_VAR
+from sandboxctl.config import HERDR_ENV_VAR, in_herdr_pane
 from sandboxctl.herdr import HerdrClient, HerdrError, HerdrUnparsableOutputError
 from sandboxctl.models import SUPPORTED_AGENTS
 
@@ -701,7 +701,7 @@ def open_herdr_cockpit(
     """
     hint = herdr_agent_hint(agent)
     if inpane is None:
-        inpane = os.environ.get(HERDR_ENV_VAR) == "1"
+        inpane = in_herdr_pane()
     if inpane:
         # Inside the user's herdr pane: the split must reach the server
         # that owns that pane (not the cockpit session), and the server is

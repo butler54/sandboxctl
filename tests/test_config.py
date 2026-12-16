@@ -551,6 +551,7 @@ class TestResolveHerdrEnabled:
     KILL = "SANDBOXCTL_NO_HERDR"
     ENABLE = "SANDBOXCTL_HERDR_ENABLED"
     PANE = "HERDR_ENV"
+    TERM_PROGRAM = "TERM_PROGRAM"
 
     @pytest.fixture(autouse=True)
     def _clean_env(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -558,6 +559,9 @@ class TestResolveHerdrEnabled:
         monkeypatch.delenv(self.KILL, raising=False)
         monkeypatch.delenv(self.ENABLE, raising=False)
         monkeypatch.delenv(self.PANE, raising=False)
+        # A developer running the suite inside herdr carries TERM_PROGRAM=herdr;
+        # it is an in-pane signal too, so scrub it unless a test sets it (#387).
+        monkeypatch.delenv(self.TERM_PROGRAM, raising=False)
         monkeypatch.delenv("SANDBOXCTL_HERDR__ENABLED", raising=False)
         self.config = load_config(config_dir=tmp_path)
 
@@ -651,6 +655,52 @@ class TestResolveHerdrEnabled:
         decision = resolve_herdr_enabled(self.config, is_tty=True, ci=False)
         assert (decision.enabled, decision.source) == (True, "herdr-env")
         assert decision.note is None
+
+    def test_term_program_herdr_auto_activates_without_herdr_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """herdr 0.9.5 does not always export HERDR_ENV to a pane shell, but
+        it always sets TERM_PROGRAM=herdr: either signal means in-pane (#387)."""
+        from sandboxctl.config import resolve_herdr_enabled
+
+        monkeypatch.delenv(self.PANE, raising=False)
+        monkeypatch.setenv(self.TERM_PROGRAM, "herdr")
+        decision = resolve_herdr_enabled(self.config, is_tty=True, ci=False)
+        assert (decision.enabled, decision.source) == (True, "herdr-env")
+        assert decision.note is None
+
+    def test_term_program_herdr_is_case_insensitive(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from sandboxctl.config import resolve_herdr_enabled
+
+        monkeypatch.delenv(self.PANE, raising=False)
+        monkeypatch.setenv(self.TERM_PROGRAM, "Herdr")
+        decision = resolve_herdr_enabled(self.config, is_tty=True, ci=False)
+        assert (decision.enabled, decision.source) == (True, "herdr-env")
+
+    def test_other_term_program_does_not_auto_activate(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from sandboxctl.config import resolve_herdr_enabled
+
+        monkeypatch.delenv(self.PANE, raising=False)
+        monkeypatch.setenv(self.TERM_PROGRAM, "ghostty")
+        decision = resolve_herdr_enabled(self.config, is_tty=True, ci=False)
+        assert (decision.enabled, decision.source) == (False, "default")
+
+    def test_explicit_herdr_env_zero_beats_term_program(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """HERDR_ENV is the documented marker: an explicit 0 still opts out,
+        even when TERM_PROGRAM=herdr is present."""
+        from sandboxctl.config import resolve_herdr_enabled
+
+        monkeypatch.setenv(self.PANE, "0")
+        monkeypatch.setenv(self.TERM_PROGRAM, "herdr")
+        decision = resolve_herdr_enabled(self.config, is_tty=True, ci=False)
+        assert (decision.enabled, decision.source) == (False, "default")
+
+    def test_term_program_herdr_respects_the_persistent_opt_out(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from sandboxctl.config import resolve_herdr_enabled
+
+        object.__setattr__(self.config, "herdr", type(self.config.herdr)(auto_in_pane=False))
+        monkeypatch.delenv(self.PANE, raising=False)
+        monkeypatch.setenv(self.TERM_PROGRAM, "herdr")
+        decision = resolve_herdr_enabled(self.config, is_tty=True, ci=False)
+        assert (decision.enabled, decision.source) == (False, "default")
 
     def test_herdr_env_is_inert_without_a_tty(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """The herdr-env layer is gated like every other *on* decision: a

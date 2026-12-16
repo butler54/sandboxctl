@@ -22,3 +22,7 @@ def _default_cli_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     # not leak into pane_split(current=True) tests (#360 review).
     monkeypatch.delenv("HERDR_ENV", raising=False)
     monkeypatch.delenv("HERDR_PANE_ID", raising=False)
+    # TERM_PROGRAM=herdr is the second in-pane signal (#387): scrub it so a
+    # developer running the suite inside herdr does not flip every open test
+    # into the in-pane flow. Tests that need it set it explicitly.
+    monkeypatch.delenv("TERM_PROGRAM", raising=False)

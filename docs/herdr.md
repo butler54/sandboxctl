@@ -310,7 +310,7 @@ fi
 
 - `${TMUX:-}` is unset outside tmux — the usual "don't nest tmux in tmux"
   check;
-- `${HERDR_ENV:-}` — herdr sets `HERDR_ENV=1` in every pane it runs, so
+- `${HERDR_ENV:-}` / `${TERM_PROGRAM:-}` — herdr marks its panes with `HERDR_ENV=1` and `TERM_PROGRAM=herdr` (an interactive 0.9.5 pane shell may carry only the latter), so
   the guard also suppresses the attach inside herdr panes.
 
 The guard is only for *auto-attach* in your shell rc. A machine where you
@@ -351,7 +351,7 @@ is perfectly healthy.
   terminal, or let `open` do it detached):
   `herdr --session sandboxctl server`. There is no `start` subcommand —
   the bare verb is the server.
-- **In-pane opens**: herdr sets `HERDR_ENV=1` in its panes. An agent-mode
+- **In-pane opens**: herdr marks its panes with `HERDR_ENV=1` and/or `TERM_PROGRAM=herdr`. An agent-mode
   `open` invoked from *inside* a herdr pane activates herdr integration
   automatically — regardless of `[herdr] enabled` — and runs the agent
   **in the current pane**: no split, no workspace, no mapping, nothing

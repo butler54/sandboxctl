@@ -392,6 +392,29 @@ class TestOpenHerdrCockpitWorkspace:
         assert calls.count(["workspace", "focus", "ws-1"]) == 2
         assert list(_load_state(state)["workspaces"]) == ["ws-1"]
 
+    def test_cross_layout_reuse_focuses_a_ready_pane_workspace_as_is(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Cross-layout reuse (#378): a ready workspace of the *other* layout
+        is focused as-is — identity and the readiness mapping are
+        mode-agnostic, so the cockpit open neither rebuilds nor splits a
+        single-pane workspace. `sandboxctl herdr close` is the documented
+        way to switch layouts."""
+        config = _config(tmp_path)
+        client, state = _fake_herdr(tmp_path, monkeypatch)
+        open_herdr_pane("mybox", config, agent="opencode", client=client, echo=lambda message: None)
+
+        open_herdr_cockpit("mybox", config, agent="opencode", client=client, echo=lambda message: None)
+
+        calls = _verbs(tmp_path)
+        # Exactly one workspace ever (the pane build's): the cockpit open
+        # reused it — no split, no extra pane run, just focus.
+        assert len([call for call in calls if call[:2] == ["workspace", "create"]]) == 1
+        assert [call for call in calls if call[:2] == ["pane", "split"]] == []
+        assert len(_pane_run_calls(tmp_path)) == 1
+        assert calls.count(["workspace", "focus", "ws-1"]) == 2
+        assert list(_load_state(state)["workspaces"]) == ["ws-1"]
+
     def test_live_workspace_without_ready_flag_is_rebuilt(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -561,6 +584,26 @@ class TestOpenHerdrPane:
         calls = _verbs(tmp_path)
         assert len([call for call in calls if call[:2] == ["workspace", "create"]]) == 1
         assert len(_pane_run_calls(tmp_path)) == 1
+        assert calls.count(["workspace", "focus", "ws-1"]) == 2
+
+    def test_cross_layout_reuse_focuses_a_ready_cockpit_workspace_as_is(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The mirror case: a ready cockpit workspace is focused as-is by the
+        pane open — no rebuild, no new pane runs (the cockpit build's split
+        and its two pane runs are the only ones)."""
+        config = _config(tmp_path)
+        client, _ = _fake_herdr(tmp_path, monkeypatch)
+        open_herdr_cockpit("mybox", config, agent="opencode", client=client, echo=lambda message: None)
+
+        open_herdr_pane("mybox", config, agent="opencode", client=client, echo=lambda message: None)
+
+        calls = _verbs(tmp_path)
+        # Exactly one workspace ever (the cockpit build's): the pane open
+        # reused it without adding a split or a pane run.
+        assert len([call for call in calls if call[:2] == ["workspace", "create"]]) == 1
+        assert len([call for call in calls if call[:2] == ["pane", "split"]]) == 1
+        assert len(_pane_run_calls(tmp_path)) == 2
         assert calls.count(["workspace", "focus", "ws-1"]) == 2
 
     def test_new_session_is_passed_through_to_the_agent_pane(
@@ -772,7 +815,7 @@ class TestReexecAgentHint:
         monkeypatch.setattr(os, "execve", execve)
         messages: list[str] = []
 
-        reexec_with_agent_hint("pi", echo=messages.append)
+        reexec_with_agent_hint("mybox", "pi", echo=messages.append)
 
         execve.assert_called_once()
         executable, args, env = execve.call_args.args
@@ -780,8 +823,9 @@ class TestReexecAgentHint:
         assert args == [sys.executable, script, "open", "mybox"]
         assert env["HERDR_AGENT"] == "pi"
         # The re-exec also carries the mode its caller resolved (#380
-        # review), so the re-exec'd run never re-resolves it.
-        assert env[HERDR_REEXEC_MODE_VAR] == "pi"
+        # review), scoped to the sandbox being opened, so the re-exec'd run
+        # never re-resolves it — and cannot honor it for another sandbox.
+        assert env[HERDR_REEXEC_MODE_VAR] == "mybox:pi"
         assert any("Re-execing" in message for message in messages)
 
     def test_present_hint_never_reexecs(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -791,7 +835,7 @@ class TestReexecAgentHint:
         execve = MagicMock()
         monkeypatch.setattr(os, "execve", execve)
 
-        reexec_with_agent_hint("pi", echo=lambda message: None)
+        reexec_with_agent_hint("mybox", "pi", echo=lambda message: None)
 
         execve.assert_not_called()
 
@@ -805,7 +849,7 @@ class TestReexecAgentHint:
         monkeypatch.setattr(os, "execve", execve)
         messages: list[str] = []
 
-        reexec_with_agent_hint("opencode", echo=messages.append)
+        reexec_with_agent_hint("mybox", "opencode", echo=messages.append)
 
         execve.assert_not_called()
         assert any("could not re-exec" in message for message in messages)
@@ -987,13 +1031,23 @@ class TestOpenCli:
         ] in _verbs(tmp_path)
 
     @pytest.mark.parametrize(
-        "flag",
-        ["--shell", "--code", "--code-only", "--opencode-server"],
+        ("herdr_flag", "flag"),
+        [
+            ("--herdr", "--shell"),
+            ("--herdr", "--code"),
+            ("--herdr", "--code-only"),
+            ("--herdr", "--opencode-server"),
+            ("--herdr-cockpit", "--shell"),
+            ("--herdr-cockpit", "--code"),
+            ("--herdr-cockpit", "--code-only"),
+            ("--herdr-cockpit", "--opencode-server"),
+        ],
     )
     def test_wrong_combinations_error_clearly(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
+        herdr_flag: str,
         flag: str,
     ) -> None:
         config = _config(tmp_path)
@@ -1003,10 +1057,11 @@ class TestOpenCli:
         diagnose = MagicMock()
         monkeypatch.setattr("sandboxctl.open_cmd.diagnose", diagnose)
 
-        result = runner.invoke(app, ["open", "mybox", "--herdr", flag])
+        result = runner.invoke(app, ["open", "mybox", herdr_flag, flag])
 
         assert result.exit_code == 1
-        assert "--herdr cannot be combined" in result.output
+        # The rejection names the exact herdr flag that was rejected.
+        assert f"{herdr_flag} cannot be combined" in result.output
         assert flag in result.output
         diagnose.assert_not_called()  # rejected before any health check
         assert _verbs(tmp_path) == []  # herdr was never invoked
@@ -1136,7 +1191,10 @@ class TestOpenCli:
     ) -> None:
         """CLI-level in-pane single-pane open (#378): the agent runs in the
         current pane — no split, no workspace, no focus, no attach. The only
-        herdr work is the one-shot re-exec that sets the detection hint."""
+        herdr work is the one-shot re-exec that sets the detection hint;
+        the mock declines (returns), so this run also covers the decline
+        path: the already-resolved mode is remembered and never resolved —
+        or warned — twice in one run."""
         config = _config(tmp_path)
         client, state = _fake_herdr(tmp_path, monkeypatch, session=None)
         _seed_workspace(state, "ws-9", "pane-9")
@@ -1144,8 +1202,10 @@ class TestOpenCli:
         monkeypatch.setattr(herdr_cockpit, "inpane_herdr_client", lambda *args, **kwargs: client)
         monkeypatch.setenv("HERDR_ENV", "1")
         order: list[str] = []
-        reexec = MagicMock(side_effect=lambda agent: order.append("reexec"))
+        reexec = MagicMock(side_effect=lambda name, agent: order.append("reexec"))
         monkeypatch.setattr(herdr_cockpit, "reexec_with_agent_hint", reexec)
+        resolve_default_mode = MagicMock(return_value="opencode")
+        monkeypatch.setattr("sandboxctl.open_cmd._resolve_default_mode", resolve_default_mode)
         report = MagicMock(healthy=True)
         diagnose = MagicMock(side_effect=lambda *args, **kwargs: (order.append("diagnose"), report)[1])
         monkeypatch.setattr("sandboxctl.cli.load_config", lambda: config)
@@ -1162,7 +1222,12 @@ class TestOpenCli:
         # The current pane keeps the agent: the plain agent open ran here.
         exec_interactive.assert_called_once()
         # The detection hint was requested for the recorded agent...
-        reexec.assert_called_once_with("opencode")
+        reexec.assert_called_once_with("mybox", "opencode")
+        # ...and the resolution ran exactly once (as the re-exec's argument)
+        # even though the re-exec declined: the decline path remembers the
+        # resolved mode instead of repeating the recorded-agent lookup
+        # (and its profile-mismatch warning) below.
+        resolve_default_mode.assert_called_once_with("mybox", config)
         # ...and it ran BEFORE the side-effectful recovery prelude, so the
         # re-exec'd run never repeats it (container-death recovery, SSH
         # resync, drift warnings, keepalive all run once, not twice).
@@ -1184,9 +1249,11 @@ class TestOpenCli:
     ) -> None:
         """The re-exec'd run already carries HERDR_AGENT, so the hint block
         is skipped whole — and the mode the pre-re-exec run resolved (and
-        any profile warning it printed) is carried in the re-exec env, so
+        any profile warning it printed) is carried in the re-exec env,
+        scoped to this sandbox and consumed on first read, so
         `_resolve_default_mode` never runs again in the re-exec'd run
-        (#380 review: the warning prints once, not once per process)."""
+        (#380 review: the warning prints once, not once per process — and
+        the carried value cannot leak into the agent's process tree)."""
         config = _config(tmp_path)
         client, state = _fake_herdr(tmp_path, monkeypatch, session=None)
         _seed_workspace(state, "ws-9", "pane-9")
@@ -1194,7 +1261,7 @@ class TestOpenCli:
         monkeypatch.setattr(herdr_cockpit, "inpane_herdr_client", lambda *args, **kwargs: client)
         monkeypatch.setenv("HERDR_ENV", "1")
         monkeypatch.setenv("HERDR_AGENT", "opencode")
-        monkeypatch.setenv(HERDR_REEXEC_MODE_VAR, "pi")
+        monkeypatch.setenv(HERDR_REEXEC_MODE_VAR, "mybox:pi")
         reexec = MagicMock()
         monkeypatch.setattr(herdr_cockpit, "reexec_with_agent_hint", reexec)
         resolve_default_mode = MagicMock(return_value="opencode")
@@ -1215,6 +1282,9 @@ class TestOpenCli:
         resolve_default_mode.assert_not_called()
         assert "resume pi session" in result.output
         exec_interactive.assert_called_once()
+        # The carried value is single-use: consumed on first read, so it
+        # can never reach a child process.
+        assert HERDR_REEXEC_MODE_VAR not in os.environ
 
     def test_herdr_env_inpane_run_without_carried_mode_still_resolves(
         self,
@@ -1249,6 +1319,46 @@ class TestOpenCli:
         resolve_default_mode.assert_called_once_with("mybox", config)
         assert "resume pi session" not in result.output
         exec_interactive.assert_called_once()
+
+    def test_herdr_env_inpane_carried_mode_for_another_sandbox_is_ignored(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A carried mode naming a *different* sandbox is never honored
+        (#380 review): the value is sandbox-scoped, so a stale or user-set
+        `SANDBOXCTL_HERDR_REEXEC_MODE` cannot launch the wrong agent or
+        skip this sandbox's own recorded-agent resolution."""
+        config = _config(tmp_path)
+        client, state = _fake_herdr(tmp_path, monkeypatch, session=None)
+        _seed_workspace(state, "ws-9", "pane-9")
+        _force_interactive(monkeypatch)
+        monkeypatch.setattr(herdr_cockpit, "inpane_herdr_client", lambda *args, **kwargs: client)
+        monkeypatch.setenv("HERDR_ENV", "1")
+        monkeypatch.setenv("HERDR_AGENT", "opencode")
+        monkeypatch.setenv(HERDR_REEXEC_MODE_VAR, "otherbox:pi")
+        reexec = MagicMock()
+        monkeypatch.setattr(herdr_cockpit, "reexec_with_agent_hint", reexec)
+        resolve_default_mode = MagicMock(return_value="opencode")
+        monkeypatch.setattr("sandboxctl.open_cmd._resolve_default_mode", resolve_default_mode)
+        report = MagicMock(healthy=True)
+        monkeypatch.setattr("sandboxctl.cli.load_config", lambda: config)
+        monkeypatch.setattr("sandboxctl.open_cmd.diagnose", MagicMock(return_value=report))
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.ensure_ssh_keepalive", MagicMock())
+        exec_interactive = MagicMock(return_value=0)
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.sandbox_exec_interactive", exec_interactive)
+
+        result = runner.invoke(app, ["open", "mybox"])
+
+        assert result.exit_code == 0, result.output
+        reexec.assert_not_called()
+        # The foreign carried mode was discarded: this sandbox's own
+        # recorded agent was resolved — and the stale value was consumed
+        # either way, so it cannot reach a child process.
+        resolve_default_mode.assert_called_once_with("mybox", config)
+        assert "resume pi session" not in result.output
+        exec_interactive.assert_called_once()
+        assert HERDR_REEXEC_MODE_VAR not in os.environ
 
     def test_herdr_env_auto_activation_notice_prints_once(
         self,

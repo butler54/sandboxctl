@@ -170,7 +170,9 @@ class HerdrConfig(_SubConfig):
     binary: str = ""
     # Minimum herdr version the cockpit requires (dotted, >= 2 components).
     min_version: str = "0.9.5"
-    # Fraction of the terminal width given to the right-hand (shell) pane.
+    # Fraction of the terminal width given to the right-hand (shell) pane —
+    # cockpit layout only: explicitly setting it while the layout resolves
+    # to "pane" warns at load time (the key is inert there, #380 review).
     right_ratio: float = 0.38
     # Attach the herdr TUI (the bare `herdr --session sandboxctl`) in the
     # current terminal after building/focusing the workspace.
@@ -209,6 +211,20 @@ class HerdrConfig(_SubConfig):
                 "herdr.enabled = true now builds the single-pane workspace (the agent alone "
                 'by default; it used to build the 2-pane cockpit) — set herdr.layout = "cockpit" '
                 "to keep the cockpit layout",
+                UserWarning,
+                stacklevel=2,
+            )
+        if "right_ratio" in self.model_fields_set and self.layout == "pane":
+            # `right_ratio` only sizes the cockpit layout's shell pane, so it
+            # is inert while the layout resolves to "pane" — previously it was
+            # load-bearing for every integration-on open (#380 review). Warn
+            # whenever the key is explicitly set, regardless of `enabled`: a
+            # config that disables herdr would otherwise learn the key does
+            # nothing only after flipping herdr on later.
+            warnings.warn(
+                "herdr.right_ratio only sizes the cockpit layout's shell pane; it has no effect "
+                'while herdr.layout is "pane" (the default) — set herdr.layout = "cockpit" '
+                "for it to apply",
                 UserWarning,
                 stacklevel=2,
             )

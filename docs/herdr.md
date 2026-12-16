@@ -12,8 +12,11 @@ builds it, reuses it on later opens, and wires herdr's agent detection.
 
 > **Live-validated against herdr 0.9.5.** Every command and payload on this
 > page was captured from a real herdr 0.9.5. The opt-in end-to-end smoke
-> (manifest parity, then a cockpit build with real detection) passes 2/2
-> against 0.9.5 — the first live run's findings
+> covers three tests — manifest parity, a cockpit build with real
+> detection, and a single-pane build with real detection. The first two
+> pass against a real 0.9.5; the single-pane build (new with the
+> default-layout flip) is validated against the fake-herdr contract until
+> the live smoke is re-run — the first live run's findings
 > ([butler54/sandboxctl#356](https://github.com/butler54/sandboxctl/issues/356),
 > [#360](https://github.com/butler54/sandboxctl/issues/360),
 > [#363](https://github.com/butler54/sandboxctl/issues/363)) are fixed in
@@ -477,9 +480,12 @@ path a plain `open` uses. Consequences:
 
 Other limitations:
 
-- **Validated against 0.9.5 only**: live smoke passes 2/2 on herdr 0.9.5,
-  and 0.9.5 is the version floor. A newer herdr may change a CLI shape;
-  re-run the [live smoke](commands/herdr.md#live-smoke-tests) after
+- **Validated against 0.9.5 only**: the live smoke's manifest-parity and
+  cockpit-build tests pass against a real herdr 0.9.5; the single-pane
+  build (the default layout) is validated against the fake-herdr contract
+  until the live smoke is re-run against a real 0.9.5. 0.9.5 is the
+  version floor. A newer herdr may change a CLI shape; re-run the
+  [live smoke](commands/herdr.md#live-smoke-tests) after
   upgrading, and keep the cockpit opt-in (`[herdr] enabled = false`) on
   machines you have not validated.
 - **Workspace identity caveats**: workspaces are bound to the

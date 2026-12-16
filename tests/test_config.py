@@ -441,7 +441,34 @@ class TestHerdrConfig:
     def test_right_ratio_bounds_are_inclusive(self, ratio: float) -> None:
         from sandboxctl.config import HerdrConfig
 
-        assert HerdrConfig(right_ratio=ratio).right_ratio == ratio
+        # layout="cockpit": right_ratio is load-bearing there, so the
+        # pane-layout inertness warning below must not fire here.
+        assert HerdrConfig(right_ratio=ratio, layout="cockpit").right_ratio == ratio
+
+    def test_right_ratio_with_pane_layout_warns_even_when_disabled(self) -> None:
+        """`right_ratio` only sizes the cockpit's shell pane (#380 review): a
+        config that explicitly sets it while the layout resolves to "pane"
+        — even with herdr disabled — is warned at load time, instead of
+        learning the key is inert only after flipping herdr on later."""
+        from sandboxctl.config import HerdrConfig
+
+        with pytest.warns(UserWarning, match="herdr.right_ratio only sizes the cockpit"):
+            HerdrConfig(right_ratio=0.5)
+
+    def test_right_ratio_with_cockpit_layout_never_warns(self) -> None:
+        import warnings
+
+        from sandboxctl.config import HerdrConfig
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            HerdrConfig(right_ratio=0.5, layout="cockpit")
+            HerdrConfig(enabled=True, right_ratio=0.5, layout="cockpit")
+
+    def test_right_ratio_in_toml_with_pane_layout_warns_at_load(self, tmp_path: Path) -> None:
+        (tmp_path / "config.toml").write_text("[herdr]\nright_ratio = 0.5\n")
+        with pytest.warns(UserWarning, match="herdr.right_ratio only sizes the cockpit"):
+            load_config(config_dir=tmp_path)
 
     @pytest.mark.parametrize("version", ["latest", "1", "0.9.5-beta", "v0.9.5"])
     def test_min_version_bad_format_is_rejected(self, version: str) -> None:

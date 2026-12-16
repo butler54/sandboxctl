@@ -338,12 +338,18 @@ walkthrough, and the known limitations).
 > single-pane workspace, `[herdr] enabled = true` (and `--herdr`) built the
 > 2-pane cockpit, so `right_ratio` sized its shell pane. They now build the
 > single-pane workspace; set `layout = "cockpit"` to keep the cockpit. A
-> config that enables herdr without an explicit `layout` key emits a
-> one-time-per-load warning naming the flip. The `HERDR_ENV=1` in-pane
-> auto-activation is a related flip: an agent-mode `open` inside a herdr
-> pane now activates integration even with `enabled = false`, and the
-> first such activation prints a one-time notice naming that change and
-> every opt-out.
+> config that enables herdr without an explicit `layout` key — or sets
+> `right_ratio` while the layout resolves to `"pane"` — emits a load-time
+> warning naming the flip. The `HERDR_ENV=1` in-pane auto-activation is a
+> related flip: an agent-mode `open` inside a herdr pane now activates
+> integration even with `enabled = false`, and the first such activation
+> prints a one-time notice naming that change and every opt-out. Both
+> flips ship without a deprecation cycle by explicit decision (tracked in
+> [#378](https://github.com/butler54/sandboxctl/issues/378)): the
+> major-version cut of this release is the migration signal, and the
+> opt-outs (`layout = "cockpit"` / `--herdr-cockpit`, `--no-herdr`,
+> `SANDBOXCTL_NO_HERDR`, `SANDBOXCTL_HERDR_ENABLED=0`) are the escape
+> hatches.
 
 ```toml
 [herdr]

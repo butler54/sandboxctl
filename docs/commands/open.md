@@ -119,8 +119,10 @@ preferable way to expose the port; sandboxctl does not depend on it.
 ## Herdr integration (`--herdr`, `--herdr-cockpit`)
 
 > **Live-validated against herdr 0.9.5.** The herdr CLI shapes sandboxctl
-> drives were checked against a real herdr 0.9.5 and the opt-in live smoke
-> (manifest parity plus a cockpit build with real detection) passes 2/2.
+> drives were checked against a real herdr 0.9.5. The opt-in live smoke
+> (manifest parity plus a cockpit build with real detection) passes
+> against it, and its new single-pane build test is validated against the
+> fake-herdr contract until the live smoke is re-run against a real 0.9.5.
 > 0.9.5 is the validated floor and integration stays opt-in
 > (`[herdr] enabled` defaults to `false`). The
 > [Herdr guide](../herdr.md) is the canonical page: installing and
@@ -203,9 +205,12 @@ resolved exactly like the default
   re-exec'd run finds it present; `--no-herdr`/`SANDBOXCTL_NO_HERDR` and
   an explicit `SANDBOXCTL_HERDR_ENABLED=0` still opt out). The re-exec
   happens before `open`'s recovery and SSH prelude, so none of it runs
-  twice; it also carries the already-resolved launch mode, so the agent
-  resolution (and any profile-mismatch warning it prints) runs once across
-  the process boundary, not once per process. An explicit cockpit request
+  twice; it also carries the already-resolved launch mode — scoped to the
+  sandbox being opened and consumed on first read, so it cannot leak into
+  the agent's own process tree — and when the re-exec cannot fire at all
+  the open remembers the resolved mode in-process, so the agent
+  resolution (and any profile-mismatch warning it prints) runs exactly
+  once per open, never once per process. An explicit cockpit request
   inside a pane (`--herdr-cockpit`
   or `[herdr] layout = "cockpit"`) instead splits the *current* pane into
   the 2-pane cockpit: the split goes to the session that owns the current

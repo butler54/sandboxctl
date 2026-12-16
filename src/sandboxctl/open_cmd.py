@@ -749,23 +749,29 @@ def _herdr_env_activation_notice(config: SandboxctlConfig, *, echo: Callable[[st
     )
 
 
-def _reexeced_open_mode() -> str | None:
-    """The open mode the pre-re-exec run already resolved, when this run is the re-exec'd one.
+def _consume_reexeced_open_mode(name: str) -> str | None:
+    """Consume the open mode the re-exec carried for this sandbox, if any.
 
     The one-shot in-pane re-exec (:func:`reexec_with_agent_hint`) re-runs
-    the same `open` command, so the plain-agent mode resolution below would
-    repeat — profile-mismatch warning included — across the process
+    the same `open` command, so the plain-agent mode resolution below
+    would repeat — profile-mismatch warning included — across the process
     boundary. The re-exec carries the mode its pre-re-exec run resolved in
-    `SANDBOXCTL_HERDR_REEXEC_MODE`; only a value that resolution could have
-    produced (an agent mode) is honored — a stray or user-set value falls
-    back to the normal resolution.
+    `SANDBOXCTL_HERDR_REEXEC_MODE`, packed as `<sandbox-name>:<agent-mode>`.
+    The value is single-use and sandbox-scoped: it is consumed (removed
+    from the environment) on first read, so it can never leak into the
+    launched agent's process tree, and only a value naming *this* sandbox
+    with an agent mode is honored — a stray, stale, or user-set value
+    always falls back to the normal resolution.
     """
     from sandboxctl.herdr_cockpit import HERDR_REEXEC_MODE_VAR, is_agent_mode
 
-    mode = os.environ.get(HERDR_REEXEC_MODE_VAR)
-    if mode is not None and is_agent_mode(mode):
-        return mode
-    return None
+    raw = os.environ.pop(HERDR_REEXEC_MODE_VAR, None)
+    if raw is None:
+        return None
+    carried_name, _, carried_mode = raw.partition(":")
+    if carried_name != name or not is_agent_mode(carried_mode):
+        return None
+    return carried_mode
 
 
 def open_sandbox(
@@ -792,6 +798,19 @@ def open_sandbox(
     from sandboxctl.herdr_cockpit import is_agent_mode
 
     agent_mode = mode is None or is_agent_mode(mode)
+    # Consume the one-shot carried mode immediately (#380 review): the
+    # env var exists only in the re-exec'd process and is single-use, so
+    # popping it here — before any child process is spawned — means it can
+    # never leak into the launched agent's process tree, whatever mode
+    # this open ends up running. Only the re-exec's own
+    # `<sandbox-name>:<agent-mode>` value naming this sandbox is honored;
+    # anything else falls back to the normal resolution below.
+    carried_mode = _consume_reexeced_open_mode(name)
+    # The mode the re-exec block below resolves when it cannot actually
+    # re-exec (it declines or the execve fails): the resolution at the
+    # bottom of this open reuses it instead of resolving — and warning —
+    # a second time in the same run (#380 review).
+    pre_resolved_mode: str | None = None
     try:
         herdr_decision = resolve_herdr_enabled(
             config,
@@ -853,9 +872,9 @@ def open_sandbox(
     # which `_resolve_default_mode` derives from the recorded association
     # without any health check. The block condition skips the re-exec'd
     # run itself (it already carries HERDR_AGENT): the lookup is evaluated
-    # as the call argument below, and the re-exec carries its result in
-    # SANDBOXCTL_HERDR_REEXEC_MODE so the re-exec'd run's own resolution
-    # below never repeats the lookup — or the profile warning it prints.
+    # as the call argument below, and the re-exec carries its result —
+    # scoped to this sandbox — in SANDBOXCTL_HERDR_REEXEC_MODE, which the
+    # re-exec'd run consumed at entry (see `_consume_reexeced_open_mode`).
     if (
         herdr_decision.enabled
         and herdr_decision.layout == "pane"
@@ -864,13 +883,19 @@ def open_sandbox(
         # The re-exec'd run already carries the hint: skipping the whole
         # block keeps the `_resolve_default_mode` argument lazy, so the
         # lookup happens only in the pre-re-exec run, which passes the
-        # resolved mode to the re-exec via SANDBOXCTL_HERDR_REEXEC_MODE
-        # (see `_reexeced_open_mode`).
+        # resolved mode to the re-exec via SANDBOXCTL_HERDR_REEXEC_MODE.
         and os.environ.get("HERDR_AGENT") is None
     ):
         from sandboxctl.herdr_cockpit import reexec_with_agent_hint
 
-        reexec_with_agent_hint(mode if mode is not None else _resolve_default_mode(name, config))
+        resolved_mode = mode if mode is not None else _resolve_default_mode(name, config)
+        reexec_with_agent_hint(name, resolved_mode)
+        # A successful execve never returns: reaching here means the re-exec
+        # declined or failed and this same process continues. Remember the
+        # mode resolved above so the plain-agent resolution below reuses it
+        # — the recorded-agent lookup and its profile-mismatch warning run
+        # once per open, never twice in one run (#380 review).
+        pre_resolved_mode = resolved_mode
 
     # VSCODE-04 Layer 2: Container-death recovery
     report = diagnose(name, auto_recover=True)
@@ -922,16 +947,18 @@ def open_sandbox(
     # OpenCode config), falling back to the historical OpenCode default for
     # any other or unresolved sandbox.
     agent = "opencode"
-    if mode is None and (reexeced_mode := _reexeced_open_mode()) is not None:
-        # The re-exec'd in-pane run (#380 review): the pre-re-exec run
-        # already resolved the mode — and printed any profile-mismatch
-        # warning — as the re-exec's argument. Reuse it so the warning
-        # prints once across the process boundary, never once per run.
-        agent = reexeced_mode
-    elif mode is None or mode == "both":
-        agent = _resolve_default_mode(name, config)
     if mode is None:
+        # The pre-re-exec run already resolved the mode (#380 review) —
+        # carried across the exec and consumed at entry, or, when the
+        # re-exec declined/failed, remembered by its call site above.
+        # Reuse it so the profile-mismatch warning prints once per open,
+        # never once per process — otherwise fall back to a fresh
+        # resolution.
+        pre_resolved = carried_mode if carried_mode is not None else pre_resolved_mode
+        agent = pre_resolved if pre_resolved is not None else _resolve_default_mode(name, config)
         mode = agent
+    elif mode == "both":
+        agent = _resolve_default_mode(name, config)
 
     # ── Herdr workspace (#314, #317, #378) ───────────────────────────────────
     # The agent was resolved above exactly like the non-herdr modes: the

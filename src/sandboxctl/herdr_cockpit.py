@@ -133,11 +133,15 @@ __all__ = [
 HERDR_AGENT_VAR = "HERDR_AGENT"
 
 #: The open mode the one-shot re-exec (:func:`reexec_with_agent_hint`)
-#: carries to its replacement process (#380 review): the pre-re-exec run
-#: already resolved it — printing any profile-mismatch warning — so the
-#: re-exec'd run reuses it instead of re-resolving, keeping the warning
-#: single-shot across the process boundary. Internal plumbing, never a
-#: documented user switch: only the re-exec itself sets it.
+#: carries to its replacement process (#380 review), packed as
+#: ``<sandbox-name>:<agent-mode>``. The pre-re-exec run already resolved
+#: the mode — printing any profile-mismatch warning — so the re-exec'd
+#: run reuses it instead of re-resolving, keeping the warning single-shot
+#: across the process boundary. The value is single-use and sandbox-
+#: scoped: the re-exec'd run consumes (deletes) it before spawning any
+#: child, and honors it only when the carried name matches the sandbox
+#: being opened. Internal plumbing, never a documented user switch: only
+#: the re-exec itself sets it.
 HERDR_REEXEC_MODE_VAR = "SANDBOXCTL_HERDR_REEXEC_MODE"
 
 #: The session name herdr exposes to panes, when it exposes one. Honoured
@@ -244,7 +248,7 @@ def is_agent_mode(mode: str) -> bool:
 _REEXEC_SCRIPT_BASENAMES = frozenset({"sandboxctl", "cli.py"})
 
 
-def reexec_with_agent_hint(agent: str, *, echo: Callable[[str], None] = typer.echo) -> None:
+def reexec_with_agent_hint(name: str, agent: str, *, echo: Callable[[str], None] = typer.echo) -> None:
     """Re-exec sandboxctl once with ``HERDR_AGENT=<hint>`` in its exec-time env.
 
     herdr's detection reads the hint from the *exec-time environment* of the
@@ -265,10 +269,13 @@ def reexec_with_agent_hint(agent: str, *, echo: Callable[[str], None] = typer.ec
       reaches this re-exec — no cockpit-in-cockpit.
 
     The replacement process also inherits ``SANDBOXCTL_HERDR_REEXEC_MODE``
-    (:data:`HERDR_REEXEC_MODE_VAR`) — the mode the caller resolved and
-    passed as ``agent`` — so its own plain-agent mode resolution reuses it
-    instead of re-resolving (the profile-mismatch warning would otherwise
-    print once per run, #380 review).
+    (:data:`HERDR_REEXEC_MODE_VAR`) — ``<name>:<agent>``, the mode the
+    caller resolved and passed — so its own plain-agent mode resolution
+    reuses it instead of re-resolving (the profile-mismatch warning would
+    otherwise print once per run, #380 review). The carried value is
+    single-use and sandbox-scoped: the re-exec'd run consumes it on first
+    read, so it never leaks into the agent's own process tree, and honors
+    it only when the carried sandbox name matches the sandbox opened.
 
     Never returns when it re-execs. An impossible re-exec (an unrecognised
     ``sys.argv[0]``, an ``execve`` failure) is disclosed and the open
@@ -287,7 +294,7 @@ def reexec_with_agent_hint(agent: str, *, echo: Callable[[str], None] = typer.ec
         return
     env = dict(os.environ)
     env[HERDR_AGENT_VAR] = hint
-    env[HERDR_REEXEC_MODE_VAR] = agent
+    env[HERDR_REEXEC_MODE_VAR] = f"{name}:{agent}"
     echo(f"Re-execing with {HERDR_AGENT_VAR}={hint} for herdr agent detection...")
     try:
         os.execve(sys.executable, [sys.executable, script, *sys.argv[1:]], env)  # noqa: S606 - fixed argv, no shell

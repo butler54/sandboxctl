@@ -693,23 +693,109 @@ class CABundleCheck(CredentialCheck):
 # Shared CA bundle builder
 # ---------------------------------------------------------------------------
 
+#: PEM of a self-signed certificate (CN=sandboxctl-ca-probe-selftest,
+#: CA:TRUE) used as the openssl verify self-test pair: it is passed to
+#: ``openssl verify`` as both the trust store and the target, so a
+#: successful self-test proves the verify subcommand is usable without
+#: depending on any sandbox state (#384). The validity window is
+#: deliberately back-dated and far-future — notBefore 2020-01-01,
+#: notAfter 2126-11-22 — because the self-test omits ``-no_check_time``
+#: and ``openssl verify`` therefore enforces the window against the
+#: sandbox clock: a notBefore at generation time would make every probe
+#: indeterminate (exit 8, or exit 5 on a verify without -no_check_time,
+#: rendered ``?``) on any sandbox whose clock
+#: reads earlier (backward clock skew, snapshot-restored VMs, frozen CI
+#: clocks), silently disabling CA drift detection.
+_CA_PROBE_SELFTEST_CERT_PEM = """-----BEGIN CERTIFICATE-----
+MIIDDjCCAfagAwIBAgICEAAwDQYJKoZIhvcNAQEL
+BQAwJzElMCMGA1UEAwwcc2FuZGJveGN0bC1jYS1wcm9iZS1zZWxmdGVzdDAgFw0y
+MDAxMDEwMDAwMDBaGA8yMTI2MTEyMjAwMDAwMFowJzElMCMGA1UEAwwcc2FuZGJv
+eGN0bC1jYS1wcm9iZS1zZWxmdGVzdDCCASIwDQYJKoZIhvcNAQEBBQADggEPADCC
+AQoCggEBAMqj2UVJWTehzrpj9fPhZj56fiJcl9RINRFz5uMHrCYIkAOv4wzCQLKF
+FR2Qz2Aqewlfrms0/o5I7sU3Wc9qRA5wYdLMJxVthI4TAyDluY7svFSER84JlMGS
+HADzbztPLnd50YwGhBnCH6sRnGakiAg6nDUMJc9lG1T74Bm8y3cpco8OHcCrEUKv
+YdMRmec/bwf3XSvwTV0fMp9m2EUachPLBJFFovetFhHu6mB1wqEcjqNu8ouI0yN1
+scrMh4O6J6EwkReBAYnoCO3B5+zkry9kUui9RS5e6J6tSJlCuV5gbSJPpjCdyNKQ
+9quQHLwXd/rciv11xfoAct93OfYvq/0CAwEAAaNCMEAwDwYDVR0TAQH/BAUwAwEB
+/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFPFkuGu6Zvo18GE5n9Nf/JY899fh
+MA0GCSqGSIb3DQEBCwUAA4IBAQC0hAuIBGpZcjpONHhs30t3uuS6OAaMKm7ZbkII
+GY30v3Iguxc00h5Yn8fE0VQLu1tNCd6Jq5nvWlcvLAfrUB7Y1KOHWN9i18c5sXRW
+BJ9aTN31irA2Lf/V7fE0Rp278JZGBl5SGwLX6fXEcor4st1oD2xis1WvDMFzYwYK
+2/ipzRWVTo6XGAHGCvaQF9gMaLv8XhnASri/mCqL4Jho/XkYgJesQ60gQdVRP0Zl
+Sn+E3Q1MWCQpEhgjwfm6fxeun4TZekBF1rKBZD1zRBot5xLjXt7XgtvEi/EBg/qi
+Iayo4JJU8QZXdNetc3VBEPvZcDNrudCu+49cEnFUtaxBFIfr
+-----END CERTIFICATE-----
+"""
+
+#: The self-test certificate as one base64 word for the probe script.
+_CA_PROBE_SELFTEST_CERT_B64 = base64.b64encode(_CA_PROBE_SELFTEST_CERT_PEM.encode()).decode()
+
 #: Freshness probe script executed inside the sandbox (see
 #: ``_sandbox_ca_bundle_status`` for the exit-code contract).
 _CA_BUNDLE_PROBE_SCRIPT = (
     "[ -r /sandbox/.ca-bundle.pem ] || exit 4; "
     "command -v openssl >/dev/null 2>&1 || exit 5; "
+    # Functional self-test of `openssl verify` (#384): a build whose
+    # verify subcommand is unusable (broken/missing library, unknown
+    # subcommand) would fail the supervisor check below for non-drift
+    # reasons and fake confirmed drift (exit 1), authorizing the
+    # destructive platform-only rebuild. Verify a known-good
+    # self-signed certificate against itself before any drift-deciding
+    # check runs; any self-test failure degrades the whole probe to an
+    # indeterminate exit. The first self-test verify deliberately omits
+    # -no_check_time: a flag-less-but-otherwise-working verify still
+    # passes it and still confirms supervisor-CA drift (exit 1) below —
+    # only the per-root check degrades at the later capability gate.
+    # The failure arm retries with -no_check_time so a clock-skew
+    # failure gets its own cause (exit 8) instead of being lumped into
+    # exit 5 (#384 review): when the retry passes, verify is functional
+    # and only the sandbox clock reads outside the self-test
+    # certificate's window. A verify without the flag cannot make that
+    # distinction and keeps the generic exit 5.
+    "st=$(mktemp -d) || exit 5; "
+    f'printf %s {_CA_PROBE_SELFTEST_CERT_B64} | base64 -d > "$st/c.pem" || exit 5; '
+    'if ! openssl verify -CAfile "$st/c.pem" "$st/c.pem" >/dev/null 2>&1; then '
+    'openssl verify -no_check_time -CAfile "$st/c.pem" "$st/c.pem" '
+    ">/dev/null 2>&1 && exit 8; "
+    "exit 5; "
+    "fi; "
+    'rm -rf "$st" 2>/dev/null; '
     # The supervisor-CA absence is recorded, not short-circuited: the
     # public-root check below still runs so a missing supervisor CA
     # cannot mask repairable root loss (#375 review). This verify uses
     # only -CAfile, so it deliberately runs ahead of the -no_check_time
     # capability gate below: a build whose verify command lacks the flag
     # still confirms supervisor-CA drift (exit 1) instead of degrading to
-    # the all-indeterminate exit 5 (#375 review).
+    # the all-indeterminate exit 5 (#375 review) — and it also runs after
+    # the self-test, so only a demonstrably working verify may report
+    # confirmed drift (#384).
     "sup_missing=0; "
     "[ -r /run/openshell-supervisor-ca/material/ca.crt ] || sup_missing=1; "
     'if [ "$sup_missing" -eq 0 ]; then '
-    "openssl verify -CAfile /sandbox/.ca-bundle.pem "
-    "/run/openshell-supervisor-ca/material/ca.crt >/dev/null 2>&1 || exit 1; "
+    "sup_err=$(openssl verify -CAfile /sandbox/.ca-bundle.pem "
+    "/run/openshell-supervisor-ca/material/ca.crt 2>&1) || { "
+    # A failed supervisor-CA verify is not automatically drift (#384
+    # review): a sandbox clock outside the supervisor CA's own validity
+    # window, or a readable-but-corrupt ca.crt, fails it for non-drift
+    # reasons the platform-only rebuild cannot fix (its sources are
+    # tolerated with `|| true`) — and exit 1 authorizes that
+    # destructive rebuild, which would then re-trigger on every
+    # `doctor --fix`. Distinguish trust failure from unverifiable
+    # failure: a -no_check_time retry that succeeds is a time-window
+    # failure, and load/parse errors (or, on a verify without the flag,
+    # time-window errors) in the failure output are equally
+    # unverifiable — both degrade to the indeterminate exit 5, so only
+    # a demonstrably untrusted supervisor CA keeps exit 1. The retry
+    # cannot turn real drift indeterminate: a build that rejects the
+    # flag fails the retry with 'unknown option' and a genuine trust
+    # failure matches neither arm, so both still land on exit 1.
+    "openssl verify -no_check_time -CAfile /sandbox/.ca-bundle.pem "
+    "/run/openshell-supervisor-ca/material/ca.crt >/dev/null 2>&1 && exit 5; "
+    'case "$(printf %s "$sup_err" | tr A-Z a-z)" in '
+    '*"unable to load"*|*"error loading"*|*"could not read"*|'
+    '*"not yet valid"*|*"has expired"*) exit 5;; '
+    "esac; "
+    "exit 1; }; "
     "fi; "
     # A build whose verify command rejects -no_check_time would fail every
     # per-cert check below with 'unknown option' and fake confirmed drift
@@ -770,11 +856,26 @@ def _sandbox_ca_bundle_status(sandbox_name: str, host_result: CheckResult) -> Ch
           note; the roots check still runs so a missing supervisor CA
           cannot mask root loss)
       4 — the bundle is missing inside the sandbox (drift; ``--fix`` rebuilds)
-      5 — openssl unavailable inside the sandbox, or — once the
-          supervisor-CA check ran (exit 1 short-circuits first) — its
-          verify command lacks ``-no_check_time`` (indeterminate: the
-          public-roots check cannot run; reported as indeterminate, never
-          as a pass)
+      5 — openssl unavailable inside the sandbox, its verify command
+          unusable (the functional self-test of verifying a known-good
+          self-signed certificate failed — on a verify without
+          ``-no_check_time`` this also covers a sandbox clock outside
+          the self-test certificate's own window, which cannot be
+          distinguished), the supervisor-CA comparison itself
+          unverifiable (a sandbox clock outside the supervisor CA's own
+          validity window, or supervisor CA material openssl cannot
+          load), or — once the supervisor-CA check ran (exit 1
+          short-circuits first) — its verify command lacks
+          ``-no_check_time`` (indeterminate: the public-roots check
+          cannot run; reported as indeterminate, never as a pass, and
+          never as confirmed drift: only a self-tested-working verify may
+          report drift)
+      8 — the sandbox clock reads outside the embedded self-test
+          certificate's 2020-01-01..2126-11-22 validity window: verify
+          is functional (the known-good pair verified once time checks
+          were disabled), but time-based validity cannot be enforced, so
+          drift cannot be confirmed (indeterminate, rendered ``?`` with
+          a note that names the clock)
       6 — the bundle is missing one or more of the sandbox's public roots
           (drift; reported and repairable even when the supervisor CA is
           absent — the probe only short-circuits *after* the roots check)
@@ -814,10 +915,27 @@ def _sandbox_ca_bundle_status(sandbox_name: str, host_result: CheckResult) -> Ch
             host_result,
             indeterminate=True,
             details=(
-                f"{host_result.details}; the sandbox's public-root presence could not "
-                "be verified (openssl unavailable inside the sandbox, or its verify "
-                "command does not support -no_check_time — only the public-roots check "
-                "needs the flag, so a stale supervisor CA is still reported as drift)"
+                f"{host_result.details}; the sandbox's trust bundle could not be verified "
+                "(openssl unavailable inside the sandbox, its verify command unusable, "
+                "the sandbox clock outside the embedded self-test certificate's 2020-01-01 "
+                "to 2126-11-22 validity window on a verify without -no_check_time, the "
+                "supervisor-CA comparison itself unverifiable — a sandbox clock outside "
+                "the supervisor CA's own validity window, or supervisor CA material "
+                "openssl cannot load — or it does not support -no_check_time for the "
+                "public-roots check; only a demonstrably untrusted supervisor CA is "
+                "reported as drift)"
+            ),
+        )
+    if outcome.exit_code == 8:
+        return replace(
+            host_result,
+            indeterminate=True,
+            details=(
+                f"{host_result.details}; the sandbox clock reads outside the embedded "
+                "self-test certificate's 2020-01-01 to 2126-11-22 validity window "
+                "(openssl verify is functional — the known-good pair verified once "
+                "time checks were disabled), so time-based validity could not be "
+                "enforced and CA drift could not be confirmed"
             ),
         )
     if outcome.exit_code == 7:
@@ -923,7 +1041,8 @@ def build_and_inject_ca_bundle(
         "/run/openshell-supervisor-ca/material/ca-bundle.crt "
         "/etc/openshell-tls/ca-bundle.pem /etc/openshell-tls/openshell-ca.pem "
         ">> /sandbox/.ca-bundle.pem 2>/dev/null || true; "
-        "grep -q -- '-----BEGIN CERTIFICATE-----' /sandbox/.ca-bundle.pem || exit 4",
+        "grep -q -- '-----BEGIN CERTIFICATE-----' /sandbox/.ca-bundle.pem "
+        "&& grep -q -- '-----END CERTIFICATE-----' /sandbox/.ca-bundle.pem || exit 4",
     ]
 
     # Append host-side CA files plus the idempotent TLS env-var block —
@@ -966,7 +1085,11 @@ def build_and_inject_ca_bundle(
     if outcome.exit_code != 0:
         failure_notes = {
             3: "could not truncate /sandbox/.ca-bundle.pem (read-only mount or unwritable sandbox?)",
-            4: "the rebuilt bundle is empty — no certificate source inside the sandbox was readable",
+            4: (
+                "the rebuilt bundle is empty or carries no complete PEM certificate block "
+                "(no BEGIN/END CERTIFICATE pair) — no usable certificate source inside the "
+                "sandbox was readable"
+            ),
             5: "the host-configured CA material could not be appended",
             6: "the TLS env-var block could not be written to /sandbox/.bashrc",
         }
@@ -998,7 +1121,7 @@ def build_and_inject_ca_bundle(
 #: ``_sandbox_ca_bundle_status`` for the full exit-code contract). Only
 #: these authorize the destructive platform-only rebuild in
 #: ``_pre_gate_ca_resync`` (#375 review): every other outcome — the
-#: indeterminate codes 3/5/7, unexpected codes, and probe failures — is
+#: indeterminate codes 3/5/7/8, unexpected codes, and probe failures — is
 #: unverifiable state, and unverifiable state must not strip the host CA
 #: contents the bundle may carry.
 _CA_DRIFT_EXIT_CODES = frozenset({1, 4, 6})
@@ -1011,9 +1134,21 @@ _CA_PROBE_INDETERMINATE_NOTES = {
         "drift cannot occur; the bundle's public roots were verified present)"
     ),
     5: (
-        "openssl unavailable inside the sandbox, or its verify command does not "
-        "support -no_check_time (only the public-roots check needs the flag; a stale "
-        "supervisor CA is still reported as drift)"
+        "openssl unavailable inside the sandbox, its verify command unusable "
+        "(failed the functional self-test), the sandbox clock outside the "
+        "embedded self-test certificate's 2020-01-01 to 2126-11-22 validity "
+        "window on a verify without -no_check_time, the supervisor-CA "
+        "comparison itself unverifiable (a sandbox clock outside the supervisor "
+        "CA's own validity window, or supervisor CA material openssl cannot "
+        "load), or its verify command does not support -no_check_time for the "
+        "public-roots check"
+    ),
+    8: (
+        "the sandbox clock reads outside the embedded self-test certificate's "
+        "2020-01-01 to 2126-11-22 validity window (openssl verify is functional — "
+        "the known-good pair verified once time checks were disabled), so "
+        "time-based validity could not be enforced and CA drift could not be "
+        "confirmed"
     ),
     7: "the sandbox's per-cert public-root store (/etc/ssl/certs/*.pem) is empty or unreadable",
 }
@@ -1046,12 +1181,16 @@ def _sandbox_bundle_carries_host_cas(sandbox_name: str, config: SandboxctlConfig
     carried any of it (none of the sources were configured at sandbox
     creation) must not be reported as losing it (#375 review).
     """
+    # Configured — not merely readable — sources decide the tri-state
+    # (#384): filtering configured-but-unreadable sources out through
+    # .exists() collapsed the None case into False and silently dropped
+    # the hedged removal note, so a configured source that cannot be read
+    # (missing, permissions) makes carriage unverifiable, not verifiably
+    # absent.
     ca_sources: list[Path] = []
-    if config.ca_bundle and config.ca_bundle.exists():
+    if config.ca_bundle:
         ca_sources.append(config.ca_bundle)
-    for ca_path in config.ca_paths:
-        if ca_path.exists():
-            ca_sources.append(ca_path)
+    ca_sources.extend(config.ca_paths)
     if not ca_sources:
         return False
     host_payloads: set[str] = set()
@@ -1106,7 +1245,7 @@ def _pre_gate_ca_resync(sandbox_name: str, config: SandboxctlConfig) -> FixResul
     the platform-only rebuild does not require the supervisor CA (its
     sources are tolerated with ``|| true``), so a missing supervisor CA
     no longer masks a repairable root loss. A healthy bundle (exit 0) is
-    left untouched, and so is every indeterminate state (exit 3/5/7,
+    left untouched, and so is every indeterminate state (exit 3/5/7/8,
     unexpected codes, a probe failure): the read-only report renders
     those as ``?`` (never a pass), and ``--fix`` must not act on them as
     confirmed drift either (#375 review). When drift is confirmed and

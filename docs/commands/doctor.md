@@ -248,11 +248,21 @@ Possible outcomes per sandbox:
   trusted), or missing its public roots, each with a `--fix` hint;
 - `?` — indeterminate: the sandbox has no supervisor CA to compare against
   (the public roots are still verified — only supervisor-CA freshness is
-  unverifiable), lacks `openssl` or its `verify` command does not support
-  `-no_check_time` (only the public-roots check needs the flag — the
-  supervisor-CA check runs first, so a stale supervisor CA is still
-  reported as `✗`), or has an empty/unreadable per-cert public-root store,
-  so freshness cannot be verified. The check still passes
+  unverifiable), lacks `openssl`, its `verify` subcommand is unusable — it
+  fails the probe's functional self-test of verifying a known-good
+  self-signed certificate against itself (on a `verify` without
+  `-no_check_time` this also covers a sandbox clock outside the embedded
+  self-test certificate's 2020-01-01 to 2126-11-22 validity window; when
+  the flag is supported the probe distinguishes that case and names the
+  clock in its note) — its `verify` command does not support
+  `-no_check_time` (only the public-roots check needs the flag as a hard
+  requirement — the supervisor-CA check runs first, so a stale supervisor
+  CA is still reported as `✗` unless its comparison was itself
+  unverifiable: a sandbox clock outside the supervisor CA's own validity
+  window or unreadable/corrupt supervisor CA material is `?` too, since
+  the `--fix` rebuild cannot fix either), or has an empty/unreadable
+  per-cert public-root store, so freshness cannot be verified. The check
+  still passes
   (the report is advisory) but is rendered with a distinct symbol so an
   unverifiable bundle is never mistaken for a verified-current one. An
   unreachable sandbox degrades to a note the same way.
@@ -263,11 +273,16 @@ example sandboxes created before the provider-attachment-record feature)
 are still repaired when their bundle has actually drifted: a bundle that
 still verifies the live supervisor CA and the public roots is left
 untouched, and so is a bundle whose freshness could not be verified
-(indeterminate probe states — no supervisor CA, missing `openssl`,
-unreadable public-root store, an unexpected probe code, or a failed
-probe) — the pre-gate rebuild runs only on confirmed drift, so a sandbox
-the gates refuse keeps the host CA material it has carried since creation
-unless drift is established. Missing public roots is confirmed drift even
+(indeterminate probe states — no supervisor CA, missing or unusable
+`openssl` (`verify` fails its functional self-test), `verify` without
+`-no_check_time`, a sandbox clock outside the embedded self-test
+certificate's validity window, an unverifiable supervisor-CA comparison
+(a sandbox clock outside the supervisor CA's own validity window, or
+unreadable/corrupt supervisor CA material), unreadable public-root store,
+an unexpected probe code, or a failed probe) — the pre-gate rebuild runs
+only on confirmed drift,
+so a sandbox the gates refuse keeps the host CA material it has carried
+since creation unless drift is established. Missing public roots is confirmed drift even
 when the supervisor CA is absent — the public-root check runs
 independently of the supervisor-CA presence, and the rebuild does not
 require the supervisor CA. Least-privilege ordering: when drift forces a
@@ -277,10 +292,14 @@ host-configured `ca_bundle` / `ca_paths` contents and the
 `/sandbox/.bashrc` TLS env-var block are only injected after the gates
 pass — and a drift repair that removed previously-present host CA
 territory says so in its result (checked against the pre-rebuild bundle,
-so a bundle that verifiably carried none of the host-configured material — for
-example because `ca_paths` was configured after sandbox creation — is not
-reported as losing it; a bundle that carried *any* of it, even an older
-subset of a since-grown host CA set, is). The re-sync sources public
+so a bundle that verifiably carried none of the host-configured material —
+for example because `ca_paths` was configured after sandbox creation — is
+not reported as losing it; a bundle that carried *any* of it, even an
+older subset of a since-grown host CA set, is; and when carriage cannot
+be established either way — for example a configured `ca_bundle` /
+`ca_paths` source that has since become unreadable — the result says so
+with a hedged note instead of claiming the material was verifiably
+absent). The re-sync sources public
 roots from the per-cert stores (`/etc/ssl/certs/*.pem`,
 `/usr/share/ca-certificates/mozilla/*.crt`) as well as
 `/etc/ssl/certs/ca-certificates.crt`, because the supervisor may have

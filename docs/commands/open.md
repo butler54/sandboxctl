@@ -74,7 +74,11 @@ sandboxctl open NAME [--new] [--shell | --code-only | --claude-only | --pi-only 
   type` — the capability variables (`COLORTERM`, `TERM_PROGRAM`,
   `TERM_PROGRAM_VERSION`) are still forwarded, since they carry no
   terminfo dependency. To have an exotic host `TERM` forwarded, install
-  its terminfo entry in the sandbox image.
+  its terminfo entry in the sandbox image — and make sure the `infocmp`
+  utility itself (e.g. the `ncurses-tools` / `ncurses-bin` package) is
+  present in the sandbox too: the probe runs `infocmp` inside the sandbox,
+  so an image with the terminfo entry but no `infocmp` binary still keeps
+  the default `TERM`.
 
 ## OpenCode server mode (`--opencode-server`)
 

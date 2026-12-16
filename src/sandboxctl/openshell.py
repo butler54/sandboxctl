@@ -436,10 +436,10 @@ def _sandbox_exec_env_flag_supported() -> bool:
     return _sandbox_exec_env_support
 
 
-#: Cached terminfo probe results (#382), keyed by (gateway, sandbox name,
-#: TERM value). Module-level so one process probes each (sandbox, TERM) pair
-#: at most once, however many launches run — the same pattern as
-#: :data:`_sandbox_exec_env_support` above.
+#: Cached terminfo probe results (#382), keyed by (resolved gateway,
+#: sandbox name, TERM value). Module-level so one process probes each
+#: (gateway, sandbox, TERM) triple at most once, however many launches run
+#: — the same pattern as :data:`_sandbox_exec_env_support` above.
 _terminfo_probe_cache: dict[tuple[str | None, str, str], bool] = {}
 
 #: Bound for the terminfo probe exec so a hung gateway cannot hang a launch.
@@ -449,8 +449,10 @@ _TERMINFO_PROBE_TIMEOUT_SECONDS = 10
 def _probe_sandbox_terminfo(name: str, term: str, *, gateway: str | None = None) -> bool:
     """Probe whether the sandbox carries a terminfo entry for ``term`` (#382).
 
-    Runs ``infocmp <term>`` as a non-interactive sandbox exec (no ``--env``,
-    no ``--tty``): exit code 0 means the entry exists, anything else —
+    ``gateway`` is the target gateway already resolved by
+    :func:`_target_gateway`, not the raw caller argument. Runs
+    ``infocmp <term>`` as a non-interactive sandbox exec (no ``--env``, no
+    ``--tty``): exit code 0 means the entry exists, anything else —
     missing entry, missing ``infocmp``, sandbox error, timeout — counts as
     "no entry", the fail-safe direction. Like
     :func:`_probe_sandbox_exec_env_flag`, the probe must never break the
@@ -462,7 +464,7 @@ def _probe_sandbox_terminfo(name: str, term: str, *, gateway: str | None = None)
             check=False,
             capture=True,
             timeout=_TERMINFO_PROBE_TIMEOUT_SECONDS,
-            env=_cli_env(_target_gateway(name, gateway)),
+            env=_cli_env(gateway),
         )
     except Exception:  # noqa: BLE001 — any probe failure means "no entry"
         return False
@@ -474,11 +476,21 @@ def _sandbox_terminfo_available(name: str, term: str, *, gateway: str | None = N
 
     Probes at most once per process per (gateway, sandbox, TERM) and caches
     the answer, so the extra sandbox exec costs nothing on repeat launches.
+    The cache key carries the gateway as actually resolved by
+    :func:`_target_gateway` — not the raw caller argument — so two calls
+    resolving to different gateways never share a stale entry, and two
+    calls resolving to the same gateway never duplicate the probe. A
+    gateway-resolution failure counts as "no entry" (fail-safe, not cached):
+    the probe must never break the launch it guards.
     """
-    key = (gateway, name, term)
+    try:
+        resolved_gateway = _target_gateway(name, gateway)
+    except Exception:  # noqa: BLE001 — resolution failure means "no entry"
+        return False
+    key = (resolved_gateway, name, term)
     cached = _terminfo_probe_cache.get(key)
     if cached is None:
-        cached = _probe_sandbox_terminfo(name, term, gateway=gateway)
+        cached = _probe_sandbox_terminfo(name, term, gateway=resolved_gateway)
         _terminfo_probe_cache[key] = cached
     return cached
 

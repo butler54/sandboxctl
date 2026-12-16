@@ -532,6 +532,58 @@ class TestSandboxExecTerminfoProbe:
             assert _sandbox_terminfo_available("two", "xterm-ghostty") is True
         assert mock_run.call_count == 2
 
+    def test_probe_cache_is_scoped_per_gateway(self) -> None:
+        """Explicit gateways may serve the same-named sandbox with different
+        terminfo databases — same shape as the per-sandbox scope."""
+        with patch(
+            "sandboxctl.openshell.subprocess.run",
+            side_effect=[MagicMock(returncode=1), MagicMock(returncode=0)],
+        ) as mock_run:
+            assert _sandbox_terminfo_available("test", "xterm-ghostty", gateway="gw-one") is False
+            assert _sandbox_terminfo_available("test", "xterm-ghostty", gateway="gw-two") is True
+        assert mock_run.call_count == 2
+
+    def test_probe_cache_key_uses_resolved_gateway(self) -> None:
+        """The cache key must carry the gateway actually resolved, not the raw
+        caller argument: two gateway=None calls resolving to different
+        gateways must not share a cache entry, and a later call resolving to
+        an already-probed gateway must reuse the cached answer instead of
+        probing again."""
+        with (
+            patch("sandboxctl.config.load_config", return_value=MagicMock()),
+            patch(
+                "sandboxctl.gateways.resolve_gateway_for_sandbox",
+                side_effect=["gw-a", "gw-b", "gw-a"],
+            ),
+            patch(
+                "sandboxctl.openshell.subprocess.run",
+                side_effect=[MagicMock(returncode=1), MagicMock(returncode=0)],
+            ) as mock_run,
+        ):
+            assert _sandbox_terminfo_available("test", "xterm-ghostty") is False
+            assert _sandbox_terminfo_available("test", "xterm-ghostty") is True
+            assert _sandbox_terminfo_available("test", "xterm-ghostty") is False
+        assert mock_run.call_count == 2
+
+    def test_probe_false_when_gateway_resolution_fails(self) -> None:
+        """A gateway-resolution failure counts as \"no entry\" instead of
+        breaking the launch the probe guards — and probes nothing."""
+        with patch("sandboxctl.config.load_config", side_effect=RuntimeError("unreadable config")):
+            with patch("sandboxctl.openshell.subprocess.run") as mock_run:
+                assert _sandbox_terminfo_available("test", "xterm-ghostty") is False
+        mock_run.assert_not_called()
+
+    def test_probe_env_selects_non_active_gateway(self) -> None:
+        """Targeting a non-active gateway routes the probe through
+        OPENSHELL_GATEWAY (_cli_env), not the ambient active gateway."""
+        with patch.dict("os.environ", {"OPENSHELL_GATEWAY": "gw-active"}):
+            with patch(
+                "sandboxctl.openshell.subprocess.run",
+                return_value=MagicMock(returncode=0),
+            ) as mock_run:
+                assert _sandbox_terminfo_available("test", "xterm-ghostty", gateway="gw-other") is True
+        assert mock_run.call_args[1]["env"]["OPENSHELL_GATEWAY"] == "gw-other"
+
 
 class TestSandboxDelete:
     def test_delete(self) -> None:

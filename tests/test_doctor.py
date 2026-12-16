@@ -18,7 +18,7 @@ import pytest
 from typer.testing import CliRunner
 
 from sandboxctl.cli import app
-from sandboxctl.config import CustomProviderConfig, OpencodeConfig, SandboxctlConfig, load_config
+from sandboxctl.config import CustomProviderConfig, OpencodeConfig, SandboxctlConfig, TlsConfig, load_config
 from sandboxctl.doctor import (
     ALL_CHECKS,
     CABundleCheck,
@@ -32,6 +32,8 @@ from sandboxctl.doctor import (
     MCPOAuthCheck,
     RemoteMcpStatus,
     SSHKeyCheck,
+    _pre_gate_ca_resync,
+    build_and_inject_ca_bundle,
     check_host_credentials,
     check_inbound_ssh,
     check_profile_readiness,
@@ -638,13 +640,288 @@ class TestCABundleCheck:
         ca.write_text("-----BEGIN CERTIFICATE-----\n...")
         cfg = _make_config(ca_paths=[ca])
         chk = CABundleCheck()
-        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe:
+        outcome = MagicMock(exit_code=0, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome) as mock_pipe:
             result = chk.fix("mybox", cfg)
         assert result.success is True
         script = mock_pipe.call_args[0][1]
         assert "/etc/ssl/certs/ca-certificates.crt" in script
         assert "/run/openshell-supervisor-ca/material/ca.crt" in script
         assert "GH_SSL_CAINFO=/sandbox/.ca-bundle.pem" in script
+
+    def test_ca_fix_sources_public_roots_from_surviving_stores(self, tmp_path: Path) -> None:
+        """The rebuild keeps the Mozilla public roots after a rotation (#374).
+
+        The supervisor replaces /etc/ssl/certs/ca-certificates.crt inside
+        existing sandboxes with an internal-only bundle, so the rebuild must
+        source public roots from the per-cert stores it does not replace.
+        """
+        ca = tmp_path / "custom-ca.pem"
+        ca.write_text("-----BEGIN CERTIFICATE-----\n...")
+        cfg = _make_config(ca_paths=[ca])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=0, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome) as mock_pipe:
+            result = chk.fix("mybox", cfg)
+        assert result.success is True
+        script = mock_pipe.call_args[0][1]
+        assert "/etc/ssl/certs/ca-certificates.crt" in script
+        assert "/etc/ssl/certs/*.pem" in script
+        assert "/usr/share/ca-certificates/mozilla/*.crt" in script
+        assert "/run/openshell-supervisor-ca/material/ca.crt" in script
+
+    def test_ca_fix_platform_only_resync_defers_host_material(self, tmp_path: Path) -> None:
+        """include_host_cas=False omits host CA data and the .bashrc mutation."""
+        ca = tmp_path / "custom-ca.pem"
+        ca.write_text("-----BEGIN CERTIFICATE-----\n...")
+        cfg = _make_config(ca_paths=[ca])
+        outcome = MagicMock(exit_code=0, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome) as mock_pipe:
+            result = build_and_inject_ca_bundle("mybox", cfg, include_host_cas=False)
+        assert result.success is True
+        script = mock_pipe.call_args[0][1]
+        assert "/run/openshell-supervisor-ca/material/ca.crt" in script
+        # The host CA file is not base64-embedded and .bashrc is untouched.
+        assert "base64 -d" not in script
+        assert "GIT_SSL_CAINFO" not in script
+        assert ".bashrc" not in script
+
+    def test_ca_fix_reports_in_sandbox_failure(self, tmp_path: Path) -> None:
+        """A failed injection must surface, never report success (#374 review).
+
+        The rebuild script truncates the bundle first; if the sandbox cannot
+        write it (read-only mount, full disk) the result must be a failed
+        FixResult instead of a green "bundle built".
+        """
+        ca = tmp_path / "custom-ca.pem"
+        ca.write_text("-----BEGIN CERTIFICATE-----\n...")
+        cfg = _make_config(ca_paths=[ca])
+        outcome = MagicMock(exit_code=3, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
+            result = build_and_inject_ca_bundle("mybox", cfg)
+        assert result.success is False
+        assert "failed inside the sandbox" in result.details
+        assert "could not truncate" in result.details
+
+    def test_ca_fix_reports_empty_rebuild_as_failure(self, tmp_path: Path) -> None:
+        """A rebuilt bundle with no certificates is a failure, not success."""
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        outcome = MagicMock(exit_code=4, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
+            result = build_and_inject_ca_bundle("mybox", cfg, include_host_cas=False)
+        assert result.success is False
+        assert "empty" in result.details
+
+    def test_ca_fix_env_block_is_idempotent(self, tmp_path: Path) -> None:
+        """The TLS env-var block is guarded so re-running the re-sync is safe."""
+        ca = tmp_path / "custom-ca.pem"
+        ca.write_text("-----BEGIN CERTIFICATE-----\n...")
+        cfg = _make_config(ca_paths=[ca])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=0, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome) as mock_pipe:
+            first = chk.fix("mybox", cfg)
+            second = chk.fix("mybox", cfg)
+        assert first.success is True
+        assert second.success is True
+        script = mock_pipe.call_args[0][1]
+        assert "grep -q GIT_SSL_CAINFO /sandbox/.bashrc" in script
+
+    def test_check_sandbox_freshness_reports_stale_bundle(self, tmp_path: Path) -> None:
+        """A supervisor CA the bundle does not trust is reported as drift (#374)."""
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=1, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome) as mock_probe:
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        assert result.passed is False
+        assert "stale" in result.details.lower()
+        assert "supervisor CA" in result.details
+        assert result.fix_hint == "Run: sandboxctl doctor mybox --fix"
+        script = mock_probe.call_args[0][1]
+        assert "openssl verify -CAfile /sandbox/.ca-bundle.pem" in script
+        assert "/run/openshell-supervisor-ca/material/ca.crt" in script
+        # The probe also verifies public-root presence by identity (#374 follow-up).
+        assert "/etc/ssl/certs/*.pem" in script
+        assert "openssl verify -no_check_time" in script
+
+    def test_probe_script_gates_on_no_check_time_support(self) -> None:
+        """A build lacking -no_check_time must degrade to indeterminate, not drift (#375 review).
+
+        The per-cert public-root loop records any `openssl verify` failure as
+        missing roots; on a build that rejects the flag every store cert
+        would fail with 'unknown option' and fake confirmed drift (exit 6),
+        triggering the destructive platform-only rebuild. The probe therefore
+        gates on the flag before the per-cert loop and exits 5 (indeterminate)
+        when unsupported. The gate sits *after* the supervisor-CA branch:
+        that verify uses only -CAfile, so a flag-less build still confirms
+        supervisor-CA drift (exit 1) instead of degrading to exit 5.
+        """
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=5, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome) as mock_probe:
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        assert result.passed is True
+        assert result.indeterminate is True
+        assert "-no_check_time" in result.details
+        script = mock_probe.call_args[0][1]
+        assert "openssl verify -help 2>&1 | grep -q no_check_time || exit 5" in script
+        # The gate runs before the per-cert loop can record false drift.
+        assert script.index("openssl verify -help") < script.index("for f in /etc/ssl/certs/*.pem")
+        # The gate also runs after the supervisor-CA verify, which needs no
+        # flag: a flag-less build still reports a stale supervisor CA via
+        # exit 1 instead of an all-indeterminate probe.
+        assert script.index("openssl verify -help") > script.index("openssl verify -CAfile /sandbox/.ca-bundle.pem")
+
+    def test_probe_script_runs_roots_check_without_supervisor_ca(self) -> None:
+        """A missing supervisor CA must not short-circuit the public-root check (#375 review).
+
+        The #374 follow-up scenario is repairable root loss with no supervisor
+        CA present: the probe records the absence (sup_missing) instead of
+        exiting early, so the roots loop still runs and exit 6 remains a
+        confirmed-drift signal the pre-gate rebuild can act on.
+        """
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=6, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome) as mock_probe:
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        assert result.passed is False
+        assert result.fix_hint == "Run: sandboxctl doctor mybox --fix"
+        script = mock_probe.call_args[0][1]
+        # The supervisor-CA absence is recorded, never a short-circuit exit.
+        assert "[ -r /run/openshell-supervisor-ca/material/ca.crt ] || sup_missing=1" in script
+        assert "[ -r /run/openshell-supervisor-ca/material/ca.crt ] || exit 3" not in script
+        # The roots loop runs after the supervisor-CA branch, and exit 3 is
+        # reached only once the roots have verified present.
+        assert script.index("for f in /etc/ssl/certs/*.pem") < script.index("|| exit 3")
+
+    def test_check_sandbox_freshness_reports_missing_public_roots(self) -> None:
+        """A bundle without the sandbox's public roots is drift (#374 follow-up).
+
+        A re-sync that trusts a replaced /etc/ssl/certs/ca-certificates.crt
+        verifies the supervisor CA yet drops the ~120 public roots; the
+        probe must not render that state green.
+        """
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=6, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        assert result.passed is False
+        assert "public CA roots" in result.details
+        assert result.fix_hint == "Run: sandboxctl doctor mybox --fix"
+
+    def test_check_sandbox_freshness_reports_missing_bundle(self) -> None:
+        """A missing sandbox trust bundle is drift: egress TLS cannot work."""
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=4, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        assert result.passed is False
+        assert "missing" in result.details.lower()
+        assert result.fix_hint == "Run: sandboxctl doctor mybox --fix"
+
+    def test_check_sandbox_freshness_current_bundle_passes(self) -> None:
+        """A bundle trusting the live supervisor CA passes with a note."""
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=0, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        assert result.passed is True
+        assert "supervisor CA is trusted by the bundle" in result.details
+
+    def test_check_sandbox_freshness_no_supervisor_ca_is_indeterminate(self) -> None:
+        """No supervisor CA inside the sandbox is benign but unverifiable.
+
+        The public roots are still verified on this path (exit 3 is reached
+        only after the roots loop found no missing root), so the report says
+        so instead of implying the whole probe was skipped (#375 review).
+        """
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=3, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        assert result.passed is True
+        assert result.indeterminate is True
+        assert "no OpenShell supervisor CA is present" in result.details
+        assert "public roots" in result.details
+        assert "were verified present" in result.details
+
+    def test_check_sandbox_freshness_missing_openssl_is_indeterminate(self) -> None:
+        """A sandbox without usable openssl renders as indeterminate, never as a pass.
+
+        Exit 5 covers both a missing binary and a verify command that lacks
+        -no_check_time: neither may be acted on as confirmed drift (#375
+        review).
+        """
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=5, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        assert result.passed is True
+        assert result.indeterminate is True
+        assert "openssl unavailable inside the sandbox" in result.details
+        assert "-no_check_time" in result.details
+
+    def test_check_sandbox_freshness_empty_public_root_store_is_indeterminate(self) -> None:
+        """An empty/unreadable per-cert store cannot verify roots: `?`, not ✓.
+
+        A count-style control would pass vacuously here (#374 review);
+        the identity-based probe reports it as indeterminate instead.
+        """
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=7, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        assert result.passed is True
+        assert result.indeterminate is True
+        assert "per-cert public-root store" in result.details
+
+    def test_check_sandbox_freshness_unexpected_exit_code_is_indeterminate(self) -> None:
+        """An undocumented probe exit code is inconclusive, never rotation drift.
+
+        Only exit code 1 may claim the bundle is stale; anything outside the
+        documented set must not assert supervisor-CA distrust (#374 review).
+        """
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        outcome = MagicMock(exit_code=9, stdout="", stderr="")
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", return_value=outcome):
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        assert result.passed is True
+        assert result.indeterminate is True
+        assert "unexpected code 9" in result.details
+
+    def test_check_sandbox_freshness_unreachable_sandbox_stays_green(self) -> None:
+        """A probe failure must not crash the read-only doctor report."""
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        with patch(
+            "sandboxctl.doctor.osh.sandbox_exec_pipe_result",
+            side_effect=SandboxError("sandbox unreachable"),
+        ):
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        assert result.passed is True
+        assert result.indeterminate is True
+        assert "could not be probed" in result.details
+
+    def test_check_host_failure_returned_before_probe(self, tmp_path: Path) -> None:
+        """A host-side CA file failure wins; the sandbox probe never runs."""
+        missing_ca = tmp_path / "nonexistent-ca.pem"
+        cfg = _make_config(ca_paths=[missing_ca])
+        chk = CABundleCheck()
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result") as mock_probe:
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        mock_probe.assert_not_called()
+        assert result.passed is False
+        assert "Missing CA files" in result.details
 
 
 # =========================================================================
@@ -800,6 +1077,10 @@ class TestOrchestration:
             patch("sandboxctl.doctor.get_credential", return_value=None),
             patch("sandboxctl.doctor.osh.sandbox_exec_pipe"),
             patch("sandboxctl.doctor.osh.sandbox_upload"),
+            patch(
+                "sandboxctl.doctor.osh.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="", stderr=""),
+            ),
             patch("sandboxctl.doctor.list_profiles", return_value=[]),
             patch("sandboxctl.create.get_credential", return_value=None),
             patch("sandboxctl.openshell.sandbox_exec_pipe"),
@@ -828,15 +1109,454 @@ class TestOrchestration:
             patch("sandboxctl.doctor.diagnose", return_value=health_report),
             patch("sandboxctl.create.get_credential", return_value=None),
             patch("sandboxctl.openshell.sandbox_exec_pipe"),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="", stderr=""),
+            ),
             patch("sandboxctl.doctor._probe_sandbox_agent", return_value="opencode"),
         ):
             results = fix_sandbox_credentials("mybox", cfg, checks=[ok_check, fail_check])
 
-        # The two checks plus the opencode-config re-injection step.
-        assert len(results) == 3
+        # The unconditional CA-bundle re-sync (#374), the two checks, plus
+        # the opencode-config re-injection step.
+        assert len(results) == 4
+        assert results[0].name == "CA bundle"
         assert results[0].success is True
+        assert results[1].success is True
+        assert results[2].success is False
+        assert "injection error" in results[2].details
+
+    def test_fix_resyncs_ca_bundle_before_provider_gate(self, tmp_path: Path) -> None:
+        """The ambient CA re-sync runs even when the provider gate refuses (#374).
+
+        Sandboxes created before the provider-attachment-record feature always
+        fail the fail-closed provider identity gate; their trust bundle must
+        still be refreshed so gateway-inspected TLS egress keeps working —
+        and it must run exactly once, not again in the check loop. The
+        pre-gate re-sync is platform-only: host CA sources and the .bashrc
+        env-var block stay deferred while the gate refuses.
+        """
+        provider = CustomProviderConfig(
+            base_url="https://gateway.example/v1",
+            models=["m"],
+            api_key_env="GATEWAY_KEY",
+            keychain_service="sandboxctl-gateway-key",
+        )
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": provider}),
+        )
+        profile = Profile(name="mybox", agent="opencode")
+        scripts: list[str] = []
+
+        def fake_exec(_name: str, script: str) -> str:
+            scripts.append(script)
+            return "opencode"
+
+        def fake_exec_result(_name: str, script: str) -> MagicMock:
+            scripts.append(script)
+            if "openssl verify -CAfile /sandbox/.ca-bundle.pem" in script:
+                # The freshness probe sees a stale bundle: the pre-gate
+                # re-sync must run.
+                return MagicMock(exit_code=1, stdout="", stderr="")
+            return MagicMock(exit_code=0, stdout=json.dumps({"status": "absent"}), stderr="")
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="secret"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec_result),
+            patch("sandboxctl.doctor._probe_sandbox_agent", return_value="opencode"),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[CABundleCheck(), CustomProvidersCheck()])
+
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "provider identity"
         assert results[1].success is False
-        assert "injection error" in results[1].details
+        # The re-sync executed exactly once (skipped in the check loop).
+        ca_scripts = [s for s in scripts if "/etc/ssl/certs/ca-certificates.crt" in s]
+        assert len(ca_scripts) == 1
+        # The pre-gate re-sync is platform-only: no .bashrc mutation and no
+        # host CA material may reach a sandbox the gate refuses.
+        assert not any("GIT_SSL_CAINFO" in s for s in scripts)
+        assert not any("bashrc" in s for s in ca_scripts)
+        # No config publish escaped the failed gate.
+        assert not any(
+            "OPENCODE_CONFIG_CONTENT" in s and "sandboxctl-opencode-identity-probe" not in s for s in scripts
+        )
+
+    def test_fix_skips_ca_resync_when_bundle_healthy(self, tmp_path: Path) -> None:
+        """A healthy bundle is left untouched by the pre-gate re-sync (#374 review).
+
+        The platform-only rebuild truncates /sandbox/.ca-bundle.pem; for a
+        sandbox the provider gates always refuse (pre-attachment-record
+        sandboxes) that would permanently strip the host CA material carried
+        since creation while .bashrc keeps pointing the TLS env vars at the
+        bundle. A bundle that verifies the live supervisor CA and the
+        public roots must therefore not be rebuilt.
+        """
+        provider = CustomProviderConfig(
+            base_url="https://gateway.example/v1",
+            models=["m"],
+            api_key_env="GATEWAY_KEY",
+            keychain_service="sandboxctl-gateway-key",
+        )
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": provider}),
+        )
+        profile = Profile(name="mybox", agent="opencode")
+        scripts: list[str] = []
+
+        def fake_exec(_name: str, script: str) -> str:
+            scripts.append(script)
+            return "opencode"
+
+        def fake_exec_result(_name: str, script: str) -> MagicMock:
+            scripts.append(script)
+            return MagicMock(exit_code=0, stdout=json.dumps({"status": "absent"}), stderr="")
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="secret"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec_result),
+            patch("sandboxctl.doctor._probe_sandbox_agent", return_value="opencode"),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[CABundleCheck(), CustomProvidersCheck()])
+
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert "left untouched" in results[0].details
+        # No rebuild ran: only the read-only probe touched the bundle.
+        assert not any("/etc/ssl/certs/ca-certificates.crt" in s for s in scripts)
+        assert not any("ca-bundle.pem" in s and "openssl verify" not in s for s in scripts)
+
+    def test_fix_pre_gate_resync_reports_host_ca_removal(self, tmp_path: Path) -> None:
+        """When drift forces a platform-only rebuild, the removal is reported (#374 review).
+
+        Host CA sources are configured and the bundle is stale and verifiably
+        carries the host CA material, so the rebuild drops
+        previously-present host CA material; the result must say so instead
+        of implying a plain deferral.
+        """
+        provider = CustomProviderConfig(
+            base_url="https://gateway.example/v1",
+            models=["m"],
+            api_key_env="GATEWAY_KEY",
+            keychain_service="sandboxctl-gateway-key",
+        )
+        ca = tmp_path / "custom-ca.pem"
+        ca.write_text("-----BEGIN CERTIFICATE-----\naG9zdC1jYQ==\n-----END CERTIFICATE-----\n")
+        cfg = SandboxctlConfig(
+            config_dir=tmp_path,
+            opencode=OpencodeConfig(custom_providers={"gateway": provider}),
+            tls=TlsConfig(ca_paths=[ca]),
+        )
+        profile = Profile(name="mybox", agent="opencode")
+        scripts: list[str] = []
+
+        def fake_exec(_name: str, script: str) -> str:
+            scripts.append(script)
+            if script.startswith("cat /sandbox/.ca-bundle.pem"):
+                # The live bundle carries the host CA material (appended
+                # verbatim at sandbox creation).
+                return ca.read_text()
+            return "opencode"
+
+        def fake_exec_result(_name: str, script: str) -> MagicMock:
+            scripts.append(script)
+            if "openssl verify -CAfile /sandbox/.ca-bundle.pem" in script:
+                return MagicMock(exit_code=1, stdout="", stderr="")
+            return MagicMock(exit_code=0, stdout=json.dumps({"status": "absent"}), stderr="")
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="secret"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec_result),
+            patch("sandboxctl.doctor._probe_sandbox_agent", return_value="opencode"),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[CABundleCheck(), CustomProvidersCheck()])
+
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert "deferred until the provider gates pass" in results[0].details
+        assert "removed the host CA contents" in results[0].details
+
+    def test_fix_resyncs_ca_bundle_fully_after_gates_pass(self, tmp_path: Path) -> None:
+        """Once all fail-closed gates pass, the full CA re-sync runs (#374 review).
+
+        The pre-gate pass is platform-only; the post-gate rebuild must add
+        the host-configured ca_bundle/ca_paths contents and the
+        /sandbox/.bashrc TLS env-var block, and the reported CA result must
+        reflect the full injection rather than the pre-gate one.
+        """
+        ca = tmp_path / "custom-ca.pem"
+        ca.write_text("-----BEGIN CERTIFICATE-----\n...")
+        cfg = SandboxctlConfig(config_dir=tmp_path, tls=TlsConfig(ca_paths=[ca]))
+        profile = Profile(name="mybox", agent="opencode")
+        scripts: list[str] = []
+
+        def fake_exec(_name: str, script: str) -> str:
+            scripts.append(script)
+            return "opencode"
+
+        def fake_exec_result(_name: str, script: str) -> MagicMock:
+            scripts.append(script)
+            if "openssl verify -CAfile /sandbox/.ca-bundle.pem" in script:
+                # Stale bundle: the pre-gate platform-only rebuild runs.
+                return MagicMock(exit_code=1, stdout="", stderr="")
+            return MagicMock(exit_code=0, stdout=json.dumps({"status": "absent"}), stderr="")
+
+        with (
+            patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
+            patch("sandboxctl.doctor.get_credential", return_value="secret"),
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec_result),
+            patch("sandboxctl.doctor._probe_sandbox_agent", return_value="opencode"),
+            patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
+            patch("sandboxctl.profile.load_profile", return_value=profile),
+        ):
+            results = fix_sandbox_credentials("mybox", cfg, checks=[CABundleCheck()])
+
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        # The reported result reflects the final (full) injection.
+        assert "1 host CA source" in results[0].details
+        assert "env vars set" in results[0].details
+        # The rebuild ran twice: platform-only before the gates, then the
+        # full injection after they passed.
+        ca_scripts = [s for s in scripts if "/etc/ssl/certs/ca-certificates.crt" in s]
+        assert len(ca_scripts) == 2
+        pre_gate, post_gate = ca_scripts
+        assert "base64 -d" not in pre_gate
+        assert "GIT_SSL_CAINFO" not in pre_gate
+        assert "base64 -d" in post_gate
+        assert "GIT_SSL_CAINFO=/sandbox/.ca-bundle.pem" in post_gate
+
+    def test_fix_pre_gate_resync_skips_rebuild_on_indeterminate_probe(self, tmp_path: Path) -> None:
+        """Indeterminate probe states leave the bundle untouched (#375 review).
+
+        The pre-gate rebuild truncates /sandbox/.ca-bundle.pem, so it may
+        run only on confirmed drift (probe exit 1/4/6). The indeterminate
+        codes (3 = no supervisor CA, 5 = openssl unavailable, 7 = unreadable
+        per-cert store) and unexpected codes are rendered '?' by the
+        read-only report — --fix must not act on them as drift either, or a
+        gate-refused sandbox loses host CA material that may be healthy.
+        """
+        cfg = SandboxctlConfig(config_dir=tmp_path)
+        scripts: list[str] = []
+        for probe_exit in (3, 5, 7, 9):
+            scripts.clear()
+
+            def fake_exec(_name: str, script: str) -> str:
+                scripts.append(script)
+                return "opencode"
+
+            outcome = MagicMock(exit_code=probe_exit, stdout="", stderr="")
+            with (
+                patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+                patch("sandboxctl.openshell.sandbox_exec_pipe_result", return_value=outcome),
+            ):
+                result = _pre_gate_ca_resync("mybox", cfg)
+
+            assert result.success is True
+            assert "left untouched" in result.details
+            assert "could not be verified" in result.details
+            # No rebuild ran: only the read-only probe touched the sandbox.
+            assert not any("/etc/ssl/certs/ca-certificates.crt" in s for s in scripts)
+            assert not any("ca-bundle.pem" in s and "openssl verify" not in s for s in scripts)
+
+    def test_fix_pre_gate_resync_skips_rebuild_when_probe_raises(self, tmp_path: Path) -> None:
+        """A failed probe leaves the bundle untouched (#375 review).
+
+        An unreachable probe must not trigger the destructive platform-only
+        rebuild: unverifiable state must not strip the host CA contents the
+        bundle may carry.
+        """
+        cfg = SandboxctlConfig(config_dir=tmp_path)
+        scripts: list[str] = []
+
+        def fake_exec(_name: str, script: str) -> str:
+            scripts.append(script)
+            return "opencode"
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                side_effect=RuntimeError("gateway down"),
+            ),
+        ):
+            result = _pre_gate_ca_resync("mybox", cfg)
+
+        assert result.success is True
+        assert "left untouched" in result.details
+        assert "could not be verified" in result.details
+        assert not any("/etc/ssl/certs/ca-certificates.crt" in s for s in scripts)
+
+    def test_fix_pre_gate_resync_rebuilds_on_missing_roots_without_supervisor_ca(self, tmp_path: Path) -> None:
+        """Root loss is repaired even when the supervisor CA is absent (#375 review).
+
+        The #374 maintainer-follow-up scenario (supervisor replaced the
+        merged roots file) is repairable root loss, and it can occur on a
+        sandbox with no supervisor CA present: the probe runs the
+        public-root check independently of the supervisor-CA presence, so
+        exit 6 must trigger the platform-only rebuild — which tolerates a
+        missing supervisor CA — instead of being masked by the absence.
+        """
+        cfg = SandboxctlConfig(config_dir=tmp_path)
+        scripts: list[str] = []
+
+        def fake_exec(_name: str, script: str) -> str:
+            scripts.append(script)
+            return "opencode"
+
+        def fake_exec_result(_name: str, script: str) -> MagicMock:
+            scripts.append(script)
+            if "openssl verify -CAfile /sandbox/.ca-bundle.pem" in script:
+                # Confirmed drift (missing public roots) even though the
+                # supervisor CA is absent: the rebuild must still run.
+                return MagicMock(exit_code=6, stdout="", stderr="")
+            return MagicMock(exit_code=0, stdout="", stderr="")
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec_result),
+        ):
+            result = _pre_gate_ca_resync("mybox", cfg)
+
+        assert result.success is True
+        assert "deferred until the provider gates pass" in result.details
+        # The roots-driven rebuild ran despite the missing supervisor CA.
+        assert any("/etc/ssl/certs/ca-certificates.crt" in s for s in scripts)
+
+    def test_fix_pre_gate_resync_no_removal_note_when_bundle_lacks_host_cas(self, tmp_path: Path) -> None:
+        """No removal is claimed when the bundle never carried the host CAs (#375 review).
+
+        ca_paths configured after sandbox creation never reached the
+        bundle; the drift repair must not report a removal that never
+        happened, nor direct the user to "recover" material that was never
+        installed.
+        """
+        ca = tmp_path / "custom-ca.pem"
+        ca.write_text("-----BEGIN CERTIFICATE-----\naG9zdC1jYQ==\n-----END CERTIFICATE-----\n")
+        cfg = SandboxctlConfig(config_dir=tmp_path, tls=TlsConfig(ca_paths=[ca]))
+        scripts: list[str] = []
+
+        def fake_exec(_name: str, script: str) -> str:
+            scripts.append(script)
+            if script.startswith("cat /sandbox/.ca-bundle.pem"):
+                # The live bundle carries a platform root only — the host
+                # CA was configured after sandbox creation.
+                return "-----BEGIN CERTIFICATE-----\ncGxhdGZvcm0=\n-----END CERTIFICATE-----\n"
+            return "opencode"
+
+        def fake_exec_result(_name: str, script: str) -> MagicMock:
+            scripts.append(script)
+            if "openssl verify -CAfile /sandbox/.ca-bundle.pem" in script:
+                # Confirmed drift (stale supervisor CA): the rebuild runs.
+                return MagicMock(exit_code=1, stdout="", stderr="")
+            return MagicMock(exit_code=0, stdout="", stderr="")
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec_result),
+        ):
+            result = _pre_gate_ca_resync("mybox", cfg)
+
+        assert result.success is True
+        # The rebuild ran (platform-only) but no removal is claimed.
+        assert any("/etc/ssl/certs/ca-certificates.crt" in s for s in scripts)
+        assert "deferred until the provider gates pass" in result.details
+        assert "removed the host CA contents" not in result.details
+        assert "recreate the sandbox" not in result.details
+
+    def test_fix_pre_gate_resync_reports_removal_when_bundle_carries_subset_of_grown_host_cas(
+        self, tmp_path: Path
+    ) -> None:
+        """A grown host CA set does not suppress the removal note (#375 review).
+
+        The bundle carries the host material from sandbox creation, but a
+        new ca_paths entry was configured afterwards: an all-or-nothing
+        containment check would report False and suppress the removal note
+        even though the rebuild demonstrably strips previously-present
+        material. The check must trigger on any intersection.
+        """
+        old_ca = tmp_path / "old-ca.pem"
+        old_ca.write_text("-----BEGIN CERTIFICATE-----\nb2xkLWhvc3QtY2E=\n-----END CERTIFICATE-----\n")
+        new_ca = tmp_path / "new-ca.pem"
+        new_ca.write_text("-----BEGIN CERTIFICATE-----\nbmV3LWhvc3QtY2E=\n-----END CERTIFICATE-----\n")
+        cfg = SandboxctlConfig(config_dir=tmp_path, tls=TlsConfig(ca_paths=[old_ca, new_ca]))
+        scripts: list[str] = []
+
+        def fake_exec(_name: str, script: str) -> str:
+            scripts.append(script)
+            if script.startswith("cat /sandbox/.ca-bundle.pem"):
+                # The live bundle carries only the older host CA (appended
+                # verbatim at sandbox creation); new-ca.pem was configured
+                # afterwards.
+                return old_ca.read_text()
+            return "opencode"
+
+        def fake_exec_result(_name: str, script: str) -> MagicMock:
+            scripts.append(script)
+            if "openssl verify -CAfile /sandbox/.ca-bundle.pem" in script:
+                # Confirmed drift (stale supervisor CA): the rebuild runs.
+                return MagicMock(exit_code=1, stdout="", stderr="")
+            return MagicMock(exit_code=0, stdout="", stderr="")
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec_result),
+        ):
+            result = _pre_gate_ca_resync("mybox", cfg)
+
+        assert result.success is True
+        assert any("/etc/ssl/certs/ca-certificates.crt" in s for s in scripts)
+        # The rebuild strips previously-present host CA material: the
+        # removal note must still be emitted.
+        assert "removed the host CA contents" in result.details
+
+    def test_fix_pre_gate_resync_hedged_removal_note_when_host_material_unverifiable(self, tmp_path: Path) -> None:
+        """An unverifiable pre-rebuild bundle gets a hedged note, not a claim (#375 review).
+
+        The host CA material holds no parseable PEM certificate block, so
+        whether the bundle carried it cannot be established; the result must
+        hedge instead of asserting a removal.
+        """
+        ca = tmp_path / "custom-ca.pem"
+        ca.write_text("not-a-pem-certificate\n")
+        cfg = SandboxctlConfig(config_dir=tmp_path, tls=TlsConfig(ca_paths=[ca]))
+
+        def fake_exec(_name: str, script: str) -> str:
+            return "opencode"
+
+        def fake_exec_result(_name: str, script: str) -> MagicMock:
+            if "openssl verify -CAfile /sandbox/.ca-bundle.pem" in script:
+                # Confirmed drift (stale supervisor CA): the rebuild runs.
+                return MagicMock(exit_code=1, stdout="", stderr="")
+            return MagicMock(exit_code=0, stdout="", stderr="")
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec_result),
+        ):
+            result = _pre_gate_ca_resync("mybox", cfg)
+
+        assert result.success is True
+        assert "could not be verified" in result.details
+        assert "if it did, they were removed" in result.details
+        assert "removed the host CA contents" not in result.details
 
     def _capture_reinjected_patch(self, tmp_dir: Path, sandbox: str) -> tuple[dict | None, list[str], list[FixResult]]:
         """Run the real re-injection path and decode the injected patch.
@@ -1211,10 +1931,16 @@ class TestProviderCredentialReconcile:
 
         check.fix.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT" in script for script in scripts)
-        assert not any("BETA_KEY" in script or "bashrc" in script for script in scripts)
-        assert len(results) == 1
-        assert results[0].name == "Custom providers"
-        assert results[0].success is False
+        # The pre-gate CA re-sync (#374) is platform-only: it must not write
+        # the TLS env-var block or any other host material to .bashrc when
+        # the gate refuses, and no provider credential script may appear.
+        assert not any("GIT_SSL_CAINFO" in s for s in scripts)
+        assert not any("BETA_KEY" in s or "bashrc" in s for s in scripts)
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "Custom providers"
+        assert results[1].success is False
 
     def test_partial_injection_aborts_before_config_push_and_revocation(self, tmp_path: Path) -> None:
         """A failed provider injection must not push config or revoke old keys."""
@@ -1313,16 +2039,26 @@ class TestProviderCredentialReconcile:
             patch("sandboxctl.doctor.diagnose", return_value=MagicMock(healthy=True)),
             patch("sandboxctl.doctor.get_credential", return_value="secret"),
             patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout=json.dumps({"status": "absent"}), stderr=""),
+            ),
             patch("sandboxctl.policy.resolve_policy_profile", return_value="mybox"),
             patch("sandboxctl.profile.load_profile", return_value=profile),
         ):
             results = fix_sandbox_credentials("mybox", cfg, checks=[CustomProvidersCheck()])
 
-        assert not any("SHARED_KEY" in script or "bashrc" in script for script in scripts)
-        assert len(results) == 1
-        assert results[0].name == "provider credential isolation"
-        assert results[0].success is False
-        assert "reused by configured providers" in results[0].details
+        # The pre-gate CA re-sync (#374) is platform-only: it must not write
+        # the TLS env-var block or any other host material to .bashrc when
+        # the gate refuses, and no provider credential script may appear.
+        assert not any("GIT_SSL_CAINFO" in s for s in scripts)
+        assert not any("SHARED_KEY" in s or "bashrc" in s for s in scripts)
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "provider credential isolation"
+        assert results[1].success is False
+        assert "reused by configured providers" in results[1].details
 
     def test_unresolved_profile_never_injects_provider_secrets(self, tmp_path: Path) -> None:
         """H2: unknown scope must not fall back to injecting every provider key."""
@@ -2890,6 +3626,58 @@ class TestInboundSsh:
         assert "Inbound SSH" in result.output
         assert "openshell-mybox.default" in result.output
 
+    def test_doctor_cli_shows_ca_bundle_staleness(self, tmp_path: Path) -> None:
+        """The read-only report flags a stale sandbox trust bundle (#374)."""
+        health_report = MagicMock(
+            healthy=True,
+            details=["Gateway: running", "Container: running"],
+            recovery_action="none",
+        )
+        with (
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
+            patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
+            patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
+            patch("sandboxctl.health.diagnose", return_value=health_report),
+            patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox.default"),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=1, stdout="", stderr=""),
+            ),
+        ):
+            result = runner.invoke(app, ["doctor", "mybox"])
+        assert result.exit_code == 0
+        assert "--- CA Bundle ---" in result.output
+        assert "mybox" in result.output
+        assert "stale" in result.output.lower()
+        assert "Run: sandboxctl doctor mybox --fix" in result.output
+
+    def test_doctor_cli_renders_indeterminate_ca_bundle_with_question_mark(self, tmp_path: Path) -> None:
+        """An unverifiable CA bundle renders as '?', never as a green check (#374)."""
+        health_report = MagicMock(
+            healthy=True,
+            details=["Gateway: running", "Container: running"],
+            recovery_action="none",
+        )
+        with (
+            patch("sandboxctl.cli.load_config", return_value=MagicMock(config_dir=tmp_path)),
+            patch("sandboxctl.doctor.check_host_credentials", return_value=self._mock_host_checks()),
+            patch("sandboxctl.doctor.check_profile_readiness", return_value={}),
+            patch("sandboxctl.health.diagnose", return_value=health_report),
+            patch("sandboxctl.health.resolve_ssh_host", return_value="openshell-mybox.default"),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=5, stdout="", stderr=""),
+            ),
+        ):
+            result = runner.invoke(app, ["doctor", "mybox"])
+        assert result.exit_code == 0
+        assert "--- CA Bundle ---" in result.output
+        ca_section = result.output.split("--- CA Bundle ---", 1)[1]
+        ca_section = ca_section.split("--- ", 1)[0] if "--- " in ca_section else ca_section
+        assert "? mybox:" in ca_section
+        assert "openssl unavailable inside the sandbox" in ca_section
+        assert "✓ mybox" not in ca_section
+
     def test_doctor_cli_fix_runs_inbound_ssh_fix(self, tmp_path: Path) -> None:
         health_report = MagicMock(healthy=True, details=[], recovery_action="none")
         with (
@@ -3399,11 +4187,13 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, scripts, upsert, refresh = self._fix(tmp_path, new, live, cfg=cfg)
 
-        assert len(results) == 1
-        assert results[0].success is False
-        assert results[0].name == "provider identity"
-        assert "changes endpoint" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].success is False
+        assert results[1].name == "provider identity"
+        assert "changes endpoint" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         # No credential upsert and no OPENCODE_CONFIG_CONTENT publish.
         upsert.assert_not_called()
         refresh.assert_not_called()
@@ -3435,10 +4225,12 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, scripts, upsert, refresh = self._fix(tmp_path, provider, live)
 
-        assert len(results) == 1
-        assert results[0].name == "provider identity"
-        assert "owned by live provider 'old-provider'" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "provider identity"
+        assert "owned by live provider 'old-provider'" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -3454,8 +4246,9 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, _, upsert, _ = self._fix(tmp_path, provider, live, cfg=cfg)
 
-        assert results[0].success is True
-        assert "SHARED_KEY" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].success is True
+        assert "SHARED_KEY" in results[1].details
         upsert.assert_called()
 
     def test_unreadable_live_identity_fails_closed(self, tmp_path: Path) -> None:
@@ -3484,10 +4277,11 @@ class TestOpenCodeProviderIdentityTransition:
         ):
             results = fix_sandbox_credentials("mybox", cfg, checks=[CustomProvidersCheck()])
 
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "unknown" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "unknown" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
 
@@ -3522,11 +4316,13 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, scripts, upsert, refresh = self._fix(tmp_path, second, live, cfg=cfg)
 
-        assert len(results) == 1
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "added second" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "added second" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -3543,10 +4339,12 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, scripts, upsert, refresh = self._fix(tmp_path, gateway, live, cfg=cfg)
 
-        assert results[0].success is False
-        assert results[0].name == "provider identity"
-        assert "added gateway" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].success is False
+        assert results[1].name == "provider identity"
+        assert "added gateway" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -3571,8 +4369,9 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, _, upsert, refresh = self._fix(tmp_path, new, live, cfg=cfg)
 
-        assert results[0].success is False
-        assert "changes endpoint" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].success is False
+        assert "changes endpoint" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
 
@@ -3602,8 +4401,9 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, _, upsert, refresh = self._fix(tmp_path, gateway, live, cfg=cfg)
 
-        assert results[0].success is False
-        assert "removed second" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].success is False
+        assert "removed second" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
 
@@ -3636,11 +4436,13 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, scripts, upsert, refresh = self._fix(tmp_path, provider, None)
 
-        assert len(results) == 1
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "no trusted creation-time" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "no trusted creation-time" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -3658,9 +4460,10 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, scripts, upsert, refresh = self._fix(tmp_path, provider, live, cfg=cfg, checks=[])
 
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "collides with the provider id generated" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "collides with the provider id generated" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -3721,9 +4524,10 @@ class TestOpenCodeProviderIdentityTransition:
             profile=profile,
         )
 
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "collides with the provider id generated" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "collides with the provider id generated" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -3736,11 +4540,13 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, scripts, upsert, refresh = self._fix(tmp_path, gateway, live, cfg=cfg)
 
-        assert len(results) == 1
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "gateway that this push would remove" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "gateway that this push would remove" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -3774,12 +4580,14 @@ class TestOpenCodeProviderIdentityTransition:
             live_scope={"enabled": None, "disabled": ["gateway"]},
         )
 
-        assert len(results) == 1
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "would remove or disable" in results[0].details
-        assert "gateway" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "would remove or disable" in results[1].details
+        assert "gateway" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -3826,12 +4634,14 @@ class TestOpenCodeProviderIdentityTransition:
             live_scope={"enabled": None, "disabled": ["gateway"]},
         )
 
-        assert len(results) == 1
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "attachment state is unknown" in results[0].details
-        assert "would remove or disable" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "attachment state is unknown" in results[1].details
+        assert "would remove or disable" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -3861,9 +4671,10 @@ class TestOpenCodeProviderIdentityTransition:
             live_scope={"enabled": None, "disabled": ["gateway"]},
         )
 
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "removed gateway" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "removed gateway" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
 
@@ -3937,12 +4748,14 @@ class TestOpenCodeProviderIdentityTransition:
             live_scope=live_scope,
         )
 
-        assert len(results) == 1
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "no trusted creation-time" in results[0].details
-        assert "Declared provider blocks and the live provider scope are not attachment evidence" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert len(results) == 2
+        assert results[0].name == "CA bundle"
+        assert results[0].success is True
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "no trusted creation-time" in results[1].details
+        assert "Declared provider blocks and the live provider scope are not attachment evidence" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         refresh.assert_not_called()
 
     def test_no_trusted_record_requires_recreation_even_with_identical_live_identity(self, tmp_path: Path) -> None:
@@ -4132,11 +4945,12 @@ class TestOpenCodeProviderIdentityTransition:
             cfg=cfg,
         )
 
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "untrusted schema" in results[0].details
-        assert "attachment state is unknown" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "untrusted schema" in results[1].details
+        assert "attachment state is unknown" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
 
@@ -4172,11 +4986,12 @@ class TestOpenCodeProviderIdentityTransition:
             cfg=cfg,
         )
 
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "attachment state is unknown" in results[0].details
-        assert "gateway that this push would remove" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "attachment state is unknown" in results[1].details
+        assert "gateway that this push would remove" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -4202,10 +5017,11 @@ class TestOpenCodeProviderIdentityTransition:
             profile=profile,
         )
 
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "baseURL/endpoint" in results[0].details
-        assert "No credentials were changed" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "baseURL/endpoint" in results[1].details
+        assert "No credentials were changed" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
         assert not any("OPENCODE_CONFIG_CONTENT=" in script for script in scripts)
@@ -4254,10 +5070,11 @@ class TestOpenCodeProviderIdentityTransition:
 
         results, _, upsert, refresh = self._fix(tmp_path, gateway, live)
 
-        assert results[0].name == "provider identity"
-        assert results[0].success is False
-        assert "no trusted creation-time" in results[0].details
-        assert "Recreate the sandbox" in results[0].details
+        assert results[0].name == "CA bundle"
+        assert results[1].name == "provider identity"
+        assert results[1].success is False
+        assert "no trusted creation-time" in results[1].details
+        assert "Recreate the sandbox" in results[1].details
         upsert.assert_not_called()
         refresh.assert_not_called()
 

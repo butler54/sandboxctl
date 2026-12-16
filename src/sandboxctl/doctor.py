@@ -77,7 +77,11 @@ class CredentialCheck(ABC):
         """Human-readable name for this check."""
 
     @abstractmethod
-    def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
+    def check(
+        self,
+        config: SandboxctlConfig,
+        profile: Profile | None = None,
+    ) -> CheckResult:
         """Validate the credential on the host side.
 
         ``profile`` (#240): when provided, checks may scope themselves to the
@@ -630,6 +634,7 @@ class CABundleCheck(CredentialCheck):
         return "CA bundle"
 
     def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
+        """Validate CA certificate files on the host side."""
         missing: list[str] = []
         if config.ca_bundle and not config.ca_bundle.exists():
             missing.append(str(config.ca_bundle))
@@ -647,17 +652,35 @@ class CABundleCheck(CredentialCheck):
         if config.ca_bundle:
             sources.append(str(config.ca_bundle))
         sources.extend(str(p) for p in config.ca_paths)
-        if not sources:
-            return CheckResult(
-                passed=True,
-                name=self.check_name,
-                details="No custom CA files configured (will use OpenShell default CAs)",
-            )
-        return CheckResult(
+        host_result = CheckResult(
             passed=True,
             name=self.check_name,
-            details=f"{len(sources)} CA source(s) present",
+            details=(
+                f"{len(sources)} CA source(s) present"
+                if sources
+                else "No custom CA files configured (will use OpenShell default CAs)"
+            ),
         )
+        return host_result
+
+    def check_sandbox_freshness(
+        self,
+        config: SandboxctlConfig,
+        sandbox_name: str,
+        profile: Profile | None = None,
+    ) -> CheckResult:
+        """Host-side validation plus the sandbox trust-freshness probe (#374).
+
+        CABundleCheck-specific entry point: the base-class ``check``
+        interface stays uniform (host-only) for every credential check.
+        Host-side validation runs first and a host failure is returned
+        unchanged; otherwise the sandbox's live trust bundle is probed so
+        staleness is visible in the read-only report.
+        """
+        host_result = self.check(config, profile)
+        if not host_result.passed:
+            return host_result
+        return _sandbox_ca_bundle_status(sandbox_name, host_result)
 
     def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
         return build_and_inject_ca_bundle(sandbox_name, config)
@@ -670,72 +693,484 @@ class CABundleCheck(CredentialCheck):
 # Shared CA bundle builder
 # ---------------------------------------------------------------------------
 
+#: Freshness probe script executed inside the sandbox (see
+#: ``_sandbox_ca_bundle_status`` for the exit-code contract).
+_CA_BUNDLE_PROBE_SCRIPT = (
+    "[ -r /sandbox/.ca-bundle.pem ] || exit 4; "
+    "command -v openssl >/dev/null 2>&1 || exit 5; "
+    # The supervisor-CA absence is recorded, not short-circuited: the
+    # public-root check below still runs so a missing supervisor CA
+    # cannot mask repairable root loss (#375 review). This verify uses
+    # only -CAfile, so it deliberately runs ahead of the -no_check_time
+    # capability gate below: a build whose verify command lacks the flag
+    # still confirms supervisor-CA drift (exit 1) instead of degrading to
+    # the all-indeterminate exit 5 (#375 review).
+    "sup_missing=0; "
+    "[ -r /run/openshell-supervisor-ca/material/ca.crt ] || sup_missing=1; "
+    'if [ "$sup_missing" -eq 0 ]; then '
+    "openssl verify -CAfile /sandbox/.ca-bundle.pem "
+    "/run/openshell-supervisor-ca/material/ca.crt >/dev/null 2>&1 || exit 1; "
+    "fi; "
+    # A build whose verify command rejects -no_check_time would fail every
+    # per-cert check below with 'unknown option' and fake confirmed drift
+    # (exit 6); degrade to the indeterminate exit 5 instead (#375 review).
+    # The gate sits after the supervisor-CA branch — exit 1 short-circuits
+    # first — so a flag-less build still reports confirmed supervisor-CA
+    # drift rather than an all-indeterminate probe.
+    "openssl verify -help 2>&1 | grep -q no_check_time || exit 5; "
+    "ls /etc/ssl/certs/*.pem >/dev/null 2>&1 || exit 7; "
+    "roots_missing=0; "
+    "for f in /etc/ssl/certs/*.pem; do "
+    'openssl x509 -in "$f" -noout >/dev/null 2>&1 || continue; '
+    'openssl verify -no_check_time -CAfile /sandbox/.ca-bundle.pem "$f" '
+    ">/dev/null 2>&1 || roots_missing=1; "
+    "done; "
+    '[ "${roots_missing:-0}" -eq 0 ] || exit 6; '
+    # Reached only with the public roots verified present; a missing
+    # supervisor CA makes supervisor-CA freshness unverifiable (exit 3).
+    '[ "$sup_missing" -eq 0 ] || exit 3'
+)
+
+
+def _sandbox_ca_bundle_status(sandbox_name: str, host_result: CheckResult) -> CheckResult:
+    """Probe a sandbox's CA bundle for supervisor-CA drift (#374).
+
+    ``/sandbox/.ca-bundle.pem`` is composed once at sandbox creation. When the
+    OpenShell supervisor CA rotates afterwards (host reboot / upgrade), the
+    sandbox keeps trusting the old generation and every gateway-inspected TLS
+    connection fails verification while the host-side check stays green. The
+    probe asks the sandbox to verify its current supervisor CA
+    (``/run/openshell-supervisor-ca/material/ca.crt``) against the bundle; a
+    verification failure means the bundle is stale. The bundle must also
+    still carry the sandbox's public roots: after a CA rotation the
+    supervisor can replace ``/etc/ssl/certs/ca-certificates.crt`` inside
+    existing sandboxes with an internal-only bundle, so a re-sync that
+    trusts only that file produces a bundle that verifies the supervisor
+    CA yet breaks every public passthrough endpoint (the #374 maintainer
+    follow-up). The probe therefore also verifies the bundle against the
+    sandbox's per-cert public-root store (``/etc/ssl/certs/*.pem``): every
+    readable certificate in the store must itself verify against the
+    bundle. This is an identity check, not a count comparison — a bundle
+    padded with unrelated certificates cannot mask a missing public root,
+    and a healthy bundle is never flagged merely because the store holds
+    extra entries (the creation-time bundle, ``create.post_launch_setup``,
+    composes the bundle from these same public-root stores, so a store
+    entry absent from ``/etc/ssl/certs/ca-certificates.crt`` — for example
+    Debian's ``ssl-cert-snakeoil.pem`` — is carried from creation and does
+    not render a freshly created sandbox stale). Entries that are not
+    parseable certificates are skipped; ``-no_check_time`` keeps
+    expired-but-present roots from producing false drift.
+
+    Probe exit codes:
+      0 — the supervisor CA is trusted and the public roots are present
+      1 — the supervisor CA does not verify (stale bundle)
+      3 — no supervisor CA file inside the sandbox, with the public roots
+          verified present (indeterminate for supervisor-CA freshness —
+          nothing to re-sync against; the host result is returned with a
+          note; the roots check still runs so a missing supervisor CA
+          cannot mask root loss)
+      4 — the bundle is missing inside the sandbox (drift; ``--fix`` rebuilds)
+      5 — openssl unavailable inside the sandbox, or — once the
+          supervisor-CA check ran (exit 1 short-circuits first) — its
+          verify command lacks ``-no_check_time`` (indeterminate: the
+          public-roots check cannot run; reported as indeterminate, never
+          as a pass)
+      6 — the bundle is missing one or more of the sandbox's public roots
+          (drift; reported and repairable even when the supervisor CA is
+          absent — the probe only short-circuits *after* the roots check)
+      7 — the per-cert public-root store is empty or unreadable inside the
+          sandbox (indeterminate: public-root presence cannot be verified;
+          reported as indeterminate, never as a pass)
+    """
+    script = _CA_BUNDLE_PROBE_SCRIPT
+    try:
+        outcome = osh.sandbox_exec_pipe_result(sandbox_name, script)
+    except Exception as exc:  # noqa: BLE001 — the probe is advisory: an
+        # unreachable sandbox (or a gateway-resolution failure) must not abort
+        # the read-only doctor report
+        logger.warning("CA bundle freshness probe failed for %r: %s", sandbox_name, exc)
+        return replace(
+            host_result,
+            indeterminate=True,
+            details=f"{host_result.details}; sandbox CA freshness could not be probed ({exc})",
+        )
+    if outcome.exit_code == 0:
+        return replace(
+            host_result,
+            details=f"{host_result.details}; sandbox supervisor CA is trusted by the bundle",
+        )
+    if outcome.exit_code == 3:
+        return replace(
+            host_result,
+            indeterminate=True,
+            details=(
+                f"{host_result.details}; no OpenShell supervisor CA is present inside the "
+                "sandbox (supervisor-CA drift cannot occur); the bundle's public roots "
+                "were verified present"
+            ),
+        )
+    if outcome.exit_code == 5:
+        return replace(
+            host_result,
+            indeterminate=True,
+            details=(
+                f"{host_result.details}; the sandbox's public-root presence could not "
+                "be verified (openssl unavailable inside the sandbox, or its verify "
+                "command does not support -no_check_time — only the public-roots check "
+                "needs the flag, so a stale supervisor CA is still reported as drift)"
+            ),
+        )
+    if outcome.exit_code == 7:
+        return replace(
+            host_result,
+            indeterminate=True,
+            details=(
+                f"{host_result.details}; the sandbox's per-cert public-root store "
+                "(/etc/ssl/certs/*.pem) is empty or unreadable, so public-root presence "
+                "could not be verified"
+            ),
+        )
+    if outcome.exit_code == 4:
+        return CheckResult(
+            passed=False,
+            name=host_result.name,
+            details="Sandbox trust bundle /sandbox/.ca-bundle.pem is missing",
+            fix_hint=f"Run: sandboxctl doctor {sandbox_name} --fix",
+        )
+    if outcome.exit_code == 6:
+        return CheckResult(
+            passed=False,
+            name=host_result.name,
+            details=(
+                "Sandbox trust bundle is missing the sandbox's public CA roots "
+                "(a certificate from the per-cert store /etc/ssl/certs/*.pem does not "
+                "verify against /sandbox/.ca-bundle.pem — likely rebuilt from a replaced "
+                "/etc/ssl/certs/ca-certificates.crt); public passthrough egress may fail"
+            ),
+            fix_hint=f"Run: sandboxctl doctor {sandbox_name} --fix",
+        )
+    if outcome.exit_code == 1:
+        return CheckResult(
+            passed=False,
+            name=host_result.name,
+            details=(
+                "Sandbox trust bundle is stale: the current OpenShell supervisor CA is not "
+                "trusted by /sandbox/.ca-bundle.pem (likely rotated after sandbox creation)"
+            ),
+            fix_hint=f"Run: sandboxctl doctor {sandbox_name} --fix",
+        )
+    return replace(
+        host_result,
+        indeterminate=True,
+        details=(
+            f"{host_result.details}; CA freshness probe exited with unexpected code "
+            f"{outcome.exit_code} — bundle drift was not established"
+        ),
+    )
+
 
 def build_and_inject_ca_bundle(
     sandbox_name: str,
     config: SandboxctlConfig,
+    *,
+    include_host_cas: bool = True,
 ) -> FixResult:
     """Build a merged CA bundle and inject it into a running sandbox.
 
     Concatenates:
-    1. OpenShell platform CAs (from /etc/openshell-tls/ inside sandbox)
-    2. config.ca_bundle (if configured)
-    3. config.ca_paths (additional CA files)
+    1. System public roots — ``/etc/ssl/certs/ca-certificates.crt`` plus the
+       per-cert stores (``/etc/ssl/certs/*.pem`` and
+       ``/usr/share/ca-certificates/mozilla/*.crt``), which the OpenShell
+       supervisor does not replace (#374 maintainer follow-up)
+    2. OpenShell platform CAs (``/run/openshell-supervisor-ca`` and
+       ``/etc/openshell-tls`` inside the sandbox)
+    3. config.ca_bundle (if configured)
+    4. config.ca_paths (additional CA files)
 
-    Then uploads to /sandbox/.ca-bundle.pem and sets environment variables.
+    Then uploads to /sandbox/.ca-bundle.pem and (unless deferred) sets the
+    TLS environment variables in /sandbox/.bashrc.
+
+    ``include_host_cas`` (#374 review): when False, the host-configured
+    ``ca_bundle``/``ca_paths`` contents and the ``/sandbox/.bashrc``
+    env-var block are omitted — used for the pre-gate re-sync in
+    ``_pre_gate_ca_resync``, so a sandbox whose provider identity or
+    attachment state is unknown/untrusted receives only platform/supervisor
+    trust material. The host CA inventory and the shell-profile mutation
+    follow once the fail-closed gates pass.
+
+    Failure reporting: the injected script propagates in-sandbox failures
+    (unwritable bundle, empty rebuild, failed host-CA append, unwritable
+    ``.bashrc``) through its exit code and this function returns a failed
+    FixResult instead of reporting success for a truncated bundle (#374
+    review). Individual missing *sources* are still tolerated (`|| true`)
+    per the original design — only a rebuilt bundle that ends up unusable
+    is a failure.
     """
-    # Preserve system public roots, then append OpenShell CAs when present.
+    # Public roots must come from the per-cert stores, not only from
+    # /etc/ssl/certs/ca-certificates.crt: after a CA rotation the OpenShell
+    # supervisor replaces that file inside existing sandboxes with an
+    # internal-only bundle, so trusting it alone drops the ~120 Mozilla
+    # public roots and breaks every public passthrough endpoint (#374
+    # maintainer follow-up). The per-cert store and the mozilla directory
+    # survive the replacement; ca-certificates.crt is still merged first
+    # for the internal roots it carries.
     script_parts = [
-        "if [ -r /etc/ssl/certs/ca-certificates.crt ]; then "
-        "cat /etc/ssl/certs/ca-certificates.crt > /sandbox/.ca-bundle.pem; "
-        "else : > /sandbox/.ca-bundle.pem; fi; "
+        ": > /sandbox/.ca-bundle.pem || exit 3; "
+        "cat /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/*.pem "
+        "/usr/share/ca-certificates/mozilla/*.crt "
+        ">> /sandbox/.ca-bundle.pem 2>/dev/null || true; "
         "cat /run/openshell-supervisor-ca/material/ca.crt "
+        "/run/openshell-supervisor-ca/material/ca-bundle.crt "
         "/etc/openshell-tls/ca-bundle.pem /etc/openshell-tls/openshell-ca.pem "
-        ">> /sandbox/.ca-bundle.pem 2>/dev/null || true",
+        ">> /sandbox/.ca-bundle.pem 2>/dev/null || true; "
+        "grep -q -- '-----BEGIN CERTIFICATE-----' /sandbox/.ca-bundle.pem || exit 4",
     ]
 
-    # Append host-side CA files
+    # Append host-side CA files plus the idempotent TLS env-var block —
+    # deferred until the provider gates pass (see include_host_cas).
     ca_sources: list[Path] = []
-    if config.ca_bundle and config.ca_bundle.exists():
-        ca_sources.append(config.ca_bundle)
-    for ca_path in config.ca_paths:
-        if ca_path.exists():
-            ca_sources.append(ca_path)
+    if include_host_cas:
+        if config.ca_bundle and config.ca_bundle.exists():
+            ca_sources.append(config.ca_bundle)
+        for ca_path in config.ca_paths:
+            if ca_path.exists():
+                ca_sources.append(ca_path)
 
-    if ca_sources:
-        # Concatenate all host CA data into a heredoc for injection
-        ca_data_parts: list[str] = []
-        for src in ca_sources:
-            try:
-                ca_data_parts.append(src.read_text())
-            except OSError:
-                continue
-        if ca_data_parts:
-            combined_ca = "\n".join(ca_data_parts)
-            encoded = base64.b64encode(combined_ca.encode()).decode()
-            script_parts.append(f"echo {encoded} | base64 -d >> /sandbox/.ca-bundle.pem")
+        if ca_sources:
+            # Concatenate all host CA data into a heredoc for injection
+            ca_data_parts: list[str] = []
+            for src in ca_sources:
+                try:
+                    ca_data_parts.append(src.read_text())
+                except OSError:
+                    continue
+            if ca_data_parts:
+                combined_ca = "\n".join(ca_data_parts)
+                encoded = base64.b64encode(combined_ca.encode()).decode()
+                script_parts.append(f"echo {encoded} | base64 -d >> /sandbox/.ca-bundle.pem || exit 5")
 
-    # Set TLS environment variables idempotently
-    env_block = (
-        "export GIT_SSL_CAINFO=/sandbox/.ca-bundle.pem\n"
-        "export SSL_CERT_FILE=/sandbox/.ca-bundle.pem\n"
-        "export CURL_CA_BUNDLE=/sandbox/.ca-bundle.pem\n"
-        "export REQUESTS_CA_BUNDLE=/sandbox/.ca-bundle.pem\n"
-        "export GH_SSL_CAINFO=/sandbox/.ca-bundle.pem"
-    )
-    script_parts.append(
-        f'grep -q GIT_SSL_CAINFO /sandbox/.bashrc 2>/dev/null || echo "{env_block}" >> /sandbox/.bashrc'
-    )
+        # Set TLS environment variables idempotently
+        env_block = (
+            "export GIT_SSL_CAINFO=/sandbox/.ca-bundle.pem\n"
+            "export SSL_CERT_FILE=/sandbox/.ca-bundle.pem\n"
+            "export CURL_CA_BUNDLE=/sandbox/.ca-bundle.pem\n"
+            "export REQUESTS_CA_BUNDLE=/sandbox/.ca-bundle.pem\n"
+            "export GH_SSL_CAINFO=/sandbox/.ca-bundle.pem"
+        )
+        script_parts.append(
+            f'grep -q GIT_SSL_CAINFO /sandbox/.bashrc 2>/dev/null || echo "{env_block}" >> /sandbox/.bashrc || exit 6'
+        )
 
     script = " && ".join(script_parts)
-    osh.sandbox_exec_pipe(sandbox_name, script)
+    outcome = osh.sandbox_exec_pipe_result(sandbox_name, script)
+    if outcome.exit_code != 0:
+        failure_notes = {
+            3: "could not truncate /sandbox/.ca-bundle.pem (read-only mount or unwritable sandbox?)",
+            4: "the rebuilt bundle is empty — no certificate source inside the sandbox was readable",
+            5: "the host-configured CA material could not be appended",
+            6: "the TLS env-var block could not be written to /sandbox/.bashrc",
+        }
+        note = failure_notes.get(outcome.exit_code, f"the injection script exited with code {outcome.exit_code}")
+        return FixResult(
+            success=False,
+            name="CA bundle",
+            details=f"Bundle re-sync failed inside the sandbox: {note}",
+        )
 
+    if not include_host_cas:
+        return FixResult(
+            success=True,
+            name="CA bundle",
+            details=(
+                "Bundle re-synced with system public roots + OpenShell CAs "
+                "(host CA sources and env vars deferred until the provider gates pass)"
+            ),
+        )
     source_count = len(ca_sources)
     return FixResult(
         success=True,
         name="CA bundle",
         details=f"Bundle built with OpenShell CAs + {source_count} host CA source(s), env vars set",
     )
+
+
+#: Probe exit codes that *confirm* bundle drift (see
+#: ``_sandbox_ca_bundle_status`` for the full exit-code contract). Only
+#: these authorize the destructive platform-only rebuild in
+#: ``_pre_gate_ca_resync`` (#375 review): every other outcome — the
+#: indeterminate codes 3/5/7, unexpected codes, and probe failures — is
+#: unverifiable state, and unverifiable state must not strip the host CA
+#: contents the bundle may carry.
+_CA_DRIFT_EXIT_CODES = frozenset({1, 4, 6})
+
+#: Why an indeterminate freshness probe could not verify the bundle, keyed
+#: by probe exit code. Unexpected codes get a generic note at the call site.
+_CA_PROBE_INDETERMINATE_NOTES = {
+    3: (
+        "no OpenShell supervisor CA is present inside the sandbox (supervisor-CA "
+        "drift cannot occur; the bundle's public roots were verified present)"
+    ),
+    5: (
+        "openssl unavailable inside the sandbox, or its verify command does not "
+        "support -no_check_time (only the public-roots check needs the flag; a stale "
+        "supervisor CA is still reported as drift)"
+    ),
+    7: "the sandbox's per-cert public-root store (/etc/ssl/certs/*.pem) is empty or unreadable",
+}
+
+_PEM_CERTIFICATE_BLOCK_RE = re.compile(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.DOTALL)
+
+
+def _normalized_cert_payloads(text: str) -> set[str]:
+    """Whitespace-normalized PEM certificate blocks contained in ``text``.
+
+    Stripping all whitespace makes the containment comparison robust to
+    differing base64 line-wrapping between a host CA file and the bundle.
+    """
+    return {re.sub(r"\s+", "", block) for block in _PEM_CERTIFICATE_BLOCK_RE.findall(text)}
+
+
+def _sandbox_bundle_carries_host_cas(sandbox_name: str, config: SandboxctlConfig) -> bool | None:
+    """Whether the sandbox's live bundle carries any host-configured CA material.
+
+    The host ``ca_bundle``/``ca_paths`` contents are appended to the bundle
+    verbatim at sandbox creation, so presence is an intersection comparison:
+    True when the bundle carries *any* of the host certificates (the host CA
+    set may have grown after sandbox creation — previously-present material
+    being stripped must still be reported), False when the bundle verifiably
+    carries none of it (or no host CA sources are configured), and None when
+    presence could not be established (unreadable/unparseable host material,
+    or the bundle could not be fetched from the sandbox). Used by
+    ``_pre_gate_ca_resync`` so the removal note is emitted only when the
+    pre-rebuild bundle carried host CA material — a bundle that never
+    carried any of it (none of the sources were configured at sandbox
+    creation) must not be reported as losing it (#375 review).
+    """
+    ca_sources: list[Path] = []
+    if config.ca_bundle and config.ca_bundle.exists():
+        ca_sources.append(config.ca_bundle)
+    for ca_path in config.ca_paths:
+        if ca_path.exists():
+            ca_sources.append(ca_path)
+    if not ca_sources:
+        return False
+    host_payloads: set[str] = set()
+    for src in ca_sources:
+        try:
+            host_payloads |= _normalized_cert_payloads(src.read_text())
+        except OSError:
+            return None
+    if not host_payloads:
+        # No parseable PEM certificate blocks in the host material: the
+        # intersection comparison cannot establish presence either way.
+        return None
+    try:
+        bundle_text = osh.sandbox_exec_pipe(sandbox_name, "cat /sandbox/.ca-bundle.pem 2>/dev/null")
+    except Exception:  # noqa: BLE001 — an unfetchable bundle is unknown, not
+        # verifiably free of the host material
+        logger.warning("Could not read the CA bundle of %r for the host-CA carriage check", sandbox_name)
+        return None
+    return bool(host_payloads & _normalized_cert_payloads(bundle_text))
+
+
+def _ca_resync_skipped_result(reason: str) -> FixResult:
+    """FixResult for a pre-gate CA re-sync skipped on unverifiable state (#375 review)."""
+    return FixResult(
+        success=True,
+        name="CA bundle",
+        details=(
+            f"Sandbox CA freshness could not be verified ({reason}); "
+            "/sandbox/.ca-bundle.pem was left untouched — the pre-gate re-sync "
+            "rebuilds only on confirmed drift (probe exit 1/4/6), so an "
+            "unverifiable bundle cannot lose the host CA contents it carries"
+        ),
+    )
+
+
+def _pre_gate_ca_resync(sandbox_name: str, config: SandboxctlConfig) -> FixResult:
+    """Platform-only CA re-sync ahead of the fail-closed provider gates (#374).
+
+    The platform-only rebuild truncates ``/sandbox/.ca-bundle.pem`` and
+    rebuilds it without the host-configured ``ca_bundle``/``ca_paths``
+    material, so it must not run on a bundle whose health cannot be
+    established: a sandbox the gates refuse (pre-provider-attachment-record
+    sandboxes always refuse) would otherwise permanently lose the host CA
+    contents it has carried since creation, while ``/sandbox/.bashrc`` still
+    points the TLS env vars at the bundle. Withholding *new* host material
+    from a sandbox whose trust state is unverified remains the rule;
+    stripping already-installed material is the regression the freshness
+    probe here prevents — the rebuild runs only when the probe *confirms*
+    drift (exit 1/4/6). Exit 6 (missing public roots) is confirmed drift
+    even when the supervisor CA is absent: the probe runs the public-root
+    check independently of the supervisor-CA presence (#375 review), and
+    the platform-only rebuild does not require the supervisor CA (its
+    sources are tolerated with ``|| true``), so a missing supervisor CA
+    no longer masks a repairable root loss. A healthy bundle (exit 0) is
+    left untouched, and so is every indeterminate state (exit 3/5/7,
+    unexpected codes, a probe failure): the read-only report renders
+    those as ``?`` (never a pass), and ``--fix`` must not act on them as
+    confirmed drift either (#375 review). When drift is confirmed and
+    host CA sources are configured, the removal note is emitted only when
+    the pre-rebuild bundle carried any of the host CA material (an
+    intersection check — the host CA set may have grown after sandbox
+    creation), so the result never claims a removal that never happened.
+    """
+    try:
+        outcome = osh.sandbox_exec_pipe_result(sandbox_name, _CA_BUNDLE_PROBE_SCRIPT)
+    except Exception as exc:  # noqa: BLE001 — an unreachable probe must not
+        # trigger the destructive rebuild: unverifiable state must not strip
+        # the host CA contents the bundle may carry
+        logger.warning("CA freshness probe failed for %r: %s", sandbox_name, exc)
+        return _ca_resync_skipped_result(f"the freshness probe could not run ({exc})")
+    if outcome.exit_code == 0:
+        return FixResult(
+            success=True,
+            name="CA bundle",
+            details=(
+                "Sandbox CA bundle already verifies the live supervisor CA and carries "
+                "the sandbox's public roots; left untouched (host CA sources preserved)"
+            ),
+        )
+    if outcome.exit_code not in _CA_DRIFT_EXIT_CODES:
+        note = _CA_PROBE_INDETERMINATE_NOTES.get(
+            outcome.exit_code,
+            f"the freshness probe exited with unexpected code {outcome.exit_code}",
+        )
+        return _ca_resync_skipped_result(note)
+    # Drift confirmed (exit 1/4/6): the removal note below must reflect what
+    # the pre-rebuild bundle actually carried, so the host-CA carriage check
+    # runs before the rebuild truncates the bundle.
+    carries_host_cas = _sandbox_bundle_carries_host_cas(sandbox_name, config)
+    result = build_and_inject_ca_bundle(sandbox_name, config, include_host_cas=False)
+    if not result.success:
+        return result
+    if carries_host_cas is True:
+        result = FixResult(
+            success=True,
+            name="CA bundle",
+            details=(
+                f"{result.details}; note: the platform-only rebuild removed the host CA "
+                "contents previously present in the bundle — they are restored only if "
+                "the fail-closed provider gates pass, and sandboxes created before "
+                "provider attachment recording always fail them (re-associate a profile "
+                "via `sandboxctl policy sync` or recreate the sandbox to recover the "
+                "host CAs)"
+            ),
+        )
+    elif carries_host_cas is None:
+        result = FixResult(
+            success=True,
+            name="CA bundle",
+            details=(
+                f"{result.details}; note: whether the bundle carried the host-configured "
+                "CA contents before the rebuild could not be verified — if it did, they "
+                "were removed and are restored only if the fail-closed provider gates "
+                "pass, and sandboxes created before provider attachment recording always "
+                "fail them (re-associate a profile via `sandboxctl policy sync` or "
+                "recreate the sandbox to recover the host CAs)"
+            ),
+        )
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -2436,6 +2871,30 @@ def fix_sandbox_credentials(
             )
         ]
 
+    # The CA bundle is ambient platform trust material — the sandbox's
+    # system public roots plus its live OpenShell supervisor CA and
+    # /etc/openshell-tls CAs — not a provider secret, so it is re-synced
+    # before the fail-closed provider gates below (the same category as
+    # the inbound-SSH repair in cli.py's --fix flow). Sandboxes created
+    # before the provider-attachment-record feature always fail those
+    # gates, and a supervisor CA rotation after sandbox creation leaves
+    # the bundle trusting the old generation, breaking every
+    # gateway-inspected TLS connection (#374). A healthy bundle is left
+    # untouched (see ``_pre_gate_ca_resync``): a sandbox whose provider
+    # identity/attachment state is unknown or untrusted must neither
+    # receive the host's CA inventory nor lose the host CA material it
+    # already carries; when drift forces a platform-only rebuild, the
+    # host-configured ca_bundle/ca_paths contents and the
+    # /sandbox/.bashrc env-var block stay deferred until the gates pass
+    # (the full injection runs below once they do). The result is reported
+    # first in every return path below so the re-sync is visible even when
+    # a gate then refuses the credential fixes.
+    try:
+        ca_result = _pre_gate_ca_resync(sandbox_name, config)
+    except Exception as exc:  # noqa: BLE001 — a failed re-sync must not abort
+        # the remaining credential fixes
+        ca_result = FixResult(success=False, name="CA bundle", details=f"Injection failed: {exc}")
+
     target_checks = checks if checks is not None else ALL_CHECKS
 
     # Resolve the profile the same way `open` does (#247): sandboxes
@@ -2509,11 +2968,12 @@ def fix_sandbox_credentials(
         )
     except Exception as exc:  # noqa: BLE001 — import failure must not mutate credentials
         return [
+            ca_result,
             FixResult(
                 success=False,
                 name="agent config",
                 details=f"agent config validation unavailable: {exc}",
-            )
+            ),
         ]
 
     # A provider/account credential may not alias a sandboxctl-managed env var
@@ -2524,6 +2984,7 @@ def fix_sandbox_credentials(
         _validate_provider_env_collisions(config, _effective_custom_providers(config, profile))
     except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix
         return [
+            ca_result,
             FixResult(
                 success=False,
                 name="provider credential isolation",
@@ -2531,7 +2992,7 @@ def fix_sandbox_credentials(
                     f"provider credential isolation is invalid: {exc}. No credentials were "
                     "changed; give the provider a dedicated api_key_env and retry."
                 ),
-            )
+            ),
         ]
 
     # Resolve the persisted agent identity (association/profile), using the
@@ -2542,6 +3003,7 @@ def fix_sandbox_credentials(
     agent, identity_error = _resolve_sandbox_agent(profile, probe_result, recorded_agent)
     if agent is None:
         return [
+            ca_result,
             FixResult(
                 success=False,
                 name="agent identity",
@@ -2551,7 +3013,7 @@ def fix_sandbox_credentials(
                     "(`sandboxctl policy sync <name> --profile <profile>`) or recreate it, "
                     "then retry `doctor --fix`."
                 ),
-            )
+            ),
         ]
 
     # Validate the complete pi staging plan (credential isolation, provider
@@ -2587,6 +3049,7 @@ def fix_sandbox_credentials(
             _assert_pi_auth_store_safe(sandbox_name, _pi_generated_provider_ids(config, profile))
         except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix
             return [
+                ca_result,
                 FixResult(
                     success=False,
                     name="pi config",
@@ -2594,7 +3057,7 @@ def fix_sandbox_credentials(
                         f"pi agent config plan is invalid: {exc}. "
                         "No credentials were changed; fix the pi/provider config and retry."
                     ),
-                )
+                ),
             ]
 
     # The gateway attached the sandbox's providers and egress rules at
@@ -2621,6 +3084,7 @@ def fix_sandbox_credentials(
                 _assert_opencode_live_transition_safe(sandbox_name, config, profile)
         except Exception as exc:  # noqa: BLE001 — surfaced as a failed fix
             return [
+                ca_result,
                 FixResult(
                     success=False,
                     name="provider identity",
@@ -2629,7 +3093,7 @@ def fix_sandbox_credentials(
                         "recreate the sandbox (or correct the provider configuration), then "
                         "re-run `sandboxctl doctor --fix`."
                     ),
-                )
+                ),
             ]
 
     # Validate every in-scope custom-provider credential before any check
@@ -2642,6 +3106,7 @@ def fix_sandbox_credentials(
         _keys, missing_provider_credentials = _scoped_provider_credentials(config, profile)
         if missing_provider_credentials:
             return [
+                ca_result,
                 FixResult(
                     success=False,
                     name="Custom providers",
@@ -2651,12 +3116,29 @@ def fix_sandbox_credentials(
                         "No credentials were changed and no agent config was pushed; "
                         "run: sandboxctl setup"
                     ),
-                )
+                ),
             ]
 
-    results: list[FixResult] = []
+    # All fail-closed gates passed: the sandbox's provider identity and
+    # attachment state are trusted, so the deferred portions of the CA
+    # re-sync (#374) now run — the host-configured ca_bundle/ca_paths
+    # contents and the /sandbox/.bashrc TLS env-var block. This rebuilds
+    # the bundle a second time; the result replaces the pre-gate one so
+    # the reported CA-bundle outcome reflects the final sandbox state.
+    try:
+        ca_result = build_and_inject_ca_bundle(sandbox_name, config)
+    except Exception as exc:  # noqa: BLE001 — a failed re-sync must not abort
+        # the remaining credential fixes
+        ca_result = FixResult(success=False, name="CA bundle", details=f"Injection failed: {exc}")
+
+    results: list[FixResult] = [ca_result]
     failed_checks: list[CredentialCheck] = []
     for chk in target_checks:
+        if isinstance(chk, CABundleCheck):
+            # Already re-synced above (platform components before the
+            # fail-closed provider gates, host CA sources right after
+            # them — #374); skip the duplicate injection.
+            continue
         # A provider-scoped fix with no resolved profile would read the scope
         # as "everything configured" (profile=None) and inject a broader
         # credential set than the sandbox is entitled to. Refuse instead and

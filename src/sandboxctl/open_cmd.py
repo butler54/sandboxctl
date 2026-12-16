@@ -17,7 +17,12 @@ from typing import TYPE_CHECKING
 import typer
 
 from sandboxctl import openshell as osh
-from sandboxctl.config import SandboxctlConfig, find_vscode_bin, resolve_herdr_enabled
+from sandboxctl.config import (
+    SandboxctlConfig,
+    find_vscode_bin,
+    in_herdr_pane,
+    resolve_herdr_enabled,
+)
 from sandboxctl.credentials import upsert_bashrc_export
 from sandboxctl.extensions import classify_remote_extensions, install_extensions
 from sandboxctl.health import (
@@ -742,7 +747,7 @@ def _herdr_env_activation_notice(config: SandboxctlConfig, *, echo: Callable[[st
     except OSError:
         pass
     echo(
-        "NOTE: inside a herdr pane (HERDR_ENV=1), `sandboxctl open <name>` now auto-activates "
+        "NOTE: inside a herdr pane (HERDR_ENV=1 or TERM_PROGRAM=herdr), `sandboxctl open <name>` now auto-activates "
         "herdr integration even when `[herdr] enabled` is false or unset — such opens used to "
         "stay plain. Keep a plain open with `--no-herdr`, `SANDBOXCTL_NO_HERDR`, or "
         "`SANDBOXCTL_HERDR_ENABLED=0`. This notice is shown once."
@@ -881,7 +886,7 @@ def open_sandbox(
         herdr_decision.enabled
         and herdr_decision.layout == "pane"
         and agent_mode
-        and os.environ.get("HERDR_ENV") == "1"
+        and in_herdr_pane()
         # The re-exec'd run already carries the hint: skipping the whole
         # block keeps the `_resolve_default_mode` argument lazy, so the
         # lookup happens only in the pre-re-exec run, which passes the
@@ -976,7 +981,7 @@ def open_sandbox(
     # [herdr] enabled. An in-pane single-pane open never builds anything —
     # the agent runs in the current pane (the re-exec block above already
     # set the detection hint) — so it falls through to the plain open.
-    inpane = os.environ.get("HERDR_ENV") == "1"
+    inpane = in_herdr_pane()
     if herdr_decision.enabled and is_agent_mode(mode) and not (inpane and herdr_decision.layout == "pane"):
         from sandboxctl.associations import AssociationStoreError
         from sandboxctl.herdr import HerdrError

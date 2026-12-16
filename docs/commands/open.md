@@ -217,7 +217,8 @@ resolved exactly like the default
 - **Recursion guard**: both pane commands carry `--no-herdr`, so the
   opens running inside workspace panes never re-activate integration even
   with `[herdr] enabled = true`.
-- **In-pane behavior**: herdr sets `HERDR_ENV=1` in its panes. An
+- **In-pane behavior**: herdr marks its panes with `HERDR_ENV=1` and/or
+  `TERM_PROGRAM=herdr`. An
   agent-mode `open` invoked from inside one activates herdr integration
   automatically — regardless of `[herdr] enabled` — and runs the agent
   **in the current pane**: no split, no workspace, no mapping, no focus

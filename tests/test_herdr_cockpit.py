@@ -1184,10 +1184,16 @@ class TestOpenCli:
             if written.is_file():
                 assert HERDR_AGENT_VAR not in written.read_text(), written
 
+    @pytest.mark.parametrize(
+        ("pane_signal", "pane_value"),
+        [("HERDR_ENV", "1"), ("TERM_PROGRAM", "herdr")],
+    )
     def test_herdr_env_inpane_flow_via_cli(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
+        pane_signal: str,
+        pane_value: str,
     ) -> None:
         """CLI-level in-pane single-pane open (#378): the agent runs in the
         current pane — no split, no workspace, no focus, no attach. The only
@@ -1200,7 +1206,7 @@ class TestOpenCli:
         _seed_workspace(state, "ws-9", "pane-9")
         _force_interactive(monkeypatch)
         monkeypatch.setattr(herdr_cockpit, "inpane_herdr_client", lambda *args, **kwargs: client)
-        monkeypatch.setenv("HERDR_ENV", "1")
+        monkeypatch.setenv(pane_signal, pane_value)
         order: list[str] = []
         reexec = MagicMock(side_effect=lambda name, agent: order.append("reexec"))
         monkeypatch.setattr(herdr_cockpit, "reexec_with_agent_hint", reexec)

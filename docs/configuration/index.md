@@ -388,7 +388,7 @@ check or herdr call, with this precedence (highest first):
 4. **`SANDBOXCTL_HERDR_ENABLED=0`** — an explicit env opt-out, which also
    beats the in-pane auto-detection below (a user who forced herdr off for
    their shell/profile meant it there too);
-5. **`HERDR_ENV=1`** — auto-detection inside a herdr pane (agent modes
+5. **`HERDR_ENV=1` / `TERM_PROGRAM=herdr`** — auto-detection inside a herdr pane (agent modes
    only): the open runs where herdr is already running, so integration is
    free; `[herdr] auto_in_pane = false` is the persistent opt-out for
    exactly this layer;

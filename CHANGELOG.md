@@ -2,6 +2,37 @@
 
 <!-- version list -->
 
+## v3.0.0 (2026-12-16)
+
+### Bug Fixes
+
+- **herdr**: Address fifth review round on PR #380
+  ([#380](https://github.com/butler54/sandboxctl/pull/380),
+  [`63ca005`](https://github.com/butler54/sandboxctl/commit/63ca005abc5c9fcae9acbd740b94c0c7623e2297))
+
+- **herdr**: Address fourth review round on PR #380
+  ([#380](https://github.com/butler54/sandboxctl/pull/380),
+  [`63ca005`](https://github.com/butler54/sandboxctl/commit/63ca005abc5c9fcae9acbd740b94c0c7623e2297))
+
+- **herdr**: Address review feedback on PR #380
+  ([#380](https://github.com/butler54/sandboxctl/pull/380),
+  [`63ca005`](https://github.com/butler54/sandboxctl/commit/63ca005abc5c9fcae9acbd740b94c0c7623e2297))
+
+- **herdr**: Address second review round on PR #380
+  ([#380](https://github.com/butler54/sandboxctl/pull/380),
+  [`63ca005`](https://github.com/butler54/sandboxctl/commit/63ca005abc5c9fcae9acbd740b94c0c7623e2297))
+
+- **herdr**: Address third review round on PR #380
+  ([#380](https://github.com/butler54/sandboxctl/pull/380),
+  [`63ca005`](https://github.com/butler54/sandboxctl/commit/63ca005abc5c9fcae9acbd740b94c0c7623e2297))
+
+### Features
+
+- **herdr**: Single-pane herdr presence with cockpit as opt-in
+  ([#380](https://github.com/butler54/sandboxctl/pull/380),
+  [`63ca005`](https://github.com/butler54/sandboxctl/commit/63ca005abc5c9fcae9acbd740b94c0c7623e2297))
+
+
 ## v2.13.9 (2026-12-16)
 
 ### Bug Fixes

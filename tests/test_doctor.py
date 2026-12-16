@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable
@@ -18,8 +19,16 @@ import pytest
 from typer.testing import CliRunner
 
 from sandboxctl.cli import app
-from sandboxctl.config import CustomProviderConfig, OpencodeConfig, SandboxctlConfig, TlsConfig, load_config
+from sandboxctl.config import (
+    CustomProviderConfig,
+    OpencodeConfig,
+    PathsConfig,
+    SandboxctlConfig,
+    TlsConfig,
+    load_config,
+)
 from sandboxctl.doctor import (
+    _CA_BUNDLE_PROBE_SCRIPT,
     ALL_CHECKS,
     CABundleCheck,
     CheckResult,
@@ -33,6 +42,7 @@ from sandboxctl.doctor import (
     RemoteMcpStatus,
     SSHKeyCheck,
     _pre_gate_ca_resync,
+    _sandbox_bundle_carries_host_cas,
     build_and_inject_ca_bundle,
     check_host_credentials,
     check_inbound_ssh,
@@ -103,6 +113,133 @@ def _make_config(**overrides: object) -> MagicMock:
     cfg.ca_bundle = overrides.get("ca_bundle", None)
     cfg.ca_paths = overrides.get("ca_paths", [])
     return cfg
+
+
+def _self_signed_cert(path: Path, cn: str) -> None:
+    """Write a throwaway self-signed certificate (openssl required on PATH)."""
+    key = path.with_suffix(".key")
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(key),
+            "-out",
+            str(path),
+            "-subj",
+            f"/CN={cn}",
+            "-days",
+            "3650",
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+
+def _seed_probe_sandbox(root: Path) -> Path:
+    """Seed a fake sandbox tree the localized freshness probe can run against.
+
+    The bundle, the per-cert public-root store, and the supervisor CA all
+    carry one generated self-signed certificate, so a real (or stubbed)
+    ``openssl verify`` behaves as it would inside a healthy sandbox. Returns
+    the generated CA certificate path; a drift test overwrites the
+    supervisor ``ca.crt`` with a different certificate.
+    """
+    sandbox = root / "sandbox"
+    sandbox.mkdir(parents=True)
+    certs = root / "etc/ssl/certs"
+    certs.mkdir(parents=True)
+    supervisor = root / "run/openshell-supervisor-ca/material"
+    supervisor.mkdir(parents=True)
+    ca = root / "ca.pem"
+    _self_signed_cert(ca, "sandboxctl-probe-ca")
+    (sandbox / ".ca-bundle.pem").write_text(ca.read_text())
+    (certs / "probe-root.pem").write_text(ca.read_text())
+    (supervisor / "ca.crt").write_text(ca.read_text())
+    return ca
+
+
+def _write_openssl_stub(bin_dir: Path, *, mode: str) -> None:
+    """Write a fake ``openssl`` into ``bin_dir`` for the probe self-test tests (#384).
+
+    ``broken-verify``: the verify subcommand always fails — an unusable
+    verify that must degrade the whole probe to indeterminate, never
+    confirmed drift. ``flagless-verify``: verify works but rejects
+    -no_check_time and does not advertise it in -help — supervisor-CA drift
+    must still be confirmed (exit 1) while only the per-root check degrades.
+    """
+    real = shutil.which("openssl")
+    assert real is not None, "openssl is required for the probe self-test tests"
+    if mode == "broken-verify":
+        body = (
+            "#!/bin/sh\n"
+            'if [ "$1" = "verify" ]; then echo "openssl: verify: broken" >&2; exit 1; fi\n'
+            f'exec "{real}" "$@"\n'
+        )
+    elif mode == "flagless-verify":
+        body = (
+            "#!/bin/sh\n"
+            'if [ "$1" = "verify" ]; then\n'
+            "  shift\n"
+            '  for arg in "$@"; do\n'
+            '    if [ "$arg" = "-no_check_time" ]; then echo "unknown option" >&2; exit 1; fi\n'
+            "  done\n"
+            '  if [ "$1" = "-help" ]; then echo "Usage: verify [options]"; exit 1; fi\n'
+            f'  exec "{real}" verify "$@"\n'
+            "fi\n"
+            f'exec "{real}" "$@"\n'
+        )
+    else:
+        raise ValueError(f"unknown openssl stub mode: {mode}")
+    stub = bin_dir / "openssl"
+    stub.write_text(body)
+    stub.chmod(0o755)
+
+
+def _localized_probe_exec(root: Path, stub_bin: Path | None = None) -> Callable[..., MagicMock]:
+    """Run the CA-bundle freshness probe with real bash against ``root`` (#384).
+
+    The generated probe script's absolute sandbox paths are rewritten into
+    the seeded fake sandbox so the real shell logic executes — including the
+    openssl verify self-test — with ``stub_bin`` (when given) prepended to
+    PATH to fake openssl capabilities.
+    """
+
+    def _localize(script: str) -> str:
+        # Sentinel placeholders keep the substitution idempotent: the seeded
+        # root path (under pytest's tmp dir) must not itself be re-rewritten
+        # by a later pattern — e.g. a root named ".../sandbox-root" contains
+        # the "/sandbox" prefix.
+        return (
+            script.replace("/run/openshell-supervisor-ca", "\x00RUN\x00")
+            .replace("/etc/ssl/certs", "\x00CERTS\x00")
+            .replace("/sandbox", "\x00SBX\x00")
+            .replace("\x00RUN\x00", str(root / "run/openshell-supervisor-ca"))
+            .replace("\x00CERTS\x00", str(root / "etc/ssl/certs"))
+            .replace("\x00SBX\x00", str(root / "sandbox"))
+        )
+
+    env = _isolated_env()
+    if stub_bin is not None:
+        env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+
+    def _exec(_name: str, script: str, **_kwargs: object) -> MagicMock:
+        result = subprocess.run(
+            ["bash", "-c", _localize(script)],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        outcome = MagicMock(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
+        _exec.calls.append(outcome)  # type: ignore[attr-defined]
+        return outcome
+
+    _exec.calls = []  # type: ignore[attr-defined]
+    return _exec
 
 
 # =========================================================================
@@ -923,6 +1060,200 @@ class TestCABundleCheck:
         assert result.passed is False
         assert "Missing CA files" in result.details
 
+    def test_probe_script_self_tests_verify_before_drift_checks(self) -> None:
+        """Only a self-tested-working verify may report confirmed drift (#384).
+
+        The functional self-test (verify a known-good self-signed pair) must
+        run before the supervisor-CA verify: an unusable verify failing that
+        check for non-drift reasons used to fake exit 1 (confirmed drift) and
+        authorize the destructive platform-only rebuild.
+        """
+        script = _CA_BUNDLE_PROBE_SCRIPT
+        assert 'openssl verify -CAfile "$st/c.pem"' in script
+        assert script.index('openssl verify -CAfile "$st/c.pem"') < script.index(
+            "openssl verify -CAfile /sandbox/.ca-bundle.pem"
+        )
+        # The self-test deliberately omits -no_check_time so a flag-less but
+        # otherwise working verify still passes it — and still confirms
+        # supervisor-CA drift in the check below.
+        self_test_segment = script[: script.index("sup_missing=0")]
+        assert "-no_check_time" not in self_test_segment
+
+    def test_probe_indeterminate_when_openssl_verify_unusable(self, tmp_path: Path) -> None:
+        """A broken `openssl verify` renders as indeterminate, never as drift (#384).
+
+        The sandbox's bundle is stale (the supervisor CA does not verify),
+        but its verify subcommand is broken too: every drift-deciding check
+        is unverifiable, so the probe must exit 5 (rendered '?') — never
+        exit 1 (confirmed drift), which would authorize the destructive
+        pre-gate rebuild. Runs the real generated probe script under bash
+        against a seeded fake sandbox with a stubbed openssl.
+        """
+        root = tmp_path / "sandbox-root"
+        _seed_probe_sandbox(root)
+        drifted = tmp_path / "drifted-ca.pem"
+        _self_signed_cert(drifted, "drifted-ca")
+        (root / "run/openshell-supervisor-ca/material/ca.crt").write_text(drifted.read_text())
+        bin_dir = tmp_path / "stub-bin"
+        bin_dir.mkdir()
+        _write_openssl_stub(bin_dir, mode="broken-verify")
+
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        probe_exec = _localized_probe_exec(root, bin_dir)
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", side_effect=probe_exec):
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        # The probe really exited 5 — not 1 (drift) and not 4/6 either.
+        assert probe_exec.calls[-1].exit_code == 5
+        assert result.passed is True
+        assert result.indeterminate is True
+        assert "could not be verified" in result.details
+        assert "Sandbox trust bundle is stale" not in result.details
+
+    def test_pre_gate_resync_skips_rebuild_when_openssl_verify_unusable(self, tmp_path: Path) -> None:
+        """An unusable verify must not authorize the destructive rebuild (#384).
+
+        Only confirmed drift (probe exit 1/4/6) may truncate the bundle; a
+        probe that could not run its drift checks (broken verify) leaves the
+        bundle untouched — a gate-refused sandbox may carry host CA material
+        that a mistaken platform-only rebuild would strip permanently.
+        """
+        root = tmp_path / "sandbox-root"
+        _seed_probe_sandbox(root)
+        drifted = tmp_path / "drifted-ca.pem"
+        _self_signed_cert(drifted, "drifted-ca")
+        (root / "run/openshell-supervisor-ca/material/ca.crt").write_text(drifted.read_text())
+        bin_dir = tmp_path / "stub-bin"
+        bin_dir.mkdir()
+        _write_openssl_stub(bin_dir, mode="broken-verify")
+        cfg = SandboxctlConfig(config_dir=tmp_path)
+        scripts: list[str] = []
+        probe_exec = _localized_probe_exec(root, bin_dir)
+
+        def fake_exec(_name: str, script: str) -> str:
+            scripts.append(script)
+            return "opencode"
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=probe_exec),
+        ):
+            result = _pre_gate_ca_resync("mybox", cfg)
+
+        assert probe_exec.calls[-1].exit_code == 5
+        assert result.success is True
+        assert "left untouched" in result.details
+        assert "could not be verified" in result.details
+        # No rebuild ran: only the read-only probe touched the sandbox.
+        assert not any("/etc/ssl/certs/ca-certificates.crt" in s for s in scripts)
+        assert not any("ca-bundle.pem" in s and "openssl verify" not in s for s in scripts)
+
+    def test_probe_confirms_supervisor_drift_with_flagless_working_verify(self, tmp_path: Path) -> None:
+        """A flag-less but working verify still confirms supervisor-CA drift (#384).
+
+        The self-test must distinguish an unusable verify (all-indeterminate)
+        from a working one that merely lacks -no_check_time: the latter still
+        passes the self-test and still reports the stale supervisor CA as
+        confirmed drift (exit 1); only the later per-root check degrades to
+        the indeterminate exit 5.
+        """
+        root = tmp_path / "sandbox-root"
+        _seed_probe_sandbox(root)
+        drifted = tmp_path / "drifted-ca.pem"
+        _self_signed_cert(drifted, "drifted-ca")
+        (root / "run/openshell-supervisor-ca/material/ca.crt").write_text(drifted.read_text())
+        bin_dir = tmp_path / "stub-bin"
+        bin_dir.mkdir()
+        _write_openssl_stub(bin_dir, mode="flagless-verify")
+
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        probe_exec = _localized_probe_exec(root, bin_dir)
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", side_effect=probe_exec):
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        assert probe_exec.calls[-1].exit_code == 1
+        assert result.passed is False
+        assert "Sandbox trust bundle is stale" in result.details
+        assert result.fix_hint == "Run: sandboxctl doctor mybox --fix"
+
+    def test_probe_passes_healthy_sandbox_with_real_openssl(self, tmp_path: Path) -> None:
+        """End-to-end sanity: the seeded healthy sandbox passes the real probe (#384).
+
+        Guards against the self-test breaking normal probe operation: a
+        sandbox whose bundle, public roots, and supervisor CA agree must
+        still verify green with the host's real openssl.
+        """
+        root = tmp_path / "sandbox-root"
+        _seed_probe_sandbox(root)
+
+        cfg = _make_config(ca_bundle=None, ca_paths=[])
+        chk = CABundleCheck()
+        probe_exec = _localized_probe_exec(root)
+        with patch("sandboxctl.doctor.osh.sandbox_exec_pipe_result", side_effect=probe_exec):
+            result = chk.check_sandbox_freshness(cfg, "mybox")
+        assert probe_exec.calls[-1].exit_code == 0
+        assert result.passed is True
+        assert result.indeterminate is False
+        assert "supervisor CA is trusted by the bundle" in result.details
+
+
+# =========================================================================
+# TestSandboxBundleCarriesHostCas
+# =========================================================================
+
+
+class TestSandboxBundleCarriesHostCas:
+    """Tri-state contract of the host-CA carriage check (#384).
+
+    True — the bundle carries some host CA material; False — no host CA
+    sources are configured, or the bundle verifiably carries none of the
+    configured material; None — carriage could not be established
+    (configured-but-unreadable/unparseable sources, unfetchable bundle).
+    """
+
+    def test_no_configured_sources_is_false(self, tmp_path: Path) -> None:
+        cfg = SandboxctlConfig(config_dir=tmp_path)
+        with patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_fetch:
+            assert _sandbox_bundle_carries_host_cas("mybox", cfg) is False
+        mock_fetch.assert_not_called()
+
+    def test_configured_but_missing_source_is_none(self, tmp_path: Path) -> None:
+        """A configured-but-unreadable source is unverifiable, not absent (#384).
+
+        Filtering configured sources through .exists() collapsed the None
+        case into False, silently dropping the hedged removal note when the
+        platform-only rebuild strips host CA material.
+        """
+        missing = tmp_path / "missing-ca.pem"
+        cfg = SandboxctlConfig(config_dir=tmp_path, tls=TlsConfig(ca_paths=[missing]))
+        with patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_fetch:
+            assert _sandbox_bundle_carries_host_cas("mybox", cfg) is None
+        # Carriage could not be established: the bundle is never fetched.
+        mock_fetch.assert_not_called()
+
+    def test_configured_ca_bundle_missing_is_none(self, tmp_path: Path) -> None:
+        missing = tmp_path / "missing-bundle.pem"
+        cfg = SandboxctlConfig(config_dir=tmp_path, paths=PathsConfig(ca_bundle=missing))
+        with patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_fetch:
+            assert _sandbox_bundle_carries_host_cas("mybox", cfg) is None
+        mock_fetch.assert_not_called()
+
+    def test_bundle_without_host_payloads_is_false(self, tmp_path: Path) -> None:
+        ca = tmp_path / "custom-ca.pem"
+        ca.write_text("-----BEGIN CERTIFICATE-----\naG9zdC1jYQ==\n-----END CERTIFICATE-----\n")
+        cfg = SandboxctlConfig(config_dir=tmp_path, tls=TlsConfig(ca_paths=[ca]))
+        bundle_text = "-----BEGIN CERTIFICATE-----\ncGxhdGZvcm0=\n-----END CERTIFICATE-----\n"
+        with patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=bundle_text) as mock_fetch:
+            assert _sandbox_bundle_carries_host_cas("mybox", cfg) is False
+        mock_fetch.assert_called_once()
+
+    def test_bundle_with_host_payload_is_true(self, tmp_path: Path) -> None:
+        ca = tmp_path / "custom-ca.pem"
+        ca.write_text("-----BEGIN CERTIFICATE-----\naG9zdC1jYQ==\n-----END CERTIFICATE-----\n")
+        cfg = SandboxctlConfig(config_dir=tmp_path, tls=TlsConfig(ca_paths=[ca]))
+        with patch("sandboxctl.openshell.sandbox_exec_pipe", return_value=ca.read_text()):
+            assert _sandbox_bundle_carries_host_cas("mybox", cfg) is True
+
 
 # =========================================================================
 # TestMCPOAuthCheck
@@ -1539,6 +1870,41 @@ class TestOrchestration:
         cfg = SandboxctlConfig(config_dir=tmp_path, tls=TlsConfig(ca_paths=[ca]))
 
         def fake_exec(_name: str, script: str) -> str:
+            return "opencode"
+
+        def fake_exec_result(_name: str, script: str) -> MagicMock:
+            if "openssl verify -CAfile /sandbox/.ca-bundle.pem" in script:
+                # Confirmed drift (stale supervisor CA): the rebuild runs.
+                return MagicMock(exit_code=1, stdout="", stderr="")
+            return MagicMock(exit_code=0, stdout="", stderr="")
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result", side_effect=fake_exec_result),
+        ):
+            result = _pre_gate_ca_resync("mybox", cfg)
+
+        assert result.success is True
+        assert "could not be verified" in result.details
+        assert "if it did, they were removed" in result.details
+        assert "removed the host CA contents" not in result.details
+
+    def test_fix_pre_gate_resync_hedged_note_when_configured_ca_source_missing(self, tmp_path: Path) -> None:
+        """A configured-but-missing host CA source gets the hedged note (#384).
+
+        The ca_paths entry is configured but unreadable (removed after
+        sandbox creation, say): carriage cannot be established either way,
+        so the result must hedge — before the tri-state fix, filtering the
+        source through .exists() collapsed this to False and silently
+        dropped the removal note even though the rebuild may have stripped
+        host CA material installed at creation.
+        """
+        missing = tmp_path / "removed-ca.pem"
+        cfg = SandboxctlConfig(config_dir=tmp_path, tls=TlsConfig(ca_paths=[missing]))
+
+        def fake_exec(_name: str, script: str) -> str:
+            if script.startswith("cat /sandbox/.ca-bundle.pem"):
+                raise AssertionError("the carriage check must short-circuit before fetching the bundle")
             return "opencode"
 
         def fake_exec_result(_name: str, script: str) -> MagicMock:

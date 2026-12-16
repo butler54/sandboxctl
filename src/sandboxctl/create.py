@@ -4966,18 +4966,33 @@ def post_launch_setup(
     # holds entries the merged file lacks (e.g. ssl-cert-snakeoil.pem), and a
     # creation-time composition missing ca-bundle.crt would silently drop
     # platform CAs the --fix rebuild includes (#375 review).
-    osh.sandbox_exec_pipe(
+    #
+    # Failure contract (#384): the composition honors failures like its
+    # hardened counterpart build_and_inject_ca_bundle — the truncate is
+    # guarded, the rebuilt bundle must contain parseable PEM certificate
+    # material before any success is reported, and a failure surfaces as a
+    # visible WARNING instead of a green success line. Genuinely absent
+    # optional sources (the supervisor CA material) stay tolerated but are
+    # logged. The probe form (marker echoes instead of exit codes) keeps
+    # this on sandbox_exec_pipe — unchanged for every caller that mocks it
+    # — per the 004 FR-002 chmod precedent.
+    compose_result = osh.sandbox_exec_pipe(
         name,
-        ": > /sandbox/.ca-bundle.pem; "
+        ": > /sandbox/.ca-bundle.pem || echo ca_compose_failed; "
         "cat /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/*.pem "
         "/usr/share/ca-certificates/mozilla/*.crt "
         ">> /sandbox/.ca-bundle.pem 2>/dev/null || true; "
+        "[ -r /run/openshell-supervisor-ca/material/ca.crt ] || "
+        "[ -r /run/openshell-supervisor-ca/material/ca-bundle.crt ] || "
+        "echo 'note: no OpenShell supervisor CA material present in the sandbox'; "
         "cat /run/openshell-supervisor-ca/material/ca.crt "
         "/run/openshell-supervisor-ca/material/ca-bundle.crt "
         "/etc/openshell-tls/ca-bundle.pem /etc/openshell-tls/openshell-ca.pem "
         ">> /sandbox/.ca-bundle.pem 2>/dev/null || true; "
-        'echo "CA bundle: system + OpenShell CAs"',
+        "grep -q -- '-----BEGIN CERTIFICATE-----' /sandbox/.ca-bundle.pem "
+        "|| echo ca_compose_failed",
     )
+    ca_setup_failed = isinstance(compose_result, str) and "ca_compose_failed" in compose_result
     # Append custom CAs from config
     ca_sources: list[Path] = []
     if config.ca_bundle and config.ca_bundle.exists():
@@ -4986,21 +5001,36 @@ def post_launch_setup(
     if ca_sources:
         combined = "\n".join(p.read_text() for p in ca_sources)
         encoded_ca = base64.b64encode(combined.encode()).decode()
-        osh.sandbox_exec_pipe(
+        append_result = osh.sandbox_exec_pipe(
             name,
-            f"echo {encoded_ca} | base64 -d >> /sandbox/.ca-bundle.pem; "
+            f"echo {encoded_ca} | base64 -d >> /sandbox/.ca-bundle.pem "
+            "|| echo ca_compose_failed; "
             f'echo "CA bundle: +{len(ca_sources)} custom CA(s)"',
         )
-    osh.sandbox_exec_pipe(
+        ca_setup_failed = ca_setup_failed or (isinstance(append_result, str) and "ca_compose_failed" in append_result)
+    env_result = osh.sandbox_exec_pipe(
         name,
         "grep -q GIT_SSL_CAINFO /sandbox/.bashrc 2>/dev/null || "
         'echo "export GIT_SSL_CAINFO=/sandbox/.ca-bundle.pem\n'
         "export SSL_CERT_FILE=/sandbox/.ca-bundle.pem\n"
         "export CURL_CA_BUNDLE=/sandbox/.ca-bundle.pem\n"
         "export REQUESTS_CA_BUNDLE=/sandbox/.ca-bundle.pem\n"
-        'export GH_SSL_CAINFO=/sandbox/.ca-bundle.pem" >> /sandbox/.bashrc; '
-        'echo "CA env vars: configured"',
+        'export GH_SSL_CAINFO=/sandbox/.ca-bundle.pem" >> /sandbox/.bashrc '
+        "|| echo ca_compose_failed",
     )
+    ca_setup_failed = ca_setup_failed or (isinstance(env_result, str) and "ca_compose_failed" in env_result)
+    if ca_setup_failed:
+        typer.echo(
+            f"  WARNING: CA bundle setup inside {name} failed or was incomplete "
+            "(bundle not built, empty, or env vars unwritable); TLS egress may fail "
+            f"verification — run `sandboxctl doctor {name} --fix` to re-sync"
+        )
+    else:
+        typer.echo("  CA bundle: system + OpenShell CAs")
+    if isinstance(compose_result, str):
+        for line in compose_result.splitlines():
+            if line.startswith("note: "):
+                typer.echo(f"  CA bundle: {line.removeprefix('note: ')}")
 
     if config.vertex_project_id:
         vertex_region = config.vertex_region

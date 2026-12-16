@@ -2278,6 +2278,191 @@ class TestPostLaunchSetup:
         # source is tolerated (|| true), never an empty fatal bundle.
         assert "|| true" in script
 
+    def _localized_ca_exec(self, root: Path) -> Callable[..., str]:
+        """Run CA-bundle scripts with real bash against a fake sandbox root (#384).
+
+        Non-CA scripts report a benign "ok" so the rest of
+        post_launch_setup proceeds as in the mock-based tests; scripts that
+        touch /sandbox/.ca-bundle.pem execute for real against seeded files,
+        exercising the guarded truncate, the tolerated source cats, and the
+        PEM-emptiness check.
+        """
+
+        def _exec(_name: str, script: str) -> str:
+            if "ca-bundle.pem" not in script:
+                return "ok"
+            # Sentinel placeholders keep the substitution idempotent: the
+            # seeded root path (under pytest's tmp dir) must not itself be
+            # re-rewritten by a later pattern — e.g. a root named
+            # ".../sandbox-root" contains the "/sandbox" prefix.
+            localized = (
+                script.replace("/run/openshell-supervisor-ca", "\x00RUN\x00")
+                .replace("/etc/ssl/certs", "\x00CERTS\x00")
+                .replace("/etc/openshell-tls", "\x00TLS\x00")
+                .replace("/usr/share/ca-certificates", "\x00MOZ\x00")
+                .replace("/sandbox", "\x00SBX\x00")
+                .replace("\x00RUN\x00", str(root / "run/openshell-supervisor-ca"))
+                .replace("\x00CERTS\x00", str(root / "etc/ssl/certs"))
+                .replace("\x00TLS\x00", str(root / "etc/openshell-tls"))
+                .replace("\x00MOZ\x00", str(root / "usr/share/ca-certificates"))
+                .replace("\x00SBX\x00", str(root / "sandbox"))
+            )
+            result = subprocess.run(["bash", "-c", localized], capture_output=True, text=True)
+            return result.stdout
+
+        return _exec
+
+    def test_creation_ca_composition_failure_is_visible(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A failed composition must surface, never a green success line (#384).
+
+        An injected exec failure (the composition probe reports
+        ca_compose_failed) must produce a visible WARNING — previously the
+        failures were swallowed with `2>/dev/null || true` and success was
+        echoed unconditionally.
+        """
+        config = self._make_config(tmp_path)
+        profile = Profile(name="test", mlflow=False)
+
+        def fake_exec(_name: str, script: str) -> str:
+            if "ca-certificates.crt" in script:
+                return "ca_compose_failed"
+            return "ok"
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=fake_exec),
+            patch("sandboxctl.create.get_credential", return_value=None),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        captured = capsys.readouterr()
+        assert "WARNING" in captured.out
+        assert "CA bundle" in captured.out
+        assert "CA bundle: system + OpenShell CAs" not in captured.out
+
+    def test_creation_ca_composition_empty_bundle_is_a_visible_failure(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """An empty rebuilt bundle is a failure, not a green success line (#384).
+
+        Runs the real generated composition script under bash against a
+        fake sandbox with no readable CA source: the PEM-emptiness check
+        must trip the failure marker.
+        """
+        root = tmp_path / "sandbox-root"
+        (root / "sandbox").mkdir(parents=True)
+        config = self._make_config(tmp_path)
+        profile = Profile(name="test", mlflow=False)
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=self._localized_ca_exec(root)),
+            patch("sandboxctl.create.get_credential", return_value=None),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        captured = capsys.readouterr()
+        assert "WARNING" in captured.out
+        assert "failed or was incomplete" in captured.out
+        assert "CA bundle: system + OpenShell CAs" not in captured.out
+
+    def test_creation_ca_composition_truncate_failure_is_visible(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """An unwritable bundle path is a visible failure (#384).
+
+        The truncate used to be unguarded: with /sandbox/.ca-bundle.pem
+        unwritable (here: a directory) the old script lost the existing
+        error and echoed success anyway.
+        """
+        root = tmp_path / "sandbox-root"
+        (root / "sandbox" / ".ca-bundle.pem").mkdir(parents=True)
+        certs = root / "etc/ssl/certs"
+        certs.mkdir(parents=True)
+        (certs / "root.pem").write_text("-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CERTIFICATE-----\n")
+        config = self._make_config(tmp_path)
+        profile = Profile(name="test", mlflow=False)
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=self._localized_ca_exec(root)),
+            patch("sandboxctl.create.get_credential", return_value=None),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        captured = capsys.readouterr()
+        assert "WARNING" in captured.out
+        assert "CA bundle: system + OpenShell CAs" not in captured.out
+
+    def test_creation_ca_composition_success_is_reported(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A healthy composition reports success and builds a PEM bundle (#384)."""
+        root = tmp_path / "sandbox-root"
+        (root / "sandbox").mkdir(parents=True)
+        certs = root / "etc/ssl/certs"
+        certs.mkdir(parents=True)
+        supervisor = root / "run/openshell-supervisor-ca/material"
+        supervisor.mkdir(parents=True)
+        pem = "-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CERTIFICATE-----\n"
+        (certs / "root.pem").write_text(pem)
+        (supervisor / "ca.crt").write_text(pem)
+        config = self._make_config(tmp_path)
+        profile = Profile(name="test", mlflow=False)
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=self._localized_ca_exec(root)),
+            patch("sandboxctl.create.get_credential", return_value=None),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        captured = capsys.readouterr()
+        assert "WARNING" not in captured.out
+        assert "CA bundle: system + OpenShell CAs" in captured.out
+        bundle = (root / "sandbox" / ".ca-bundle.pem").read_text()
+        assert "-----BEGIN CERTIFICATE-----" in bundle
+        # The TLS env-var block was written and points at the bundle.
+        bashrc = (root / "sandbox" / ".bashrc").read_text()
+        assert "GIT_SSL_CAINFO=" in bashrc
+        assert "ca-bundle.pem" in bashrc
+
+    def test_creation_ca_absent_supervisor_material_tolerated_but_logged(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Absent optional supervisor sources are tolerated but logged (#384).
+
+        OpenShell 0.1 no longer mounts the supervisor CA material in all
+        images; the composition must still succeed from the public roots
+        while telling the user the platform CA material was not there.
+        """
+        root = tmp_path / "sandbox-root"
+        (root / "sandbox").mkdir(parents=True)
+        certs = root / "etc/ssl/certs"
+        certs.mkdir(parents=True)
+        (certs / "root.pem").write_text("-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CERTIFICATE-----\n")
+        config = self._make_config(tmp_path)
+        profile = Profile(name="test", mlflow=False)
+
+        with (
+            patch("sandboxctl.openshell.sandbox_exec_pipe", side_effect=self._localized_ca_exec(root)),
+            patch("sandboxctl.create.get_credential", return_value=None),
+            patch("sandboxctl.create.Path.home", return_value=tmp_path / "nohome"),
+            patch("sandboxctl.context.restore_claude_context", return_value=False),
+        ):
+            post_launch_setup("mybox", profile, config)
+
+        captured = capsys.readouterr()
+        assert "WARNING" not in captured.out
+        assert "CA bundle: system + OpenShell CAs" in captured.out
+        assert "no OpenShell supervisor CA material present" in captured.out
+
     def test_gws_credentials_exported_when_gws_installed(self, tmp_path: Path) -> None:
         config = self._make_config(tmp_path)
         profile = Profile(name="test", mlflow=False)

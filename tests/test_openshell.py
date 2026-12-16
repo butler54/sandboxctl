@@ -12,6 +12,7 @@ import pytest
 
 from sandboxctl.openshell import (
     _PROVIDER_IDENTITY_LABEL,
+    TERMINAL_IDENTITY_ENV_VARS,
     ProviderIdentity,
     SandboxError,
     SshAliasAmbiguityError,
@@ -27,6 +28,7 @@ from sandboxctl.openshell import (
     sandbox_create,
     sandbox_delete,
     sandbox_exec,
+    sandbox_exec_interactive,
     sandbox_exec_pipe,
     sandbox_exec_pipe_result,
     sandbox_get,
@@ -128,6 +130,80 @@ class TestSandboxExecPipe:
             outcome = sandbox_exec_pipe_result("test", "read secret", stdin_data="hunter2\n")
             assert outcome.stdout == "200"
             assert mock_run.call_args[1]["stdin_data"] == "hunter2\n"
+
+
+class TestSandboxExecInteractive:
+    """Terminal-identity env propagation over the interactive exec path (#379).
+
+    The remote PTY hardcodes TERM=xterm-256color and strips COLORTERM and
+    TERM_PROGRAM, so TUIs in the sandbox cannot detect the host terminal and
+    fall back to plain-text output (unclickable OSC 8 links in herdr). The
+    allowlisted variables must ride the repeatable non-secret ``--env`` flag.
+    """
+
+    def test_forwards_terminal_identity_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TERM", "xterm-ghostty")
+        monkeypatch.setenv("COLORTERM", "truecolor")
+        monkeypatch.setenv("TERM_PROGRAM", "herdr")
+        monkeypatch.setenv("TERM_PROGRAM_VERSION", "1.2.3")
+        with patch("sandboxctl.openshell.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            result = sandbox_exec_interactive("test", "opencode")
+        assert result == 0
+        cmd = mock_run.call_args[0][0]
+        assert cmd[:6] == ["openshell", "sandbox", "exec", "-n", "test", "--tty"]
+        assert cmd[6:14] == [
+            "--env",
+            "TERM=xterm-ghostty",
+            "--env",
+            "COLORTERM=truecolor",
+            "--env",
+            "TERM_PROGRAM=herdr",
+            "--env",
+            "TERM_PROGRAM_VERSION=1.2.3",
+        ]
+        # The env flags belong to `sandbox exec`, so they must precede `--`.
+        assert cmd[14:] == ["--", "bash", "-lc", "opencode"]
+
+    def test_unset_vars_add_no_env_flags(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for key in TERMINAL_IDENTITY_ENV_VARS:
+            monkeypatch.delenv(key, raising=False)
+        with patch("sandboxctl.openshell.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            sandbox_exec_interactive("test", "opencode")
+        cmd = mock_run.call_args[0][0]
+        assert "--env" not in cmd
+        assert cmd == ["openshell", "sandbox", "exec", "-n", "test", "--tty", "--", "bash", "-lc", "opencode"]
+
+    def test_only_allowlisted_vars_are_forwarded(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Non-allowlisted (secret-bearing) host env must never transit --env."""
+        for key in TERMINAL_IDENTITY_ENV_VARS:
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "hunter2")
+        monkeypatch.setenv("PATH", "/usr/bin")
+        with patch("sandboxctl.openshell.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            sandbox_exec_interactive("test", "opencode")
+        cmd = mock_run.call_args[0][0]
+        assert "--env" not in cmd
+        assert "hunter2" not in cmd
+
+    def test_partial_identity_still_forwards_set_vars(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A plain terminal without TERM_PROGRAM forwards only what it sets."""
+        monkeypatch.setenv("TERM", "xterm-256color")
+        monkeypatch.delenv("COLORTERM", raising=False)
+        monkeypatch.delenv("TERM_PROGRAM", raising=False)
+        monkeypatch.delenv("TERM_PROGRAM_VERSION", raising=False)
+        with patch("sandboxctl.openshell.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            sandbox_exec_interactive("test", "opencode")
+        cmd = mock_run.call_args[0][0]
+        assert cmd[6:8] == ["--env", "TERM=xterm-256color"]
+
+    def test_returns_child_exit_code(self) -> None:
+        with patch("sandboxctl.openshell.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=3)
+            assert sandbox_exec_interactive("test", "opencode") == 3
 
 
 class TestSandboxDelete:

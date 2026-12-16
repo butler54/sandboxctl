@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import time
 import warnings
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -364,6 +364,35 @@ def _exec_outcome(
     return _dispatch(sdk_op, cli_op)
 
 
+#: Host terminal-identity variables forwarded into interactive sandbox execs
+#: (#379). The remote PTY hardcodes TERM=xterm-256color and exports neither
+#: COLORTERM nor TERM_PROGRAM, so TUIs running in the sandbox cannot detect
+#: the host terminal (herdr, ghostty, ...) and fall back to plain text —
+#: OSC 8 hyperlinks render unclickable. This is a strict allowlist: only
+#: these non-secret, terminal-capability variables are forwarded, and only
+#: when actually set in the host environment (never fabricated). Nothing
+#: else from the host env may transit ``--env``.
+TERMINAL_IDENTITY_ENV_VARS = ("TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION")
+
+
+def _terminal_identity_env_args(env: Mapping[str, str] | None = None) -> list[str]:
+    """``--env KEY=VALUE`` args carrying the host terminal identity (#379).
+
+    Forwarded only for the allowlisted variables in
+    :data:`TERMINAL_IDENTITY_ENV_VARS` and only when set to a non-empty
+    value, so a plain terminal without a TERM_PROGRAM keeps today's command
+    line byte-identical. ``env`` defaults to the process environment so
+    callers cannot accidentally forward an unfiltered mapping.
+    """
+    source = os.environ if env is None else env
+    args: list[str] = []
+    for key in TERMINAL_IDENTITY_ENV_VARS:
+        value = source.get(key)
+        if value:
+            args.extend(["--env", f"{key}={value}"])
+    return args
+
+
 def sandbox_exec_interactive(name: str, command: str, *, gateway: str | None = None) -> int:
     cmd = [
         "openshell",
@@ -372,11 +401,20 @@ def sandbox_exec_interactive(name: str, command: str, *, gateway: str | None = N
         "-n",
         name,
         "--tty",
-        "--",
-        "bash",
-        "-lc",
-        command,
     ]
+    # Terminal-identity propagation (#379): the remote PTY resets TERM and
+    # strips capability env, so TUIs inside the sandbox cannot see the host
+    # terminal. Forward the allowlisted variables via the repeatable
+    # non-secret ``--env`` flag; unset variables add nothing.
+    cmd.extend(_terminal_identity_env_args())
+    cmd.extend(
+        [
+            "--",
+            "bash",
+            "-lc",
+            command,
+        ]
+    )
     result = subprocess.run(cmd, check=False, env=_cli_env(_target_gateway(name, gateway)))
     return result.returncode
 

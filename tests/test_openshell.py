@@ -12,11 +12,13 @@ import pytest
 
 from sandboxctl.openshell import (
     _PROVIDER_IDENTITY_LABEL,
+    TERMINAL_IDENTITY_ENV_VARS,
     ProviderIdentity,
     SandboxError,
     SshAliasAmbiguityError,
     _alias_candidates,
     _atomic_write,
+    _sandbox_exec_env_flag_supported,
     _unattributable_alias,
     apply_local_ssh_config,
     ensure_ssh_keepalive,
@@ -27,6 +29,7 @@ from sandboxctl.openshell import (
     sandbox_create,
     sandbox_delete,
     sandbox_exec,
+    sandbox_exec_interactive,
     sandbox_exec_pipe,
     sandbox_exec_pipe_result,
     sandbox_get,
@@ -128,6 +131,242 @@ class TestSandboxExecPipe:
             outcome = sandbox_exec_pipe_result("test", "read secret", stdin_data="hunter2\n")
             assert outcome.stdout == "200"
             assert mock_run.call_args[1]["stdin_data"] == "hunter2\n"
+
+
+class TestSandboxExecInteractive:
+    """Terminal-identity env propagation over the interactive exec path (#379).
+
+    The remote PTY hardcodes TERM=xterm-256color and strips COLORTERM and
+    TERM_PROGRAM, so TUIs in the sandbox cannot detect the host terminal and
+    fall back to plain-text output (unclickable OSC 8 links in herdr). The
+    allowlisted variables must ride the repeatable non-secret ``--env`` flag,
+    which the external CLI's support for is probed at runtime (see
+    TestSandboxExecEnvFlagProbe) — these tests pin the probe's cached answer
+    so each exercises one behavior.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _reset_env_flag_probe_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("sandboxctl.openshell._sandbox_exec_env_support", None)
+
+    def test_forwards_terminal_identity_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("sandboxctl.openshell._sandbox_exec_env_support", True)
+        monkeypatch.setenv("TERM", "xterm-ghostty")
+        monkeypatch.setenv("COLORTERM", "truecolor")
+        monkeypatch.setenv("TERM_PROGRAM", "herdr")
+        monkeypatch.setenv("TERM_PROGRAM_VERSION", "1.2.3")
+        with patch("sandboxctl.openshell.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            result = sandbox_exec_interactive("test", "opencode")
+        assert result == 0
+        cmd = mock_run.call_args[0][0]
+        assert cmd[:6] == ["openshell", "sandbox", "exec", "-n", "test", "--tty"]
+        assert cmd[6:14] == [
+            "--env",
+            "TERM=xterm-ghostty",
+            "--env",
+            "COLORTERM=truecolor",
+            "--env",
+            "TERM_PROGRAM=herdr",
+            "--env",
+            "TERM_PROGRAM_VERSION=1.2.3",
+        ]
+        # The env flags belong to `sandbox exec`, so they must precede `--`.
+        assert cmd[14:] == ["--", "bash", "-lc", "opencode"]
+
+    def test_unset_vars_add_no_env_flags(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for key in TERMINAL_IDENTITY_ENV_VARS:
+            monkeypatch.delenv(key, raising=False)
+        with patch("sandboxctl.openshell.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            sandbox_exec_interactive("test", "opencode")
+        cmd = mock_run.call_args[0][0]
+        assert "--env" not in cmd
+        assert cmd == ["openshell", "sandbox", "exec", "-n", "test", "--tty", "--", "bash", "-lc", "opencode"]
+
+    def test_empty_string_vars_add_no_env_flags(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Empty-string values (some terminal multiplexers export TERM="") are dropped too."""
+        monkeypatch.setenv("TERM", "")
+        monkeypatch.setenv("TERM_PROGRAM", "")
+        monkeypatch.delenv("COLORTERM", raising=False)
+        monkeypatch.delenv("TERM_PROGRAM_VERSION", raising=False)
+        with patch("sandboxctl.openshell.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            sandbox_exec_interactive("test", "opencode")
+        cmd = mock_run.call_args[0][0]
+        assert "--env" not in cmd
+        assert cmd == ["openshell", "sandbox", "exec", "-n", "test", "--tty", "--", "bash", "-lc", "opencode"]
+
+    def test_value_with_equals_and_spaces_round_trips(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Upstream parses KEY=VALUE by splitting on the first '=' only, so
+        values containing '=' or whitespace must be forwarded verbatim."""
+        monkeypatch.setattr("sandboxctl.openshell._sandbox_exec_env_support", True)
+        monkeypatch.setenv("TERM", "xterm; color=256")
+        monkeypatch.delenv("COLORTERM", raising=False)
+        monkeypatch.delenv("TERM_PROGRAM", raising=False)
+        monkeypatch.delenv("TERM_PROGRAM_VERSION", raising=False)
+        with patch("sandboxctl.openshell.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            sandbox_exec_interactive("test", "opencode")
+        cmd = mock_run.call_args[0][0]
+        assert cmd[6:8] == ["--env", "TERM=xterm; color=256"]
+
+    def test_control_char_value_is_dropped_with_warning(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A newline cannot round-trip the remote KEY=VALUE parsing; the
+        variable is dropped with a warning instead of mis-setting the env."""
+        monkeypatch.setenv("TERM", "xterm\n256color")
+        monkeypatch.delenv("COLORTERM", raising=False)
+        monkeypatch.delenv("TERM_PROGRAM", raising=False)
+        monkeypatch.delenv("TERM_PROGRAM_VERSION", raising=False)
+        with pytest.warns(UserWarning, match="not forwarding TERM"):
+            with patch("sandboxctl.openshell.subprocess.run") as mock_run:
+                mock_run.return_value = MagicMock(returncode=0)
+                sandbox_exec_interactive("test", "opencode")
+        cmd = mock_run.call_args[0][0]
+        assert "--env" not in cmd
+        assert "xterm\n256color" not in cmd
+
+    def test_only_allowlisted_vars_are_forwarded(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Non-allowlisted (secret-bearing) host env must never transit --env."""
+        for key in TERMINAL_IDENTITY_ENV_VARS:
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "hunter2")
+        monkeypatch.setenv("PATH", "/usr/bin")
+        with patch("sandboxctl.openshell.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            sandbox_exec_interactive("test", "opencode")
+        cmd = mock_run.call_args[0][0]
+        assert "--env" not in cmd
+        assert "hunter2" not in cmd
+
+    def test_partial_identity_still_forwards_set_vars(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A plain terminal without TERM_PROGRAM forwards only what it sets."""
+        monkeypatch.setattr("sandboxctl.openshell._sandbox_exec_env_support", True)
+        monkeypatch.setenv("TERM", "xterm-256color")
+        monkeypatch.delenv("COLORTERM", raising=False)
+        monkeypatch.delenv("TERM_PROGRAM", raising=False)
+        monkeypatch.delenv("TERM_PROGRAM_VERSION", raising=False)
+        with patch("sandboxctl.openshell.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            sandbox_exec_interactive("test", "opencode")
+        cmd = mock_run.call_args[0][0]
+        assert cmd[6:8] == ["--env", "TERM=xterm-256color"]
+
+    def test_returns_child_exit_code(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for key in TERMINAL_IDENTITY_ENV_VARS:
+            monkeypatch.delenv(key, raising=False)
+        with patch("sandboxctl.openshell.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=3)
+            assert sandbox_exec_interactive("test", "opencode") == 3
+
+
+class TestSandboxExecEnvFlagProbe:
+    """Runtime feature detection for the external ``--env`` contract.
+
+    The openshell CLI is external and unpinned, so ``sandbox_exec_interactive``
+    probes it instead of assuming the flag exists: a build without ``--env``
+    gets the legacy, minimal command line instead of failing argument parsing
+    on every agent launch.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _reset_env_flag_probe_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("sandboxctl.openshell._sandbox_exec_env_support", None)
+
+    @staticmethod
+    def _help_result(help_text: str) -> MagicMock:
+        result = MagicMock(returncode=0)
+        result.stdout = help_text
+        result.stderr = ""
+        return result
+
+    def test_probe_finds_env_flag_in_help(self) -> None:
+        help_text = (
+            "Usage: openshell sandbox exec [OPTIONS] -- <COMMAND>...\n\n"
+            "Options:\n      --env <KEY=VALUE>  Environment variables set in the sandbox\n      --tty\n"
+        )
+        with patch("sandboxctl.openshell.subprocess.run", return_value=self._help_result(help_text)) as mock_run:
+            assert _sandbox_exec_env_flag_supported() is True
+        assert mock_run.call_args[0][0] == ["openshell", "sandbox", "exec", "--help"]
+
+    def test_probe_finds_env_flag_in_stderr(self) -> None:
+        """Some CLIs print usage on stderr; the probe searches both streams."""
+        result = self._help_result("")
+        result.stderr = "Options:\n      --env <KEY=VALUE>\n"
+        with patch("sandboxctl.openshell.subprocess.run", return_value=result):
+            assert _sandbox_exec_env_flag_supported() is True
+
+    def test_probe_ignores_lookalike_longer_flags(self) -> None:
+        """A hypothetical --environment flag must not count as --env support."""
+        help_text = "Options:\n      --environment <NAME>  Gateway environment\n      --tty\n"
+        with patch("sandboxctl.openshell.subprocess.run", return_value=self._help_result(help_text)):
+            assert _sandbox_exec_env_flag_supported() is False
+
+    def test_probe_false_when_help_lacks_flag(self) -> None:
+        """Builds without ``--env`` keep the legacy command line (fail-safe default)."""
+        help_text = "Usage: openshell sandbox exec [OPTIONS] -- <COMMAND>...\n\nOptions:\n      --tty\n"
+        with patch("sandboxctl.openshell.subprocess.run", return_value=self._help_result(help_text)):
+            assert _sandbox_exec_env_flag_supported() is False
+
+    def test_probe_false_when_binary_missing(self) -> None:
+        with patch("sandboxctl.openshell.subprocess.run", side_effect=FileNotFoundError("openshell")):
+            assert _sandbox_exec_env_flag_supported() is False
+
+    def test_probe_false_on_timeout(self) -> None:
+        with patch(
+            "sandboxctl.openshell.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd="openshell", timeout=10),
+        ):
+            assert _sandbox_exec_env_flag_supported() is False
+
+    def test_probe_result_is_cached_across_calls(self) -> None:
+        with patch(
+            "sandboxctl.openshell.subprocess.run",
+            return_value=self._help_result("Options:\n      --env <KEY=VALUE>\n"),
+        ) as mock_run:
+            assert _sandbox_exec_env_flag_supported() is True
+            assert _sandbox_exec_env_flag_supported() is True
+        assert mock_run.call_count == 1
+
+    def test_unsupported_flag_falls_back_to_legacy_command(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """With --env vars set but an old openshell, the launch must still
+        work: warning + byte-identical legacy command line, no --env flags."""
+        monkeypatch.setenv("TERM", "xterm-ghostty")
+        monkeypatch.setenv("TERM_PROGRAM", "herdr")
+        monkeypatch.delenv("COLORTERM", raising=False)
+        monkeypatch.delenv("TERM_PROGRAM_VERSION", raising=False)
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> MagicMock:
+            if "--help" in cmd:
+                return self._help_result("Options:\n      --tty\n")
+            return MagicMock(returncode=0)
+
+        with patch("sandboxctl.openshell.subprocess.run", side_effect=fake_run) as mock_run:
+            with pytest.warns(UserWarning, match="does not advertise --env"):
+                assert sandbox_exec_interactive("test", "opencode") == 0
+        launch_calls = [call for call in mock_run.call_args_list if "--help" not in call[0][0]]
+        assert len(launch_calls) == 1
+        assert launch_calls[0][0][0] == [
+            "openshell",
+            "sandbox",
+            "exec",
+            "-n",
+            "test",
+            "--tty",
+            "--",
+            "bash",
+            "-lc",
+            "opencode",
+        ]
+
+    def test_no_probe_when_nothing_to_forward(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A plain terminal with nothing to forward must not pay for a probe."""
+        for key in TERMINAL_IDENTITY_ENV_VARS:
+            monkeypatch.delenv(key, raising=False)
+        with patch("sandboxctl.openshell.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            sandbox_exec_interactive("test", "opencode")
+        mock_run.assert_called_once()
 
 
 class TestSandboxDelete:

@@ -338,9 +338,12 @@ walkthrough, and the known limitations).
 > single-pane workspace, `[herdr] enabled = true` (and `--herdr`) built the
 > 2-pane cockpit, so `right_ratio` sized its shell pane. They now build the
 > single-pane workspace; set `layout = "cockpit"` to keep the cockpit. A
-> config that enables herdr without an explicit `layout` key — or sets
-> `right_ratio` while the layout resolves to `"pane"` — emits a load-time
-> warning naming the flip. The `HERDR_ENV=1` in-pane auto-activation is a
+> config that sets `right_ratio` without naming a `layout` auto-resolves
+> `layout = "cockpit"` at load time (with a warning), so it keeps the
+> cockpit it had; a config that enables herdr without an explicit `layout`
+> key — or sets `right_ratio` while the layout resolves to `"pane"` — emits
+> a load-time warning naming the flip. The `HERDR_ENV=1` in-pane
+> auto-activation is a
 > related flip: an agent-mode `open` inside a herdr pane now activates
 > integration even with `enabled = false`, and the first such activation
 > prints a one-time notice naming that change and every opt-out. Both
@@ -348,12 +351,13 @@ walkthrough, and the known limitations).
 > [#378](https://github.com/butler54/sandboxctl/issues/378)): the
 > major-version cut of this release is the migration signal, and the
 > opt-outs (`layout = "cockpit"` / `--herdr-cockpit`, `--no-herdr`,
-> `SANDBOXCTL_NO_HERDR`, `SANDBOXCTL_HERDR_ENABLED=0`) are the escape
-> hatches.
+> `SANDBOXCTL_NO_HERDR`, `SANDBOXCTL_HERDR_ENABLED=0`,
+> `auto_in_pane = false`) are the escape hatches.
 
 ```toml
 [herdr]
 enabled = false          # auto-activate herdr for a plain `open <name>` in an agent mode
+auto_in_pane = true      # HERDR_ENV=1 in-pane auto-detection; `false` keeps in-pane opens plain
 layout = "pane"          # "pane" (agent alone, default) or "cockpit" (agent + sandbox shell)
 binary = ""              # explicit herdr binary path (default: discover `herdr` on PATH)
 min_version = "0.9.5"    # required herdr version floor
@@ -364,10 +368,11 @@ attach_on_open = true    # attach `herdr --session sandboxctl` after building/fo
 | Key | Default | Description |
 |---|---|---|
 | `enabled` | `false` | Auto-activate herdr for a plain `open <name>` in an agent mode (OpenCode, pi, Claude Code). `--shell`, `--code`, `--code-only`, and `--opencode-server` never auto-activate; applies to `sandboxctl open` only — `create`'s auto-open never builds a workspace |
+| `auto_in_pane` | `true` | Whether the `HERDR_ENV=1` in-pane auto-detection activates integration (see [precedence](#precedence)). `false` is the persistent opt-out for exactly that layer: an agent-mode `open` inside a herdr pane stays plain unless a stronger layer (`--herdr`/`--herdr-cockpit`, `SANDBOXCTL_HERDR_ENABLED=1`, `enabled = true`) turns integration on. An explicit `--herdr` always works regardless |
 | `layout` | `"pane"` | Which layout an integration-on open builds: `"pane"` — the agent alone in the workspace's root pane — or `"cockpit"` — the agent left, a sandbox shell right. The `--herdr-cockpit` flag overrides it per invocation (it implies `--herdr`) |
 | `binary` | `""` | Explicit herdr binary — an absolute path or a `PATH` name; `~` is expanded. Empty discovers `herdr` on `PATH` at call time |
 | `min_version` | `"0.9.5"` | Required herdr version floor (dotted, at least two components). Only ever raises the built-in 0.9.5 minimum — a lower value is clamped. Applies to every herdr consumer that talks to herdr: `open --herdr`, `herdr status`/`herdr close` once a workspace is recorded, and the `doctor` Herdr section |
-| `right_ratio` | `0.38` | Fraction of the terminal width given to the right-hand (shell) pane, cockpit layout only. Must be between 0.1 and 0.9 (inclusive) |
+| `right_ratio` | `0.38` | Fraction of the terminal width given to the right-hand (shell) pane, cockpit layout only. Must be between 0.1 and 0.9 (inclusive). A config that sets it without naming a `layout` auto-resolves `layout = "cockpit"` at load time (with a warning) — before the single-pane default it was load-bearing; setting it while the layout is explicitly `"pane"` warns that the key is inert |
 | `attach_on_open` | `true` | After building (or re-verifying and focusing) the workspace, run the bare TUI `herdr --session sandboxctl` in the current terminal; `open` exits with the TUI's exit status. Skipped when already inside a herdr pane |
 
 ### Precedence
@@ -385,7 +390,8 @@ check or herdr call, with this precedence (highest first):
    their shell/profile meant it there too);
 5. **`HERDR_ENV=1`** — auto-detection inside a herdr pane (agent modes
    only): the open runs where herdr is already running, so integration is
-   free;
+   free; `[herdr] auto_in_pane = false` is the persistent opt-out for
+   exactly this layer;
 6. **`SANDBOXCTL_HERDR_ENABLED=1`** — the env enable-switch;
 7. **`[herdr] enabled`** — the config default.
 
@@ -412,6 +418,13 @@ interactive, so the in-pane flow is unchanged there.
 
 A mistyped runtime switch (`SANDBOXCTL_NO_HERDR=maybe`) fails `open` with an
 actionable error instead of silently reading as off.
+
+`[herdr] auto_in_pane = false` (default `true`) disables the in-pane
+auto-detection row above: with it, an agent-mode `open` inside a herdr pane
+stays plain — the persistent, declarative way to decline the in-pane flip
+(#380 review) — while every stronger layer (`--herdr`/`--herdr-cockpit`,
+`SANDBOXCTL_HERDR_ENABLED=1`, `[herdr] enabled = true`) still turns
+integration on.
 
 ### Non-TTY and CI contexts
 

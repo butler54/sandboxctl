@@ -361,7 +361,8 @@ is perfectly healthy.
   absent (never twice — the re-exec'd run finds it present; the re-exec
   happens before `open`'s recovery and SSH prelude, so no side effect
   runs twice). `--no-herdr`/`SANDBOXCTL_NO_HERDR` and an explicit
-  `SANDBOXCTL_HERDR_ENABLED=0` still opt out. An explicit cockpit
+  `SANDBOXCTL_HERDR_ENABLED=0` still opt out — `[herdr] auto_in_pane =
+  false` opts out persistently. An explicit cockpit
   request inside a pane (`--herdr-cockpit`, or `[herdr] layout =
   "cockpit"`) instead splits the current pane into the 2-pane cockpit:
   the split goes to the session that owns the current pane (herdr's
@@ -384,6 +385,7 @@ reference in the [configuration reference](configuration/index.md#herdr-cockpit)
 ```toml
 [herdr]
 enabled = false          # auto-activate for a plain `open` in an agent mode
+auto_in_pane = true      # HERDR_ENV=1 in-pane auto-detection; `false` keeps in-pane opens plain
 layout = "pane"          # "pane" (agent alone, default) or "cockpit" (agent + sandbox shell)
 binary = ""              # explicit herdr binary path (default: PATH discovery)
 min_version = "0.9.5"    # version floor (can only raise the built-in 0.9.5)
@@ -394,6 +396,9 @@ attach_on_open = true    # attach `herdr --session sandboxctl` after opening
 - `enabled` applies to `sandboxctl open` in an agent mode only — `--shell`,
   `--code`, `--code-only`, and `--opencode-server` never auto-activate, and
   `create`'s auto-open never builds a workspace (run `open` afterwards).
+- `auto_in_pane` is the persistent opt-out of the `HERDR_ENV=1` in-pane
+  auto-detection: `false` keeps a plain agent-mode `open` inside a herdr
+  pane plain; an explicit `--herdr` still works.
 - `layout` selects which layout an integration-on open builds: `"pane"`
   puts the agent alone in the workspace's root pane; `"cockpit"` keeps the
   2-pane agent + shell split. The `--herdr-cockpit` flag overrides it per
@@ -416,7 +421,8 @@ Whether one `open` activates herdr integration is resolved before any
 health check or herdr call, with the precedence `--no-herdr` (always wins)
 > `--herdr`/`--herdr-cockpit` > `SANDBOXCTL_NO_HERDR` >
 `SANDBOXCTL_HERDR_ENABLED=0` (an explicit off, which also beats in-pane
-detection) > `HERDR_ENV=1` (agent-mode auto-detection inside a herdr pane)
+detection) > `HERDR_ENV=1` (agent-mode auto-detection inside a herdr pane;
+`auto_in_pane = false` declines that layer persistently)
 > `SANDBOXCTL_HERDR_ENABLED=1` > `[herdr] enabled`. Every *on* decision is
 gated on an interactive context. The runtime switches
 toggle integration per invocation without touching `config.toml`.

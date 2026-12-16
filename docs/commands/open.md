@@ -152,13 +152,14 @@ resolved exactly like the default
 - **Configuration and precedence.** The `[herdr]` config section
   ([see the configuration reference](../configuration/index.md#herdr-cockpit))
   tunes the workspace (`binary`, `min_version`, `right_ratio`,
-  `attach_on_open`, `layout`) and can auto-activate it: with
+  `attach_on_open`, `layout`, `auto_in_pane`) and can auto-activate it: with
   `[herdr] enabled = true`, a plain `open NAME` in an agent mode opens the
   herdr workspace with no flag. Whether integration activates resolves
   before any health check or herdr call, with the precedence `--no-herdr`
   (always wins) > `--herdr`/`--herdr-cockpit` > `SANDBOXCTL_NO_HERDR` >
   `SANDBOXCTL_HERDR_ENABLED=0` (an explicit off also beats the in-pane
-  auto-detection) > `HERDR_ENV=1` (see in-pane below) >
+  auto-detection) > `HERDR_ENV=1` (see in-pane below;
+  `[herdr] auto_in_pane = false` declines that layer persistently) >
   `SANDBOXCTL_HERDR_ENABLED=1` > `[herdr] enabled`. Auto-activation is
   agent-mode only — `--shell`, `--code`, `--code-only`, and
   `--opencode-server` keep their own behavior.
@@ -203,7 +204,8 @@ resolved exactly like the default
   host-side process's exec-time environment, `open` re-execs itself once
   with `HERDR_AGENT=<kind>` set when the hint is absent (never twice — the
   re-exec'd run finds it present; `--no-herdr`/`SANDBOXCTL_NO_HERDR` and
-  an explicit `SANDBOXCTL_HERDR_ENABLED=0` still opt out). The re-exec
+  an explicit `SANDBOXCTL_HERDR_ENABLED=0` still opt out —
+  `[herdr] auto_in_pane = false` opts out persistently). The re-exec
   happens before `open`'s recovery and SSH prelude, so none of it runs
   twice; it also carries the already-resolved launch mode — scoped to the
   sandbox being opened and consumed on first read, so it cannot leak into

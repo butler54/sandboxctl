@@ -150,7 +150,8 @@ class HerdrConfig(_SubConfig):
     ``--no-herdr`` always wins) — plus a ``HERDR_ENV=1`` auto-detection
     layer (#378) that activates integration for an agent-mode open run
     inside a herdr pane regardless of this flag (an explicit
-    ``SANDBOXCTL_HERDR_ENABLED=0`` still opts out of it). The ``layout``
+    ``SANDBOXCTL_HERDR_ENABLED=0`` still opts out of it, as does the
+    persistent ``auto_in_pane = false``). The ``layout``
     key picks which layout an integration-on open builds: ``"pane"``
     (the default, #378) puts the agent alone in the workspace's root
     pane; ``"cockpit"`` keeps the 2-pane agent + sandbox shell layout
@@ -160,6 +161,12 @@ class HerdrConfig(_SubConfig):
     # Auto-activate herdr integration for a plain `open <name>` in an agent
     # mode (opencode/pi/claude). Non-agent modes (--shell, --code, ...) never do.
     enabled: bool = False
+    # Persistent opt-out of the `HERDR_ENV=1` in-pane auto-detection (#380
+    # review): `false` keeps a plain agent-mode open inside a herdr pane
+    # plain — no per-invocation env switch needed. An explicit
+    # `--herdr`/`--herdr-cockpit` still works; a human typing it is the
+    # strongest signal.
+    auto_in_pane: bool = True
     # Which layout an integration-on open builds (#378): "pane" puts the
     # agent alone in the workspace's root pane (the default herdr mode);
     # "cockpit" keeps the 2-pane agent + sandbox shell layout. The
@@ -201,12 +208,32 @@ class HerdrConfig(_SubConfig):
                 f"herdr.min_version must be a dotted version with at least two components "
                 f"(e.g. '0.9.5'), got {self.min_version!r}"
             )
-        if self.enabled and "layout" not in self.model_fields_set:
+        auto_resolved_cockpit = "right_ratio" in self.model_fields_set and "layout" not in self.model_fields_set
+        if auto_resolved_cockpit:
+            # `right_ratio` only sizes the cockpit layout's shell pane, and
+            # before the single-pane flip (#378) it was load-bearing for
+            # every integration-on open: a config that sets it without
+            # naming a layout had the 2-pane cockpit. Auto-resolve the
+            # cockpit so the config's shape does not silently change (#380
+            # review), and disclose the auto-resolution — with the way to
+            # adopt the single-pane workspace — at load time.
+            object.__setattr__(self, "layout", "cockpit")
+            warnings.warn(
+                "herdr.right_ratio only sizes the cockpit layout, and no herdr.layout was named — "
+                'herdr.layout was auto-resolved to "cockpit" so the config keeps building the '
+                '2-pane cockpit it had before the single-pane default; set herdr.layout = "pane" '
+                "for the single-pane workspace",
+                UserWarning,
+                stacklevel=2,
+            )
+        if self.enabled and "layout" not in self.model_fields_set and not auto_resolved_cockpit:
             # Migration notice (#378): before the single-pane workspace became
             # the default, `[herdr] enabled = true` built the 2-pane cockpit —
             # and `right_ratio` sized its shell pane. A config that enabled
             # herdr without naming a layout silently changes shape, so the
             # flip is disclosed at load time with the way to keep the cockpit.
+            # (A config whose cockpit was auto-resolved from `right_ratio`
+            # above keeps its old shape, so its disclosure is that warning.)
             warnings.warn(
                 "herdr.enabled = true now builds the single-pane workspace (the agent alone "
                 'by default; it used to build the 2-pane cockpit) — set herdr.layout = "cockpit" '
@@ -220,7 +247,9 @@ class HerdrConfig(_SubConfig):
             # load-bearing for every integration-on open (#380 review). Warn
             # whenever the key is explicitly set, regardless of `enabled`: a
             # config that disables herdr would otherwise learn the key does
-            # nothing only after flipping herdr on later.
+            # nothing only after flipping herdr on later. (A config that names
+            # neither key never gets here: `right_ratio` alone auto-resolves
+            # the cockpit above instead.)
             warnings.warn(
                 "herdr.right_ratio only sizes the cockpit layout's shell pane; it has no effect "
                 'while herdr.layout is "pane" (the default) — set herdr.layout = "cockpit" '
@@ -754,7 +783,8 @@ def resolve_herdr_enabled(
        beats the in-pane auto-detection below (a user who forced herdr off
        for their shell/profile meant it there too);
     5. ``HERDR_ENV=1`` — auto-detection (#378): agent-mode only, inside a
-       herdr pane;
+       herdr pane; ``[herdr] auto_in_pane = false`` is the persistent
+       opt-out for exactly this layer;
     6. ``SANDBOXCTL_HERDR_ENABLED=1`` — the env enable-switch;
     7. ``[herdr] enabled`` — the config default.
 
@@ -785,13 +815,17 @@ def resolve_herdr_enabled(
         # so silently ignoring it inside a herdr pane would strand a user
         # who cannot reach for --no-herdr there.
         return HerdrOpenDecision(False, "env", layout=layout)
-    if agent_mode and os.environ.get(HERDR_ENV_VAR) == "1":
+    if agent_mode and config.herdr.auto_in_pane and os.environ.get(HERDR_ENV_VAR) == "1":
         # Inside a herdr pane (#378): integration is free — the server is
         # up and an in-pane open never spawns or attaches anything — so it
         # auto-activates regardless of [herdr] enabled. It passes through
         # the interactive gate like every other *on* layer, so a stray
         # HERDR_ENV=1 in a non-TTY/CI context can never trigger the
         # downstream re-exec either; a real herdr pane is interactive.
+        # `[herdr] auto_in_pane = false` is the persistent opt-out for this
+        # layer alone (#380 review): a user who disabled herdr in config
+        # can decline the in-pane flip declaratively, without reaching for
+        # a per-invocation env switch — the layers below still work.
         return _gate_herdr_interactive(is_tty, ci, "herdr-env", layout=layout)
     if env_enabled is not None:
         return _gate_herdr_interactive(is_tty, ci, "env", layout=layout)
@@ -862,8 +896,10 @@ CONFIG_TEMPLATE = """\
 # SANDBOXCTL_HERDR_ENABLED / SANDBOXCTL_NO_HERDR < --herdr / --no-herdr
 # (--no-herdr always wins). Inside a herdr pane (HERDR_ENV=1) an agent-mode
 # open auto-activates regardless (SANDBOXCTL_HERDR_ENABLED=0 still opts
-# out). Non-TTY/CI contexts never activate one.
+# out, and auto_in_pane = false declines it persistently). Non-TTY/CI
+# contexts never activate one.
 # enabled = false          # auto-activate herdr for a plain `open <name>` in an agent mode
+# auto_in_pane = true      # HERDR_ENV=1 in-pane auto-detection; false keeps in-pane opens plain
 # layout = "pane"          # "pane" (agent alone, default) or "cockpit" (agent + sandbox shell)
 # binary = ""              # explicit herdr binary path (default: discover `herdr` on PATH)
 # min_version = "0.9.5"    # required herdr version floor

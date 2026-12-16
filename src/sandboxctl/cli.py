@@ -457,7 +457,8 @@ def open_cmd(
         "shell. Beats \\[herdr] enabled and env switches. Inside a herdr pane (HERDR_ENV=1) an "
         "agent-mode open auto-activates: the agent runs in the current pane and sandboxctl "
         "re-execs itself once with HERDR_AGENT set for detection — keep a plain open with "
-        "--no-herdr, SANDBOXCTL_NO_HERDR, or an explicit SANDBOXCTL_HERDR_ENABLED=0.",
+        "--no-herdr, SANDBOXCTL_NO_HERDR, an explicit SANDBOXCTL_HERDR_ENABLED=0, or "
+        "\\[herdr] auto_in_pane = false.",
     ),
     herdr_cockpit: bool = typer.Option(
         False,

@@ -781,13 +781,15 @@ def open_sandbox(
     new_session: bool = False,
     herdr: bool = False,
     no_herdr: bool = False,
+    *,
     herdr_cockpit: bool = False,
 ) -> None:
     # ── Herdr integration resolution (#317, #378) ────────────────────────────
     # Decide before any herdr or health side effect: the tri-state
     # precedence is [herdr] enabled < SANDBOXCTL_HERDR_ENABLED=1 /
     # SANDBOXCTL_NO_HERDR < HERDR_ENV=1 (in-pane auto-detection, agent
-    # modes only) < --herdr / --no-herdr (the opt-out always wins); an
+    # modes only; [herdr] auto_in_pane = false declines it persistently)
+    # < --herdr / --no-herdr (the opt-out always wins); an
     # explicit SANDBOXCTL_HERDR_ENABLED=0 also opts out of the in-pane
     # auto-detection. The layout dimension (#378) — --herdr-cockpit over
     # [herdr] layout — picks the single-pane or the cockpit flow. Every

@@ -339,6 +339,7 @@ class TestHerdrConfig:
         """The integration never activates without an explicit opt-in."""
         cfg = load_config(config_dir=tmp_path)
         assert cfg.herdr.enabled is False
+        assert cfg.herdr.auto_in_pane is True
         assert cfg.herdr.layout == "pane"
         assert cfg.herdr.binary == ""
         assert cfg.herdr.min_version == "0.9.5"
@@ -349,6 +350,7 @@ class TestHerdrConfig:
         (tmp_path / "config.toml").write_text(
             "[herdr]\n"
             "enabled = true\n"
+            "auto_in_pane = false\n"
             'layout = "cockpit"\n'
             'binary = "/opt/herdr/bin/herdr"\n'
             'min_version = "1.0.0"\n'
@@ -357,6 +359,7 @@ class TestHerdrConfig:
         )
         cfg = load_config(config_dir=tmp_path)
         assert cfg.herdr.enabled is True
+        assert cfg.herdr.auto_in_pane is False
         assert cfg.herdr.layout == "cockpit"
         assert cfg.herdr.binary == "/opt/herdr/bin/herdr"
         assert cfg.herdr.min_version == "1.0.0"
@@ -449,11 +452,13 @@ class TestHerdrConfig:
         """`right_ratio` only sizes the cockpit's shell pane (#380 review): a
         config that explicitly sets it while the layout resolves to "pane"
         — even with herdr disabled — is warned at load time, instead of
-        learning the key is inert only after flipping herdr on later."""
+        learning the key is inert only after flipping herdr on later.
+        (Without a named layout the key auto-resolves the cockpit below
+        instead, so the inert warning needs the explicit `layout = "pane"`.)"""
         from sandboxctl.config import HerdrConfig
 
         with pytest.warns(UserWarning, match="herdr.right_ratio only sizes the cockpit"):
-            HerdrConfig(right_ratio=0.5)
+            HerdrConfig(right_ratio=0.5, layout="pane")
 
     def test_right_ratio_with_cockpit_layout_never_warns(self) -> None:
         import warnings
@@ -466,9 +471,36 @@ class TestHerdrConfig:
             HerdrConfig(enabled=True, right_ratio=0.5, layout="cockpit")
 
     def test_right_ratio_in_toml_with_pane_layout_warns_at_load(self, tmp_path: Path) -> None:
-        (tmp_path / "config.toml").write_text("[herdr]\nright_ratio = 0.5\n")
+        (tmp_path / "config.toml").write_text('[herdr]\nright_ratio = 0.5\nlayout = "pane"\n')
         with pytest.warns(UserWarning, match="herdr.right_ratio only sizes the cockpit"):
             load_config(config_dir=tmp_path)
+
+    # ── right_ratio auto-resolves the cockpit (#380 review) ──────────
+
+    def test_right_ratio_without_a_named_layout_auto_resolves_the_cockpit(self) -> None:
+        """`right_ratio` was load-bearing before the single-pane flip: a
+        config that sets it without naming a layout had the 2-pane cockpit,
+        so the layout auto-resolves to "cockpit" — disclosed at load time
+        with the way to adopt the single-pane workspace — instead of
+        silently changing the config's shape."""
+        from sandboxctl.config import HerdrConfig
+
+        with pytest.warns(UserWarning, match="auto-resolved to .cockpit."):
+            config = HerdrConfig(right_ratio=0.5)
+
+        assert config.layout == "cockpit"
+
+    def test_right_ratio_auto_resolution_supersedes_the_flip_warning(self, tmp_path: Path) -> None:
+        """A config that enables herdr and sets right_ratio without a layout
+        keeps the cockpit it had: the auto-resolution warning replaces the
+        default-flip warning (nothing about the config's shape changed)."""
+        (tmp_path / "config.toml").write_text("[herdr]\nenabled = true\nright_ratio = 0.5\n")
+
+        with pytest.warns(UserWarning, match="auto-resolved to .cockpit.") as caught:
+            cfg = load_config(config_dir=tmp_path)
+
+        assert cfg.herdr.layout == "cockpit"
+        assert len(caught) == 1  # no flip warning on top: the shape is unchanged
 
     @pytest.mark.parametrize("version", ["latest", "1", "0.9.5-beta", "v0.9.5"])
     def test_min_version_bad_format_is_rejected(self, version: str) -> None:
@@ -690,6 +722,49 @@ class TestResolveHerdrEnabled:
         monkeypatch.delenv(self.PANE, raising=False)
         decision = resolve_herdr_enabled(self.config, is_tty=True, ci=False)
         assert (decision.enabled, decision.source) == (False, "default")
+
+    # ── The persistent config opt-out (#380 review) ──────────
+
+    def test_herdr_env_respects_the_persistent_config_opt_out(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """`[herdr] auto_in_pane = false` is the declarative opt-out of the
+        in-pane auto-detection: a plain agent-mode open inside a herdr pane
+        stays plain without per-invocation env switches (#380 review)."""
+        from sandboxctl.config import resolve_herdr_enabled
+
+        object.__setattr__(self.config, "herdr", type(self.config.herdr)(auto_in_pane=False))
+        monkeypatch.setenv(self.PANE, "1")
+        decision = resolve_herdr_enabled(self.config, is_tty=True, ci=False)
+        assert (decision.enabled, decision.source) == (False, "default")
+        assert decision.note is None  # nothing was suppressed
+
+    def test_explicit_herdr_still_wins_over_the_persistent_config_opt_out(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The opt-out only disables the auto-detection layer: an explicit
+        `--herdr` (a human typing it is the strongest signal) and the other
+        opt-in layers still activate integration."""
+        from sandboxctl.config import resolve_herdr_enabled
+
+        object.__setattr__(self.config, "herdr", type(self.config.herdr)(auto_in_pane=False))
+        monkeypatch.setenv(self.PANE, "1")
+        decision = resolve_herdr_enabled(self.config, cli_herdr=True, is_tty=True, ci=False)
+        assert (decision.enabled, decision.source) == (True, "cli-herdr")
+
+    def test_config_opt_out_leaves_the_lower_opt_in_layers_intact(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """With the auto-detection declined, the layers below still resolve:
+        an explicit env enable works, and so does `[herdr] enabled`."""
+        from sandboxctl.config import resolve_herdr_enabled
+
+        object.__setattr__(self.config, "herdr", type(self.config.herdr)(auto_in_pane=False))
+        monkeypatch.setenv(self.PANE, "1")
+        monkeypatch.setenv(self.ENABLE, "1")
+        decision = resolve_herdr_enabled(self.config, is_tty=True, ci=False)
+        assert (decision.enabled, decision.source) == (True, "env")
+
+        object.__setattr__(self.config, "herdr", type(self.config.herdr)(auto_in_pane=False, enabled=True))
+        monkeypatch.delenv(self.ENABLE, raising=False)
+        decision = resolve_herdr_enabled(self.config, is_tty=True, ci=False)
+        assert (decision.enabled, decision.source) == (True, "config")
 
     # ── The layout dimension (#378) ─────────────────────────────────
 

@@ -1242,6 +1242,110 @@ class TestOpenCli:
         assert [call for call in calls if call[:2] == ["workspace", "focus"]] == []
         assert herdr_workspace.lookup_herdr_workspace(config, "mybox") is None
 
+    def test_explicit_herdr_inpane_runs_the_agent_in_the_current_pane(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """CLI-level in-pane open with an explicit `--herdr` and the default
+        pane layout (#380 review): the tested in-pane paths covered only a
+        plain `open` (source herdr-env) and `--herdr-cockpit` — this one
+        uniquely combines the layout-flip notice, the in-pane re-exec, and
+        the workspace-skip branches. Like every integration-on in-pane
+        open, the agent runs in the current pane, and the one-time
+        migration notice prints once (marker created)."""
+        from sandboxctl.open_cmd import _HERDR_LAYOUT_FLIP_NOTICE
+
+        config = _config(tmp_path)
+        client, state = _fake_herdr(tmp_path, monkeypatch, session=None)
+        _seed_workspace(state, "ws-9", "pane-9")
+        _force_interactive(monkeypatch)
+        monkeypatch.setattr(herdr_cockpit, "inpane_herdr_client", lambda *args, **kwargs: client)
+        monkeypatch.setenv("HERDR_ENV", "1")
+        order: list[str] = []
+        reexec = MagicMock(side_effect=lambda name, agent: order.append("reexec"))
+        monkeypatch.setattr(herdr_cockpit, "reexec_with_agent_hint", reexec)
+        resolve_default_mode = MagicMock(return_value="opencode")
+        monkeypatch.setattr("sandboxctl.open_cmd._resolve_default_mode", resolve_default_mode)
+        report = MagicMock(healthy=True)
+        diagnose = MagicMock(side_effect=lambda *args, **kwargs: (order.append("diagnose"), report)[1])
+        monkeypatch.setattr("sandboxctl.cli.load_config", lambda: config)
+        monkeypatch.setattr("sandboxctl.open_cmd.diagnose", diagnose)
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.ensure_ssh_keepalive", MagicMock())
+        exec_interactive = MagicMock(return_value=0)
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.sandbox_exec_interactive", exec_interactive)
+
+        first = runner.invoke(app, ["open", "mybox", "--herdr"])
+
+        assert first.exit_code == 0, first.output
+        raw = _client_calls(tmp_path)
+        calls = _verbs(tmp_path)
+        # The current pane keeps the agent: the plain agent open ran here.
+        exec_interactive.assert_called_once()
+        # The decision is cli-herdr but the flow is the in-pane one: the
+        # one-shot re-exec fired before the side-effectful prelude...
+        reexec.assert_called_once_with("mybox", "opencode")
+        resolve_default_mode.assert_called_once_with("mybox", config)
+        assert order == ["reexec", "diagnose"]
+        # ...and nothing else herdr-related happened: no split, no server
+        # gating, no cockpit session, no workspace verbs, no focus.
+        assert [call for call in calls if call[:2] == ["pane", "split"]] == []
+        assert ["--version"] not in raw
+        assert [call for call in raw if call[-3:] == ["status", "server", "--json"]] == []
+        assert all(call[:2] != ["--session", "sandboxctl"] for call in raw)
+        assert [call for call in calls if call[:2] == ["workspace", "create"]] == []
+        assert [call for call in calls if call[:2] == ["workspace", "focus"]] == []
+        assert herdr_workspace.lookup_herdr_workspace(config, "mybox") is None
+        # The `--herdr` layout-flip migration notice printed once (marker
+        # created), and only once.
+        assert "now opens the single-pane workspace" in first.output
+        assert (config.config_dir / _HERDR_LAYOUT_FLIP_NOTICE).exists()
+
+        second = runner.invoke(app, ["open", "mybox", "--herdr"])
+
+        assert second.exit_code == 0, second.output
+        assert "now opens the single-pane workspace" not in second.output
+
+    def test_auto_in_pane_false_keeps_inpane_opens_plain(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The persistent config opt-out (#380 review): with
+        `[herdr] auto_in_pane = false`, a plain agent-mode open inside a
+        herdr pane stays plain — no re-exec, no activation notice, no
+        herdr verbs — without any per-invocation env switch."""
+        from sandboxctl.open_cmd import _HERDR_ENV_ACTIVATION_NOTICE
+
+        config = SandboxctlConfig(
+            config_dir=tmp_path / "cfg",
+            profiles_dir=tmp_path / "cfg" / "profiles",
+            herdr=HerdrConfig(auto_in_pane=False),
+        )
+        client, state = _fake_herdr(tmp_path, monkeypatch, session=None)
+        _seed_workspace(state, "ws-9", "pane-9")
+        _force_interactive(monkeypatch)
+        monkeypatch.setattr(herdr_cockpit, "inpane_herdr_client", lambda *args, **kwargs: client)
+        monkeypatch.setenv("HERDR_ENV", "1")
+        reexec = MagicMock()
+        monkeypatch.setattr(herdr_cockpit, "reexec_with_agent_hint", reexec)
+        monkeypatch.setattr("sandboxctl.open_cmd._resolve_default_mode", MagicMock(return_value="opencode"))
+        monkeypatch.setattr("sandboxctl.cli.load_config", lambda: config)
+        monkeypatch.setattr("sandboxctl.open_cmd.diagnose", MagicMock(return_value=MagicMock(healthy=True)))
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.ensure_ssh_keepalive", MagicMock())
+        exec_interactive = MagicMock(return_value=0)
+        monkeypatch.setattr("sandboxctl.open_cmd.osh.sandbox_exec_interactive", exec_interactive)
+
+        result = runner.invoke(app, ["open", "mybox"])
+
+        assert result.exit_code == 0, result.output
+        # A plain open: the agent ran, and nothing herdr happened.
+        exec_interactive.assert_called_once()
+        reexec.assert_not_called()
+        assert "auto-activates herdr integration" not in result.output
+        assert not (config.config_dir / _HERDR_ENV_ACTIVATION_NOTICE).exists()
+        assert _verbs(tmp_path) == []
+
     def test_herdr_env_inpane_reexeced_run_skips_the_hint_block(
         self,
         tmp_path: Path,

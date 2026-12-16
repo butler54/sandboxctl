@@ -375,6 +375,14 @@ def _exec_outcome(
 TERMINAL_IDENTITY_ENV_VARS = ("TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION")
 
 
+#: Control characters the remote ``--env KEY=VALUE`` parser cannot carry: a
+#: newline or carriage return would corrupt the parsed value on the far side,
+#: and the remaining C0 controls plus DEL are pathological in terminal-identity
+#: variables. ASCII ``=`` and whitespace are fine — upstream splits on the first
+#: ``=`` only and does not trim the value.
+_ENV_VALUE_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
 def _terminal_identity_env_args(env: Mapping[str, str] | None = None) -> list[str]:
     """``--env KEY=VALUE`` args carrying the host terminal identity (#379).
 
@@ -383,13 +391,35 @@ def _terminal_identity_env_args(env: Mapping[str, str] | None = None) -> list[st
     value, so a plain terminal without a TERM_PROGRAM keeps today's command
     line byte-identical. ``env`` defaults to the process environment so
     callers cannot accidentally forward an unfiltered mapping.
+
+    ``--env`` contract (verified against openshell v0.1.13,
+    ai-openshell/openshell, ``crates/openshell-cli``): ``sandbox exec``
+    declares a repeatable ``--env KEY=VALUE`` flag accepted before the
+    ``--`` separator; each value is parsed with ``split_once('=')`` — split
+    on the first ``=`` only, value untrimmed — so values containing ``=`` or
+    whitespace round-trip intact. Keys must match ``[A-Za-z_][A-Za-z0-9_]*``
+    and may not start with ``OPENSHELL_``; the fixed allowlist satisfies both
+    by construction. Values containing control characters
+    (:data:`_ENV_VALUE_CONTROL_CHARS_RE`) cannot round-trip that parsing and
+    are dropped with a warning so the sandbox keeps its default terminal
+    identity instead of receiving a corrupted one.
     """
     source = os.environ if env is None else env
     args: list[str] = []
     for key in TERMINAL_IDENTITY_ENV_VARS:
         value = source.get(key)
-        if value:
-            args.extend(["--env", f"{key}={value}"])
+        if not value:
+            continue
+        if _ENV_VALUE_CONTROL_CHARS_RE.search(value):
+            warnings.warn(
+                f"not forwarding {key}: value contains control characters the openshell"
+                " --env KEY=VALUE parser cannot carry; the sandbox keeps its default"
+                " terminal identity",
+                UserWarning,
+                stacklevel=2,
+            )
+            continue
+        args.extend(["--env", f"{key}={value}"])
     return args
 
 

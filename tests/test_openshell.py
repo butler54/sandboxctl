@@ -188,6 +188,34 @@ class TestSandboxExecInteractive:
         assert "--env" not in cmd
         assert cmd == ["openshell", "sandbox", "exec", "-n", "test", "--tty", "--", "bash", "-lc", "opencode"]
 
+    def test_value_with_equals_and_spaces_round_trips(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Upstream parses KEY=VALUE by splitting on the first '=' only, so
+        values containing '=' or whitespace must be forwarded verbatim."""
+        monkeypatch.setenv("TERM", "xterm; color=256")
+        monkeypatch.delenv("COLORTERM", raising=False)
+        monkeypatch.delenv("TERM_PROGRAM", raising=False)
+        monkeypatch.delenv("TERM_PROGRAM_VERSION", raising=False)
+        with patch("sandboxctl.openshell.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            sandbox_exec_interactive("test", "opencode")
+        cmd = mock_run.call_args[0][0]
+        assert cmd[6:8] == ["--env", "TERM=xterm; color=256"]
+
+    def test_control_char_value_is_dropped_with_warning(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A newline cannot round-trip the remote KEY=VALUE parsing; the
+        variable is dropped with a warning instead of mis-setting the env."""
+        monkeypatch.setenv("TERM", "xterm\n256color")
+        monkeypatch.delenv("COLORTERM", raising=False)
+        monkeypatch.delenv("TERM_PROGRAM", raising=False)
+        monkeypatch.delenv("TERM_PROGRAM_VERSION", raising=False)
+        with pytest.warns(UserWarning, match="not forwarding TERM"):
+            with patch("sandboxctl.openshell.subprocess.run") as mock_run:
+                mock_run.return_value = MagicMock(returncode=0)
+                sandbox_exec_interactive("test", "opencode")
+        cmd = mock_run.call_args[0][0]
+        assert "--env" not in cmd
+        assert "xterm\n256color" not in cmd
+
     def test_only_allowlisted_vars_are_forwarded(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Non-allowlisted (secret-bearing) host env must never transit --env."""
         for key in TERMINAL_IDENTITY_ENV_VARS:

@@ -1,12 +1,50 @@
-"""Scoped token generation for GitHub and GitLab per-profile credentials."""
+"""Scoped Git token validation for GitHub and GitLab per-profile credentials.
+
+GitHub (#391) uses a fail-closed **fine-grained PAT pair**:
+
+* **Read PAT** (``github_pat_`` prefix, all-repository access,
+  Contents:Read / Issues:Read-write / Pull requests:Read-write /
+  Metadata:Read) — the ambient credential.
+* **Write PAT** (``github_pat_`` prefix, only the repositories listed in the
+  profiles' ``[repos]``, Contents:Read-write / Issues:Read-write /
+  Pull requests:Read-write / Workflows:Read-write / Metadata:Read) — push
+  and ``gh pr merge`` on explicit repos only.
+
+Validation rejects classic PATs (no ``github_pat_`` prefix, or a non-empty
+``x-oauth-scopes`` response header on ``GET /user``) because classic PATs
+cannot be scoped the way the pair requires.
+"""
 
 from __future__ import annotations
 
 import json
-import subprocess
+import urllib.request
 from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
 
-from sandboxctl.credentials import get_credential
+from sandboxctl.http_utils import GitHubApiResult, github_api_get
+
+#: Fine-grained PATs carry this token prefix; classic PATs do not.
+GITHUB_FINE_GRAINED_PREFIX = "github_pat_"
+
+#: Guidance appended to every classic-PAT rejection so the error is actionable.
+CLASSIC_PAT_GUIDANCE = "classic PATs cannot be scoped — create a fine-grained PAT per docs/configuration/credentials.md"
+
+#: Host-side JSON file (under ``config_dir``) recording the user-declared
+#: expiry of each provisioned credential service: ``{service: expires_at}``.
+CREDENTIALS_META_FILENAME = "credentials-meta.json"
+
+#: Doctor warns when a recorded expiry is this many days away or closer.
+EXPIRY_WARNING_DAYS = 14
+
+
+class TokenValidationError(Exception):
+    """A token failed fail-closed validation.
+
+    The message is actionable and safe to print: it names the token slot,
+    the reason, and how to fix it. It never includes the token value.
+    """
 
 
 @dataclass
@@ -20,43 +58,126 @@ class ScopedToken:
 
 
 class GitHubTokenManager:
-    """Generate and manage GitHub fine-grained PATs scoped to profile repos.
+    """Fail-closed validation of the GitHub fine-grained PAT pair.
 
-    Requires the `gh` CLI to be authenticated.
-    Fine-grained PATs provide repo-level read/write for listed repos
-    and read-only access elsewhere.
+    All checks hit the GitHub REST API directly (via
+    :func:`sandboxctl.http_utils.github_api_get`); nothing here shells out to
+    the ``gh`` CLI. Fine-grained PATs structurally cannot create repositories
+    or touch account settings — those restrictions come from the GitHub
+    permission model itself.
     """
 
-    def _gh_api(self, endpoint: str, method: str = "GET", data: dict | None = None) -> dict | list:
-        """Call the GitHub API via gh CLI."""
-        cmd = ["gh", "api", endpoint, "--method", method]
-        if data:
-            cmd.extend(["--input", "-"])
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            check=True,
-            input=json.dumps(data) if data else None,
-        )
-        return json.loads(result.stdout)
+    def __init__(self, timeout: int = 10) -> None:
+        self.timeout = timeout
 
-    def validate_repos(self, repos: list[str]) -> list[str]:
-        """Validate that repos exist and are accessible. Returns list of invalid repos."""
-        invalid = []
+    def _get(self, token: str, path: str) -> GitHubApiResult:
+        try:
+            return github_api_get(token, path, timeout=self.timeout)
+        except OSError as exc:
+            msg = f"could not reach api.github.com ({exc})"
+            raise TokenValidationError(msg) from exc
+
+    def _require_fine_grained(self, token: str, role: str) -> str:
+        """Validate the token's *shape* and identity; return the login.
+
+        Fail-closed on both classic-PAT signals: the ``github_pat_`` prefix
+        (structural) and a non-empty ``x-oauth-scopes`` response header on
+        ``GET /user`` (belt-and-suspenders — classic PATs set it).
+        """
+        if not token.startswith(GITHUB_FINE_GRAINED_PREFIX):
+            msg = (
+                f"the GitHub {role} PAT must be a fine-grained PAT "
+                f"(expected a {GITHUB_FINE_GRAINED_PREFIX!r} prefix) — {CLASSIC_PAT_GUIDANCE}"
+            )
+            raise TokenValidationError(msg)
+        result = self._get(token, "/user")
+        scopes = result.headers.get("x-oauth-scopes", "")
+        if scopes:
+            msg = f"the GitHub {role} PAT is a classic PAT (x-oauth-scopes: {scopes}) — {CLASSIC_PAT_GUIDANCE}"
+            raise TokenValidationError(msg)
+        body = result.body if isinstance(result.body, dict) else {}
+        login = body.get("login")
+        if result.status != 200 or not isinstance(login, str) or not login:
+            msg = (
+                f"GitHub rejected the {role} PAT (HTTP {result.status}) — check the token "
+                "value, its expiry, and that it has not been revoked"
+            )
+            raise TokenValidationError(msg)
+        return login
+
+    def validate_read_token(self, token: str) -> str:
+        """Validate the Read PAT; return the authenticated login.
+
+        Requires a fine-grained PAT whose ``GET /user`` returns 200 with a
+        login. Raises :class:`TokenValidationError` otherwise.
+        """
+        return self._require_fine_grained(token, "Read")
+
+    def validate_write_token(self, token: str, repos: list[str]) -> str:
+        """Validate the Write PAT against ``repos``; return the login.
+
+        Every repo must be visible (``GET /repos/{repo}`` → 200) **and** grant
+        ``permissions.push == true``. Repos the token cannot see at all
+        (403/404 — typically an org personal-access-token policy) are
+        reported distinctly from repos that are visible but not pushable.
+        """
+        login = self._require_fine_grained(token, "Write")
+        insufficient: list[str] = []
+        inaccessible: list[str] = []
         for repo in repos:
-            try:
-                self._gh_api(f"/repos/{repo}")
-            except (subprocess.CalledProcessError, json.JSONDecodeError):
-                invalid.append(repo)
-        return invalid
+            result = self._get(token, f"/repos/{repo}")
+            if result.status in (403, 404):
+                inaccessible.append(repo)
+                continue
+            body = result.body if isinstance(result.body, dict) else {}
+            permissions = body.get("permissions")
+            pushable = isinstance(permissions, dict) and permissions.get("push") is True
+            if result.status != 200 or not pushable:
+                insufficient.append(repo)
+        if inaccessible:
+            msg = (
+                "the Write PAT cannot access: "
+                f"{', '.join(inaccessible)} — inaccessible with this token (org PAT policy?); "
+                "the repos must be selected on the PAT (or allowlisted by the org)"
+            )
+            raise TokenValidationError(msg)
+        if insufficient:
+            msg = (
+                "the Write PAT does not grant push on: "
+                f"{', '.join(insufficient)} — select these repositories on the PAT and give it "
+                "Contents:Read-write (see docs/configuration/credentials.md)"
+            )
+            raise TokenValidationError(msg)
+        return login
 
-    def get_authenticated_user(self) -> str:
-        """Get the authenticated GitHub username."""
-        result = self._gh_api("/user")
-        if isinstance(result, dict):
-            return result.get("login", "")
-        return ""
+    def list_pushable_repos(self, token: str) -> list[str]:
+        """Repos the token can see with push permission (``GET /user/repos``).
+
+        A fine-grained PAT with "only select repositories" access only ever
+        lists those repositories, so this is the token's effective write
+        coverage. Used by doctor to warn about *excess* coverage. Follows
+        GitHub's pagination (100 per page).
+        """
+        pushable: set[str] = set()
+        page = 1
+        while True:
+            result = self._get(token, f"/user/repos?per_page=100&page={page}")
+            if result.status != 200 or not isinstance(result.body, list):
+                msg = f"could not list the Write PAT's repositories (HTTP {result.status})"
+                raise TokenValidationError(msg)
+            entries = result.body
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                permissions = entry.get("permissions")
+                if isinstance(permissions, dict) and permissions.get("push") is True:
+                    full_name = entry.get("full_name")
+                    if isinstance(full_name, str):
+                        pushable.add(full_name)
+            if len(entries) < 100:
+                break
+            page += 1
+        return sorted(pushable)
 
 
 class GitLabTokenManager:
@@ -74,8 +195,6 @@ class GitLabTokenManager:
 
     def _api(self, endpoint: str, method: str = "GET", data: dict | None = None) -> dict | list:
         """Call the GitLab REST API."""
-        import urllib.request
-
         url = f"{self.server}/api/v4{endpoint}"
         headers = {"PRIVATE-TOKEN": self.token, "Content-Type": "application/json"}
         body = json.dumps(data).encode() if data else None
@@ -105,43 +224,115 @@ class GitLabTokenManager:
         return invalid
 
 
-def resolve_token_strategy(
-    repos: dict[str, list[str]],
-    github_token_manager: GitHubTokenManager | None = None,
-    gitlab_managers: dict[str, GitLabTokenManager] | None = None,
-) -> list[ScopedToken]:
-    """Resolve scoped tokens for all providers in a profile's repo list.
+def collect_github_repos(config: object) -> list[str]:
+    """Union of the GitHub ``[repos]`` entries of every loadable profile.
 
-    Falls back to generic credentials from the credential backend
-    when scoped token generation is unavailable.
+    Shared by setup (Write PAT coverage validation) and doctor (excess-
+    coverage warning): the Write PAT is a single host-wide credential, so its
+    coverage baseline is the union across all profiles, not one profile's
+    list. ``config`` is a :class:`~sandboxctl.config.SandboxctlConfig`; the
+    import is deferred to keep this module free of a config/profile import
+    cycle at load time.
     """
-    tokens: list[ScopedToken] = []
+    from sandboxctl.profile import list_profiles, load_profile
 
-    for server, repo_list in repos.items():
-        if server == "github" or server == "github.com":
-            generic = get_credential("sandboxctl-github-token", "default")
-            if generic:
-                tokens.append(
-                    ScopedToken(
-                        provider="github",
-                        token=generic,
-                        repos=repo_list,
-                        scope_description="generic PAT (scoped tokens require gh CLI auth)",
-                    )
-                )
-        else:
-            service_name = f"sandboxctl-gitlab-{server.replace('.', '-')}"
-            generic = get_credential(service_name, "default")
-            if not generic:
-                generic = get_credential("sandboxctl-gitlab-token", "default")
-            if generic:
-                tokens.append(
-                    ScopedToken(
-                        provider=f"gitlab:{server}",
-                        token=generic,
-                        repos=repo_list,
-                        scope_description=f"generic PAT for {server}",
-                    )
-                )
+    repos: set[str] = set()
+    for profile_name in list_profiles(config):
+        try:
+            profile = load_profile(profile_name, config)
+        except Exception:  # noqa: BLE001, S112 — an unloadable profile must
+            # not shrink the coverage baseline: doctor reports it separately
+            continue
+        for server in ("github", "github.com"):
+            repos.update(profile.repos.get(server, []))
+    return sorted(repos)
 
-    return tokens
+
+# ---------------------------------------------------------------------------
+# Credential expiry metadata (#391)
+# ---------------------------------------------------------------------------
+
+
+def credentials_meta_path(config_dir: Path) -> Path:
+    """Path of the host-side credential expiry metadata file."""
+    return Path(config_dir) / CREDENTIALS_META_FILENAME
+
+
+def load_credential_expiry(config_dir: Path, service: str) -> date | None:
+    """The recorded expiry for ``service``, or None when unknown.
+
+    Unknown covers a missing file/entry, damaged JSON, and an unparseable
+    date: expiry metadata is advisory bookkeeping, never a hard dependency.
+    """
+    path = credentials_meta_path(config_dir)
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw = data.get(service)
+    if not isinstance(raw, str):
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def record_credential_expiry(config_dir: Path, service: str, expires_at: date | str) -> None:
+    """Record the user-declared expiry for ``service`` in the metadata file.
+
+    Writes ``{service: "YYYY-MM-DD"}`` atomically, preserving other services'
+    entries. Raises ``ValueError`` for an unparseable date or a damaged
+    existing file (which must not be silently overwritten — it may hold
+    other services' expiries).
+    """
+    if isinstance(expires_at, str):
+        try:
+            parsed = date.fromisoformat(expires_at.strip())
+        except ValueError as exc:
+            msg = f"invalid expiry date {expires_at!r} — use the YYYY-MM-DD form GitHub shows"
+            raise ValueError(msg) from exc
+    else:
+        parsed = expires_at
+
+    path = credentials_meta_path(config_dir)
+    try:
+        raw_text = path.read_text()
+    except OSError:
+        raw_text = None
+    if raw_text is None:
+        data = {}
+    else:
+        try:
+            data = json.loads(raw_text)
+        except ValueError as exc:
+            msg = f"{path} is damaged (not valid JSON); fix or remove it so expiry metadata can be recorded"
+            raise ValueError(msg) from exc
+        if not isinstance(data, dict):
+            msg = f"{path} is damaged (not a JSON object); fix or remove it so expiry metadata can be recorded"
+            raise ValueError(msg)
+
+    data[service] = parsed.isoformat()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    tmp.replace(path)
+
+
+def credential_expiry_status(config_dir: Path, service: str, today: date | None = None) -> str:
+    """Classify a recorded expiry: ``"unknown"``, ``"ok"``, ``"warn"``, ``"expired"``.
+
+    Doctor warns at :data:`EXPIRY_WARNING_DAYS` days or closer and treats an
+    expired credential as an error.
+    """
+    expires_at = load_credential_expiry(config_dir, service)
+    if expires_at is None:
+        return "unknown"
+    today = today or date.today()
+    if expires_at < today:
+        return "expired"
+    if (expires_at - today).days <= EXPIRY_WARNING_DAYS:
+        return "warn"
+    return "ok"

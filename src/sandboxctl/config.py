@@ -86,6 +86,11 @@ class PathsConfig(_SubConfig):
 
 class KeychainConfig(_SubConfig):
     github_service: str = "sandboxctl-github-token"
+    # Fine-grained GitHub PAT pair (#391): the ambient Read PAT and the
+    # repo-scoped Write PAT. ``github_service`` is the legacy account-wide
+    # classic PAT service, kept for the deprecation path in doctor.
+    github_read_service: str = "sandboxctl-github-read-pat"
+    github_write_service: str = "sandboxctl-github-write-pat"
     gitlab_service: str = "sandboxctl-gitlab-token"
 
 
@@ -617,6 +622,14 @@ class SandboxctlConfig(BaseSettings):
         return self.keychain.github_service
 
     @property
+    def keychain_github_read(self) -> str:
+        return self.keychain.github_read_service
+
+    @property
+    def keychain_github_write(self) -> str:
+        return self.keychain.github_write_service
+
+    @property
     def keychain_gitlab(self) -> str:
         return self.keychain.gitlab_service
 
@@ -902,7 +915,9 @@ CONFIG_TEMPLATE = """\
 # ca_bundle = ""
 
 [keychain]
-# github_service = "sandboxctl-github-token"
+# github_service = "sandboxctl-github-token"        # legacy account-wide classic PAT (deprecated, #391)
+# github_read_service = "sandboxctl-github-read-pat"  # fine-grained Read PAT (ambient GH_TOKEN)
+# github_write_service = "sandboxctl-github-write-pat" # fine-grained Write PAT (push on profile repos)
 # gitlab_service = "sandboxctl-gitlab-token"
 
 [tls]

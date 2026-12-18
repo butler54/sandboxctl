@@ -37,6 +37,13 @@ from sandboxctl.policy import (
     lookup_policy_agent,
 )
 from sandboxctl.profile import list_profiles, load_profile
+from sandboxctl.scoped_tokens import (
+    EXPIRY_WARNING_DAYS,
+    GitHubTokenManager,
+    TokenValidationError,
+    collect_github_repos,
+    credential_expiry_status,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -109,41 +116,162 @@ class CredentialCheck(ABC):
 
 
 class GitHubPATCheck(CredentialCheck):
-    """Validate and inject GitHub personal access token."""
+    """Validate and inject the GitHub fine-grained PAT pair (#391).
+
+    Fail-closed per the profile's ``[credentials] github`` mode: ``"read"``
+    requires a valid fine-grained Read PAT; ``"merge"`` additionally requires
+    a Write PAT whose coverage includes the profile's ``[repos]``. The
+    user-declared expiry recorded at provision time warns below
+    :data:`EXPIRY_WARNING_DAYS` days and errors once expired. A Write PAT
+    that also grants push outside every profile's repos is reported as a
+    warning (excess coverage). A legacy account-wide classic PAT stored
+    without a Read PAT produces a deprecation notice pointing at the docs.
+    """
 
     @property
     def check_name(self) -> str:
         return "GitHub PAT"
 
-    def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
-        account = os.environ.get("USER", "")
-        token = get_credential(config.keychain_github, account)
-        if not token:
-            return CheckResult(
-                passed=False,
-                name=self.check_name,
-                details="No GitHub token found in credential store",
-                fix_hint="Run: sandboxctl setup --github-token",
-            )
-        from sandboxctl.http_utils import validate_github_token
+    def _mode(self, profile: Profile | None) -> str:
+        """The profile's GitHub credential mode; "read" for host-level runs."""
+        if profile is None:
+            return "read"
+        return profile.credentials.github
 
-        login = validate_github_token(token)
-        if login:
+    @staticmethod
+    def _profile_github_repos(profile: Profile) -> list[str]:
+        repos: set[str] = set()
+        for server in ("github", "github.com"):
+            repos.update(profile.repos.get(server, []))
+        return sorted(repos)
+
+    def _merge_profiles(self, config: SandboxctlConfig, profile: Profile | None) -> list[Profile]:
+        """The profiles whose ``merge`` mode requires the Write PAT."""
+        if profile is not None:
+            return [profile] if profile.credentials.github == "merge" else []
+        merge: list[Profile] = []
+        for profile_name in list_profiles(config):
+            try:
+                candidate = load_profile(profile_name, config)
+            except Exception:  # noqa: BLE001, S112 — doctor reports broken
+                # profiles via profile readiness; they must not abort here
+                continue
+            if candidate.credentials.github == "merge":
+                merge.append(candidate)
+        return merge
+
+    def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
+        mode = self._mode(profile)
+        if profile is not None and mode == "off":
             return CheckResult(
                 passed=True,
                 name=self.check_name,
-                details=f"Authenticated as {login}",
+                details="GitHub credentials disabled for this profile",
             )
-        return CheckResult(
-            passed=False,
-            name=self.check_name,
-            details="Token validation failed",
-            fix_hint="Token may be expired — re-run: sandboxctl setup --github-token",
+
+        account = os.environ.get("USER", "")
+        manager = GitHubTokenManager()
+        read_token = get_credential(config.keychain_github_read, account)
+        legacy_token = get_credential(config.keychain_github, account)
+        # Legacy deprecation notice (#391): an account-wide classic PAT
+        # without a Read PAT is exactly the blast-radius problem the PAT pair
+        # replaces, so it is surfaced wherever a Read PAT is missing.
+        deprecation = (
+            f"; note: a legacy account-wide token is stored under {config.keychain_github} "
+            "(deprecated) — provision the Read PAT per docs/configuration/credentials.md"
+            if legacy_token and not read_token
+            else ""
         )
+
+        if not read_token:
+            return CheckResult(
+                passed=False,
+                name=self.check_name,
+                details=f"No GitHub Read PAT found in credential store{deprecation}",
+                fix_hint="Run: sandboxctl setup",
+            )
+        try:
+            login = manager.validate_read_token(read_token)
+        except TokenValidationError as exc:
+            return CheckResult(
+                passed=False,
+                name=self.check_name,
+                details=f"Read PAT validation failed: {exc}{deprecation}",
+                fix_hint="Run: sandboxctl setup (the stored PAT is expired, revoked, or a classic PAT)",
+            )
+
+        warnings: list[str] = []
+        read_expiry = credential_expiry_status(config.config_dir, config.keychain_github_read)
+        if read_expiry == "expired":
+            return CheckResult(
+                passed=False,
+                name=self.check_name,
+                details=f"Read PAT has expired (per the recorded expiry metadata){deprecation}",
+                fix_hint="Run: sandboxctl setup to provision a new Read PAT",
+            )
+        if read_expiry == "warn":
+            warnings.append(f"Read PAT expires in less than {EXPIRY_WARNING_DAYS} days")
+
+        details = f"Authenticated as {login} (Read PAT)"
+
+        # Write PAT: required by every "merge" profile, validated against
+        # the union of their repos (fail-closed, org-inaccessible repos
+        # reported distinctly).
+        merge_profiles = self._merge_profiles(config, profile)
+        required_repos: set[str] = set()
+        for merge_profile in merge_profiles:
+            required_repos.update(self._profile_github_repos(merge_profile))
+
+        write_token = get_credential(config.keychain_github_write, account)
+        if write_token:
+            try:
+                manager.validate_write_token(write_token, sorted(required_repos))
+            except TokenValidationError as exc:
+                return CheckResult(
+                    passed=False,
+                    name=self.check_name,
+                    details=f"Write PAT validation failed: {exc}",
+                    fix_hint="Run: sandboxctl setup to provision a Write PAT covering the profile repos",
+                )
+            write_expiry = credential_expiry_status(config.config_dir, config.keychain_github_write)
+            if write_expiry == "expired":
+                return CheckResult(
+                    passed=False,
+                    name=self.check_name,
+                    details="Write PAT has expired (per the recorded expiry metadata)",
+                    fix_hint="Run: sandboxctl setup to provision a new Write PAT",
+                )
+            if write_expiry == "warn":
+                warnings.append(f"Write PAT expires in less than {EXPIRY_WARNING_DAYS} days")
+            # Excess coverage (#391): the Write PAT's pushable repos beyond
+            # every profile's [repos] widen the write boundary the pair
+            # exists to enforce — warn, do not fail.
+            try:
+                pushable = set(manager.list_pushable_repos(write_token))
+            except TokenValidationError:
+                pushable = None
+            if pushable is not None:
+                excess = sorted(pushable - set(collect_github_repos(config)))
+                if excess:
+                    warnings.append("Write PAT also grants push outside every profile's [repos]: " + ", ".join(excess))
+            details += f"; Write PAT covers {len(required_repos)} required repo(s)"
+        elif merge_profiles:
+            return CheckResult(
+                passed=False,
+                name=self.check_name,
+                details='Profile requires github = "merge" but no Write PAT is stored',
+                fix_hint="Run: sandboxctl setup to provision the Write PAT",
+            )
+
+        if warnings:
+            details += " — warning: " + "; ".join(warnings)
+        return CheckResult(passed=True, name=self.check_name, details=details)
 
     def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
         account = os.environ.get("USER", "")
-        token = get_credential(config.keychain_github, account)
+        # Prefer the Read PAT; the legacy account-wide token remains the
+        # fallback so sandboxes of not-yet-migrated setups keep working (#391).
+        token = get_credential(config.keychain_github_read, account) or get_credential(config.keychain_github, account)
         if not token:
             return FixResult(
                 success=False,
@@ -160,7 +288,7 @@ class GitHubPATCheck(CredentialCheck):
         )
 
     def required_by(self, cred_config: CredentialConfig) -> bool:
-        return cred_config.github
+        return cred_config.github != "off"
 
 
 # ---------------------------------------------------------------------------

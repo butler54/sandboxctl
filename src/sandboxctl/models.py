@@ -80,7 +80,20 @@ class McpServerConfig(BaseModel):
 
 
 class CredentialConfig(BaseModel):
-    github: bool = True
+    """Per-profile credential requirements.
+
+    ``github`` (#391) is the GitHub credential mode:
+
+    * ``true`` (legacy, still accepted) — same as ``"read"``;
+    * ``false`` — GitHub credentials off for this profile;
+    * ``"read"`` — requires the fine-grained Read PAT
+      (``sandboxctl-github-read-pat``);
+    * ``"merge"`` — requires the Read PAT **and** the fine-grained Write PAT
+      (``sandboxctl-github-write-pat``), whose coverage must include every
+      repo in the profile's ``[repos]``.
+    """
+
+    github: str = "read"
     gitlab: bool = False
     gitlab_servers: list[str] = Field(default_factory=list)
     gcloud_adc: bool = False
@@ -88,6 +101,26 @@ class CredentialConfig(BaseModel):
     ssh_key: bool = True
     mcp: McpServerConfig = Field(default_factory=McpServerConfig)
     model_config = {"extra": "ignore"}
+
+    @field_validator("github", mode="before")
+    @classmethod
+    def _normalize_github_mode(cls, value: object) -> str:
+        """Normalize the legacy boolean forms and validate the mode names."""
+        if value is True:
+            return "read"
+        if value is False:
+            return "off"
+        if isinstance(value, str):
+            mode = value.strip().lower()
+            if mode in ("read", "merge", "off"):
+                return mode
+        msg = f'credentials.github must be true (read), false (off), "read", or "merge", got {value!r}'
+        raise ValueError(msg)
+
+    @property
+    def github_mode(self) -> str:
+        """The normalized GitHub credential mode: "off", "read", or "merge"."""
+        return self.github
 
 
 class Extensions(BaseModel):

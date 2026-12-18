@@ -104,7 +104,10 @@ github = [
 # "hostname.example.com" = {{ user = "root" }}
 
 [credentials]
-# github = true
+# GitHub credential mode (#391): true (back-compat, same as "read"), false
+# (no GitHub credential), "read" (fine-grained Read PAT), or "merge"
+# (Read + Write PATs; the Write PAT must cover this profile's [repos]).
+# github = "read"
 # gitlab = false
 # gitlab_servers = []
 # gcloud_adc = false

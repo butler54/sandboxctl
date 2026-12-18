@@ -5,7 +5,70 @@ from __future__ import annotations
 import urllib.error
 from unittest.mock import MagicMock, patch
 
-from sandboxctl.http_utils import validate_github_token, validate_gitlab_token
+from sandboxctl.http_utils import GitHubApiResult, github_api_get, validate_github_token, validate_gitlab_token
+
+
+class TestGithubApiGet:
+    """The fail-closed GitHub REST helper (#391)."""
+
+    def test_success_returns_status_headers_and_body(self) -> None:
+        mock_resp = MagicMock()
+        mock_resp.status = 200
+        mock_resp.headers = {"X-OAuth-Scopes": "", "Content-Type": "application/json"}
+        mock_resp.read.return_value = b'{"login": "testuser"}'
+        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
+        mock_resp.__exit__ = MagicMock(return_value=False)
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", return_value=mock_resp) as mock_open:
+            result = github_api_get("github_pat_test", "/user")
+        assert isinstance(result, GitHubApiResult)
+        assert result.status == 200
+        # Header keys are lowercased so x-oauth-scopes lookups are reliable.
+        assert result.headers == {"x-oauth-scopes": "", "content-type": "application/json"}
+        assert result.body == {"login": "testuser"}
+        request = mock_open.call_args[0][0]
+        assert request.full_url == "https://api.github.com/user"
+        assert request.headers["Authorization"] == "Bearer github_pat_test"
+
+    def test_http_error_status_is_returned_not_raised(self) -> None:
+        error = urllib.error.HTTPError(
+            "https://api.github.com/repos/owner/hidden",
+            404,
+            "Not Found",
+            {"x-github-request-id": "abc"},
+            None,
+        )
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=error):
+            result = github_api_get("github_pat_test", "/repos/owner/hidden")
+        assert result.status == 404
+        assert result.headers == {"x-github-request-id": "abc"}
+        assert result.body is None
+
+    def test_http_error_with_json_body(self) -> None:
+        import io
+
+        error = urllib.error.HTTPError(
+            "https://api.github.com/user",
+            401,
+            "Unauthorized",
+            {},
+            io.BytesIO(b'{"message": "Bad credentials"}'),
+        )
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=error):
+            result = github_api_get("github_pat_test", "/user")
+        assert result.status == 401
+        assert result.body == {"message": "Bad credentials"}
+
+    def test_transport_error_propagates(self) -> None:
+        with patch(
+            "sandboxctl.http_utils.urllib.request.urlopen",
+            side_effect=urllib.error.URLError("connection refused"),
+        ):
+            try:
+                github_api_get("github_pat_test", "/user")
+            except OSError as exc:
+                assert "connection refused" in str(exc)
+            else:
+                raise AssertionError("transport errors must propagate as OSError")
 
 
 class TestValidateGithubToken:

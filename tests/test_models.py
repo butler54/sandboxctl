@@ -9,10 +9,28 @@ from sandboxctl.models import (
     SSH_DEPRECATION_MESSAGE,
     ClaudeSettings,
     ClaudeState,
+    CredentialConfig,
     Profile,
     SandboxConfig,
     SshHostConfig,
 )
+
+
+def test_github_credential_mode_parsing() -> None:
+    """[credentials] github accepts booleans (back-compat) and modes (#391)."""
+    assert CredentialConfig().github == "read"
+    assert CredentialConfig().github_mode == "read"
+    assert CredentialConfig(github=True).github == "read"
+    assert CredentialConfig(github=False).github == "off"
+    assert CredentialConfig(github="read").github == "read"
+    assert CredentialConfig(github="merge").github == "merge"
+    assert CredentialConfig(github="MERGE").github == "merge"
+
+
+def test_github_credential_mode_rejects_unknown_values() -> None:
+    """An unknown mode fails loudly with an actionable message."""
+    with pytest.raises(ValidationError, match='must be true \(read\), false \(off\), "read", or "merge"'):
+        CredentialConfig(github="write")  # type: ignore[arg-type]
 
 
 def test_profile_defaults() -> None:

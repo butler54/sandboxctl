@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -36,6 +37,12 @@ from sandboxctl.provider_profiles import (
     custom_provider_profile,
     kebab_provider_id,
     reserved_provider_name_collisions,
+)
+from sandboxctl.scoped_tokens import (
+    GitHubTokenManager,
+    TokenValidationError,
+    collect_github_repos,
+    record_credential_expiry,
 )
 
 if TYPE_CHECKING:
@@ -196,38 +203,160 @@ def _setup_ssh_key(config: SandboxctlConfig) -> None:
     typer.echo("  Add as signing key: https://github.com/settings/ssh/new")
 
 
-def _validate_github_token(token: str) -> str | None:
-    """Validate a GitHub PAT and return the login, or None if invalid."""
-    from sandboxctl.http_utils import validate_github_token
-
-    return validate_github_token(token)
+# Where GitHub fine-grained PATs are created (#391).
+GITHUB_PAT_SETTINGS_URL = "https://github.com/settings/personal-access-tokens/new"
 
 
-def _setup_github_pat(config: SandboxctlConfig) -> str | None:
-    typer.echo("\n--- GitHub PAT ---")
+def _print_read_pat_recipe() -> None:
+    """Print the exact creation recipe for the Read PAT (#391)."""
+    typer.echo(
+        "\n  Create the Read PAT (the ambient GitHub credential) at:\n"
+        f"    {GITHUB_PAT_SETTINGS_URL}\n"
+        "  - Repository access: All repositories\n"
+        "  - Permissions:\n"
+        "      Contents: Read\n"
+        "      Issues: Read and write\n"
+        "      Pull requests: Read and write\n"
+        "      Metadata: Read\n"
+        "  - Recommended expiry: 90 days\n"
+        "  Fine-grained PATs structurally cannot create repositories or touch\n"
+        "  account settings."
+    )
+
+
+def _print_write_pat_recipe(repos: list[str]) -> None:
+    """Print the exact creation recipe for the Write PAT (#391)."""
+    typer.echo(
+        "\n  Create the Write PAT (push + `gh pr merge` on explicit repos) at:\n"
+        f"    {GITHUB_PAT_SETTINGS_URL}\n"
+        "  - Repository access: Only select repositories, covering every profile's [repos]:"
+    )
+    if repos:
+        for repo in repos:
+            typer.echo(f"      {repo}")
+    else:
+        typer.echo("      (no profile lists GitHub repos yet — select the repos you will use)")
+    typer.echo(
+        "  - Permissions:\n"
+        "      Contents: Read and write\n"
+        "      Issues: Read and write\n"
+        "      Pull requests: Read and write\n"
+        "      Workflows: Read and write\n"
+        "      Metadata: Read\n"
+        "  - Recommended expiry: 90 days"
+    )
+
+
+def _prompt_github_pat(role: str, validate: Callable[[str], str]) -> tuple[str, str] | None:
+    """Prompt for the ``role`` PAT until it validates fail-closed or is skipped.
+
+    Returns ``(token, login)`` when a pasted token validated, or ``None`` when
+    the user skipped. An invalid token is never stored; the prompt repeats so
+    a typo does not force a full setup re-run.
+    """
+    while True:
+        token = typer.prompt(f"  Paste the {role} PAT (or Enter to skip)", hide_input=True, default="")
+        if not token:
+            return None
+        try:
+            login = validate(token)
+        except TokenValidationError as exc:
+            typer.echo(f"  ✗ Validation failed: {exc}")
+            typer.echo("    The token was NOT stored. Try again, or press Enter to skip.")
+            continue
+        return token, login
+
+
+def _prompt_credential_expiry(config: SandboxctlConfig, service: str) -> None:
+    """Record the user-declared PAT expiry in the host-side metadata file (#391)."""
+    raw = typer.prompt("  Expiry date of this PAT as configured on GitHub (YYYY-MM-DD, Enter to skip)", default="")
+    if not raw:
+        typer.echo("  Expiry not recorded — doctor cannot warn before the PAT expires.")
+        return
+    try:
+        record_credential_expiry(config.config_dir, service, raw)
+    except ValueError as exc:
+        typer.echo(f"  ✗ {exc}")
+    else:
+        typer.echo(f"  Expiry recorded: {raw.strip()}")
+
+
+def _setup_github_pats(config: SandboxctlConfig) -> str | None:
+    """Guided provisioning of the GitHub fine-grained PAT pair (#391).
+
+    Prints the exact creation recipe for each token, validates fail-closed
+    (classic PATs rejected with an actionable message; invalid tokens are
+    never stored), records the user-declared expiry, and returns the token to
+    push into the provider credential: the Read PAT, falling back to a
+    still-valid legacy classic PAT so existing setups keep working until
+    they migrate. Skipping is allowed — doctor guides later.
+    """
+    typer.echo("\n--- GitHub PATs ---")
 
     account = os.environ.get("USER", "sandboxctl")
-    token = get_credential(config.keychain_github, account)
+    manager = GitHubTokenManager()
+    all_repos = collect_github_repos(config)
 
-    if token:
-        login = _validate_github_token(token)
-        if login:
-            typer.echo(f"  Authenticated as: {login}")
-            return token
-        typer.echo("  Stored token is invalid or expired.")
+    # Read PAT (ambient credential).
+    read_token = get_credential(config.keychain_github_read, account)
+    if read_token:
+        try:
+            login = manager.validate_read_token(read_token)
+        except TokenValidationError as exc:
+            typer.echo(f"  Stored Read PAT is invalid or expired: {exc}")
+            read_token = None
+        else:
+            typer.echo(f"  Read PAT: authenticated as {login}")
 
-    token = typer.prompt("  Paste GitHub PAT", hide_input=True, default="")
-    if not token:
-        typer.echo("  Skipped.")
-        return None
+    if not read_token:
+        _print_read_pat_recipe()
+        entered = _prompt_github_pat("Read", manager.validate_read_token)
+        if entered is None:
+            typer.echo("  Read PAT skipped — doctor will guide you later.")
+        else:
+            read_token, login = entered
+            store_credential(config.keychain_github_read, account, read_token)
+            typer.echo(f"  Read PAT validated and stored (authenticated as {login}).")
+            _prompt_credential_expiry(config, config.keychain_github_read)
 
-    login = _validate_github_token(token)
-    if login:
-        store_credential(config.keychain_github, account, token)
-        typer.echo(f"  Authenticated as: {login}")
-        return token
+    # Write PAT (push + `gh pr merge` on explicit repos only).
+    write_token = get_credential(config.keychain_github_write, account)
+    if write_token:
+        try:
+            login = manager.validate_write_token(write_token, all_repos)
+        except TokenValidationError as exc:
+            typer.echo(f"  Stored Write PAT is invalid or has insufficient coverage: {exc}")
+            write_token = None
+        else:
+            typer.echo(f"  Write PAT: authenticated as {login} (covers {len(all_repos)} profile repo(s))")
 
-    typer.echo("  Token validation failed. Not stored.")
+    if not write_token:
+        _print_write_pat_recipe(all_repos)
+        entered = _prompt_github_pat("Write", lambda token: manager.validate_write_token(token, all_repos))
+        if entered is None:
+            typer.echo("  Write PAT skipped — doctor will guide you later.")
+        else:
+            write_token, login = entered
+            store_credential(config.keychain_github_write, account, write_token)
+            typer.echo(f"  Write PAT validated and stored (authenticated as {login}).")
+            _prompt_credential_expiry(config, config.keychain_github_write)
+
+    # Provider credential (#391): push the Read PAT. The legacy account-wide
+    # classic PAT remains the fallback so existing setups keep working; the
+    # create-time wiring change is tracked separately.
+    if read_token:
+        return read_token
+    legacy = get_credential(config.keychain_github, account)
+    if legacy:
+        from sandboxctl.http_utils import validate_github_token
+
+        if validate_github_token(legacy):
+            typer.echo(
+                "  Note: using the legacy account-wide GitHub token "
+                f"({config.keychain_github}) — it is deprecated; provision the Read PAT "
+                "(see docs/configuration/credentials.md)."
+            )
+            return legacy
     return None
 
 
@@ -645,7 +774,7 @@ def run_setup(config: SandboxctlConfig) -> None:
     _install_shell_completion()
     _setup_cli_tools()
     _setup_ssh_key(config)
-    github_token = _setup_github_pat(config)
+    github_token = _setup_github_pats(config)
     _setup_gitlab_pats(config)
     _setup_providers(config, github_token)
     _setup_mlflow(config)

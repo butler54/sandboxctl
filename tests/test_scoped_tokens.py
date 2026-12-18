@@ -1,15 +1,38 @@
-"""Tests for scoped token management."""
+"""Tests for scoped token management (GitHub fine-grained PAT pair, GitLab)."""
 
 from __future__ import annotations
 
+import json
+from datetime import date, timedelta
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+from sandboxctl.http_utils import GitHubApiResult
 from sandboxctl.scoped_tokens import (
+    CREDENTIALS_META_FILENAME,
+    EXPIRY_WARNING_DAYS,
     GitHubTokenManager,
     GitLabTokenManager,
     ScopedToken,
-    resolve_token_strategy,
+    TokenValidationError,
+    collect_github_repos,
+    credential_expiry_status,
+    load_credential_expiry,
+    record_credential_expiry,
 )
+
+FINE_GRAINED = "github_pat_finegrained123"
+CLASSIC = "ghp_classic123"
+
+
+def _api_result(
+    status: int = 200,
+    body: dict | list | None = None,
+    headers: dict[str, str] | None = None,
+) -> GitHubApiResult:
+    return GitHubApiResult(status=status, headers=headers or {}, body=body)
 
 
 class TestScopedToken:
@@ -26,35 +49,229 @@ class TestScopedToken:
         assert token.repos == ["owner/repo1"]
 
 
-class TestGitHubTokenManager:
-    """Tests for GitHub token manager."""
+class TestFineGrainedValidation:
+    """Fail-closed token-shape checks for both PAT slots."""
 
-    def test_get_authenticated_user(self) -> None:
+    def test_rejects_missing_fine_grained_prefix(self) -> None:
         mgr = GitHubTokenManager()
-        with patch("subprocess.run") as mock_run:
-            mock_run.return_value = MagicMock(stdout='{"login": "testuser"}')
-            assert mgr.get_authenticated_user() == "testuser"
+        with pytest.raises(TokenValidationError) as excinfo:
+            mgr.validate_read_token(CLASSIC)
+        # The rejection must be actionable: it names the fix.
+        assert "fine-grained" in str(excinfo.value)
+        assert "docs/configuration/credentials.md" in str(excinfo.value)
+        # No HTTP call is needed to reject a structurally classic token.
+        assert not hasattr(excinfo, "__cause__")
 
-    def test_validate_repos_all_valid(self) -> None:
+    def test_rejects_classic_pat_via_oauth_scopes_header(self) -> None:
         mgr = GitHubTokenManager()
-        with patch("subprocess.run") as mock_run:
-            mock_run.return_value = MagicMock(stdout='{"full_name": "owner/repo"}')
-            invalid = mgr.validate_repos(["owner/repo"])
-            assert invalid == []
+        with patch(
+            "sandboxctl.scoped_tokens.github_api_get",
+            return_value=_api_result(
+                body={"login": "testuser"},
+                headers={"x-oauth-scopes": "repo, gist"},
+            ),
+        ) as mock_get:
+            with pytest.raises(TokenValidationError) as excinfo:
+                mgr.validate_read_token(FINE_GRAINED)
+        mock_get.assert_called_once()
+        assert "classic PAT" in str(excinfo.value)
+        assert "x-oauth-scopes" in str(excinfo.value)
 
-    def test_validate_repos_some_invalid(self) -> None:
+    def test_rejects_non_200_user_response(self) -> None:
         mgr = GitHubTokenManager()
-        from subprocess import CalledProcessError
+        with patch(
+            "sandboxctl.scoped_tokens.github_api_get",
+            return_value=_api_result(status=401, body={"message": "Bad credentials"}),
+        ):
+            with pytest.raises(TokenValidationError) as excinfo:
+                mgr.validate_read_token(FINE_GRAINED)
+        assert "401" in str(excinfo.value)
 
-        def side_effect(*args: object, **kwargs: object) -> MagicMock:
-            cmd = args[0]
-            if isinstance(cmd, list) and "/repos/owner/bad" in " ".join(cmd):
-                raise CalledProcessError(1, cmd)
-            return MagicMock(stdout='{"full_name": "owner/good"}')
+    def test_rejects_200_without_login(self) -> None:
+        mgr = GitHubTokenManager()
+        with patch("sandboxctl.scoped_tokens.github_api_get", return_value=_api_result(body={})):
+            with pytest.raises(TokenValidationError):
+                mgr.validate_read_token(FINE_GRAINED)
 
-        with patch("subprocess.run", side_effect=side_effect):
-            invalid = mgr.validate_repos(["owner/good", "owner/bad"])
-            assert invalid == ["owner/bad"]
+    def test_valid_read_token_returns_login(self) -> None:
+        mgr = GitHubTokenManager()
+        with patch(
+            "sandboxctl.scoped_tokens.github_api_get",
+            return_value=_api_result(body={"login": "testuser"}),
+        ):
+            assert mgr.validate_read_token(FINE_GRAINED) == "testuser"
+
+    def test_transport_error_is_actionable(self) -> None:
+        mgr = GitHubTokenManager()
+        with patch("sandboxctl.scoped_tokens.github_api_get", side_effect=OSError("refused")):
+            with pytest.raises(TokenValidationError) as excinfo:
+                mgr.validate_read_token(FINE_GRAINED)
+        assert "api.github.com" in str(excinfo.value)
+
+
+class TestValidateWriteToken:
+    """Write PAT coverage validation: 200 + push == true on every repo."""
+
+    @staticmethod
+    def _user_result() -> GitHubApiResult:
+        return _api_result(body={"login": "testuser"})
+
+    def test_full_coverage_passes(self) -> None:
+        mgr = GitHubTokenManager()
+
+        def fake_get(token: str, path: str, timeout: int = 10) -> GitHubApiResult:
+            if path == "/user":
+                return TestValidateWriteToken._user_result()
+            assert path.startswith("/repos/")
+            return _api_result(body={"permissions": {"push": True, "pull": True}})
+
+        with patch("sandboxctl.scoped_tokens.github_api_get", side_effect=fake_get):
+            assert mgr.validate_write_token(FINE_GRAINED, ["owner/one", "owner/two"]) == "testuser"
+
+    def test_missing_push_is_reported(self) -> None:
+        mgr = GitHubTokenManager()
+
+        def fake_get(token: str, path: str, timeout: int = 10) -> GitHubApiResult:
+            if path == "/user":
+                return TestValidateWriteToken._user_result()
+            return _api_result(body={"permissions": {"push": False}})
+
+        with patch("sandboxctl.scoped_tokens.github_api_get", side_effect=fake_get):
+            with pytest.raises(TokenValidationError) as excinfo:
+                mgr.validate_write_token(FINE_GRAINED, ["owner/readonly", "owner/missing"])
+        message = str(excinfo.value)
+        assert "does not grant push" in message
+        assert "owner/readonly" in message
+        assert "owner/missing" in message
+
+    def test_inaccessible_repos_reported_distinctly(self) -> None:
+        mgr = GitHubTokenManager()
+
+        def fake_get(token: str, path: str, timeout: int = 10) -> GitHubApiResult:
+            if path == "/user":
+                return TestValidateWriteToken._user_result()
+            if path.endswith("/repos/owner/hidden"):
+                return _api_result(status=404, body={"message": "Not Found"})
+            if path.endswith("/repos/owner/orgblocked"):
+                return _api_result(status=403, body={"message": "Forbidden"})
+            return _api_result(body={"permissions": {"push": True}})
+
+        with patch("sandboxctl.scoped_tokens.github_api_get", side_effect=fake_get):
+            with pytest.raises(TokenValidationError) as excinfo:
+                mgr.validate_write_token(FINE_GRAINED, ["owner/hidden", "owner/orgblocked"])
+        message = str(excinfo.value)
+        assert "inaccessible with this token (org PAT policy?)" in message
+        assert "owner/hidden" in message
+        assert "owner/orgblocked" in message
+
+    def test_no_repos_required_trivially_passes(self) -> None:
+        mgr = GitHubTokenManager()
+        with patch("sandboxctl.scoped_tokens.github_api_get", return_value=self_user()):
+            assert mgr.validate_write_token(FINE_GRAINED, []) == "testuser"
+
+
+def self_user() -> GitHubApiResult:
+    return _api_result(body={"login": "testuser"})
+
+
+class TestListPushableRepos:
+    """The Write PAT's effective coverage via GET /user/repos."""
+
+    @staticmethod
+    def _repo(full_name: str, push: bool = True) -> dict:
+        return {"full_name": full_name, "permissions": {"push": push, "pull": True}}
+
+    def test_lists_pushable_repos_across_pages(self) -> None:
+        mgr = GitHubTokenManager()
+        pages = {
+            "/user/repos?per_page=100&page=1": [TestListPushableRepos._repo(f"owner/r{i}") for i in range(100)],
+            "/user/repos?per_page=100&page=2": [
+                TestListPushableRepos._repo("owner/extra"),
+                TestListPushableRepos._repo("owner/nopush", push=False),
+            ],
+        }
+
+        def fake_get(token: str, path: str, timeout: int = 10) -> GitHubApiResult:
+            return _api_result(body=pages[path])
+
+        with patch("sandboxctl.scoped_tokens.github_api_get", side_effect=fake_get):
+            pushable = mgr.list_pushable_repos(FINE_GRAINED)
+        assert pushable == sorted({*[f"owner/r{i}" for i in range(100)], "owner/extra"})
+
+    def test_api_error_raises_validation_error(self) -> None:
+        mgr = GitHubTokenManager()
+        with patch("sandboxctl.scoped_tokens.github_api_get", return_value=_api_result(status=403)):
+            with pytest.raises(TokenValidationError):
+                mgr.list_pushable_repos(FINE_GRAINED)
+
+
+class TestCollectGithubRepos:
+    """The union of every profile's [repos] is the coverage baseline."""
+
+    def test_unions_all_profiles(self, tmp_path: Path) -> None:
+        from sandboxctl.config import SandboxctlConfig
+
+        profiles_dir = tmp_path / "profiles"
+        profiles_dir.mkdir()
+        (profiles_dir / "a.toml").write_text('[repos]\ngithub = ["owner/one"]\n"github.com" = ["owner/shared"]\n')
+        (profiles_dir / "b.toml").write_text('[repos]\ngithub = ["owner/two"]\n')
+        (profiles_dir / "broken.toml").write_text("not = [valid toml")
+        config = SandboxctlConfig(config_dir=tmp_path, profiles_dir=profiles_dir)
+
+        assert collect_github_repos(config) == ["owner/one", "owner/shared", "owner/two"]
+
+    def test_no_profiles(self, tmp_path: Path) -> None:
+        from sandboxctl.config import SandboxctlConfig
+
+        config = SandboxctlConfig(config_dir=tmp_path, profiles_dir=tmp_path / "profiles")
+        assert collect_github_repos(config) == []
+
+
+class TestExpiryMetadata:
+    """credentials-meta.json: {service: expires_at} (#391)."""
+
+    def test_record_and_load_roundtrip(self, tmp_path: Path) -> None:
+        record_credential_expiry(tmp_path, "sandboxctl-github-read-pat", "2027-01-31")
+        record_credential_expiry(tmp_path, "sandboxctl-github-write-pat", date(2027, 2, 28))
+        assert load_credential_expiry(tmp_path, "sandboxctl-github-read-pat") == date(2027, 1, 31)
+        assert load_credential_expiry(tmp_path, "sandboxctl-github-write-pat") == date(2027, 2, 28)
+        raw = json.loads((tmp_path / CREDENTIALS_META_FILENAME).read_text())
+        assert raw == {
+            "sandboxctl-github-read-pat": "2027-01-31",
+            "sandboxctl-github-write-pat": "2027-02-28",
+        }
+
+    def test_missing_file_and_entry_are_unknown(self, tmp_path: Path) -> None:
+        assert load_credential_expiry(tmp_path, "any") is None
+        record_credential_expiry(tmp_path, "known", "2027-01-31")
+        assert load_credential_expiry(tmp_path, "unknown") is None
+
+    def test_damaged_file_loads_as_unknown(self, tmp_path: Path) -> None:
+        (tmp_path / CREDENTIALS_META_FILENAME).write_text("{not json")
+        assert load_credential_expiry(tmp_path, "any") is None
+
+    def test_record_rejects_damaged_file(self, tmp_path: Path) -> None:
+        (tmp_path / CREDENTIALS_META_FILENAME).write_text("{not json")
+        with pytest.raises(ValueError, match="damaged"):
+            record_credential_expiry(tmp_path, "any", "2027-01-31")
+
+    def test_record_rejects_unparseable_date(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="YYYY-MM-DD"):
+            record_credential_expiry(tmp_path, "any", "not-a-date")
+
+    def test_status_unknown_ok_warn_expired(self, tmp_path: Path) -> None:
+        service = "sandboxctl-github-read-pat"
+        today = date(2027, 1, 1)
+        assert credential_expiry_status(tmp_path, service, today=today) == "unknown"
+
+        record_credential_expiry(tmp_path, service, today + timedelta(days=90))
+        assert credential_expiry_status(tmp_path, service, today=today) == "ok"
+
+        record_credential_expiry(tmp_path, service, today + timedelta(days=EXPIRY_WARNING_DAYS))
+        assert credential_expiry_status(tmp_path, service, today=today) == "warn"
+
+        record_credential_expiry(tmp_path, service, today - timedelta(days=1))
+        assert credential_expiry_status(tmp_path, service, today=today) == "expired"
 
 
 class TestGitLabTokenManager:
@@ -78,74 +295,6 @@ class TestGitLabTokenManager:
     def test_private_instance(self) -> None:
         mgr = GitLabTokenManager(server="https://gitlab.internal.example.com", token="glpat-test")
         assert mgr.server == "https://gitlab.internal.example.com"
-
-
-class TestResolveTokenStrategy:
-    """Tests for token resolution from profile repos."""
-
-    def test_github_with_credential(self) -> None:
-        repos = {"github": ["owner/repo1", "owner/repo2"]}
-        with patch("sandboxctl.scoped_tokens.get_credential", return_value="ghp_stored"):
-            tokens = resolve_token_strategy(repos)
-            assert len(tokens) == 1
-            assert tokens[0].provider == "github"
-            assert tokens[0].token == "ghp_stored"
-            assert len(tokens[0].repos) == 2
-
-    def test_github_no_credential(self) -> None:
-        repos = {"github": ["owner/repo1"]}
-        with patch("sandboxctl.scoped_tokens.get_credential", return_value=None):
-            tokens = resolve_token_strategy(repos)
-            assert len(tokens) == 0
-
-    def test_gitlab_with_server_specific_credential(self) -> None:
-        repos = {"gitlab.example.com": ["group/project"]}
-
-        def mock_get(service: str, account: str) -> str | None:
-            if service == "sandboxctl-gitlab-gitlab-example-com":
-                return "glpat-specific"
-            return None
-
-        with patch("sandboxctl.scoped_tokens.get_credential", side_effect=mock_get):
-            tokens = resolve_token_strategy(repos)
-            assert len(tokens) == 1
-            assert tokens[0].provider == "gitlab:gitlab.example.com"
-
-    def test_gitlab_falls_back_to_generic(self) -> None:
-        repos = {"gitlab.com": ["group/project"]}
-
-        def mock_get(service: str, account: str) -> str | None:
-            if service == "sandboxctl-gitlab-token":
-                return "glpat-generic"
-            return None
-
-        with patch("sandboxctl.scoped_tokens.get_credential", side_effect=mock_get):
-            tokens = resolve_token_strategy(repos)
-            assert len(tokens) == 1
-            assert "generic PAT" in tokens[0].scope_description
-
-    def test_mixed_providers(self) -> None:
-        repos = {
-            "github": ["owner/repo"],
-            "gitlab.com": ["group/project"],
-        }
-        with patch("sandboxctl.scoped_tokens.get_credential", return_value="token123"):
-            tokens = resolve_token_strategy(repos)
-            assert len(tokens) == 2
-            providers = {t.provider for t in tokens}
-            assert "github" in providers
-            assert "gitlab:gitlab.com" in providers
-
-    def test_github_dot_com_alias(self) -> None:
-        repos = {"github.com": ["owner/repo"]}
-        with patch("sandboxctl.scoped_tokens.get_credential", return_value="ghp_test"):
-            tokens = resolve_token_strategy(repos)
-            assert len(tokens) == 1
-            assert tokens[0].provider == "github"
-
-    def test_empty_repos(self) -> None:
-        tokens = resolve_token_strategy({})
-        assert tokens == []
 
 
 class TestGitLabValidateProjects:

@@ -58,6 +58,13 @@ export SANDBOXCTL_GITHUB_TOKEN="ghp_your_token_here"
 
 ### GitLab Token
 
+> **Deprecated (scoped credentials, #392):** account-wide GitLab PATs are
+> the legacy layout. They are still validated (with a migration note) and
+> still staged as `GITLAB_TOKEN` when no scoped read PAT exists, but new
+> setups should provision the [scoped three-role layout](#gitlab-scoped-credentials)
+> below — an account-wide `api` PAT inside a sandbox is full read/write
+> everywhere on the instance.
+
 Store a GitLab personal access token:
 
 **macOS (Keychain):**
@@ -409,10 +416,152 @@ At creation, `stage_mcp_credentials()` reads the host keychain, filters to the
 listed servers, and stages their `mcpOAuth` tokens into the sandbox so the MCP
 servers authenticate without re-login. Servers with no stored token are skipped.
 
+## GitLab Scoped Credentials
+
+sandboxctl supports a least-privilege, three-role GitLab credential layout per
+server (#392, part of the scoped-credentials umbrella #389). Each GitLab server
+named in a profile's `[repos]` (or `[credentials] gitlab_servers`) gets its own
+set of credentials:
+
+| Role | Scopes | Where it lives | Purpose |
+|---|---|---|---|
+| Read PAT | `read_api`, `read_repository` | host keychain; staged into sandboxes as `GITLAB_TOKEN` (currently staged only by `doctor --fix` — see note below) | read/issue/MR view everywhere, user identity |
+| Bootstrap PAT | `api` | host keychain **only** — never staged into a sandbox | mints and rotates project tokens |
+| Project access token | `api`, Developer role (access level 30), 90 days | host keychain only — sandbox-side staging is pending the sandbox git-credential wiring issue of #389 | push / MR on explicit projects |
+
+> **Staging note:** sandbox creation still stages only the legacy
+> `sandboxctl-gitlab-token` as `GITLAB_TOKEN`. Wiring the scoped roles into
+> sandbox creation is deliberately out of scope here (tracked by the
+> create/wiring issue of umbrella #389): until that lands, `doctor --fix`
+> stages the read PAT (or legacy token) into an existing sandbox, and project
+> access tokens remain host-side only.
+
+### Keychain Services
+
+Per server (hostname with dots replaced by hyphens) and project (path with
+`/` percent-encoded as `%2F`, so distinct projects can never collide onto
+one service):
+
+```
+sandboxctl-gitlab-read-{server}                       # e.g. sandboxctl-gitlab-read-gitlab-com
+sandboxctl-gitlab-bootstrap-{server}                   # e.g. sandboxctl-gitlab-bootstrap-gitlab-com
+sandboxctl-gitlab-project-{server}-{project}           # e.g. sandboxctl-gitlab-project-gitlab-com-group%2Fsub%2Fproject
+```
+
+The patterns are configurable in `config.toml` and validated fail-closed — a
+`gitlab_read_service` without `{server}`, or a `gitlab_project_service`
+without both `{server}` and `{project}`, is rejected instead of collapsing
+servers onto one keychain entry:
+
+```toml
+[keychain]
+# gitlab_read_service = "sandboxctl-gitlab-read-{server}"
+# gitlab_bootstrap_service = "sandboxctl-gitlab-bootstrap-{server}"
+# gitlab_project_service = "sandboxctl-gitlab-project-{server}-{project}"
+```
+
+### Provisioning (`sandboxctl setup`)
+
+For every GitLab server discovered in profiles, setup prints the exact
+creation recipes, prompts, validates each token fail-closed (an invalid token
+is never stored), and records its expiry:
+
+1. **Read PAT** — create at
+   `https://{server}/-/user_settings/personal_access_tokens`
+   (older GitLab: `/-/profile/personal_access_tokens`) with scopes
+   `read_api`, `read_repository`. Validated with `GET /user` plus a capability
+   probe (`GET /projects?membership=true`), because token-scope introspection
+   is not reliably exposed across GitLab versions. Where the instance
+   supports it (`GET /personal_access_tokens/self`), tokens carrying any
+   scope outside the read set (`read_api`, `read_repository`, `read_user`,
+   `read_registry`, `read_runner`) are rejected fail-closed — write scopes
+   (`api`, `write_api`, `write_repository`, `write_registry`) and
+   admin-capable scopes (`sudo`, `admin_mode`) must never occupy the
+   read-PAT slot. On instances without introspection (the endpoint answers
+   403/404), validation cannot detect an over-scoped token — doctor and
+   setup then carry a caveat — so create the PAT with only the
+   `read_api`/`read_repository` scopes, never an account-wide `api` token.
+   A transient introspection failure (network error, 5xx) instead fails
+   closed — the token is neither stored nor staged until the check can run —
+   so a flaky server cannot silently disable the over-scope enforcement.
+2. **Bootstrap PAT** — same URL with scope `api`. This token **stays on the
+   host and never enters a sandbox**; it only mints and rotates project
+   tokens. Skipping it is allowed.
+3. **Project access tokens** — for each project under the server's `[repos]`
+   entry, setup mints a 90-day Developer-role token via
+   `POST /projects/{path}/access_tokens` (scopes `api`, `access_level` 30)
+   using the bootstrap PAT, rotating any stored token that is missing,
+   invalid, or expiring within 14 days. Minted tokens are named
+   `sandboxctl-{project}` — the `{profile}` segment of the naming contract in
+   #392 is deliberately omitted because tokens are minted per server/project
+   across all profiles; the `sandboxctl-` prefix still scopes cleanup to
+   tokens this tooling owns. A token's stored expiry is written before stale
+   tokens are revoked, so a store failure never leaves the project without a
+   working credential. Instance policies (maximum token lifetime, allowed
+   roles for project tokens) can reject minting — the API error is printed
+   verbatim with the manual fallback below. Validation proves read access to
+   the project and verifies the token authenticates as the project's bot
+   user (`project_{id}_bot…`) so a personal or group token cannot occupy
+   the project slot; a token refused by `GET /user` (401/403) and a token
+   whose identity cannot be checked because of a transient failure (network,
+   5xx) fail closed, while an unavailable `/user` endpoint (404) degrades to
+   the read-access probe with an explicit note; the push capability
+   (Developer role, `api` scope) is verified on first use.
+
+### Manual Fallback
+
+Without a bootstrap PAT, setup prints per-project instructions instead of
+minting: create a project access token at
+`https://{server}/{project}/-/settings/access_tokens` with **role Developer**,
+**scope `api`**, and an expiry you choose (90 days recommended), then paste it
+when prompted. The token is stored under the *same* keychain slot a minted
+token uses (`sandboxctl-gitlab-project-{server}-{project}`), so the rest of
+the pipeline — validation, expiry tracking, doctor — is identical.
+
+### Expiry Metadata
+
+Provisioning records each credential's expiry in a host-side JSON file,
+`~/.config/sandboxctl/credentials-meta.json`, mapping keychain service names
+to ISO expiry dates (`{service: expires_at}`). This is the same shared-format
+file the GitHub PAT-pair work uses. `sandboxctl doctor` reports:
+
+- expiring within 14 days → warning
+- expired → error
+- no recorded expiry → "no expiry recorded" (informational)
+- an unreadable/corrupt entry → warning (setup re-records it by rotating)
+- a present-but-corrupt metadata *file* → warning: recorded expiries are
+  treated as unreadable (not as missing), and setup rotates the stored
+  tokens to re-record their expiries, repairing the file — a corrupt file
+  must never silently disable expiry-driven rotation
+
+### Doctor
+
+`sandboxctl doctor` checks, per server and per profile:
+
+- read PAT validity (`GET /user` + capability probe), with the legacy
+  account-wide token as a validated fallback carrying a migration note;
+- bootstrap PAT presence — absent is info-level (manual mode), invalid is an
+  error;
+- per-project token validity (`GET /projects/{path}`) and expiry for every
+  `[repos]` project.
+
+`doctor --fix` stages each server's validated read PAT (falling back to the
+legacy token) with a per-server git credential helper: a single-server
+profile gets the shared `GITLAB_TOKEN`; a multi-server profile gets
+per-server `GITLAB_TOKEN_*` env vars so a token is only ever sent to the
+instance it belongs to. When the legacy account-wide token is staged (no
+scoped read PAT for that server, or no servers declared at all), the fix
+result carries an explicit over-scope/migration warning. The bootstrap PAT
+is host-only and is never staged into any sandbox.
+
 ## Scoped Git Tokens
 
 When a profile lists repositories, sandboxctl resolves credentials per provider
 using the `resolve_token_strategy()` function.
+
+> For the scoped three-role GitLab layout (read PAT / bootstrap PAT /
+> project tokens) see [GitLab Scoped Credentials](#gitlab-scoped-credentials)
+> above; this section describes the legacy generic-token resolution.
 
 ### GitHub
 
@@ -482,6 +631,10 @@ The default service names used for credential lookup are configured in the
 [keychain]
 github_service = "sandboxctl-github-token"
 gitlab_service = "sandboxctl-gitlab-token"
+# Scoped GitLab services (#392) — see "GitLab Scoped Credentials" above.
+# gitlab_read_service = "sandboxctl-gitlab-read-{server}"
+# gitlab_bootstrap_service = "sandboxctl-gitlab-bootstrap-{server}"
+# gitlab_project_service = "sandboxctl-gitlab-project-{server}-{project}"
 ```
 
 These defaults can be overridden if your organization uses different naming

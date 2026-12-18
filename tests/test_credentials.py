@@ -787,3 +787,71 @@ class TestRemoveBashrcExport:
             with pytest.raises(ValueError, match="Invalid environment variable name"):
                 remove_bashrc_exports("mybox", ["GOOD_VAR", "EVIL; rm -rf"])
         mock_exec.assert_not_called()
+
+
+class TestCredentialExpiryMeta:
+    """Tests for the shared credential expiry metadata file (#392)."""
+
+    def test_roundtrip(self, tmp_path: Path) -> None:
+        from datetime import date
+
+        from sandboxctl.credentials import (
+            CREDENTIALS_META_FILENAME,
+            credentials_meta_path,
+            load_credentials_meta,
+            record_credential_expiry,
+        )
+
+        record_credential_expiry(tmp_path, "sandboxctl-gitlab-read-gitlab-com", date(2027, 3, 1))
+        record_credential_expiry(tmp_path, "sandboxctl-gitlab-project-gitlab-com-grp-prj", "2027-04-02")
+        assert credentials_meta_path(tmp_path) == tmp_path / CREDENTIALS_META_FILENAME
+        meta = load_credentials_meta(tmp_path)
+        assert meta["sandboxctl-gitlab-read-gitlab-com"] == "2027-03-01"
+        assert meta["sandboxctl-gitlab-project-gitlab-com-grp-prj"] == "2027-04-02"
+
+    def test_missing_file_is_empty(self, tmp_path: Path) -> None:
+        from sandboxctl.credentials import load_credentials_meta
+
+        assert load_credentials_meta(tmp_path) == {}
+
+    def test_malformed_file_is_empty(self, tmp_path: Path) -> None:
+        from sandboxctl.credentials import load_credentials_meta
+
+        (tmp_path / "credentials-meta.json").write_text("not json {")
+        assert load_credentials_meta(tmp_path) == {}
+
+    def test_non_dict_file_is_empty(self, tmp_path: Path) -> None:
+        from sandboxctl.credentials import load_credentials_meta
+
+        (tmp_path / "credentials-meta.json").write_text('["a"]')
+        assert load_credentials_meta(tmp_path) == {}
+
+    def test_corrupt_file_detected(self, tmp_path: Path) -> None:
+        """A present-but-unparseable metadata file is corruption, not a
+        missing file — callers use this to fail closed instead of letting
+        every recorded expiry silently read as MISSING (which never
+        rotates)."""
+        from sandboxctl.credentials import credentials_meta_corrupt
+
+        # Missing file: not corruption.
+        assert credentials_meta_corrupt(tmp_path) is False
+        (tmp_path / "credentials-meta.json").write_text("not json {")
+        assert credentials_meta_corrupt(tmp_path) is True
+        (tmp_path / "credentials-meta.json").write_text('["a"]')
+        assert credentials_meta_corrupt(tmp_path) is True
+        (tmp_path / "credentials-meta.json").write_text('{"svc": "2027-01-01"}')
+        assert credentials_meta_corrupt(tmp_path) is False
+
+    def test_expiry_state_valid(self) -> None:
+        from datetime import date
+
+        from sandboxctl.credentials import credential_expiry_state
+
+        today = date(2027, 1, 1)
+        assert credential_expiry_state("2027-06-01", today=today) == ("valid", 151)
+        assert credential_expiry_state("2027-01-10", today=today) == ("expiring", 9)
+        assert credential_expiry_state("2027-01-01", today=today) == ("expiring", 0)
+        assert credential_expiry_state("2026-12-31", today=today) == ("expired", -1)
+        assert credential_expiry_state(None, today=today) == ("missing", 0)
+        assert credential_expiry_state("", today=today) == ("missing", 0)
+        assert credential_expiry_state("someday", today=today) == ("invalid", 0)

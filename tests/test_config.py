@@ -942,3 +942,159 @@ class TestResolveHerdrEnabled:
         monkeypatch.setenv(name, "maybe")
         with pytest.raises(ValueError, match=name):
             resolve_herdr_enabled(self.config, is_tty=True, ci=False)
+
+
+class TestGitlabServiceNames:
+    """Scoped GitLab keychain service naming (#392)."""
+
+    def test_default_service_names(self, tmp_path: Path) -> None:
+        cfg = load_config(config_dir=tmp_path)
+        assert cfg.keychain_gitlab_read("gitlab.com") == "sandboxctl-gitlab-read-gitlab-com"
+        assert cfg.keychain_gitlab_bootstrap("gitlab.com") == "sandboxctl-gitlab-bootstrap-gitlab-com"
+        assert (
+            cfg.keychain_gitlab_project("gitlab.com", "group/sub/project")
+            == "sandboxctl-gitlab-project-gitlab-com-group%2Fsub%2Fproject"
+        )
+
+    def test_server_normalization(self, tmp_path: Path) -> None:
+        from sandboxctl.config import gitlab_project_key, gitlab_server_key
+
+        assert gitlab_server_key("gitlab.com") == "gitlab-com"
+        assert gitlab_server_key("https://gitlab.cee.redhat.com/") == "gitlab-cee-redhat-com"
+        assert gitlab_project_key("group/project") == "group%2Fproject"
+        assert gitlab_project_key("/group/sub/project/") == "group%2Fsub%2Fproject"
+
+    def test_project_key_encoding_is_injective(self, tmp_path: Path) -> None:
+        """Distinct project paths must never collide onto one service key."""
+        from sandboxctl.config import gitlab_project_key
+
+        assert gitlab_project_key("team/one") != gitlab_project_key("team-one")
+        assert gitlab_project_key("team/one") == "team%2Fone"
+        assert gitlab_project_key("team-one") == "team-one"
+
+    def test_configurable_patterns(self, tmp_path: Path) -> None:
+        config_file = tmp_path / "config.toml"
+        config_file.write_text(
+            "[keychain]\n"
+            'gitlab_read_service = "custom-read-{server}"\n'
+            'gitlab_bootstrap_service = "custom-boot-{server}"\n'
+            'gitlab_project_service = "custom-proj-{server}-{project}"\n'
+        )
+        cfg = load_config(config_dir=tmp_path)
+        assert cfg.keychain_gitlab_read("gitlab.com") == "custom-read-gitlab-com"
+        assert cfg.keychain_gitlab_project("gitlab.com", "a/b") == "custom-proj-gitlab-com-a%2Fb"
+
+    def test_unknown_placeholder_fails_closed(self, tmp_path: Path) -> None:
+        from pydantic import ValidationError
+
+        config_file = tmp_path / "config.toml"
+        config_file.write_text('[keychain]\ngitlab_read_service = "custom-{server}-{env}"\n')
+        with pytest.raises(ValidationError, match="unsupported placeholder"):
+            load_config(config_dir=tmp_path)
+
+    def test_pattern_without_placeholder_fails_closed(self, tmp_path: Path) -> None:
+        from pydantic import ValidationError
+
+        config_file = tmp_path / "config.toml"
+        config_file.write_text('[keychain]\ngitlab_read_service = "fixed-name"\n')
+        with pytest.raises(ValidationError, match="server"):
+            load_config(config_dir=tmp_path)
+
+    def test_project_pattern_without_project_placeholder_fails_closed(self, tmp_path: Path) -> None:
+        from pydantic import ValidationError
+
+        config_file = tmp_path / "config.toml"
+        config_file.write_text('[keychain]\ngitlab_project_service = "p-{server}"\n')
+        with pytest.raises(ValidationError, match="project"):
+            load_config(config_dir=tmp_path)
+
+    def test_escaped_braces_fail_closed(self, tmp_path: Path) -> None:
+        """A doubled-brace pattern renders literally at format() time and
+        would collapse every server onto one service — reject it."""
+        from pydantic import ValidationError
+
+        config_file = tmp_path / "config.toml"
+        config_file.write_text('[keychain]\ngitlab_read_service = "prefix-{{server}}"\n')
+        with pytest.raises(ValidationError, match="escaped braces"):
+            load_config(config_dir=tmp_path)
+
+    def test_closing_escaped_brace_fail_closed(self, tmp_path: Path) -> None:
+        from pydantic import ValidationError
+
+        config_file = tmp_path / "config.toml"
+        config_file.write_text('[keychain]\ngitlab_read_service = "prefix-{server}}"\n')
+        with pytest.raises(ValidationError, match="escaped braces"):
+            load_config(config_dir=tmp_path)
+
+    def test_stray_closing_brace_fails_closed(self, tmp_path: Path) -> None:
+        """A single stray brace passes the placeholder scan but raises an
+        unhandled ValueError at format() time — reject it at config load."""
+        from pydantic import ValidationError
+
+        config_file = tmp_path / "config.toml"
+        config_file.write_text('[keychain]\ngitlab_read_service = "x-{server}-}"\n')
+        with pytest.raises(ValidationError, match="unbalanced brace"):
+            load_config(config_dir=tmp_path)
+
+    def test_stray_opening_brace_fails_closed(self, tmp_path: Path) -> None:
+        from pydantic import ValidationError
+
+        config_file = tmp_path / "config.toml"
+        config_file.write_text('[keychain]\ngitlab_project_service = "p-{server}-{project}-{"\n')
+        with pytest.raises(ValidationError, match="unbalanced brace"):
+            load_config(config_dir=tmp_path)
+
+    def test_server_key_collision_detection(self, tmp_path: Path) -> None:
+        """gitlab.com and gitlab-com must not silently share a service."""
+        from sandboxctl.config import gitlab_server_key_collision
+
+        # No collision: distinct keys and env-var suffixes.
+        assert gitlab_server_key_collision(["gitlab.com", "gitlab.example.com", "https://gitlab.org/"]) is None
+        # Collision: dot-vs-hyphen hosts collapse onto one key.
+        assert gitlab_server_key_collision(["gitlab.com", "gitlab-com"]) == (
+            "gitlab-com",
+            "gitlab.com",
+            "gitlab-com",
+            "keychain service",
+        )
+        # URL and bare forms of the same host are the same server, not a collision.
+        assert gitlab_server_key_collision(["gitlab.com", "https://gitlab.com/"]) is None
+
+    def test_server_env_suffix_collision_detection(self, tmp_path: Path) -> None:
+        """Distinct keys that collapse onto one staged GITLAB_TOKEN_* env var
+        must be rejected too — otherwise one instance's read PAT is echoed by
+        the other host's credential helper (#392)."""
+        from sandboxctl.config import gitlab_server_env_suffix, gitlab_server_key_collision
+
+        # Underscore vs dot hosts: distinct keychain keys, same env suffix.
+        assert gitlab_server_key_collision(["gitlab.example.com", "gitlab_example_com"]) == (
+            "gitlab.example.com",
+            "gitlab_example_com",
+            "GITLAB_EXAMPLE_COM",
+            "staged env var",
+        )
+        # Case variants: distinct keychain keys (no case folding), same suffix.
+        assert gitlab_server_key_collision(["gitlab.com", "GITLAB.COM"]) == (
+            "GITLAB.COM",
+            "gitlab.com",
+            "GITLAB_COM",
+            "staged env var",
+        )
+        # The suffix map itself: non-alphanumerics collapse, case folds.
+        assert gitlab_server_env_suffix("gitlab.example.com:8443") == "GITLAB_EXAMPLE_COM_8443"
+        assert gitlab_server_env_suffix("https://GITLAB.example.com/") == "GITLAB_EXAMPLE_COM"
+
+    def test_server_host_normalization(self, tmp_path: Path) -> None:
+        from sandboxctl.config import gitlab_server_host
+
+        assert gitlab_server_host("gitlab.com") == "gitlab.com"
+        assert gitlab_server_host("https://gitlab.example.com/") == "gitlab.example.com"
+        assert gitlab_server_host("http://gitlab.example.com:8443/some/path") == "gitlab.example.com:8443"
+
+    def test_config_template_documents_project_encoding(self, tmp_path: Path) -> None:
+        """The config.toml template must match gitlab_project_key's
+        ``/`` → ``%2F`` encoding, or users pre-populate unreadable services."""
+        from sandboxctl.config import CONFIG_TEMPLATE
+
+        assert "percent-encoded as `%2F`" in CONFIG_TEMPLATE
+        assert "slashes\n# replaced by hyphens" not in CONFIG_TEMPLATE

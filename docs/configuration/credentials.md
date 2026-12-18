@@ -132,8 +132,9 @@ Validation is fail-closed in both `setup` and `doctor`:
   insufficient coverage fails with the offending repos listed; repos the
   token cannot see at all (403/404 — typically an org personal-access-token
   policy) are reported distinctly.
-* `doctor` additionally warns when the Write PAT grants push on repos
-  *outside* every profile's `[repos]` (excess coverage).
+* When a merge-mode profile is in scope, `doctor` additionally warns when
+  the Write PAT grants push on repos *outside* every profile's `[repos]`
+  (excess coverage).
 
 > **Migration note:** the legacy account-wide classic PAT
 > (`sandboxctl-github-token`) still works as a fallback — `setup` pushes it

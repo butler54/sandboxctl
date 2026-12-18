@@ -66,6 +66,17 @@ class TokenValidationError(Exception):
     """
 
 
+class TokenUnreachableError(TokenValidationError):
+    """GitHub could not be reached while validating a token (transport failure).
+
+    Distinct from a rejected token (#397 review): the stored token may be
+    perfectly fine behind a flaky network or proxy, so callers should report
+    a reachability problem and suggest re-running — not tell the user to
+    re-provision. Subclasses :class:`TokenValidationError` so existing
+    ``except TokenValidationError`` handling keeps working.
+    """
+
+
 @dataclass
 class ScopedToken:
     """A scoped access token for a Git provider."""
@@ -94,7 +105,7 @@ class GitHubTokenManager:
             return github_api_get(token, path, timeout=self.timeout)
         except OSError as exc:
             msg = f"could not reach api.github.com ({exc})"
-            raise TokenValidationError(msg) from exc
+            raise TokenUnreachableError(msg) from exc
 
     def _require_fine_grained(self, token: str, role: str) -> str:
         """Validate the token's *shape* and identity; return the login.
@@ -282,12 +293,26 @@ class GitLabTokenManager:
         return invalid
 
 
+@dataclass(frozen=True)
+class GithubRepoBaseline:
+    """Result of :func:`collect_github_repos` (#397 review).
+
+    ``unloadable`` is always collected — never an optional out-parameter —
+    so no caller can validate Write PAT coverage against a baseline that
+    silently shrank because a profile failed to load: the names are part of
+    the return value and callers fail the coverage gate closed while any
+    is present (an unloadable profile could be the only merge-mode one).
+    """
+
+    repos: list[str]
+    unloadable: list[str]
+
+
 def collect_github_repos(
     config: SandboxctlConfig,
     *,
     merge_only: bool = False,
-    unloadable: list[str] | None = None,
-) -> list[str]:
+) -> GithubRepoBaseline:
     """Union of the GitHub ``[repos]`` entries of every loadable profile.
 
     Shared by setup (Write PAT coverage validation) and doctor (excess-
@@ -296,34 +321,64 @@ def collect_github_repos(
     list. ``merge_only=True`` restricts the baseline to the profiles whose
     ``[credentials] github`` mode is ``"merge"`` — the mode contract makes
     only those repos *required* Write PAT coverage. Profiles that fail to
-    load are excluded from the baseline; pass ``unloadable`` to receive
-    their names so callers can surface the exclusion (doctor reports broken
-    profiles via profile readiness separately) instead of silently
-    shrinking the coverage requirement. Callers fail the Write PAT
-    coverage gate closed while any profile is unloadable (#397 review):
-    an unloadable profile could be merge-mode, so the gate must not pass
-    against the reduced baseline. The profile import is deferred inside
-    the function to keep this module free of a config/profile import
-    cycle at load time.
+    load are excluded from the baseline and always reported via
+    :attr:`GithubRepoBaseline.unloadable` so the exclusion is impossible to
+    miss (#397 review): callers fail the Write PAT coverage gate closed
+    while any profile is unloadable — an unloadable profile could be
+    merge-mode, so the gate must not pass against the reduced baseline
+    (doctor reports broken profiles via profile readiness separately).
+    The profile import is deferred inside the function to keep this module
+    free of a config/profile import cycle at load time.
     """
     from sandboxctl.profile import list_profiles, load_profile
 
     repos: set[str] = set()
+    unloadable: list[str] = []
     for profile_name in list_profiles(config):
         try:
             profile = load_profile(profile_name, config)
         except Exception:  # noqa: BLE001, S112 — an unloadable profile is
-            # excluded from the baseline and reported separately (doctor
-            # reports it via profile readiness and the caller's warning);
-            # it must not abort the baseline collection here
-            if unloadable is not None:
-                unloadable.append(profile_name)
+            # excluded from the baseline but ALWAYS named in the result so
+            # the exclusion is visible; it must not abort the baseline
+            # collection here
+            unloadable.append(profile_name)
             continue
         if merge_only and profile.credentials.github != "merge":
             continue
         for server in ("github", "github.com"):
             repos.update(profile.repos.get(server, []))
-    return sorted(repos)
+    return GithubRepoBaseline(repos=sorted(repos), unloadable=unloadable)
+
+
+# ---------------------------------------------------------------------------
+# Shared legacy-token validation (#397 review)
+# ---------------------------------------------------------------------------
+
+
+def validate_legacy_token(token: str, *, timeout: int = 10) -> str:
+    """Validate a stored legacy account-wide GitHub token; return the login.
+
+    Shared by doctor's ``fix()`` fallback and setup's provider-credential
+    push so the two flows handle one exception family instead of duplicating
+    the inline ``github_api_get`` + ``OSError`` status/login check (#397
+    review): transport failures raise :class:`TokenUnreachableError` (a
+    reachability problem — the token may be fine) and a rejected token
+    raises :class:`TokenValidationError`. Unlike the PAT-pair validation this
+    deliberately accepts classic ``ghp_`` tokens: the legacy credential is
+    the deprecated pre-pair fallback, kept so not-yet-migrated setups keep
+    working.
+    """
+    try:
+        result = github_api_get(token, "/user", timeout=timeout)
+    except OSError as exc:
+        msg = f"could not reach api.github.com ({exc})"
+        raise TokenUnreachableError(msg) from exc
+    body = result.body if isinstance(result.body, dict) else {}
+    login = body.get("login")
+    if result.status != 200 or not isinstance(login, str) or not login:
+        msg = "the legacy GitHub token was rejected (invalid, expired, or revoked)"
+        raise TokenValidationError(msg) from None
+    return login
 
 
 # ---------------------------------------------------------------------------

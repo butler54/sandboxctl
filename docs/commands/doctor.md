@@ -41,9 +41,11 @@ profile's `[credentials] github` mode (see
   profile's `[repos]`. Repos the token cannot see (403/404 — typically an
   org personal-access-token policy) are reported distinctly from repos with
   insufficient permission, and the offending repos are listed.
-* A Write PAT that also grants push outside every profile's `[repos]` is
-  reported as an **excess-coverage warning** (it widens the write boundary
-  the pair exists to enforce).
+* When a merge-mode profile is in scope, a Write PAT that also grants push
+  outside every profile's `[repos]` is reported as an **excess-coverage
+  warning** (it widens the write boundary the pair exists to enforce). The
+  audit only runs in that configuration: a stored Write PAT that no
+  merge-mode profile requires is not validated.
 * Recorded expiry metadata (`credentials-meta.json`) warns within 14 days
   of the expiry date and fails once expired.
 * A legacy account-wide classic PAT (`sandboxctl-github-token`) stored

@@ -24,6 +24,7 @@ from sandboxctl.config import SandboxctlConfig, resolved_custom_providers
 from sandboxctl.credentials import (
     EXPIRY_WARNING_DAYS,
     ExportRemovalStatus,
+    credential_account,
     credential_expiry_status,
     get_credential,
     remove_bashrc_exports,
@@ -41,8 +42,10 @@ from sandboxctl.policy import (
 from sandboxctl.profile import list_profiles, load_profile
 from sandboxctl.scoped_tokens import (
     GitHubTokenManager,
+    TokenUnreachableError,
     TokenValidationError,
     collect_github_repos,
+    validate_legacy_token,
 )
 
 logger = logging.getLogger(__name__)
@@ -123,12 +126,14 @@ class GitHubPATCheck(CredentialCheck):
     a Write PAT whose coverage includes the profile's ``[repos]`` (a stored
     Write PAT is validated only when a merge-mode profile is in scope). The
     user-declared expiry recorded at provision time warns below
-    :data:`EXPIRY_WARNING_DAYS` days and errors once expired. A Write PAT
-    that also grants push outside every profile's repos is reported as a
-    warning (excess coverage). While any profile fails to load, the Write
-    PAT coverage check fails closed — even when no loadable profile is
-    merge-mode: an unloadable profile could be merge-mode, so the gate must
-    not pass against a reduced baseline.
+    :data:`EXPIRY_WARNING_DAYS` days and errors once expired. When a
+    merge-mode profile is in scope, a Write PAT that also grants push
+    outside every profile's repos is reported as a warning (excess
+    coverage) — the audit only runs then, because a stored Write PAT no
+    profile requires is not validated. While any profile fails to load, the
+    Write PAT coverage check fails closed — even when no loadable profile
+    is merge-mode: an unloadable profile could be merge-mode, so the gate
+    must not pass against a reduced baseline.
     A legacy account-wide classic PAT stored
     without a Read PAT produces a deprecation notice pointing at the docs.
     """
@@ -188,7 +193,7 @@ class GitHubPATCheck(CredentialCheck):
                 details="GitHub credentials disabled for this profile",
             )
 
-        account = os.environ.get("USER", "")
+        account = credential_account()
         manager = GitHubTokenManager()
         read_token = get_credential(config.keychain_github_read, account)
         legacy_token = get_credential(config.keychain_github, account)
@@ -211,6 +216,16 @@ class GitHubPATCheck(CredentialCheck):
             )
         try:
             login = manager.validate_read_token(read_token)
+        except TokenUnreachableError as exc:
+            # A transport failure is a reachability problem, not evidence
+            # the stored PAT is dead — do not direct the user to
+            # re-provision a fine token (#397 review).
+            return CheckResult(
+                passed=False,
+                name=self.check_name,
+                details=f"Could not reach api.github.com to validate the Read PAT ({exc})",
+                fix_hint="Check network connectivity and re-run: sandboxctl doctor",
+            )
         except TokenValidationError as exc:
             return CheckResult(
                 passed=False,
@@ -277,11 +292,21 @@ class GitHubPATCheck(CredentialCheck):
         # The excess-coverage baseline collects its own unloadable names so
         # per-profile runs (where _merge_profiles returns early) surface
         # baseline exclusions too, instead of silently shrinking them.
+        # collect_github_repos always returns them in its result object
+        # (#397 review); the audit itself only runs when a merge-mode
+        # profile is in scope and a Write PAT is stored.
         baseline_unloadable: list[str] = []
         write_token = get_credential(config.keychain_github_write, account)
         if write_token and merge_profiles:
             try:
                 manager.validate_write_token(write_token, sorted(required_repos))
+            except TokenUnreachableError as exc:
+                return CheckResult(
+                    passed=False,
+                    name=self.check_name,
+                    details=f"Could not reach api.github.com to validate the Write PAT ({exc})",
+                    fix_hint="Check network connectivity and re-run: sandboxctl doctor",
+                )
             except TokenValidationError as exc:
                 return CheckResult(
                     passed=False,
@@ -314,10 +339,11 @@ class GitHubPATCheck(CredentialCheck):
                 # transient API failure (rate limiting, pagination error).
                 warnings.append(f"could not audit Write PAT excess coverage: {exc}")
             if pushable is not None:
-                all_profile_repos = collect_github_repos(config, unloadable=baseline_unloadable)
-                excess = sorted(pushable - set(all_profile_repos))
+                baseline = collect_github_repos(config)
+                excess = sorted(pushable - set(baseline.repos))
                 if excess:
                     warnings.append("Write PAT also grants push outside every profile's [repos]: " + ", ".join(excess))
+                baseline_unloadable = baseline.unloadable
             details += f"; Write PAT covers {len(required_repos)} required repo(s)"
         elif merge_profiles:
             return CheckResult(
@@ -338,7 +364,7 @@ class GitHubPATCheck(CredentialCheck):
         return CheckResult(passed=True, name=self.check_name, details=details)
 
     def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
-        account = os.environ.get("USER", "")
+        account = credential_account()
         # Prefer the Read PAT; the legacy account-wide token remains the
         # fallback so sandboxes of not-yet-migrated setups keep working (#391).
         # Both paths validate before injecting: `doctor --fix` must not paper
@@ -359,14 +385,14 @@ class GitHubPATCheck(CredentialCheck):
                 )
             token = read_token
         elif legacy_token:
-            from sandboxctl.http_utils import github_api_get
-
-            # Validate via the fail-closed REST helper so a transport failure
-            # is reported as a reachability problem, not a false "invalid or
-            # expired" (#397 review); both fix() paths share the idiom.
+            # Shared fail-closed validation helper (#397 review): transport
+            # failures raise TokenUnreachableError (reported as a
+            # reachability problem, not a false "invalid or expired") and a
+            # rejected token raises TokenValidationError — the same single
+            # exception family the Read PAT path uses.
             try:
-                result = github_api_get(legacy_token, "/user")
-            except OSError as exc:
+                validate_legacy_token(legacy_token)
+            except TokenUnreachableError as exc:
                 return FixResult(
                     success=False,
                     name=self.check_name,
@@ -376,9 +402,7 @@ class GitHubPATCheck(CredentialCheck):
                         "sandboxctl doctor --fix"
                     ),
                 )
-            body = result.body if isinstance(result.body, dict) else {}
-            login = body.get("login")
-            if result.status != 200 or not isinstance(login, str) or not login:
+            except TokenValidationError:
                 return FixResult(
                     success=False,
                     name=self.check_name,

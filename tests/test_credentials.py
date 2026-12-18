@@ -18,6 +18,7 @@ from sandboxctl.credentials import (
     LinuxSecretToolBackend,
     MacOSKeychainBackend,
     _detect_backend,
+    credential_account,
     delete_credential,
     get_credential,
     store_credential,
@@ -160,6 +161,15 @@ class TestLinuxSecretToolBackend:
 
 class TestModuleLevelFunctions:
     """Tests for the convenience module-level functions."""
+
+    def test_credential_account_falls_back_when_user_unset(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The shared account resolution (#397 review): with USER unset the
+        fallback is 'sandboxctl' — the same string setup stores under and
+        doctor looks up, so the two flows can never diverge."""
+        monkeypatch.delenv("USER", raising=False)
+        assert credential_account() == "sandboxctl"
+        monkeypatch.setenv("USER", "alice")
+        assert credential_account() == "alice"
 
     def test_get_credential(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("SANDBOXCTL_GITHUB_TOKEN", "ghp_test")

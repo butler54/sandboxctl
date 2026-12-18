@@ -46,7 +46,7 @@ from sandboxctl.doctor import (
 from sandboxctl.http_utils import GitHubApiResult
 from sandboxctl.models import CredentialConfig, OpencodeProfileConfig, Profile
 from sandboxctl.openshell import SandboxError, SshAliasAmbiguityError
-from sandboxctl.scoped_tokens import TokenValidationError
+from sandboxctl.scoped_tokens import GithubRepoBaseline, TokenUnreachableError, TokenValidationError
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -207,6 +207,69 @@ class TestGitHubPATCheck:
         assert result.passed is False
         assert "classic PATs cannot be scoped" in result.details
 
+    def test_read_pat_reachability_failure_is_not_misdiagnosed(self) -> None:
+        """A transport failure validating the Read PAT is a reachability
+        problem, not a dead token — the fix_hint must not direct the user to
+        re-provision a fine PAT (#397 review)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential", side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r"})
+            ),
+            patch(
+                "sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token",
+                side_effect=TokenUnreachableError("could not reach api.github.com (connection refused)"),
+            ),
+        ):
+            result = chk.check(cfg)
+        assert result.passed is False
+        assert "could not reach api.github.com" in result.details
+        assert "Check network connectivity" in result.fix_hint
+        assert "re-run: sandboxctl doctor" in result.fix_hint
+        assert "expired, revoked" not in result.fix_hint
+
+    def test_write_pat_reachability_failure_is_not_misdiagnosed(self) -> None:
+        """Same reachability treatment on the Write PAT path (#397 review)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        profile = Profile(
+            name="p",
+            credentials=CredentialConfig(github="merge"),
+            repos={"github": ["owner/repo"]},
+        )
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r", WRITE_SERVICE: "github_pat_w"}),
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch(
+                "sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token",
+                side_effect=TokenUnreachableError("could not reach api.github.com (connection refused)"),
+            ),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg, profile)
+        assert result.passed is False
+        assert "could not reach api.github.com" in result.details
+        assert "Check network connectivity" in result.fix_hint
+        assert "provision a Write PAT" not in result.fix_hint
+
+    def test_account_fallback_matches_setup_store(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """With USER unset (cron, minimal containers), doctor looks the
+        PAT-pair credentials up under the same account setup stores them
+        under — a divergent fallback made doctor report a missing credential
+        that setup had just provisioned on keychain backends (#397 review)."""
+        monkeypatch.delenv("USER", raising=False)
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with patch("sandboxctl.doctor.get_credential", return_value=None) as mock_get:
+            chk.check(cfg)
+            chk.fix("mybox", cfg)
+        accounts = {call.args[1] for call in mock_get.call_args_list}
+        assert accounts == {"sandboxctl"}
+
     def test_expired_read_pat_fails(self) -> None:
         cfg = _make_config()
         chk = GitHubPATCheck()
@@ -321,7 +384,10 @@ class TestGitHubPATCheck:
             patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
             patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token", return_value="testuser"),
             patch("sandboxctl.scoped_tokens.GitHubTokenManager.list_pushable_repos", return_value=["owner/repo"]),
-            patch("sandboxctl.doctor.collect_github_repos", return_value=["owner/repo"]),
+            patch(
+                "sandboxctl.doctor.collect_github_repos",
+                return_value=GithubRepoBaseline(repos=["owner/repo"], unloadable=[]),
+            ),
             patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
         ):
             result = chk.check(cfg, profile)
@@ -389,7 +455,7 @@ class TestGitHubPATCheck:
             ),
             patch(
                 "sandboxctl.doctor.collect_github_repos",
-                return_value=["owner/merge-repo", "owner/read-repo"],
+                return_value=GithubRepoBaseline(repos=["owner/merge-repo", "owner/read-repo"], unloadable=[]),
             ),
             patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
         ):
@@ -571,7 +637,10 @@ class TestGitHubPATCheck:
                 "sandboxctl.scoped_tokens.GitHubTokenManager.list_pushable_repos",
                 return_value=["owner/repo", "owner/other"],
             ),
-            patch("sandboxctl.doctor.collect_github_repos", return_value=["owner/repo"]),
+            patch(
+                "sandboxctl.doctor.collect_github_repos",
+                return_value=GithubRepoBaseline(repos=["owner/repo"], unloadable=[]),
+            ),
             patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
         ):
             result = chk.check(cfg, profile)
@@ -635,7 +704,7 @@ class TestGitHubPATCheck:
                 "sandboxctl.doctor.get_credential", side_effect=_credential_side_effect({LEGACY_SERVICE: "ghp_legacy"})
             ),
             patch(
-                "sandboxctl.http_utils.github_api_get",
+                "sandboxctl.scoped_tokens.github_api_get",
                 return_value=GitHubApiResult(status=200, headers={}, body={"login": "legacyuser"}),
             ),
             patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe,
@@ -679,7 +748,7 @@ class TestGitHubPATCheck:
                 "sandboxctl.doctor.get_credential", side_effect=_credential_side_effect({LEGACY_SERVICE: "ghp_stale"})
             ),
             patch(
-                "sandboxctl.http_utils.github_api_get",
+                "sandboxctl.scoped_tokens.github_api_get",
                 return_value=GitHubApiResult(status=401, headers={}, body={"message": "Bad credentials"}),
             ),
             patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe,
@@ -698,7 +767,7 @@ class TestGitHubPATCheck:
             patch(
                 "sandboxctl.doctor.get_credential", side_effect=_credential_side_effect({LEGACY_SERVICE: "ghp_legacy"})
             ),
-            patch("sandboxctl.http_utils.github_api_get", side_effect=OSError("connection refused")),
+            patch("sandboxctl.scoped_tokens.github_api_get", side_effect=OSError("connection refused")),
             patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe,
         ):
             result = chk.fix("mybox", cfg)

@@ -191,6 +191,18 @@ def delete_credential(service: str, account: str) -> bool:
     return get_backend().delete(service, account)
 
 
+def credential_account() -> str:
+    """The keychain account name setup stores and doctor looks up (#397).
+
+    One resolution point shared by both flows so the store and lookup sides
+    can never diverge: with ``USER`` unset (cron, minimal containers) both
+    use the same ``sandboxctl`` fallback instead of setup storing under one
+    account and doctor querying another, which made doctor report a missing
+    credential that setup had just provisioned on keychain backends.
+    """
+    return os.environ.get("USER", "sandboxctl")
+
+
 _ENV_VAR_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 #: Registry of environment variables sandboxctl itself injected into a

@@ -14,7 +14,9 @@ import typer
 from sandboxctl import openshell as osh
 from sandboxctl.config import SandboxctlConfig, ensure_config_dir, find_vscode_bin, resolved_custom_providers
 from sandboxctl.credentials import (
+    credential_account,
     get_credential,
+    load_credential_expiry,
     record_credential_expiry,
     store_credential,
 )
@@ -44,8 +46,10 @@ from sandboxctl.provider_profiles import (
 )
 from sandboxctl.scoped_tokens import (
     GitHubTokenManager,
+    TokenUnreachableError,
     TokenValidationError,
     collect_github_repos,
+    validate_legacy_token,
 )
 
 if TYPE_CHECKING:
@@ -280,6 +284,15 @@ def _prompt_credential_expiry(config: SandboxctlConfig, service: str) -> None:
         record_credential_expiry(config.config_dir, service, raw)
     except ValueError as exc:
         typer.echo(f"  ✗ {exc}")
+    except OSError as exc:
+        # Expiry metadata is advisory bookkeeping, never a hard dependency:
+        # a failed write (read-only config dir, disk full) must not abort
+        # setup mid-flow after the token itself is already stored (#397
+        # review) — warn and continue.
+        typer.echo(
+            f"  ✗ could not record the expiry metadata ({exc}) — setup continues; "
+            "doctor cannot warn before the PAT expires."
+        )
     else:
         typer.echo(f"  Expiry recorded: {raw.strip()}")
 
@@ -298,16 +311,19 @@ def _setup_github_pats(config: SandboxctlConfig) -> str | None:
     """
     typer.echo("\n--- GitHub PATs ---")
 
-    account = os.environ.get("USER", "sandboxctl")
+    account = credential_account()
     manager = GitHubTokenManager()
     # The Write PAT coverage baseline is the union of the merge-mode
     # profiles' [repos] — the mode contract makes only those repos required
-    # coverage, matching doctor's per-mode validation. A profile that fails
-    # to load could be merge-mode, so while any profile is unloadable the
-    # baseline is incomplete and the Write PAT coverage check fails closed
-    # (#397 review): provisioning is deferred until the profiles are fixed.
-    unloadable: list[str] = []
-    merge_repos = collect_github_repos(config, merge_only=True, unloadable=unloadable)
+    # coverage, matching doctor's per-mode validation. collect_github_repos
+    # always reports profiles that fail to load in its result object
+    # (#397 review): a profile that fails to load could be merge-mode, so
+    # while any profile is unloadable the baseline is incomplete and the
+    # Write PAT coverage check fails closed — provisioning is deferred
+    # until the profiles are fixed.
+    baseline = collect_github_repos(config, merge_only=True)
+    merge_repos = baseline.repos
+    unloadable = baseline.unloadable
 
     # Read PAT (ambient credential).
     read_token = get_credential(config.keychain_github_read, account)
@@ -319,6 +335,13 @@ def _setup_github_pats(config: SandboxctlConfig) -> str | None:
             read_token = None
         else:
             typer.echo(f"  Read PAT: authenticated as {login}")
+            # doctor's "expiry is unknown" warning prescribes re-running
+            # setup, so setup must actually offer to record the expiry for
+            # an already-stored PAT when the metadata is missing (#397
+            # review) — otherwise the warning is unclearable without
+            # deleting and re-provisioning the token.
+            if load_credential_expiry(config.config_dir, config.keychain_github_read) is None:
+                _prompt_credential_expiry(config, config.keychain_github_read)
 
     if not read_token:
         _print_read_pat_recipe()
@@ -352,6 +375,11 @@ def _setup_github_pats(config: SandboxctlConfig) -> str | None:
                 typer.echo(
                     f"  Write PAT: authenticated as {login} (covers {len(merge_repos)} merge-mode profile repo(s))"
                 )
+                # Same remediation as the Read PAT: record the expiry for a
+                # stored, valid Write PAT when the metadata is missing
+                # (#397 review).
+                if load_credential_expiry(config.config_dir, config.keychain_github_write) is None:
+                    _prompt_credential_expiry(config, config.keychain_github_write)
 
         if not write_token:
             _print_write_pat_recipe(merge_repos)
@@ -371,22 +399,18 @@ def _setup_github_pats(config: SandboxctlConfig) -> str | None:
         return read_token
     legacy = get_credential(config.keychain_github, account)
     if legacy:
-        from sandboxctl.http_utils import github_api_get
-
-        # Validate via the fail-closed REST helper so a transport failure is
-        # reported as a reachability problem instead of silently skipping
-        # the provider credential push (#397 review).
+        # Shared fail-closed validation helper (#397 review): one exception
+        # family for doctor and setup alike; a transport failure is a
+        # reachability problem, not a false "invalid or expired".
         try:
-            result = github_api_get(legacy, "/user")
-        except OSError as exc:
+            validate_legacy_token(legacy)
+        except TokenUnreachableError as exc:
             typer.echo(
                 f"  ✗ could not validate the legacy GitHub token (network: {exc}) — the "
                 "provider credential was not pushed; check connectivity and re-run sandboxctl setup"
             )
             return None
-        body = result.body if isinstance(result.body, dict) else {}
-        login = body.get("login")
-        if result.status != 200 or not isinstance(login, str) or not login:
+        except TokenValidationError:
             typer.echo(
                 "  The stored legacy GitHub token is invalid or expired — the provider "
                 "credential was not pushed; provision the Read PAT "

@@ -21,9 +21,11 @@ from sandboxctl.scoped_tokens import (
     GitHubTokenManager,
     GitLabTokenManager,
     ScopedToken,
+    TokenUnreachableError,
     TokenValidationError,
     collect_github_repos,
     resolve_token_strategy,
+    validate_legacy_token,
 )
 
 FINE_GRAINED = "github_pat_finegrained123"
@@ -271,13 +273,18 @@ class TestCollectGithubRepos:
         (profiles_dir / "broken.toml").write_text("not = [valid toml")
         config = SandboxctlConfig(config_dir=tmp_path, profiles_dir=profiles_dir)
 
-        assert collect_github_repos(config) == ["owner/one", "owner/shared", "owner/two"]
+        baseline = collect_github_repos(config)
+        assert baseline.repos == ["owner/one", "owner/shared", "owner/two"]
+        # The broken profile is always named — never silently skipped.
+        assert baseline.unloadable == ["broken"]
 
     def test_no_profiles(self, tmp_path: Path) -> None:
         from sandboxctl.config import SandboxctlConfig
 
         config = SandboxctlConfig(config_dir=tmp_path, profiles_dir=tmp_path / "profiles")
-        assert collect_github_repos(config) == []
+        baseline = collect_github_repos(config)
+        assert baseline.repos == []
+        assert baseline.unloadable == []
 
     def test_merge_only_restricts_the_required_baseline(self, tmp_path: Path) -> None:
         """Only merge-mode profiles' repos are required Write PAT coverage
@@ -294,12 +301,16 @@ class TestCollectGithubRepos:
         )
         config = SandboxctlConfig(config_dir=tmp_path, profiles_dir=profiles_dir)
 
-        assert collect_github_repos(config, merge_only=True) == ["owner/merge-repo"]
-        assert collect_github_repos(config) == ["owner/merge-repo", "owner/read-repo"]
+        merge_baseline = collect_github_repos(config, merge_only=True)
+        assert merge_baseline.repos == ["owner/merge-repo"]
+        all_baseline = collect_github_repos(config)
+        assert all_baseline.repos == ["owner/merge-repo", "owner/read-repo"]
 
-    def test_unloadable_profiles_are_reported_not_silent(self, tmp_path: Path) -> None:
+    def test_unloadable_profiles_are_always_reported(self, tmp_path: Path) -> None:
         """A profile that fails to load is excluded from the baseline but its
-        name is surfaced to the caller."""
+        name is always part of the result — never an optional out-parameter —
+        so no caller can silently validate against the shrunken baseline
+        (#397 review)."""
         from sandboxctl.config import SandboxctlConfig
 
         profiles_dir = tmp_path / "profiles"
@@ -308,9 +319,39 @@ class TestCollectGithubRepos:
         (profiles_dir / "broken.toml").write_text("not = [valid toml")
         config = SandboxctlConfig(config_dir=tmp_path, profiles_dir=profiles_dir)
 
-        unloadable: list[str] = []
-        assert collect_github_repos(config, unloadable=unloadable) == ["owner/one"]
-        assert unloadable == ["broken"]
+        baseline = collect_github_repos(config)
+        assert baseline.repos == ["owner/one"]
+        assert baseline.unloadable == ["broken"]
+
+
+class TestValidateLegacyToken:
+    """The shared legacy-token validation used by doctor and setup (#397)."""
+
+    def test_valid_token_returns_login(self) -> None:
+        with patch(
+            "sandboxctl.scoped_tokens.github_api_get",
+            return_value=_api_result(body={"login": "legacyuser"}),
+        ):
+            assert validate_legacy_token("ghp_legacy") == "legacyuser"
+
+    def test_rejected_token_raises_validation_error(self) -> None:
+        with patch(
+            "sandboxctl.scoped_tokens.github_api_get",
+            return_value=_api_result(status=401, body={"message": "Bad credentials"}),
+        ):
+            with pytest.raises(TokenValidationError, match="rejected"):
+                validate_legacy_token("ghp_stale")
+
+    def test_transport_failure_raises_unreachable_error(self) -> None:
+        """A transport failure is a reachability problem, distinct from a
+        rejected token — but still a TokenValidationError for existing
+        callers (#397 review)."""
+        with patch("sandboxctl.scoped_tokens.github_api_get", side_effect=OSError("connection refused")):
+            with pytest.raises(TokenUnreachableError, match="could not reach api.github.com"):
+                validate_legacy_token("ghp_legacy")
+
+    def test_unreachable_error_is_a_validation_error(self) -> None:
+        assert issubclass(TokenUnreachableError, TokenValidationError)
 
 
 class TestExpiryMetadata:

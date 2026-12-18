@@ -11,11 +11,12 @@ from typer.testing import CliRunner
 
 from sandboxctl.bundled_profiles import PROFILES
 from sandboxctl.cli import app
+from sandboxctl.credentials import record_credential_expiry
 from sandboxctl.http_utils import GitHubApiResult
 from sandboxctl.openshell import PROVIDER_IDENTITY_LABEL, ProviderPinnedError, SandboxError
 from sandboxctl.provider_adoption import trusted_digest
 from sandboxctl.provider_profiles import GITHUB_PROFILE
-from sandboxctl.scoped_tokens import TokenValidationError
+from sandboxctl.scoped_tokens import GithubRepoBaseline, TokenValidationError
 from sandboxctl.setup_cmd import (
     GITHUB_PAT_SETTINGS_URL,
     _check_prerequisites,
@@ -231,6 +232,11 @@ class TestSetupGithubPats:
 
     def test_existing_valid_tokens_are_reused(self, tmp_path: Path) -> None:
         cfg = self._config(tmp_path)
+        # Expiry metadata already recorded for both slots: a stored, valid
+        # PAT must not prompt again (the prompt is only for missing
+        # metadata, #397 review).
+        record_credential_expiry(tmp_path, "sandboxctl-github-read-pat", "2099-01-01")
+        record_credential_expiry(tmp_path, "sandboxctl-github-write-pat", "2099-01-01")
 
         def fake_get(service: str, account: str) -> str | None:
             return {
@@ -249,6 +255,36 @@ class TestSetupGithubPats:
         assert token == "github_pat_read"
         mock_store.assert_not_called()
         mock_prompt.assert_not_called()
+
+    def test_stored_valid_tokens_without_expiry_metadata_prompt_for_expiry(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """doctor's "expiry is unknown" warning prescribes re-running setup;
+        setup must therefore offer to record the expiry for an already-stored
+        PAT — otherwise the warning is unclearable without deleting the
+        token (#397 review)."""
+        cfg = self._config(tmp_path)
+
+        def fake_get(service: str, account: str) -> str | None:
+            return {
+                "sandboxctl-github-read-pat": "github_pat_read",
+                "sandboxctl-github-write-pat": "github_pat_write",
+            }.get(service)
+
+        with (
+            patch("sandboxctl.setup_cmd.get_credential", side_effect=fake_get),
+            patch("sandboxctl.setup_cmd.store_credential") as mock_store,
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token", return_value="testuser"),
+            patch("sandboxctl.setup_cmd.typer.prompt", side_effect=["", ""]) as mock_prompt,
+        ):
+            token = _setup_github_pats(cfg)
+        assert token == "github_pat_read"
+        mock_store.assert_not_called()
+        # Both expiry prompts ran (Read then Write) and were skipped.
+        assert mock_prompt.call_count == 2
+        output = capsys.readouterr().out
+        assert "Expiry not recorded" in output
 
     def test_invalid_stored_tokens_trigger_guided_prompt(self, tmp_path: Path) -> None:
         cfg = self._config(tmp_path)
@@ -326,7 +362,7 @@ class TestSetupGithubPats:
             patch("sandboxctl.setup_cmd.store_credential"),
             patch("sandboxctl.setup_cmd.typer.prompt", return_value=""),
             patch(
-                "sandboxctl.http_utils.github_api_get",
+                "sandboxctl.scoped_tokens.github_api_get",
                 return_value=GitHubApiResult(status=200, headers={}, body={"login": "legacyuser"}),
             ),
         ):
@@ -347,7 +383,7 @@ class TestSetupGithubPats:
             patch("sandboxctl.setup_cmd.get_credential", side_effect=fake_get),
             patch("sandboxctl.setup_cmd.store_credential"),
             patch("sandboxctl.setup_cmd.typer.prompt", return_value=""),
-            patch("sandboxctl.http_utils.github_api_get", side_effect=OSError("connection refused")),
+            patch("sandboxctl.scoped_tokens.github_api_get", side_effect=OSError("connection refused")),
         ):
             token = _setup_github_pats(cfg)
         assert token is None
@@ -369,7 +405,7 @@ class TestSetupGithubPats:
             patch("sandboxctl.setup_cmd.store_credential"),
             patch("sandboxctl.setup_cmd.typer.prompt", return_value=""),
             patch(
-                "sandboxctl.http_utils.github_api_get",
+                "sandboxctl.scoped_tokens.github_api_get",
                 return_value=GitHubApiResult(status=401, headers={}, body={"message": "Bad credentials"}),
             ),
         ):
@@ -379,6 +415,37 @@ class TestSetupGithubPats:
         assert "invalid or expired" in output
         assert "provider credential was not pushed" in output
 
+    def test_expiry_recording_failure_does_not_abort_setup(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """record_credential_expiry's OSError (read-only config dir, disk
+        full) must warn and let setup continue — expiry metadata is advisory
+        bookkeeping, never a hard dependency (#397 review)."""
+        cfg = self._config(tmp_path)
+
+        with (
+            patch("sandboxctl.setup_cmd.get_credential", return_value=None),
+            patch("sandboxctl.setup_cmd.store_credential"),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token", return_value="testuser"),
+            patch(
+                "sandboxctl.setup_cmd.typer.prompt",
+                side_effect=["github_pat_read", "2027-01-31", "github_pat_write", "2030-01-31"],
+            ),
+            patch(
+                "sandboxctl.setup_cmd.record_credential_expiry",
+                side_effect=OSError("read-only filesystem"),
+            ),
+        ):
+            token = _setup_github_pats(cfg)
+        # Setup continued past the failed metadata write: both PATs were
+        # stored and the Read PAT is returned as the provider credential.
+        assert token == "github_pat_read"
+        output = capsys.readouterr().out
+        assert "could not record the expiry metadata" in output
+        assert "read-only filesystem" in output
+        assert "setup continues" in output
+
     def test_broken_profile_defers_write_pat_provisioning(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -386,10 +453,8 @@ class TestSetupGithubPats:
         incomplete, so the coverage check fails closed (#397 review)."""
         cfg = self._config(tmp_path)
 
-        def fake_collect(config: object, *, merge_only: bool = False, unloadable: list[str] | None = None) -> list[str]:
-            if unloadable is not None:
-                unloadable.append("broken")
-            return ["owner/repo"]
+        def fake_collect(config: object, *, merge_only: bool = False) -> GithubRepoBaseline:
+            return GithubRepoBaseline(repos=["owner/repo"], unloadable=["broken"])
 
         with (
             patch("sandboxctl.setup_cmd.get_credential", return_value=None),

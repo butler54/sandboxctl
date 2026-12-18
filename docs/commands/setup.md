@@ -28,16 +28,16 @@ with a guided flow per token:
 1. It prints the exact creation recipe — the settings URL
    (`https://github.com/settings/personal-access-tokens/new`), the
    repository-access choice (*All repositories* for the Read PAT, *Only
-   select repositories* covering every profile's `[repos]` for the Write
-   PAT), the permission matrix, and a recommended 90-day expiry.
+   select repositories* covering every merge-mode profile's `[repos]` for
+   the Write PAT), the permission matrix, and a recommended 90-day expiry.
 2. It prompts for the token (hidden input). Press Enter to skip — `doctor`
    guides you later.
 3. It validates **fail-closed**: both slots must be fine-grained PATs
    (`github_pat_` prefix and no `x-oauth-scopes` response header — classic
    PATs are rejected with an actionable message), `GET /user` must return
    200 with a login, and the Write PAT must grant push on every repo in
-   every profile's `[repos]`. Invalid tokens are never stored; the prompt
-   repeats so a typo does not abort the whole setup.
+   every merge-mode profile's `[repos]`. Invalid tokens are never stored;
+   the prompt repeats so a typo does not abort the whole setup.
 4. On success it stores the token in the keychain
    (`sandboxctl-github-read-pat` / `sandboxctl-github-write-pat`) and asks
    for the expiry configured on GitHub, recording it in

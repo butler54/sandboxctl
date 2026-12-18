@@ -29,6 +29,21 @@ class TestGithubApiGet:
         assert request.full_url == "https://api.github.com/user"
         assert request.headers["Authorization"] == "Bearer github_pat_test"
 
+    def test_success_with_non_json_body_fails_closed(self) -> None:
+        """A 2xx with a non-JSON body (captive portal, proxy interception)
+        returns body=None so callers' status/login checks fail closed
+        instead of raising past their TokenValidationError handling."""
+        mock_resp = MagicMock()
+        mock_resp.status = 200
+        mock_resp.headers = {"Content-Type": "text/html"}
+        mock_resp.read.return_value = b"<html>Sign in to the network</html>"
+        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
+        mock_resp.__exit__ = MagicMock(return_value=False)
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", return_value=mock_resp):
+            result = github_api_get("github_pat_test", "/user")
+        assert result.status == 200
+        assert result.body is None
+
     def test_http_error_status_is_returned_not_raised(self) -> None:
         error = urllib.error.HTTPError(
             "https://api.github.com/repos/owner/hidden",

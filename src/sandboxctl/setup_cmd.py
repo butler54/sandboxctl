@@ -229,13 +229,13 @@ def _print_write_pat_recipe(repos: list[str]) -> None:
     typer.echo(
         "\n  Create the Write PAT (push + `gh pr merge` on explicit repos) at:\n"
         f"    {GITHUB_PAT_SETTINGS_URL}\n"
-        "  - Repository access: Only select repositories, covering every profile's [repos]:"
+        "  - Repository access: Only select repositories, covering every merge-mode profile's [repos]:"
     )
     if repos:
         for repo in repos:
             typer.echo(f"      {repo}")
     else:
-        typer.echo("      (no profile lists GitHub repos yet — select the repos you will use)")
+        typer.echo("      (no merge-mode profile lists GitHub repos yet — select the repos you will use)")
     typer.echo(
         "  - Permissions:\n"
         "      Contents: Read and write\n"
@@ -295,7 +295,16 @@ def _setup_github_pats(config: SandboxctlConfig) -> str | None:
 
     account = os.environ.get("USER", "sandboxctl")
     manager = GitHubTokenManager()
-    all_repos = collect_github_repos(config)
+    # The Write PAT coverage baseline is the union of the merge-mode
+    # profiles' [repos] — the mode contract makes only those repos required
+    # coverage, matching doctor's per-mode validation.
+    unloadable: list[str] = []
+    merge_repos = collect_github_repos(config, merge_only=True, unloadable=unloadable)
+    if unloadable:
+        typer.echo(
+            "  Note: profiles excluded from the Write PAT coverage baseline (failed to load): "
+            + ", ".join(sorted(set(unloadable)))
+        )
 
     # Read PAT (ambient credential).
     read_token = get_credential(config.keychain_github_read, account)
@@ -323,16 +332,16 @@ def _setup_github_pats(config: SandboxctlConfig) -> str | None:
     write_token = get_credential(config.keychain_github_write, account)
     if write_token:
         try:
-            login = manager.validate_write_token(write_token, all_repos)
+            login = manager.validate_write_token(write_token, merge_repos)
         except TokenValidationError as exc:
             typer.echo(f"  Stored Write PAT is invalid or has insufficient coverage: {exc}")
             write_token = None
         else:
-            typer.echo(f"  Write PAT: authenticated as {login} (covers {len(all_repos)} profile repo(s))")
+            typer.echo(f"  Write PAT: authenticated as {login} (covers {len(merge_repos)} merge-mode profile repo(s))")
 
     if not write_token:
-        _print_write_pat_recipe(all_repos)
-        entered = _prompt_github_pat("Write", lambda token: manager.validate_write_token(token, all_repos))
+        _print_write_pat_recipe(merge_repos)
+        entered = _prompt_github_pat("Write", lambda token: manager.validate_write_token(token, merge_repos))
         if entered is None:
             typer.echo("  Write PAT skipped — doctor will guide you later.")
         else:

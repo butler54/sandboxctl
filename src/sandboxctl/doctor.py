@@ -120,7 +120,8 @@ class GitHubPATCheck(CredentialCheck):
 
     Fail-closed per the profile's ``[credentials] github`` mode: ``"read"``
     requires a valid fine-grained Read PAT; ``"merge"`` additionally requires
-    a Write PAT whose coverage includes the profile's ``[repos]``. The
+    a Write PAT whose coverage includes the profile's ``[repos]`` (a stored
+    Write PAT is validated only when a merge-mode profile is in scope). The
     user-declared expiry recorded at provision time warns below
     :data:`EXPIRY_WARNING_DAYS` days and errors once expired. A Write PAT
     that also grants push outside every profile's repos is reported as a
@@ -132,7 +133,7 @@ class GitHubPATCheck(CredentialCheck):
     def check_name(self) -> str:
         return "GitHub PAT"
 
-    def _mode(self, profile: Profile | None) -> str:
+    def _resolve_github_mode(self, profile: Profile | None) -> str:
         """The profile's GitHub credential mode; "read" for host-level runs."""
         if profile is None:
             return "read"
@@ -145,8 +146,16 @@ class GitHubPATCheck(CredentialCheck):
             repos.update(profile.repos.get(server, []))
         return sorted(repos)
 
-    def _merge_profiles(self, config: SandboxctlConfig, profile: Profile | None) -> list[Profile]:
-        """The profiles whose ``merge`` mode requires the Write PAT."""
+    def _merge_profiles(
+        self, config: SandboxctlConfig, profile: Profile | None, unloadable: list[str] | None = None
+    ) -> list[Profile]:
+        """The profiles whose ``merge`` mode requires the Write PAT.
+
+        Profiles that fail to load are excluded from the baseline; their
+        names are appended to ``unloadable`` (when given) so the caller can
+        surface the exclusion — doctor reports broken profiles via profile
+        readiness separately, and the exclusion must not be silent.
+        """
         if profile is not None:
             return [profile] if profile.credentials.github == "merge" else []
         merge: list[Profile] = []
@@ -154,14 +163,18 @@ class GitHubPATCheck(CredentialCheck):
             try:
                 candidate = load_profile(profile_name, config)
             except Exception:  # noqa: BLE001, S112 — doctor reports broken
-                # profiles via profile readiness; they must not abort here
+                # profiles via profile readiness; they are excluded from the
+                # coverage baseline here, and named via ``unloadable`` so the
+                # exclusion is visible rather than silently shrinking it
+                if unloadable is not None:
+                    unloadable.append(profile_name)
                 continue
             if candidate.credentials.github == "merge":
                 merge.append(candidate)
         return merge
 
     def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
-        mode = self._mode(profile)
+        mode = self._resolve_github_mode(profile)
         if profile is not None and mode == "off":
             return CheckResult(
                 passed=True,
@@ -211,19 +224,34 @@ class GitHubPATCheck(CredentialCheck):
             )
         if read_expiry == "warn":
             warnings.append(f"Read PAT expires in less than {EXPIRY_WARNING_DAYS} days")
+        elif read_expiry == "unknown":
+            # Missing/damaged expiry metadata must be visible, not silent:
+            # without it doctor cannot pre-warn before the PAT lapses.
+            warnings.append(
+                "Read PAT expiry is unknown (no recorded expiry metadata) — re-run sandboxctl setup to record it"
+            )
 
         details = f"Authenticated as {login} (Read PAT)"
 
         # Write PAT: required by every "merge" profile, validated against
         # the union of their repos (fail-closed, org-inaccessible repos
-        # reported distinctly).
-        merge_profiles = self._merge_profiles(config, profile)
+        # reported distinctly). A stored Write PAT that no profile in scope
+        # requires is not validated: per the mode contract only "merge"
+        # profiles need it, so an unused (possibly stale) credential must
+        # not fail a read-mode profile's readiness.
+        unloadable_profiles: list[str] = []
+        merge_profiles = self._merge_profiles(config, profile, unloadable_profiles)
+        if unloadable_profiles:
+            warnings.append(
+                "profiles excluded from the Write PAT coverage baseline (failed to load; "
+                "see profile readiness): " + ", ".join(sorted(set(unloadable_profiles)))
+            )
         required_repos: set[str] = set()
         for merge_profile in merge_profiles:
             required_repos.update(self._profile_github_repos(merge_profile))
 
         write_token = get_credential(config.keychain_github_write, account)
-        if write_token:
+        if write_token and merge_profiles:
             try:
                 manager.validate_write_token(write_token, sorted(required_repos))
             except TokenValidationError as exc:
@@ -243,15 +271,22 @@ class GitHubPATCheck(CredentialCheck):
                 )
             if write_expiry == "warn":
                 warnings.append(f"Write PAT expires in less than {EXPIRY_WARNING_DAYS} days")
+            elif write_expiry == "unknown":
+                warnings.append(
+                    "Write PAT expiry is unknown (no recorded expiry metadata) — re-run sandboxctl setup to record it"
+                )
             # Excess coverage (#391): the Write PAT's pushable repos beyond
             # every profile's [repos] widen the write boundary the pair
             # exists to enforce — warn, do not fail.
             try:
                 pushable = set(manager.list_pushable_repos(write_token))
-            except TokenValidationError:
+            except TokenValidationError as exc:
                 pushable = None
+                # The write-boundary audit must not disappear silently on a
+                # transient API failure (rate limiting, pagination error).
+                warnings.append(f"could not audit Write PAT excess coverage: {exc}")
             if pushable is not None:
-                excess = sorted(pushable - set(collect_github_repos(config)))
+                excess = sorted(pushable - set(collect_github_repos(config, unloadable=unloadable_profiles)))
                 if excess:
                     warnings.append("Write PAT also grants push outside every profile's [repos]: " + ", ".join(excess))
             details += f"; Write PAT covers {len(required_repos)} required repo(s)"
@@ -271,7 +306,43 @@ class GitHubPATCheck(CredentialCheck):
         account = os.environ.get("USER", "")
         # Prefer the Read PAT; the legacy account-wide token remains the
         # fallback so sandboxes of not-yet-migrated setups keep working (#391).
-        token = get_credential(config.keychain_github_read, account) or get_credential(config.keychain_github, account)
+        # Both paths validate before injecting: `doctor --fix` must not paper
+        # over a credential that check() just failed with a fresh
+        # `gh auth login`, and the legacy fallback carries a deprecation note
+        # so the fix output matches the check's guidance.
+        read_token = get_credential(config.keychain_github_read, account)
+        legacy_token = get_credential(config.keychain_github, account)
+        details_suffix = ""
+        if read_token:
+            try:
+                GitHubTokenManager().validate_read_token(read_token)
+            except TokenValidationError as exc:
+                return FixResult(
+                    success=False,
+                    name=self.check_name,
+                    details=f"Read PAT validation failed — not injected: {exc}",
+                )
+            token = read_token
+        elif legacy_token:
+            from sandboxctl.http_utils import validate_github_token
+
+            if not validate_github_token(legacy_token):
+                return FixResult(
+                    success=False,
+                    name=self.check_name,
+                    details=(
+                        "The stored legacy GitHub token is invalid or expired — provision the "
+                        "Read PAT per docs/configuration/credentials.md"
+                    ),
+                )
+            token = legacy_token
+            details_suffix = (
+                "; note: injected the legacy account-wide token "
+                f"({config.keychain_github}, deprecated) — provision the Read PAT per "
+                "docs/configuration/credentials.md"
+            )
+        else:
+            token = None
         if not token:
             return FixResult(
                 success=False,
@@ -284,7 +355,7 @@ class GitHubPATCheck(CredentialCheck):
         return FixResult(
             success=True,
             name=self.check_name,
-            details="GitHub token injected and git credential helper configured",
+            details="GitHub token injected and git credential helper configured" + details_suffix,
         )
 
     def required_by(self, cred_config: CredentialConfig) -> bool:

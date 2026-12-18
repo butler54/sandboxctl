@@ -169,6 +169,27 @@ class TestValidateWriteToken:
         with patch("sandboxctl.scoped_tokens.github_api_get", return_value=self_user()):
             assert mgr.validate_write_token(FINE_GRAINED, []) == "testuser"
 
+    def test_malformed_repo_name_is_rejected_before_any_request(self) -> None:
+        """Repo strings from profiles must never reach the request path
+        unsanitized (path traversal, query injection)."""
+        mgr = GitHubTokenManager()
+        with patch("sandboxctl.scoped_tokens.github_api_get", return_value=self_user()) as mock_get:
+            with pytest.raises(TokenValidationError) as excinfo:
+                mgr.validate_write_token(FINE_GRAINED, ["owner/repo?per_page=1", "owner/../user"])
+        mock_get.assert_called_once()  # only the /user shape check; no /repos call
+        message = str(excinfo.value)
+        assert "invalid repository name" in message
+        assert "owner/repo?per_page=1" in message
+        assert "[repos]" in message
+
+    def test_path_traversal_repo_name_is_rejected(self) -> None:
+        mgr = GitHubTokenManager()
+        with patch("sandboxctl.scoped_tokens.github_api_get", return_value=self_user()) as mock_get:
+            with pytest.raises(TokenValidationError) as excinfo:
+                mgr.validate_write_token(FINE_GRAINED, ["owner/../user"])
+        mock_get.assert_called_once()  # only the /user shape check; no /repos call
+        assert "owner/../user" in str(excinfo.value)
+
 
 def self_user() -> GitHubApiResult:
     return _api_result(body={"login": "testuser"})
@@ -225,6 +246,39 @@ class TestCollectGithubRepos:
 
         config = SandboxctlConfig(config_dir=tmp_path, profiles_dir=tmp_path / "profiles")
         assert collect_github_repos(config) == []
+
+    def test_merge_only_restricts_the_required_baseline(self, tmp_path: Path) -> None:
+        """Only merge-mode profiles' repos are required Write PAT coverage
+        (the baseline setup and doctor both enforce)."""
+        from sandboxctl.config import SandboxctlConfig
+
+        profiles_dir = tmp_path / "profiles"
+        profiles_dir.mkdir()
+        (profiles_dir / "merge.toml").write_text(
+            '[credentials]\ngithub = "merge"\n\n[repos]\ngithub = ["owner/merge-repo"]\n'
+        )
+        (profiles_dir / "read.toml").write_text(
+            '[credentials]\ngithub = "read"\n\n[repos]\ngithub = ["owner/read-repo"]\n'
+        )
+        config = SandboxctlConfig(config_dir=tmp_path, profiles_dir=profiles_dir)
+
+        assert collect_github_repos(config, merge_only=True) == ["owner/merge-repo"]
+        assert collect_github_repos(config) == ["owner/merge-repo", "owner/read-repo"]
+
+    def test_unloadable_profiles_are_reported_not_silent(self, tmp_path: Path) -> None:
+        """A profile that fails to load is excluded from the baseline but its
+        name is surfaced to the caller."""
+        from sandboxctl.config import SandboxctlConfig
+
+        profiles_dir = tmp_path / "profiles"
+        profiles_dir.mkdir()
+        (profiles_dir / "a.toml").write_text('[repos]\ngithub = ["owner/one"]\n')
+        (profiles_dir / "broken.toml").write_text("not = [valid toml")
+        config = SandboxctlConfig(config_dir=tmp_path, profiles_dir=profiles_dir)
+
+        unloadable: list[str] = []
+        assert collect_github_repos(config, unloadable=unloadable) == ["owner/one"]
+        assert unloadable == ["broken"]
 
 
 class TestExpiryMetadata:

@@ -183,6 +183,7 @@ class TestGitHubPATCheck:
                 "sandboxctl.doctor.get_credential", side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r"})
             ),
             patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
         ):
             result = chk.check(cfg)
         assert result.passed is True
@@ -234,6 +235,22 @@ class TestGitHubPATCheck:
         assert "warning" in result.details
         assert "expires" in result.details
 
+    def test_unknown_read_pat_expiry_metadata_warns(self) -> None:
+        """Missing/damaged expiry metadata is visible, not silent (#391)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential", side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r"})
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg)
+        assert result.passed is True
+        assert "expiry is unknown" in result.details
+        assert "warning" in result.details
+
     def test_profile_mode_off_never_fails(self) -> None:
         cfg = _make_config()
         chk = GitHubPATCheck()
@@ -256,6 +273,7 @@ class TestGitHubPATCheck:
                 "sandboxctl.doctor.get_credential", side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r"})
             ),
             patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
         ):
             result = chk.check(cfg, profile)
         assert result.passed is False
@@ -280,6 +298,7 @@ class TestGitHubPATCheck:
                 "sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token",
                 side_effect=TokenValidationError("the Write PAT does not grant push on: owner/repo"),
             ),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
         ):
             result = chk.check(cfg, profile)
         assert result.passed is False
@@ -302,10 +321,100 @@ class TestGitHubPATCheck:
             patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token", return_value="testuser"),
             patch("sandboxctl.scoped_tokens.GitHubTokenManager.list_pushable_repos", return_value=["owner/repo"]),
             patch("sandboxctl.doctor.collect_github_repos", return_value=["owner/repo"]),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
         ):
             result = chk.check(cfg, profile)
         assert result.passed is True
         assert "Write PAT covers 1 required repo(s)" in result.details
+
+    def test_read_mode_profile_ignores_stored_write_pat(self) -> None:
+        """A stored Write PAT no merge profile requires must not fail a
+        read-mode profile (#391 mode contract)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        profile = Profile(
+            name="p",
+            credentials=CredentialConfig(github="read"),
+            repos={"github": ["owner/repo"]},
+        )
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect(
+                    {READ_SERVICE: "github_pat_r", WRITE_SERVICE: "github_pat_expired"}
+                ),
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token") as mock_validate_write,
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg, profile)
+        assert result.passed is True
+        mock_validate_write.assert_not_called()
+        assert "Write PAT" not in result.details
+
+    def test_host_run_requires_only_merge_profile_repos(self) -> None:
+        """Pin the doctor baseline: only merge-mode profiles' repos are
+        required Write PAT coverage (read-mode repos are not)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        merge_profile = Profile(
+            name="mergep",
+            credentials=CredentialConfig(github="merge"),
+            repos={"github": ["owner/merge-repo"]},
+        )
+        read_profile = Profile(
+            name="readp",
+            credentials=CredentialConfig(github="read"),
+            repos={"github": ["owner/read-repo"]},
+        )
+        with (
+            patch("sandboxctl.doctor.list_profiles", return_value=["mergep", "readp"]),
+            patch(
+                "sandboxctl.doctor.load_profile",
+                side_effect=lambda name, config: {"mergep": merge_profile, "readp": read_profile}[name],
+            ),
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r", WRITE_SERVICE: "github_pat_w"}),
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch(
+                "sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token", return_value="testuser"
+            ) as mock_validate_write,
+            patch(
+                "sandboxctl.scoped_tokens.GitHubTokenManager.list_pushable_repos",
+                return_value=["owner/merge-repo"],
+            ),
+            patch(
+                "sandboxctl.doctor.collect_github_repos",
+                return_value=["owner/merge-repo", "owner/read-repo"],
+            ),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg)
+        assert result.passed is True
+        # Only the merge-mode profile's repos are required coverage.
+        assert mock_validate_write.call_args[0][1] == ["owner/merge-repo"]
+
+    def test_unloadable_profile_warned_in_coverage_baseline(self) -> None:
+        """A profile that fails to load is named, not silently excluded from
+        the Write PAT coverage baseline."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with (
+            patch("sandboxctl.doctor.list_profiles", return_value=["broken"]),
+            patch("sandboxctl.doctor.load_profile", side_effect=Exception("malformed TOML")),
+            patch(
+                "sandboxctl.doctor.get_credential", side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r"})
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg)
+        assert result.passed is True
+        assert "broken" in result.details
+        assert "coverage baseline" in result.details
 
     def test_excess_write_coverage_warns(self) -> None:
         cfg = _make_config()
@@ -327,11 +436,39 @@ class TestGitHubPATCheck:
                 return_value=["owner/repo", "owner/other"],
             ),
             patch("sandboxctl.doctor.collect_github_repos", return_value=["owner/repo"]),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
         ):
             result = chk.check(cfg, profile)
         assert result.passed is True
         assert "warning" in result.details
         assert "owner/other" in result.details
+
+    def test_excess_coverage_audit_failure_warns(self) -> None:
+        """A failed excess-coverage audit is reported, not silently dropped."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        profile = Profile(
+            name="p",
+            credentials=CredentialConfig(github="merge"),
+            repos={"github": ["owner/repo"]},
+        )
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r", WRITE_SERVICE: "github_pat_w"}),
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token", return_value="testuser"),
+            patch(
+                "sandboxctl.scoped_tokens.GitHubTokenManager.list_pushable_repos",
+                side_effect=TokenValidationError("rate limited"),
+            ),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg, profile)
+        assert result.passed is True
+        assert "could not audit Write PAT excess coverage" in result.details
+        assert "rate limited" in result.details
 
     def test_fix_prefers_read_pat(self) -> None:
         cfg = _make_config()
@@ -341,6 +478,7 @@ class TestGitHubPATCheck:
                 "sandboxctl.doctor.get_credential",
                 side_effect=_credential_side_effect({READ_SERVICE: "github_pat_read", LEGACY_SERVICE: "ghp_legacy"}),
             ),
+            patch("sandboxctl.doctor.GitHubTokenManager.validate_read_token", return_value="testuser"),
             patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe,
         ):
             result = chk.fix("mybox", cfg)
@@ -360,6 +498,7 @@ class TestGitHubPATCheck:
             patch(
                 "sandboxctl.doctor.get_credential", side_effect=_credential_side_effect({LEGACY_SERVICE: "ghp_legacy"})
             ),
+            patch("sandboxctl.http_utils.validate_github_token", return_value="legacyuser"),
             patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe,
         ):
             result = chk.fix("mybox", cfg)
@@ -367,6 +506,46 @@ class TestGitHubPATCheck:
         script = mock_pipe.call_args[0][1]
         encoded_token = base64.b64encode(b"ghp_legacy").decode()
         assert encoded_token in script
+        # The deprecation note keeps `doctor --fix` output aligned with the
+        # check's guidance (#391).
+        assert "deprecated" in result.details
+        assert "docs/configuration/credentials.md" in result.details
+
+    def test_fix_refuses_read_pat_that_fails_validation(self) -> None:
+        """`doctor --fix` must not inject a Read PAT that check() just failed."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_dead"}),
+            ),
+            patch(
+                "sandboxctl.doctor.GitHubTokenManager.validate_read_token",
+                side_effect=TokenValidationError("GitHub rejected the Read PAT (HTTP 401)"),
+            ),
+            patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe,
+        ):
+            result = chk.fix("mybox", cfg)
+        assert result.success is False
+        assert "not injected" in result.details
+        mock_pipe.assert_not_called()
+
+    def test_fix_refuses_invalid_legacy_token(self) -> None:
+        """The legacy fallback is validated before it reaches the sandbox."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential", side_effect=_credential_side_effect({LEGACY_SERVICE: "ghp_stale"})
+            ),
+            patch("sandboxctl.http_utils.validate_github_token", return_value=None),
+            patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe,
+        ):
+            result = chk.fix("mybox", cfg)
+        assert result.success is False
+        assert "legacy" in result.details.lower()
+        mock_pipe.assert_not_called()
 
     def test_fix_no_token(self) -> None:
         cfg = _make_config()

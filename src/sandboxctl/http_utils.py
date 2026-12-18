@@ -47,8 +47,14 @@ def github_api_get(token: str, path: str, timeout: int = 10) -> GitHubApiResult:
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
             headers = {k.lower(): v for k, v in resp.headers.items()}
-            raw = resp.read().decode()
-            body = json.loads(raw) if raw else None
+            try:
+                raw = resp.read().decode()
+                body = json.loads(raw) if raw else None
+            except (ValueError, OSError):
+                # A 2xx body that is not JSON (captive portal, proxy
+                # interception) must fail closed like an error status, not
+                # raise past the caller's TokenValidationError handling.
+                body = None
             return GitHubApiResult(status=resp.status, headers=headers, body=body)
     except urllib.error.HTTPError as exc:
         headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}

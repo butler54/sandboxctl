@@ -18,6 +18,7 @@ cannot be scoped the way the pair requires.
 from __future__ import annotations
 
 import json
+import re
 import urllib.request
 from dataclasses import dataclass
 from datetime import date
@@ -37,6 +38,12 @@ CREDENTIALS_META_FILENAME = "credentials-meta.json"
 
 #: Doctor warns when a recorded expiry is this many days away or closer.
 EXPIRY_WARNING_DAYS = 14
+
+#: GitHub repository identifiers are ``owner/name`` using only letters,
+#: digits, ``.``, ``_``, and ``-``. Anything else (path traversal, query
+#: strings, fragments) must never be interpolated into a request path that
+#: carries the Write PAT.
+_REPO_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 class TokenValidationError(Exception):
@@ -125,6 +132,12 @@ class GitHubTokenManager:
         insufficient: list[str] = []
         inaccessible: list[str] = []
         for repo in repos:
+            if not _REPO_NAME_PATTERN.match(repo):
+                msg = (
+                    f"invalid repository name {repo!r} in the profile's [repos] — expected "
+                    "'owner/name' built from letters, digits, '.', '_', and '-'; fix the profile"
+                )
+                raise TokenValidationError(msg)
             result = self._get(token, f"/repos/{repo}")
             if result.status in (403, 404):
                 inaccessible.append(repo)
@@ -224,15 +237,26 @@ class GitLabTokenManager:
         return invalid
 
 
-def collect_github_repos(config: object) -> list[str]:
+def collect_github_repos(
+    config: object,
+    *,
+    merge_only: bool = False,
+    unloadable: list[str] | None = None,
+) -> list[str]:
     """Union of the GitHub ``[repos]`` entries of every loadable profile.
 
     Shared by setup (Write PAT coverage validation) and doctor (excess-
     coverage warning): the Write PAT is a single host-wide credential, so its
     coverage baseline is the union across all profiles, not one profile's
-    list. ``config`` is a :class:`~sandboxctl.config.SandboxctlConfig`; the
-    import is deferred to keep this module free of a config/profile import
-    cycle at load time.
+    list. ``merge_only=True`` restricts the baseline to the profiles whose
+    ``[credentials] github`` mode is ``"merge"`` — the mode contract makes
+    only those repos *required* Write PAT coverage. Profiles that fail to
+    load are excluded from the baseline; pass ``unloadable`` to receive
+    their names so callers can surface the exclusion (doctor reports broken
+    profiles via profile readiness separately) instead of silently
+    shrinking the coverage requirement. ``config`` is a
+    :class:`~sandboxctl.config.SandboxctlConfig`; the import is deferred to
+    keep this module free of a config/profile import cycle at load time.
     """
     from sandboxctl.profile import list_profiles, load_profile
 
@@ -240,8 +264,14 @@ def collect_github_repos(config: object) -> list[str]:
     for profile_name in list_profiles(config):
         try:
             profile = load_profile(profile_name, config)
-        except Exception:  # noqa: BLE001, S112 — an unloadable profile must
-            # not shrink the coverage baseline: doctor reports it separately
+        except Exception:  # noqa: BLE001, S112 — an unloadable profile is
+            # excluded from the baseline and reported separately (doctor
+            # reports it via profile readiness and the caller's warning);
+            # it must not abort the baseline collection here
+            if unloadable is not None:
+                unloadable.append(profile_name)
+            continue
+        if merge_only and profile.credentials.github != "merge":
             continue
         for server in ("github", "github.com"):
             repos.update(profile.repos.get(server, []))

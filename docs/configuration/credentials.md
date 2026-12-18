@@ -37,7 +37,7 @@ GitHub credentials use a **pair of fine-grained personal access tokens**
 | | Read PAT | Write PAT |
 |---|---|---|
 | Type | Fine-grained (`github_pat_` prefix) | Fine-grained (`github_pat_` prefix) |
-| Repository access | All repositories | Only select repositories, covering every profile's `[repos]` |
+| Repository access | All repositories | Only select repositories, covering every merge-mode profile's `[repos]` |
 | Permissions | Contents:Read, Issues:Read-write, Pull requests:Read-write, Metadata:Read | Contents:Read-write, Issues:Read-write, Pull requests:Read-write, Workflows:Read-write, Metadata:Read |
 | Role | Ambient `GH_TOKEN`: `gh`, fetch, issues/PRs everywhere | Push + `gh pr merge` on explicit repos |
 
@@ -61,9 +61,9 @@ https://github.com/settings/personal-access-tokens/new
   Contents: **Read**, Issues: **Read and write**, Pull requests: **Read and
   write**, Metadata: **Read** (automatically granted).
 * **Write PAT** — Repository access: *Only select repositories*, covering
-  every repo listed in every profile's `[repos]`; Permissions: Contents:
-  **Read and write**, Issues: **Read and write**, Pull requests: **Read and
-  write**, Workflows: **Read and write**, Metadata: **Read**.
+  every repo listed in every merge-mode profile's `[repos]`; Permissions:
+  Contents: **Read and write**, Issues: **Read and write**, Pull requests:
+  **Read and write**, Workflows: **Read and write**, Metadata: **Read**.
 
 **Keychain services** (configurable in `[keychain]`, see below):
 
@@ -125,8 +125,10 @@ Validation is fail-closed in both `setup` and `doctor`:
 
 * Both PAT slots must be fine-grained (`github_pat_` prefix, and an empty
   `x-oauth-scopes` response header on `GET /user` — classic PATs set it).
-* The Write PAT must see every repo in every profile's `[repos]`
-  (`GET /repos/{repo}` → 200 **and** `permissions.push == true`). Missing or
+* The Write PAT must see every repo in every merge-mode profile's
+  `[repos]` (`GET /repos/{repo}` → 200 **and** `permissions.push == true`);
+  this is the required coverage both `setup` and `doctor` enforce (per the
+  mode table, only `"merge"` profiles require the Write PAT). Missing or
   insufficient coverage fails with the offending repos listed; repos the
   token cannot see at all (403/404 — typically an org personal-access-token
   policy) are reported distinctly.
@@ -139,7 +141,11 @@ Validation is fail-closed in both `setup` and `doctor`:
 > is stored — but it is deprecated: it is account-wide read/write, and
 > nothing validates what it can do. When it is present without a Read PAT,
 > `doctor` prints a deprecation notice pointing here. Provision the PAT pair
-> with `sandboxctl setup` and remove the legacy entry.
+> with `sandboxctl setup`, but **keep the legacy entry for now**: the
+> create-time wiring still consumes it — `sandboxctl create` plans the
+> GitHub provider credential from `sandboxctl-github-token`, so removing it
+> early skips create-time provider registration. It can be removed once the
+> create-time wiring follow-up reads the Read PAT instead.
 
 ### GitLab Token
 

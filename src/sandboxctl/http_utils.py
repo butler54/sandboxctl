@@ -126,25 +126,32 @@ def gitlab_request(
         raise GitLabAPIError(msg) from exc
 
 
-#: Scopes that grant write access on a GitLab instance — a read PAT carrying
-#: any of them is over-scoped for the sandbox-staged role (#392).
-GITLAB_WRITE_SCOPES = frozenset({"api", "write_api", "write_repository"})
+#: Scopes permitted on a read PAT — the sandbox-staged role (#392). When
+#: introspection is available, any scope outside this set — write access
+#: (``api``, ``write_api``, ``write_repository``, ``write_registry``, …) or
+#: admin escalation (``sudo``, ``admin_mode``) — makes the token
+#: over-scoped for the read-PAT slot and is rejected fail-closed.
+GITLAB_READ_SCOPES = frozenset({"read_api", "read_repository", "read_user", "read_registry", "read_runner"})
 
 
-def _gitlab_token_scopes(server: str, token: str, timeout: int) -> list[str] | None:
-    """Return the token's declared scopes via self-introspection.
+def _gitlab_token_scopes(server: str, token: str, timeout: int) -> tuple[list[str] | None, str]:
+    """Return the token's declared scopes plus an introspection caveat.
 
     ``GET /personal_access_tokens/self`` is only available on recent GitLab
-    versions, so a failure yields ``None`` ("not verifiable on this instance")
-    rather than an error — callers treat that as a documented limitation.
+    versions, so a failure yields ``(None, caveat)`` — callers surface the
+    caveat so the operator knows the over-scope guarantee did not hold on
+    this instance (mirroring the legacy-token caveat) instead of silently
+    skipping the check.
     """
     try:
         info = gitlab_request(server, "/personal_access_tokens/self", token, timeout=timeout)
-    except GitLabAPIError:
-        return None
+    except GitLabAPIError as exc:
+        if exc.status in (403, 404):
+            return None, f"scope not verified — token introspection is unavailable on this instance (HTTP {exc.status})"
+        return None, f"scope not verified — token introspection failed ({exc})"
     if not isinstance(info, dict) or not isinstance(info.get("scopes"), list):
-        return None
-    return [str(scope) for scope in info["scopes"]]
+        return None, "scope not verified — token introspection returned no scopes"
+    return [str(scope) for scope in info["scopes"]], ""
 
 
 def validate_gitlab_read_pat(server: str, token: str, timeout: int = 10) -> GitLabTokenStatus:
@@ -155,9 +162,14 @@ def validate_gitlab_read_pat(server: str, token: str, timeout: int = 10) -> GitL
     ``GET /projects?membership=true`` — a token without ``read_api`` fails
     there, and the failure is reported clearly instead of silently passing.
     Where the instance supports it (``GET /personal_access_tokens/self``),
-    over-scoped tokens carrying write scopes (``api``, ``write_api``,
-    ``write_repository``) are rejected fail-closed: an account-wide token
-    must never occupy the read-PAT slot that is staged into sandboxes.
+    over-scoped tokens carrying any scope outside
+    :data:`GITLAB_READ_SCOPES` (write access like ``api``/``write_api``/
+    ``write_repository``/``write_registry``, or admin escalation like
+    ``sudo``/``admin_mode``) are rejected fail-closed: an account-wide or
+    admin-capable token must never occupy the read-PAT slot that is staged
+    into sandboxes. When introspection is unavailable the validation still
+    passes, but the status message carries a caveat so doctor/setup can
+    warn the operator that the over-scope guarantee did not hold.
     """
     try:
         user = gitlab_request(server, "/user", token, timeout=timeout)
@@ -172,20 +184,21 @@ def validate_gitlab_read_pat(server: str, token: str, timeout: int = 10) -> GitL
             login=login,
             message=f"authenticated as {login}, but the capability probe failed (token may lack read_api): {exc}",
         )
-    scopes = _gitlab_token_scopes(server, token, timeout=timeout)
+    scopes, caveat = _gitlab_token_scopes(server, token, timeout=timeout)
     if scopes is not None:
-        over_scoped = sorted(GITLAB_WRITE_SCOPES.intersection(scopes))
+        over_scoped = sorted(set(scopes) - GITLAB_READ_SCOPES)
         if over_scoped:
             return GitLabTokenStatus(
                 ok=False,
                 login=login,
                 message=(
-                    f"token is over-scoped for the read-PAT role (write scope(s): "
-                    f"{', '.join(over_scoped)}) — create a PAT with only "
-                    "read_api/read_repository, never an account-wide api token"
+                    f"token is over-scoped for the read-PAT role (scope(s) outside "
+                    f"{', '.join(sorted(GITLAB_READ_SCOPES))}: {', '.join(over_scoped)}) — create a "
+                    "PAT with only read_api/read_repository, never an account-wide or "
+                    "admin-capable token"
                 ),
             )
-    return GitLabTokenStatus(ok=True, login=login)
+    return GitLabTokenStatus(ok=True, login=login, message=caveat)
 
 
 def validate_gitlab_bootstrap_pat(server: str, token: str, timeout: int = 10) -> GitLabTokenStatus:
@@ -216,9 +229,12 @@ def validate_gitlab_project_token(
     (``project_{id}_bot…``), so a personal account-wide PAT, a group token, or
     another project's token is rejected instead of silently occupying the
     project slot (the Developer role and ``api`` scope needed to push are
-    still verified on first use). When ``GET /user`` is unavailable the check
-    degrades to the read-access-only probe — the validation still fails
-    closed: a token without any access to the project is rejected.
+    still verified on first use). A token refused by ``/user`` (401/403) and
+    a token whose identity cannot be checked because of a transient failure
+    (transport errors, 5xx) fail closed — a flaky network must not silently
+    bypass the RBAC check. Only an explicitly unavailable endpoint (404)
+    degrades to the read-access-only probe, with a note in the status
+    message so doctor/setup can surface the degraded outcome.
     """
     encoded = urllib.parse.quote(project, safe="")
     try:
@@ -240,11 +256,46 @@ def validate_gitlab_project_token(
     # authenticate as the project's bot user (``project_{id}_bot…``).
     try:
         user = gitlab_request(server, "/user", token, timeout=timeout)
-    except GitLabAPIError:
-        return GitLabTokenStatus(ok=True)
+    except GitLabAPIError as exc:
+        if exc.status == 404:
+            # Endpoint unavailable (proxied or older instances): degrade to
+            # the read-access-only probe, with an explicit note so the
+            # degraded outcome is surfaced in doctor/setup output.
+            return GitLabTokenStatus(
+                ok=True,
+                message="bot identity not verified — /user is unavailable on this instance (404)",
+            )
+        if exc.status in (401, 403):
+            # The token reads the project but is refused /user — it is not
+            # the project's bot identity. Fail closed: a personal/group
+            # token must not silently occupy the project slot.
+            return GitLabTokenStatus(
+                ok=False,
+                message=(
+                    f"token is refused by /user (HTTP {exc.status}) — the project slot requires "
+                    f"a project access token authenticating as the project's bot user: {exc}"
+                ),
+            )
+        # Transport failures (status 0) and 5xx: a transient error must not
+        # silently skip the RBAC check — fail closed with a retryable note.
+        return GitLabTokenStatus(
+            ok=False,
+            message=(
+                f"bot identity could not be verified (transient failure: {exc}) — "
+                "re-run validation when the server is reachable"
+            ),
+        )
     username = user.get("username") or "" if isinstance(user, dict) else ""
     if not username:
-        return GitLabTokenStatus(ok=True)
+        # /user answered without an identity — fail closed rather than
+        # silently skipping the bot-identity comparison.
+        return GitLabTokenStatus(
+            ok=False,
+            message=(
+                "token authenticated without a user identity — the project slot requires "
+                "a project access token authenticating as the project's bot user"
+            ),
+        )
     if str(username).startswith(f"project_{project_id}_bot"):
         return GitLabTokenStatus(ok=True)
     return GitLabTokenStatus(

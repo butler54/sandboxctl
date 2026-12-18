@@ -995,7 +995,8 @@ class TestGitLabPATCheck:
         ):
             result = chk.check(cfg)
         assert result.passed is False
-        assert "map to service key" in result.details
+        assert "map to the same" in result.details
+        assert "keychain service" in result.details
         assert "non-colliding" in (result.fix_hint or "")
 
     def test_fix_server_key_collision_fails_closed(self, tmp_path: Path) -> None:
@@ -1011,8 +1012,123 @@ class TestGitLabPATCheck:
         ):
             result = GitLabPATCheck().fix("mybox", cfg, profile=profile)
         assert result.success is False
-        assert "map to service key" in result.details
+        assert "map to the same" in result.details
         mock_exec.assert_not_called()
+
+    def test_env_suffix_collision_fails_closed(self, tmp_path: Path) -> None:
+        """gitlab.example.com and gitlab_example_com stay distinct keychain
+        services but collapse onto one staged GITLAB_TOKEN_* env var — the
+        check must reject them instead of crossing credentials."""
+        cfg = self._real_config(tmp_path)
+        chk = GitLabPATCheck()
+        profile = MagicMock()
+        profile.repos = {"gitlab.example.com": [], "gitlab_example_com": []}
+        profile.credentials.gitlab_servers = []
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value=None),
+            patch("sandboxctl.doctor.list_profiles", return_value=["dev"]),
+            patch("sandboxctl.doctor.load_profile", return_value=profile),
+        ):
+            result = chk.check(cfg)
+        assert result.passed is False
+        assert "staged env var" in result.details
+        assert "GITLAB_EXAMPLE_COM" in result.details
+
+    def test_fix_env_suffix_collision_fails_closed(self, tmp_path: Path) -> None:
+        """Case variants (GITLAB.Com vs gitlab.com) share an env-var suffix —
+        fix() must refuse to stage rather than overwrite one with the other."""
+        cfg = self._real_config(tmp_path)
+        profile = MagicMock()
+        profile.repos = {"GITLAB.Com": [], "gitlab.com": []}
+        profile.credentials.gitlab_servers = []
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value="glpat-x"),
+            patch("sandboxctl.doctor.list_profiles", return_value=["dev"]),
+            patch("sandboxctl.doctor.load_profile", return_value=profile),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result") as mock_exec,
+        ):
+            result = GitLabPATCheck().fix("mybox", cfg, profile=profile)
+        assert result.success is False
+        assert "staged env var" in result.details
+        mock_exec.assert_not_called()
+
+    def test_fix_rejects_server_host_with_shell_metas(self, tmp_path: Path) -> None:
+        """A [repos] key with shell metacharacters must fail closed — the
+        host is interpolated into a sandbox-executed git config command, so
+        anything outside a strict hostname[:port] charset is refused."""
+        from sandboxctl.http_utils import GitLabTokenStatus
+
+        cfg = self._real_config(tmp_path)
+        profile = MagicMock()
+        profile.repos = {"gitlab.com; touch /tmp/pwned": []}
+        profile.credentials.gitlab_servers = []
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value="glpat-read"),
+            patch("sandboxctl.doctor.list_profiles", return_value=["dev"]),
+            patch("sandboxctl.doctor.load_profile", return_value=profile),
+            patch(
+                "sandboxctl.http_utils.validate_gitlab_read_pat",
+                return_value=GitLabTokenStatus(ok=True, login="tester"),
+            ),
+            patch("sandboxctl.doctor.upsert_bashrc_export") as mock_upsert,
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result") as mock_exec,
+        ):
+            result = GitLabPATCheck().fix("mybox", cfg, profile=profile)
+        assert result.success is False
+        assert "not a valid hostname" in result.details
+        mock_upsert.assert_not_called()
+        mock_exec.assert_not_called()
+
+    def test_check_normalizes_url_form_server_for_legacy_validation(self, tmp_path: Path) -> None:
+        """A URL-form server reference must not break legacy-token
+        validation (https://https://...) — the host is normalized first."""
+        cfg = self._real_config(tmp_path)
+        chk = GitLabPATCheck()
+        profile = MagicMock()
+        profile.repos = {"https://gitlab.example.com/": []}
+        profile.credentials.gitlab_servers = []
+
+        def fake_get(service: str, account: str) -> str | None:
+            return "glpat-legacy" if service == "sandboxctl-gitlab-token" else None
+
+        with (
+            patch("sandboxctl.doctor.get_credential", side_effect=fake_get),
+            patch("sandboxctl.doctor.list_profiles", return_value=["dev"]),
+            patch("sandboxctl.doctor.load_profile", return_value=profile),
+            patch("sandboxctl.http_utils.validate_gitlab_token", return_value=True) as mock_validate,
+        ):
+            result = chk.check(cfg)
+        assert result.passed is True
+        assert "legacy token valid" in result.details
+        mock_validate.assert_called_once_with("gitlab.example.com", "glpat-legacy")
+
+    def test_fix_normalizes_url_form_server_for_legacy_validation(self, tmp_path: Path) -> None:
+        """fix() must validate the legacy token against the bare host too —
+        otherwise a valid legacy token is reported as unusable."""
+        cfg = self._real_config(tmp_path)
+        profile = MagicMock()
+        profile.repos = {"https://gitlab.example.com/": []}
+        profile.credentials.gitlab_servers = []
+
+        def fake_get(service: str, account: str) -> str | None:
+            return "glpat-legacy" if service == "sandboxctl-gitlab-token" else None
+
+        with (
+            patch("sandboxctl.doctor.get_credential", side_effect=fake_get),
+            patch("sandboxctl.doctor.list_profiles", return_value=["dev"]),
+            patch("sandboxctl.doctor.load_profile", return_value=profile),
+            patch("sandboxctl.http_utils.validate_gitlab_token", return_value=True) as mock_validate,
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="ok", stderr=""),
+            ) as mock_exec,
+        ):
+            result = GitLabPATCheck().fix("mybox", cfg, profile=profile)
+        assert result.success is True
+        mock_validate.assert_called_once_with("gitlab.example.com", "glpat-legacy")
+        helper_scripts = [c.args[1] for c in mock_exec.call_args_list if "credential.https://" in c.args[1]]
+        assert helper_scripts
+        assert "credential.https://gitlab.example.com.helper" in helper_scripts[0]
 
 
 # =========================================================================

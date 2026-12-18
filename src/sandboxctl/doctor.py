@@ -22,8 +22,8 @@ if TYPE_CHECKING:
 from sandboxctl import openshell as osh
 from sandboxctl.config import (
     SandboxctlConfig,
+    gitlab_server_env_suffix,
     gitlab_server_host,
-    gitlab_server_key,
     gitlab_server_key_collision,
     resolved_custom_providers,
 )
@@ -173,6 +173,11 @@ class GitHubPATCheck(CredentialCheck):
 # 2. GitLab PAT
 # ---------------------------------------------------------------------------
 
+#: A staging host is interpolated unquoted into a sandbox-executed git
+#: config command, so only a strict hostname[:port] charset is accepted —
+#: anything else (shell metacharacters in a [repos] key) fails closed.
+_GITLAB_STAGING_HOST_RE = re.compile(r"^[A-Za-z0-9.-]+(?::\d+)?$")
+
 
 class GitLabPATCheck(CredentialCheck):
     """Validate and inject GitLab credentials (scoped three-role layout, #392).
@@ -252,14 +257,13 @@ class GitLabPATCheck(CredentialCheck):
         servers = self._discover_servers(config, profile)
         collision = gitlab_server_key_collision(servers)
         if collision is not None:
-            first, second, key = collision
+            first, second, shared, kind = collision
             return CheckResult(
                 passed=False,
                 name=self.check_name,
                 details=(
-                    f"GitLab servers {first!r} and {second!r} both map to service key "
-                    f"{key!r} (dots and hyphens are not distinguished) — refusing to "
-                    "cross credentials between instances"
+                    f"GitLab servers {first!r} and {second!r} both map to the same {kind} "
+                    f"{shared!r} — refusing to cross credentials between instances"
                 ),
                 fix_hint="Use distinct, non-colliding GitLab hostnames in profiles",
             )
@@ -290,14 +294,19 @@ class GitLabPATCheck(CredentialCheck):
             if read_token:
                 status = validate_gitlab_read_pat(server, read_token)
                 if status.ok:
-                    notes.append(f"{server}: read PAT valid (user {status.login})")
+                    note = f"{server}: read PAT valid (user {status.login})"
+                    if status.message:
+                        # Introspection caveat: the operator must know the
+                        # over-scope guarantee did not hold on this instance.
+                        note += f" — {status.message}"
+                    notes.append(note)
                 else:
                     failures.append(f"{server}: read PAT invalid — {status.message}")
             elif legacy_token:
                 # Legacy account-wide token: still honored, with a migration
                 # note. An account-wide token cannot be scope-verified, so
                 # the caveat is surfaced here as well as in setup.
-                if validate_gitlab_token(server, legacy_token):
+                if validate_gitlab_token(gitlab_server_host(server), legacy_token):
                     notes.append(
                         f"{server}: legacy token valid — migrate to a scoped read PAT "
                         "(docs/configuration/credentials.md); note: an account-wide "
@@ -335,6 +344,10 @@ class GitLabPATCheck(CredentialCheck):
                 if not status.ok:
                     failures.append(f"{server}/{project}: project token invalid — {status.message}")
                     continue
+                if status.message:
+                    # Degraded bot-identity verification (e.g. /user
+                    # unavailable): surface it instead of silently skipping.
+                    notes.append(f"{server}/{project}: {status.message}")
                 state, days_left = credential_expiry_state(meta.get(service))
                 if state == CredentialExpiryState.EXPIRED:
                     failures.append(f"{server}/{project}: project token expired {-days_left} day(s) ago")
@@ -379,13 +392,13 @@ class GitLabPATCheck(CredentialCheck):
         servers = self._discover_servers(config, profile)
         collision = gitlab_server_key_collision(servers)
         if collision is not None:
-            first, second, key = collision
+            first, second, shared, kind = collision
             return FixResult(
                 success=False,
                 name=self.check_name,
                 details=(
-                    f"GitLab servers {first!r} and {second!r} both map to service key "
-                    f"{key!r} — refusing to stage credentials to avoid crossing "
+                    f"GitLab servers {first!r} and {second!r} both map to the same {kind} "
+                    f"{shared!r} — refusing to stage credentials to avoid crossing "
                     "credentials between instances"
                 ),
             )
@@ -422,7 +435,7 @@ class GitLabPATCheck(CredentialCheck):
                 token = None
             if not token:
                 legacy = get_credential(config.keychain_gitlab, account)
-                if legacy and validate_gitlab_token(server, legacy):
+                if legacy and validate_gitlab_token(gitlab_server_host(server), legacy):
                     token = legacy
             if not token:
                 failures.append(f"{server}: no valid GitLab credential to stage")
@@ -434,11 +447,17 @@ class GitLabPATCheck(CredentialCheck):
             # (a port like ``:8443`` would otherwise abort staging with a
             # cryptic "Invalid environment variable name").
             host = gitlab_server_host(server)
-            var = (
-                "GITLAB_TOKEN"
-                if single_server
-                else "GITLAB_TOKEN_" + re.sub(r"[^A-Za-z0-9_]", "_", gitlab_server_key(host).upper())
-            )
+            # The host is interpolated unquoted into a sandbox-executed git
+            # config command, so reject anything outside a strict
+            # hostname[:port] charset — shell metacharacters in a [repos]
+            # key must fail closed instead of executing inside the sandbox.
+            if not _GITLAB_STAGING_HOST_RE.fullmatch(host):
+                failures.append(
+                    f"{server}: server host {host!r} is not a valid hostname[:port] — "
+                    "refusing to stage a credential helper for it"
+                )
+                continue
+            var = "GITLAB_TOKEN" if single_server else "GITLAB_TOKEN_" + gitlab_server_env_suffix(server)
             upsert_bashrc_export(sandbox_name, var, token)
             script = (
                 f"git config --global credential.https://{host}.helper "

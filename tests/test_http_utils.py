@@ -186,9 +186,34 @@ class TestValidateGitlabReadPat:
         assert status.ok is False
         assert "write_repository" in status.message
 
+    def test_sudo_scope_rejected_via_introspection(self) -> None:
+        """An admin-capable (sudo) PAT must never pass as the read PAT."""
+        responses = [
+            _gitlab_response({"id": 1, "username": "tester"}),
+            _gitlab_response([{"id": 3}]),
+            _gitlab_response({"id": 2, "scopes": ["read_api", "sudo"]}),
+        ]
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=responses):
+            status = validate_gitlab_read_pat("gitlab.test", "glpat-sudo")
+        assert status.ok is False
+        assert "sudo" in status.message
+
+    def test_admin_mode_scope_rejected_via_introspection(self) -> None:
+        """admin_mode (act-as-admin) is outside the read-PAT scope set."""
+        responses = [
+            _gitlab_response({"id": 1, "username": "tester"}),
+            _gitlab_response([{"id": 3}]),
+            _gitlab_response({"id": 2, "scopes": ["read_api", "admin_mode"]}),
+        ]
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=responses):
+            status = validate_gitlab_read_pat("gitlab.test", "glpat-admin")
+        assert status.ok is False
+        assert "admin_mode" in status.message
+
     def test_introspection_unavailable_still_validates(self) -> None:
         """Instances without /personal_access_tokens/self fall back to the
-        probe-only validation (documented limitation, not a failure)."""
+        probe-only validation — but with a caveat in the status message so
+        doctor/setup can warn that the over-scope guarantee did not hold."""
         responses = [
             _gitlab_response({"id": 1, "username": "tester"}),
             _gitlab_response([{"id": 3}]),
@@ -197,7 +222,21 @@ class TestValidateGitlabReadPat:
         with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=responses) as mock_open:
             status = validate_gitlab_read_pat("gitlab.test", "glpat-read")
         assert status.ok is True
+        assert "scope not verified" in status.message
         assert mock_open.call_count == 3
+
+    def test_introspection_forbidden_adds_caveat(self) -> None:
+        """A 403 from introspection is unavailability, not a token failure —
+        the caveat must still warn the operator."""
+        responses = [
+            _gitlab_response({"id": 1, "username": "tester"}),
+            _gitlab_response([{"id": 3}]),
+            _gitlab_http_error(403, "insufficient_scope"),
+        ]
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=responses):
+            status = validate_gitlab_read_pat("gitlab.test", "glpat-read")
+        assert status.ok is True
+        assert "scope not verified" in status.message
 
     def test_probe_failure_reports_clearly(self) -> None:
         responses = [
@@ -287,15 +326,64 @@ class TestValidateGitlabProjectToken:
         assert status.ok is False
         assert "project_999_bot1" in status.message
 
-    def test_user_endpoint_unavailable_falls_back_to_read_probe(self) -> None:
-        """When /user cannot be consulted, the read-access probe still holds."""
+    def test_user_endpoint_unavailable_degrades_with_note(self) -> None:
+        """A 404 from /user (endpoint unavailable) degrades to the
+        read-access-only probe — with an explicit note in the status."""
+        responses = [
+            _gitlab_response({"id": 5, "path": "group/proj"}),
+            _gitlab_http_error(404, "Not Found"),
+        ]
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=responses):
+            status = validate_gitlab_project_token("gitlab.test", "gpat-x", "group/proj")
+        assert status.ok is True
+        assert "bot identity not verified" in status.message
+
+    def test_refused_user_endpoint_fails_closed(self) -> None:
+        """A token that reads the project but is refused /user (403) is not
+        the project's bot identity — it must not silently pass."""
         responses = [
             _gitlab_response({"id": 5, "path": "group/proj"}),
             _gitlab_http_error(403, "insufficient_scope"),
         ]
         with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=responses):
             status = validate_gitlab_project_token("gitlab.test", "gpat-x", "group/proj")
-        assert status.ok is True
+        assert status.ok is False
+        assert "refused by /user" in status.message
+
+    def test_transient_user_failure_fails_closed(self) -> None:
+        """A transport failure during the RBAC check must not silently
+        bypass it — fail closed with a retryable diagnosis."""
+        responses = [
+            _gitlab_response({"id": 5, "path": "group/proj"}),
+            urllib.error.URLError("connection reset"),
+        ]
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=responses):
+            status = validate_gitlab_project_token("gitlab.test", "gpat-x", "group/proj")
+        assert status.ok is False
+        assert "transient failure" in status.message
+
+    def test_server_error_user_failure_fails_closed(self) -> None:
+        """A 5xx from /user is transient — fail closed rather than degrade."""
+        responses = [
+            _gitlab_response({"id": 5, "path": "group/proj"}),
+            _gitlab_http_error(502, "Bad Gateway"),
+        ]
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=responses):
+            status = validate_gitlab_project_token("gitlab.test", "gpat-x", "group/proj")
+        assert status.ok is False
+        assert "transient failure" in status.message
+
+    def test_missing_username_fails_closed(self) -> None:
+        """A 200 from /user without a username cannot verify the bot
+        identity — fail closed instead of silently passing."""
+        responses = [
+            _gitlab_response({"id": 5, "path": "group/proj"}),
+            _gitlab_response({"id": 7}),
+        ]
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=responses):
+            status = validate_gitlab_project_token("gitlab.test", "gpat-x", "group/proj")
+        assert status.ok is False
+        assert "without a user identity" in status.message
 
     def test_invalid(self) -> None:
         with patch(

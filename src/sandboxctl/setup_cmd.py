@@ -17,6 +17,7 @@ from sandboxctl.config import (
     ensure_config_dir,
     find_vscode_bin,
     gitlab_project_key,
+    gitlab_server_host,
     gitlab_server_key_collision,
     resolved_custom_providers,
 )
@@ -279,12 +280,11 @@ def _setup_gitlab_pats(config: SandboxctlConfig) -> dict[str, str | None]:
     # credentials between instances).
     collision = gitlab_server_key_collision(server_projects)
     if collision is not None:
-        first, second, key = collision
+        first, second, shared, kind = collision
         typer.echo(
-            f"  GitLab servers {first!r} and {second!r} both map to service key {key!r} "
-            "(dots and hyphens are not distinguished) — refusing to provision GitLab "
-            "credentials to avoid crossing credentials between instances. Use distinct, "
-            "non-colliding hostnames.",
+            f"  GitLab servers {first!r} and {second!r} both map to the same {kind} {shared!r} "
+            "— refusing to provision GitLab credentials to avoid crossing "
+            "credentials between instances. Use distinct, non-colliding hostnames.",
             err=True,
         )
         return {}
@@ -339,8 +339,11 @@ def _gitlab_server_projects(config: SandboxctlConfig) -> dict[str, list[str]]:
 
 def _gitlab_pat_recipe(server: str, scopes: list[str], *, purpose: str) -> None:
     """Print the exact creation recipe for a GitLab personal access token."""
-    typer.echo(f"  Recipe: create a personal access token at https://{server}/-/user_settings/personal_access_tokens")
-    typer.echo(f"    (older GitLab: https://{server}/-/profile/personal_access_tokens)")
+    # Normalize to a bare host: URL-form server references would otherwise
+    # produce malformed recipe URLs (https://https://gitlab.example.com/...).
+    host = gitlab_server_host(server)
+    typer.echo(f"  Recipe: create a personal access token at https://{host}/-/user_settings/personal_access_tokens")
+    typer.echo(f"    (older GitLab: https://{host}/-/profile/personal_access_tokens)")
     typer.echo(f"    with scopes: {', '.join(scopes)}")
     typer.echo(f"    Purpose: {purpose}")
 
@@ -386,7 +389,10 @@ def _setup_gitlab_read_pat(config: SandboxctlConfig, server: str, account: str) 
     if token:
         status = validate_gitlab_read_pat(server, token)
         if status.ok:
-            typer.echo(f"  Read PAT: stored token valid (authenticated as {status.login})")
+            note = f"  Read PAT: stored token valid (authenticated as {status.login})"
+            if status.message:
+                note += f" — {status.message}"
+            typer.echo(note)
             return token
         typer.echo(f"  Read PAT: stored token is invalid ({status.message})")
 
@@ -396,10 +402,12 @@ def _setup_gitlab_read_pat(config: SandboxctlConfig, server: str, account: str) 
         purpose="read access and your identity everywhere; staged into sandboxes as GITLAB_TOKEN",
     )
     typer.echo(
-        "  Note: validation rejects tokens carrying write scopes (api, write_api, "
-        "write_repository) where the instance exposes token introspection; create "
-        "the PAT with only the read_api/read_repository scopes, never an account-wide "
-        "api token."
+        "  Note: where the instance exposes token introspection, validation rejects "
+        "tokens carrying any scope beyond the read set (read_api, read_repository, "
+        "read_user, read_registry, read_runner) — including write scopes (api, "
+        "write_api, write_repository, write_registry) and admin-capable scopes "
+        "(sudo, admin_mode); create the PAT with only the read_api/read_repository "
+        "scopes, never an account-wide or admin-capable token."
     )
     token = typer.prompt("  Paste read PAT (or Enter to skip)", hide_input=True, default="")
     if not token:
@@ -410,7 +418,10 @@ def _setup_gitlab_read_pat(config: SandboxctlConfig, server: str, account: str) 
         typer.echo(f"  Read PAT validation failed — not stored: {status.message}")
         return None
     store_credential(service, account, token)
-    typer.echo(f"  Read PAT: validated and stored (authenticated as {status.login})")
+    stored_note = f"  Read PAT: validated and stored (authenticated as {status.login})"
+    if status.message:
+        stored_note += f" — {status.message}"
+    typer.echo(stored_note)
     _prompt_expiry(config, service)
     return token
 
@@ -491,7 +502,11 @@ def _ensure_gitlab_project_tokens(
                 typer.echo(f"  {project}: recorded expiry is unreadable — rotating to re-record it.")
                 needs_rotation = True
             else:
-                typer.echo(f"  {project}: project token valid.")
+                note = f"  {project}: project token valid."
+                if status.message:
+                    # Degraded bot-identity verification — surface it.
+                    note += f" — {status.message}"
+                typer.echo(note)
         if not needs_rotation:
             continue
 
@@ -533,9 +548,10 @@ def _ensure_gitlab_project_tokens(
 
 def _gitlab_manual_project_recipe(server: str, project: str) -> None:
     """Print the manual fallback recipe for one project access token."""
+    host = gitlab_server_host(server)
     typer.echo(
         f"  Manual fallback for {project}: create a project access token at "
-        f"https://{server}/{project}/-/settings/access_tokens"
+        f"https://{host}/{project}/-/settings/access_tokens"
     )
     typer.echo(
         f"    with role: Developer (access level {GITLAB_PROJECT_TOKEN_ACCESS_LEVEL}), "
@@ -563,7 +579,10 @@ def _store_manual_project_token(
     service = config.keychain_gitlab_project(server, project)
     store_credential(service, account, token)
     _prompt_expiry(config, service)
-    typer.echo(f"  {project}: project token validated and stored.")
+    stored_msg = f"  {project}: project token validated and stored."
+    if status.message:
+        stored_msg += f" — {status.message}"
+    typer.echo(stored_msg)
 
 
 def _write_vertex_provider_yaml(config_dir: Path) -> Path:

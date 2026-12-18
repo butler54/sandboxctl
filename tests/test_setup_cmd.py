@@ -496,7 +496,8 @@ class TestSetupGitlabPats:
             mock_store.assert_not_called()
             mock_prompt.assert_not_called()
             echoed = " ".join(str(call.args[0]) for call in mock_echo.call_args_list)
-            assert "map to service key" in echoed
+            assert "map to the same" in echoed
+            assert "keychain service" in echoed
 
     def test_prompt_expiry_warns_on_past_date(self) -> None:
         """A past expiry is recorded but the operator is warned that doctor
@@ -632,3 +633,39 @@ class TestSetupGitlabPats:
                 _setup_gitlab_pats(config)
 
             assert stored["sandboxctl-gitlab-project-gitlab-example-com-group%2Fproject"] == "gpat-manual"
+
+
+class TestGitlabRecipeUrls:
+    """Printed token-creation recipes must use the bare host (#392)."""
+
+    def test_pat_recipe_normalizes_url_form_server(self) -> None:
+        """A URL-form server reference must not produce a malformed
+        https://https://... recipe URL."""
+        import tempfile
+        from unittest.mock import patch
+
+        from sandboxctl.setup_cmd import _gitlab_pat_recipe
+
+        with tempfile.TemporaryDirectory():
+            with patch("sandboxctl.setup_cmd.typer.echo") as mock_echo:
+                _gitlab_pat_recipe(
+                    "https://gitlab.example.com/",
+                    ["read_api", "read_repository"],
+                    purpose="testing",
+                )
+            echoed = "\n".join(str(call.args[0]) for call in mock_echo.call_args_list)
+            assert "https://gitlab.example.com/-/user_settings/personal_access_tokens" in echoed
+            assert "https://https://" not in echoed
+
+    def test_manual_project_recipe_normalizes_url_form_server(self) -> None:
+        import tempfile
+        from unittest.mock import patch
+
+        from sandboxctl.setup_cmd import _gitlab_manual_project_recipe
+
+        with tempfile.TemporaryDirectory():
+            with patch("sandboxctl.setup_cmd.typer.echo") as mock_echo:
+                _gitlab_manual_project_recipe("https://gitlab.example.com/", "group/project")
+            echoed = "\n".join(str(call.args[0]) for call in mock_echo.call_args_list)
+            assert "https://gitlab.example.com/group/project/-/settings/access_tokens" in echoed
+            assert "https://https://" not in echoed

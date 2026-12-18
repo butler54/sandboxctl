@@ -55,18 +55,37 @@ def gitlab_server_key(server: str) -> str:
     return gitlab_server_host(server).replace(".", "-")
 
 
-def gitlab_server_key_collision(servers: Iterable[str]) -> tuple[str, str, str] | None:
+def gitlab_server_env_suffix(server: str) -> str:
+    """Derive the staged ``GITLAB_TOKEN_*`` env-var suffix for a server.
+
+    Used by ``doctor --fix`` for multi-server profiles: non-alphanumeric
+    characters (a port's ``:``) collapse to underscores and the result is
+    upper-cased so the variable name is always a valid shell identifier.
+    This map is strictly more collapsing than :func:`gitlab_server_key`
+    (it also folds case), so it needs its own collision check — see
+    :func:`gitlab_server_key_collision`.
+    """
+    return re.sub(r"[^A-Za-z0-9_]", "_", gitlab_server_key(server).upper())
+
+
+def gitlab_server_key_collision(servers: Iterable[str]) -> tuple[str, str, str, str] | None:
     """Detect distinct GitLab servers that would collapse onto one key.
 
     ``gitlab_server_key`` maps both ``.`` and ``-`` to ``-``, so the distinct
     hosts ``gitlab.com`` and ``gitlab-com`` normalize to the same keychain
-    service *and* the same staged ``GITLAB_TOKEN_*`` env var — one instance's
-    read PAT would be echoed by the other host's credential helper. Returns
-    ``(first_server, second_server, shared_key)`` for the first colliding
-    pair, or ``None`` when all servers stay distinct. Callers reject the
+    service. The staged env-var suffix
+    (:func:`gitlab_server_env_suffix`) collapses even more — it also folds
+    case, so ``gitlab.com`` and ``GITLAB.COM`` share a ``GITLAB_TOKEN_*``
+    variable — so both namespaces are compared: either collision crosses
+    credentials between instances (one instance's read PAT echoed by the
+    other host's credential helper). Returns ``(first_server, second_server,
+    shared_value, shared_kind)`` for the first colliding pair — where
+    ``shared_kind`` is ``"keychain service"`` or ``"staged env var"`` — or
+    ``None`` when all servers stay distinct. Callers reject the
     configuration instead of crossing credentials between instances.
     """
     seen: dict[str, str] = {}
+    suffixes: dict[str, str] = {}
     hosts: set[str] = set()
     for server in sorted(set(servers)):
         host = gitlab_server_host(server)
@@ -76,8 +95,12 @@ def gitlab_server_key_collision(servers: Iterable[str]) -> tuple[str, str, str] 
             continue
         key = gitlab_server_key(server)
         if key in seen:
-            return seen[key], server, key
+            return seen[key], server, key, "keychain service"
+        suffix = gitlab_server_env_suffix(server)
+        if suffix in suffixes:
+            return suffixes[suffix], server, suffix, "staged env var"
         seen[key] = server
+        suffixes[suffix] = server
         hosts.add(host)
     return None
 
@@ -188,6 +211,17 @@ class KeychainConfig(_SubConfig):
                 )
                 raise ValueError(msg)
             found = set(re.findall(r"\{(\w+)\}", pattern))
+            # Unbalanced braces (``{server}-}``) pass the placeholder scan
+            # but raise an unhandled ValueError when the pattern is
+            # formatted at runtime — reject them here so a hand-edited
+            # misconfiguration fails at config-load time instead.
+            residual = re.sub(r"\{\w+\}", "", pattern)
+            if "{" in residual or "}" in residual:
+                msg = (
+                    f"keychain.{field_name} contains an unbalanced brace — every brace "
+                    f"must belong to a recognized placeholder: {pattern!r}"
+                )
+                raise ValueError(msg)
             missing = required - found
             if missing:
                 msg = f"keychain.{field_name} must contain '{{{sorted(missing)[0]}}}': {pattern!r}"

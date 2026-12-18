@@ -477,10 +477,13 @@ is never stored), and records its expiry:
    `read_registry`, `read_runner`) are rejected fail-closed — write scopes
    (`api`, `write_api`, `write_repository`, `write_registry`) and
    admin-capable scopes (`sudo`, `admin_mode`) must never occupy the
-   read-PAT slot. On instances without introspection, validation cannot
-   detect an over-scoped token — doctor and setup then carry a caveat — so
-   create the PAT with only the `read_api`/`read_repository` scopes, never
-   an account-wide `api` token.
+   read-PAT slot. On instances without introspection (the endpoint answers
+   403/404), validation cannot detect an over-scoped token — doctor and
+   setup then carry a caveat — so create the PAT with only the
+   `read_api`/`read_repository` scopes, never an account-wide `api` token.
+   A transient introspection failure (network error, 5xx) instead fails
+   closed — the token is neither stored nor staged until the check can run —
+   so a flaky server cannot silently disable the over-scope enforcement.
 2. **Bootstrap PAT** — same URL with scope `api`. This token **stays on the
    host and never enters a sandbox**; it only mints and rotates project
    tokens. Skipping it is allowed.
@@ -526,6 +529,10 @@ file the GitHub PAT-pair work uses. `sandboxctl doctor` reports:
 - expired → error
 - no recorded expiry → "no expiry recorded" (informational)
 - an unreadable/corrupt entry → warning (setup re-records it by rotating)
+- a present-but-corrupt metadata *file* → warning: recorded expiries are
+  treated as unreadable (not as missing), and setup rotates the stored
+  tokens to re-record their expiries, repairing the file — a corrupt file
+  must never silently disable expiry-driven rotation
 
 ### Doctor
 
@@ -542,8 +549,10 @@ file the GitHub PAT-pair work uses. `sandboxctl doctor` reports:
 legacy token) with a per-server git credential helper: a single-server
 profile gets the shared `GITLAB_TOKEN`; a multi-server profile gets
 per-server `GITLAB_TOKEN_*` env vars so a token is only ever sent to the
-instance it belongs to. The bootstrap PAT is host-only and is never staged
-into any sandbox.
+instance it belongs to. When the legacy account-wide token is staged (no
+scoped read PAT for that server, or no servers declared at all), the fix
+result carries an explicit over-scope/migration warning. The bootstrap PAT
+is host-only and is never staged into any sandbox.
 
 ## Scoped Git Tokens
 

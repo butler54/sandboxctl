@@ -176,7 +176,12 @@ class GitHubPATCheck(CredentialCheck):
 #: A staging host is interpolated unquoted into a sandbox-executed git
 #: config command, so only a strict hostname[:port] charset is accepted —
 #: anything else (shell metacharacters in a [repos] key) fails closed.
-_GITLAB_STAGING_HOST_RE = re.compile(r"^[A-Za-z0-9.-]+(?::\d+)?$")
+# Underscore is accepted alongside the RFC hostname charset: internal-DNS
+# spellings like ``gitlab_example_com`` are shell-safe (an underscore cannot
+# enable command injection, the regex's purpose) and stay stageable; servers
+# that would collapse onto one staged env var are rejected separately by
+# ``gitlab_server_key_collision`` before staging.
+_GITLAB_STAGING_HOST_RE = re.compile(r"^[A-Za-z0-9._-]+(?::\d+)?$")
 
 
 class GitLabPATCheck(CredentialCheck):
@@ -243,6 +248,7 @@ class GitLabPATCheck(CredentialCheck):
         from sandboxctl.credentials import (
             CredentialExpiryState,
             credential_expiry_state,
+            credentials_meta_corrupt,
             load_credentials_meta,
         )
         from sandboxctl.http_utils import (
@@ -285,9 +291,18 @@ class GitLabPATCheck(CredentialCheck):
             )
 
         meta = load_credentials_meta(config.config_dir)
+        # A corrupt metadata file must not silently read as "no expiry
+        # recorded" (MISSING): fail closed — warn and treat every recorded
+        # expiry as INVALID so setup rotates and re-records it.
+        meta_corrupt = credentials_meta_corrupt(config.config_dir)
         failures: list[str] = []
         notes: list[str] = []
         warnings: list[str] = []
+        if meta_corrupt:
+            warnings.append(
+                "credentials-meta.json is present but unreadable — recorded expiries "
+                "cannot be trusted; run 'sandboxctl setup' to rotate and re-record them"
+            )
 
         for server in servers:
             read_token = get_credential(config.keychain_gitlab_read(server), account)
@@ -348,7 +363,10 @@ class GitLabPATCheck(CredentialCheck):
                     # Degraded bot-identity verification (e.g. /user
                     # unavailable): surface it instead of silently skipping.
                     notes.append(f"{server}/{project}: {status.message}")
-                state, days_left = credential_expiry_state(meta.get(service))
+                if meta_corrupt:
+                    state, days_left = CredentialExpiryState.INVALID, 0
+                else:
+                    state, days_left = credential_expiry_state(meta.get(service))
                 if state == CredentialExpiryState.EXPIRED:
                     failures.append(f"{server}/{project}: project token expired {-days_left} day(s) ago")
                 elif state == CredentialExpiryState.EXPIRING:
@@ -404,7 +422,11 @@ class GitLabPATCheck(CredentialCheck):
             )
         if not servers:
             # No servers declared: stage the legacy token (when present) as
-            # the single shared GITLAB_TOKEN.
+            # the single shared GITLAB_TOKEN. There is no declared server to
+            # validate the token against, so the staging carries a loud
+            # over-scope/migration warning instead — mirroring check()'s
+            # legacy note and the #394 compat contract (proceed with a
+            # deprecation notice).
             token = get_credential(config.keychain_gitlab, account)
             if not token:
                 return FixResult(
@@ -416,7 +438,12 @@ class GitLabPATCheck(CredentialCheck):
             return FixResult(
                 success=True,
                 name=self.check_name,
-                details="GitLab token injected, no GitLab servers configured in profiles",
+                details=(
+                    "Legacy GitLab token injected (no GitLab servers configured in profiles) — "
+                    "warning: the legacy account-wide token is inherently over-scoped and "
+                    "cannot be validated without a declared server; migrate to a scoped read "
+                    "PAT (docs/configuration/credentials.md)"
+                ),
             )
 
         # Stage one credential per server so a token is only ever sent to
@@ -428,6 +455,7 @@ class GitLabPATCheck(CredentialCheck):
         # host-only and is never staged.
         single_server = len(servers) == 1
         staged: list[str] = []
+        legacy_staged: list[str] = []
         failures: list[str] = []
         for server in servers:
             token = get_credential(config.keychain_gitlab_read(server), account)
@@ -437,6 +465,7 @@ class GitLabPATCheck(CredentialCheck):
                 legacy = get_credential(config.keychain_gitlab, account)
                 if legacy and validate_gitlab_token(gitlab_server_host(server), legacy):
                     token = legacy
+                    legacy_staged.append(server)
             if not token:
                 failures.append(f"{server}: no valid GitLab credential to stage")
                 continue
@@ -477,10 +506,20 @@ class GitLabPATCheck(CredentialCheck):
                 details=f"GitLab credential staging failed: {'; '.join(failures or ['no valid credential'])}",
             )
         env_note = "GITLAB_TOKEN" if single_server else "per-server GITLAB_TOKEN_* env vars"
+        details = f"GitLab token(s) injected as {env_note}, credential helpers for {len(staged)} server(s)"
+        if legacy_staged:
+            # The legacy fallback stages an account-wide token whose scopes
+            # cannot be verified — surface it instead of letting the
+            # over-scoped staging read as clean.
+            details += (
+                "; warning: legacy account-wide token staged for "
+                f"{', '.join(legacy_staged)} — migrate to a scoped read PAT "
+                "(docs/configuration/credentials.md)"
+            )
         return FixResult(
             success=True,
             name=self.check_name,
-            details=f"GitLab token(s) injected as {env_note}, credential helpers for {len(staged)} server(s)",
+            details=details,
         )
 
     def required_by(self, cred_config: CredentialConfig) -> bool:

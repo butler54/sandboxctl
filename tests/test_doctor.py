@@ -804,6 +804,27 @@ class TestGitLabPATCheck:
         scripts = "\n".join(call.args[1] for call in mock_exec.call_args_list)
         assert b64.b64encode(b"glpat-legacy").decode() in scripts
         assert b64.b64encode(b"glpat-stale").decode() not in scripts
+        assert "legacy account-wide token staged for gitlab.example.com" in result.details
+
+    def test_fix_no_servers_legacy_staging_warns(self, tmp_path: Path) -> None:
+        """With no declared servers the legacy token cannot be validated
+        against any instance — staging it must carry a loud
+        over-scope/migration warning instead of reading as a clean fix."""
+        cfg = self._real_config(tmp_path)
+        profile = MagicMock()
+        profile.repos = {}
+        profile.credentials.gitlab_servers = []
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value="glpat-legacy"),
+            patch("sandboxctl.doctor.list_profiles", return_value=["dev"]),
+            patch("sandboxctl.doctor.load_profile", return_value=profile),
+            patch("sandboxctl.doctor.upsert_bashrc_export") as mock_upsert,
+        ):
+            result = GitLabPATCheck().fix("mybox", cfg, profile=profile)
+        assert result.success is True
+        mock_upsert.assert_called_once_with("mybox", "GITLAB_TOKEN", "glpat-legacy")
+        assert "inherently over-scoped" in result.details
+        assert "migrate to a scoped read PAT" in result.details
 
     def test_fix_helper_configuration_failure_fails_closed(self, tmp_path: Path) -> None:
         """A non-zero exit from the credential-helper git config must fail the
@@ -933,6 +954,51 @@ class TestGitLabPATCheck:
         ):
             result = chk.check(cfg)
         assert result.passed is True
+        assert "recorded expiry is unreadable" in result.details
+        assert "re-run 'sandboxctl setup'" in result.details
+
+    def test_check_corrupt_meta_file_warns_and_treats_invalid(self, tmp_path: Path) -> None:
+        """A corrupt metadata *file* must not silently read as MISSING —
+        doctor warns about the file and treats recorded expiries as
+        INVALID (rotate to re-record), so expiry-driven rotation stays
+        alive instead of being silently disabled."""
+        from sandboxctl.http_utils import GitLabTokenStatus
+
+        cfg = self._real_config(tmp_path)
+        (cfg.config_dir / "credentials-meta.json").write_text("{not json")
+        chk = GitLabPATCheck()
+        profile = MagicMock()
+        profile.repos = {"gitlab.example.com": ["group/proj"]}
+        profile.credentials.gitlab_servers = []
+        stored = {
+            "sandboxctl-gitlab-read-gitlab-example-com": "glpat-read",
+            "sandboxctl-gitlab-bootstrap-gitlab-example-com": "glpat-boot",
+            "sandboxctl-gitlab-project-gitlab-example-com-group%2Fproj": "gpat-valid",
+        }
+
+        def fake_get(service: str, account: str) -> str | None:
+            return stored.get(service)
+
+        with (
+            patch("sandboxctl.doctor.get_credential", side_effect=fake_get),
+            patch("sandboxctl.doctor.list_profiles", return_value=["dev"]),
+            patch("sandboxctl.doctor.load_profile", return_value=profile),
+            patch(
+                "sandboxctl.http_utils.validate_gitlab_read_pat",
+                return_value=GitLabTokenStatus(ok=True, login="tester"),
+            ),
+            patch(
+                "sandboxctl.http_utils.validate_gitlab_bootstrap_pat",
+                return_value=GitLabTokenStatus(ok=True, login="tester"),
+            ),
+            patch(
+                "sandboxctl.http_utils.validate_gitlab_project_token",
+                return_value=GitLabTokenStatus(ok=True),
+            ),
+        ):
+            result = chk.check(cfg)
+        assert result.passed is True
+        assert "credentials-meta.json is present but unreadable" in result.details
         assert "recorded expiry is unreadable" in result.details
         assert "re-run 'sandboxctl setup'" in result.details
 
@@ -1078,6 +1144,35 @@ class TestGitLabPATCheck:
         assert "not a valid hostname" in result.details
         mock_upsert.assert_not_called()
         mock_exec.assert_not_called()
+
+    def test_fix_accepts_underscore_host(self, tmp_path: Path) -> None:
+        """Underscore hosts (internal-DNS spellings like gitlab_example_com)
+        are shell-safe — an underscore cannot enable command injection — so
+        they must stay stageable; only genuinely colliding server pairs are
+        rejected, by the collision gate, not by the staging charset."""
+        from sandboxctl.http_utils import GitLabTokenStatus
+
+        cfg = self._real_config(tmp_path)
+        profile = MagicMock()
+        profile.repos = {"gitlab_example_com": []}
+        profile.credentials.gitlab_servers = []
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value="glpat-read"),
+            patch("sandboxctl.doctor.list_profiles", return_value=["dev"]),
+            patch("sandboxctl.doctor.load_profile", return_value=profile),
+            patch(
+                "sandboxctl.http_utils.validate_gitlab_read_pat",
+                return_value=GitLabTokenStatus(ok=True, login="tester"),
+            ),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="bashrc export: configured\n", stderr=""),
+            ) as mock_exec,
+        ):
+            result = GitLabPATCheck().fix("mybox", cfg, profile=profile)
+        assert result.success is True
+        scripts = "\n".join(call.args[1] for call in mock_exec.call_args_list)
+        assert "credential.https://gitlab_example_com.helper" in scripts
 
     def test_check_normalizes_url_form_server_for_legacy_validation(self, tmp_path: Path) -> None:
         """A URL-form server reference must not break legacy-token

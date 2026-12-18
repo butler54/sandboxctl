@@ -238,6 +238,34 @@ class TestValidateGitlabReadPat:
         assert status.ok is True
         assert "scope not verified" in status.message
 
+    def test_transient_introspection_failure_fails_closed(self) -> None:
+        """A transport failure during introspection must not silently
+        disable the over-scope gate — fail closed with a retryable note,
+        mirroring the project-token gate's transient handling."""
+        responses = [
+            _gitlab_response({"id": 1, "username": "tester"}),
+            _gitlab_response([{"id": 3}]),
+            urllib.error.URLError("connection reset"),
+        ]
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=responses):
+            status = validate_gitlab_read_pat("gitlab.test", "glpat-read")
+        assert status.ok is False
+        assert status.login == "tester"
+        assert "transient introspection failure" in status.message
+
+    def test_server_error_introspection_fails_closed(self) -> None:
+        """A 5xx from introspection is transient — fail closed rather than
+        degrade to a pass-with-caveat."""
+        responses = [
+            _gitlab_response({"id": 1, "username": "tester"}),
+            _gitlab_response([{"id": 3}]),
+            _gitlab_http_error(502, "Bad Gateway"),
+        ]
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=responses):
+            status = validate_gitlab_read_pat("gitlab.test", "glpat-read")
+        assert status.ok is False
+        assert "transient introspection failure" in status.message
+
     def test_probe_failure_reports_clearly(self) -> None:
         responses = [
             _gitlab_response({"id": 1, "username": "tester"}),

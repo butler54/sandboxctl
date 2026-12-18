@@ -24,6 +24,7 @@ from sandboxctl.config import (
 from sandboxctl.credentials import (
     CredentialExpiryState,
     credential_expiry_state,
+    credentials_meta_corrupt,
     get_credential,
     load_credentials_meta,
     record_credential_expiry,
@@ -481,6 +482,17 @@ def _ensure_gitlab_project_tokens(
     """Mint/rotate (or manually collect) a project token for each project."""
     manager = GitLabTokenManager(server=server, token=read_token or "", bootstrap_token=bootstrap_token or "")
     meta = load_credentials_meta(config.config_dir)
+    # A corrupt metadata file must not silently read as "no expiry recorded"
+    # (which never rotates): fail closed — treat recorded expiries as INVALID
+    # so stored tokens are rotated and their expiry re-recorded (repairing
+    # the file), and tell the operator why.
+    meta_corrupt = credentials_meta_corrupt(config.config_dir)
+    if meta_corrupt:
+        typer.echo(
+            "  Warning: credentials-meta.json is present but unreadable — recorded "
+            "project-token expiries cannot be trusted; stored tokens will be rotated "
+            "to re-record them."
+        )
 
     for project in projects:
         service = config.keychain_gitlab_project(server, project)
@@ -488,7 +500,10 @@ def _ensure_gitlab_project_tokens(
         needs_rotation = stored is None
         if stored:
             status = manager.validate_project_token(project, stored)
-            state, days_left = credential_expiry_state(meta.get(service), warn_days=GITLAB_ROTATE_WITHIN_DAYS)
+            if meta_corrupt:
+                state, days_left = CredentialExpiryState.INVALID, 0
+            else:
+                state, days_left = credential_expiry_state(meta.get(service), warn_days=GITLAB_ROTATE_WITHIN_DAYS)
             if not status.ok:
                 typer.echo(f"  {project}: stored project token is invalid — rotating.")
                 needs_rotation = True

@@ -224,7 +224,10 @@ def load_credentials_meta(config_dir: Path) -> dict[str, str]:
     """Read ``{service: expires_at}`` from the expiry metadata file.
 
     Missing, unreadable, or malformed files yield an empty mapping — callers
-    treat a missing entry as "expiry unknown", never as valid.
+    treat a missing entry as "expiry unknown", never as valid. Use
+    :func:`credentials_meta_corrupt` to distinguish a *present but corrupt*
+    file from a missing one: swallowing corruption here would silently
+    disable expiry-driven rotation (every entry reads as MISSING).
     """
     path = credentials_meta_path(config_dir)
     try:
@@ -234,6 +237,26 @@ def load_credentials_meta(config_dir: Path) -> dict[str, str]:
     if not isinstance(data, dict):
         return {}
     return {str(service): str(expires_at) for service, expires_at in data.items() if expires_at}
+
+
+def credentials_meta_corrupt(config_dir: Path) -> bool:
+    """Report whether the expiry metadata file exists but cannot be parsed.
+
+    ``True`` means the file is present yet unreadable or malformed (not a
+    JSON object) — a corruption :func:`load_credentials_meta` hides by
+    yielding an empty mapping. Callers use this to fail closed: doctor
+    warns and treats recorded expiries as INVALID, and setup rotates the
+    affected tokens so the metadata is re-recorded, instead of silently
+    losing expiry-driven rotation for every stored credential.
+    """
+    path = credentials_meta_path(config_dir)
+    if not path.exists():
+        return False
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return True
+    return not isinstance(data, dict)
 
 
 def record_credential_expiry(config_dir: Path, service: str, expires_at: date | str) -> bool:

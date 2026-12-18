@@ -138,17 +138,21 @@ def _gitlab_token_scopes(server: str, token: str, timeout: int) -> tuple[list[st
     """Return the token's declared scopes plus an introspection caveat.
 
     ``GET /personal_access_tokens/self`` is only available on recent GitLab
-    versions, so a failure yields ``(None, caveat)`` — callers surface the
-    caveat so the operator knows the over-scope guarantee did not hold on
-    this instance (mirroring the legacy-token caveat) instead of silently
-    skipping the check.
+    versions, so an explicitly unavailable endpoint (HTTP 403/404) yields
+    ``(None, caveat)`` — callers surface the caveat so the operator knows
+    the over-scope guarantee did not hold on this instance (mirroring the
+    legacy-token caveat) instead of silently skipping the check. Any other
+    failure — transport errors (status 0) and 5xx server errors included —
+    is re-raised so callers fail closed: a flaky network must not silently
+    disable the over-scope enforcement (mirroring the project-token
+    gate's transient handling).
     """
     try:
         info = gitlab_request(server, "/personal_access_tokens/self", token, timeout=timeout)
     except GitLabAPIError as exc:
         if exc.status in (403, 404):
             return None, f"scope not verified — token introspection is unavailable on this instance (HTTP {exc.status})"
-        return None, f"scope not verified — token introspection failed ({exc})"
+        raise
     if not isinstance(info, dict) or not isinstance(info.get("scopes"), list):
         return None, "scope not verified — token introspection returned no scopes"
     return [str(scope) for scope in info["scopes"]], ""
@@ -167,9 +171,12 @@ def validate_gitlab_read_pat(server: str, token: str, timeout: int = 10) -> GitL
     ``write_repository``/``write_registry``, or admin escalation like
     ``sudo``/``admin_mode``) are rejected fail-closed: an account-wide or
     admin-capable token must never occupy the read-PAT slot that is staged
-    into sandboxes. When introspection is unavailable the validation still
-    passes, but the status message carries a caveat so doctor/setup can
-    warn the operator that the over-scope guarantee did not hold.
+    into sandboxes. When introspection is explicitly unavailable (HTTP
+    403/404) the validation still passes, but the status message carries a
+    caveat so doctor/setup can warn the operator that the over-scope
+    guarantee did not hold; a transient introspection failure (transport
+    error, 5xx) fails closed instead — a flaky network must not silently
+    disable the over-scope enforcement.
     """
     try:
         user = gitlab_request(server, "/user", token, timeout=timeout)
@@ -184,7 +191,21 @@ def validate_gitlab_read_pat(server: str, token: str, timeout: int = 10) -> GitL
             login=login,
             message=f"authenticated as {login}, but the capability probe failed (token may lack read_api): {exc}",
         )
-    scopes, caveat = _gitlab_token_scopes(server, token, timeout=timeout)
+    try:
+        scopes, caveat = _gitlab_token_scopes(server, token, timeout=timeout)
+    except GitLabAPIError as exc:
+        # Transport failures (status 0) and 5xx server errors: fail closed —
+        # a transient failure must not silently disable the over-scope gate
+        # (mirrors validate_gitlab_project_token's transient handling).
+        return GitLabTokenStatus(
+            ok=False,
+            login=login,
+            message=(
+                "token scope could not be verified (transient introspection failure) — "
+                "re-run validation when the server is reachable; an unverified token is "
+                f"not accepted into the read-PAT slot: {exc}"
+            ),
+        )
     if scopes is not None:
         over_scoped = sorted(set(scopes) - GITLAB_READ_SCOPES)
         if over_scoped:

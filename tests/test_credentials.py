@@ -826,6 +826,22 @@ class TestCredentialExpiryMeta:
         (tmp_path / "credentials-meta.json").write_text('["a"]')
         assert load_credentials_meta(tmp_path) == {}
 
+    def test_corrupt_file_detected(self, tmp_path: Path) -> None:
+        """A present-but-unparseable metadata file is corruption, not a
+        missing file — callers use this to fail closed instead of letting
+        every recorded expiry silently read as MISSING (which never
+        rotates)."""
+        from sandboxctl.credentials import credentials_meta_corrupt
+
+        # Missing file: not corruption.
+        assert credentials_meta_corrupt(tmp_path) is False
+        (tmp_path / "credentials-meta.json").write_text("not json {")
+        assert credentials_meta_corrupt(tmp_path) is True
+        (tmp_path / "credentials-meta.json").write_text('["a"]')
+        assert credentials_meta_corrupt(tmp_path) is True
+        (tmp_path / "credentials-meta.json").write_text('{"svc": "2027-01-01"}')
+        assert credentials_meta_corrupt(tmp_path) is False
+
     def test_expiry_state_valid(self) -> None:
         from datetime import date
 

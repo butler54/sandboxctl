@@ -113,11 +113,12 @@ reports an expired token as an error. Provisioning with the recommended
 | `false` | no GitHub credential for this profile |
 | `"read"` | requires the Read PAT |
 | `"merge"` | requires the Read **and** Write PATs; the Write PAT's coverage must include every repo in the profile's `[repos]` |
+| `"off"` | same as `false` — no GitHub credential for this profile |
 
 ```toml
 # profile.toml
 [credentials]
-github = "merge"  # or "read" / true / false
+github = "merge"  # or "read" / "off" / true / false
 ```
 
 
@@ -151,10 +152,11 @@ Validation is fail-closed in both `setup` and `doctor`:
 > **Breaking change — Python API (#397 review):** the exported Pydantic field
 > `CredentialConfig.github` now holds the credential mode
 > (`"read"` / `"merge"` / `"off"`) instead of a boolean. The legacy boolean
-> forms still parse from profile files (`true` → `"read"`, `false` →
-> `"off"`), but code reading the field programmatically must not use
-> truthiness — the mode string `"off"` is truthy. Use the new boolean
-> property `CredentialConfig.github_enabled` for the previous semantics.
+> forms still parse from profile files (`true`/`"true"` → `"read"`,
+> `false`/`"false"` → `"off"`), but code reading the field programmatically
+> must not use truthiness — the mode string `"off"` is truthy. Use the new
+> boolean property `CredentialConfig.github_enabled` for the previous
+> semantics.
 > The removed `sandboxctl.scoped_tokens` helpers (`resolve_token_strategy`,
 > `GitHubTokenManager.validate_repos`, `GitHubTokenManager.get_authenticated_user`)
 > remain importable for one release cycle as deprecated aliases that emit a

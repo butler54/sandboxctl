@@ -26,9 +26,20 @@ def test_github_credential_mode_parsing() -> None:
     assert CredentialConfig(github="MERGE").github == "merge"
 
 
+def test_github_credential_mode_accepts_legacy_string_literals() -> None:
+    """Pydantic v2 previously coerced "true"/"false" strings to bool; keep
+    accepting them so previously-loading profiles do not fail on upgrade
+    (#397 review)."""
+    assert CredentialConfig(github="true").github == "read"
+    assert CredentialConfig(github="false").github == "off"
+    assert CredentialConfig(github="TRUE").github == "read"
+    assert CredentialConfig(github=" False ").github == "off"
+
+
 def test_github_credential_mode_rejects_unknown_values() -> None:
-    """An unknown mode fails loudly with an actionable message."""
-    with pytest.raises(ValidationError, match='must be true \(read\), false \(off\), "read", or "merge"'):
+    """An unknown mode fails loudly with an actionable message listing every
+    accepted value (#397 review)."""
+    with pytest.raises(ValidationError, match='must be true/false or "read"/"merge"/"off"'):
         CredentialConfig(github="write")  # type: ignore[arg-type]
 
 

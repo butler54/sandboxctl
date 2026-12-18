@@ -294,7 +294,7 @@ class GitLabTokenManager:
 
 
 @dataclass(frozen=True)
-class GithubRepoBaseline:
+class GitHubRepoBaseline:
     """Result of :func:`collect_github_repos` (#397 review).
 
     ``unloadable`` is always collected — never an optional out-parameter —
@@ -312,7 +312,7 @@ def collect_github_repos(
     config: SandboxctlConfig,
     *,
     merge_only: bool = False,
-) -> GithubRepoBaseline:
+) -> GitHubRepoBaseline:
     """Union of the GitHub ``[repos]`` entries of every loadable profile.
 
     Shared by setup (Write PAT coverage validation) and doctor (excess-
@@ -322,7 +322,7 @@ def collect_github_repos(
     ``[credentials] github`` mode is ``"merge"`` — the mode contract makes
     only those repos *required* Write PAT coverage. Profiles that fail to
     load are excluded from the baseline and always reported via
-    :attr:`GithubRepoBaseline.unloadable` so the exclusion is impossible to
+    :attr:`GitHubRepoBaseline.unloadable` so the exclusion is impossible to
     miss (#397 review): callers fail the Write PAT coverage gate closed
     while any profile is unloadable — an unloadable profile could be
     merge-mode, so the gate must not pass against the reduced baseline
@@ -347,7 +347,7 @@ def collect_github_repos(
             continue
         for server in ("github", "github.com"):
             repos.update(profile.repos.get(server, []))
-    return GithubRepoBaseline(repos=sorted(repos), unloadable=unloadable)
+    return GitHubRepoBaseline(repos=sorted(repos), unloadable=unloadable)
 
 
 # ---------------------------------------------------------------------------

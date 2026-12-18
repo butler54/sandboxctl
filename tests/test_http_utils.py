@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import http.client
 import urllib.error
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from sandboxctl.http_utils import GitHubApiResult, github_api_get, validate_github_token, validate_gitlab_token
 
@@ -84,6 +87,37 @@ class TestGithubApiGet:
                 assert "connection refused" in str(exc)
             else:
                 raise AssertionError("transport errors must propagate as OSError")
+
+    def test_truncated_response_body_raises_oserror(self) -> None:
+        """An IncompleteRead (an http.client.HTTPException, not an OSError)
+        mid-transfer is re-raised as OSError so callers' transport handling
+        (GitHubTokenManager._get → TokenUnreachableError) sees one exception
+        family instead of a raw crash (#397 review)."""
+        mock_resp = MagicMock()
+        mock_resp.status = 200
+        mock_resp.headers = {"Content-Type": "application/json"}
+        mock_resp.read.side_effect = http.client.IncompleteRead(b'{"login": ')  # type: ignore[arg-type]
+        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
+        mock_resp.__exit__ = MagicMock(return_value=False)
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", return_value=mock_resp):
+            with pytest.raises(OSError, match="truncated response body"):
+                github_api_get("github_pat_test", "/user")
+
+    def test_truncated_http_error_body_raises_oserror(self) -> None:
+        """The HTTPError branch reads its body too; a truncated body there
+        must surface as OSError, not escape as http.client.HTTPException
+        (#397 review)."""
+        error = urllib.error.HTTPError(
+            "https://api.github.com/user",
+            403,
+            "Forbidden",
+            {},
+            None,
+        )
+        error.read = MagicMock(side_effect=http.client.IncompleteRead(b"forbid"))
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=error):
+            with pytest.raises(OSError, match="truncated response body"):
+                github_api_get("github_pat_test", "/user")
 
 
 class TestValidateGithubToken:

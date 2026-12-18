@@ -130,10 +130,14 @@ class GitHubPATCheck(CredentialCheck):
     merge-mode profile is in scope, a Write PAT that also grants push
     outside every profile's repos is reported as a warning (excess
     coverage) — the audit only runs then, because a stored Write PAT no
-    profile requires is not validated. While any profile fails to load, the
-    Write PAT coverage check fails closed — even when no loadable profile
-    is merge-mode: an unloadable profile could be merge-mode, so the gate
-    must not pass against a reduced baseline.
+    profile requires is not validated. On host-level runs, while any profile
+    fails to load, the Write PAT coverage check fails closed — even when no
+    loadable profile is merge-mode: an unloadable profile could be
+    merge-mode, so the gate must not pass against a reduced baseline.
+    Per-profile runs scope the check to that profile instead: sibling
+    profiles' load failures surface via profile readiness and as a
+    baseline-exclusion warning (when the excess-coverage audit runs), not
+    via the fail-closed gate (#397 review).
     A legacy account-wide classic PAT stored
     without a Read PAT produces a deprecation notice pointing at the docs.
     """
@@ -168,6 +172,9 @@ class GitHubPATCheck(CredentialCheck):
         not be silent.
         """
         if profile is not None:
+            # Per-profile runs scope to the given profile; the fail-closed
+            # unloadable gate below is a host-level-run behavior (see the
+            # class docstring).
             return [profile] if profile.credentials.github == "merge" else []
         merge: list[Profile] = []
         for profile_name in list_profiles(config):
@@ -244,7 +251,7 @@ class GitHubPATCheck(CredentialCheck):
                 fix_hint="Run: sandboxctl setup to provision a new Read PAT",
             )
         if read_expiry == "warn":
-            warnings.append(f"Read PAT expires in less than {EXPIRY_WARNING_DAYS} days")
+            warnings.append(f"Read PAT expires within {EXPIRY_WARNING_DAYS} days")
         elif read_expiry == "unknown":
             # Missing/damaged expiry metadata must be visible, not silent:
             # without it doctor cannot pre-warn before the PAT lapses.
@@ -323,7 +330,7 @@ class GitHubPATCheck(CredentialCheck):
                     fix_hint="Run: sandboxctl setup to provision a new Write PAT",
                 )
             if write_expiry == "warn":
-                warnings.append(f"Write PAT expires in less than {EXPIRY_WARNING_DAYS} days")
+                warnings.append(f"Write PAT expires within {EXPIRY_WARNING_DAYS} days")
             elif write_expiry == "unknown":
                 warnings.append(
                     "Write PAT expiry is unknown (no recorded expiry metadata) — re-run sandboxctl setup to record it"
@@ -340,7 +347,14 @@ class GitHubPATCheck(CredentialCheck):
                 warnings.append(f"could not audit Write PAT excess coverage: {exc}")
             if pushable is not None:
                 baseline = collect_github_repos(config)
-                excess = sorted(pushable - set(baseline.repos))
+                # GitHub's canonical full_name casing can differ from the
+                # profile's hand-written [repos] entries (required-coverage
+                # validation is case-insensitive), so compare casefolded
+                # keys — a casing-only difference must not produce a
+                # spurious excess-coverage warning (#397 review).
+                canonical = {name.lower(): name for name in pushable}
+                profile_repos = {repo.lower() for repo in baseline.repos}
+                excess = sorted(canonical[lowered] for lowered in canonical.keys() - profile_repos)
                 if excess:
                     warnings.append("Write PAT also grants push outside every profile's [repos]: " + ", ".join(excess))
                 baseline_unloadable = baseline.unloadable
@@ -377,6 +391,19 @@ class GitHubPATCheck(CredentialCheck):
         if read_token:
             try:
                 GitHubTokenManager().validate_read_token(read_token)
+            except TokenUnreachableError as exc:
+                # Same reachability framing as the legacy fallback branch
+                # below: a transport failure is not a dead token (#397
+                # review).
+                return FixResult(
+                    success=False,
+                    name=self.check_name,
+                    details=(
+                        "Could not reach api.github.com to validate the Read PAT "
+                        f"({exc}) — check network connectivity and re-run: "
+                        "sandboxctl doctor --fix"
+                    ),
+                )
             except TokenValidationError as exc:
                 return FixResult(
                     success=False,
@@ -468,7 +495,7 @@ class GitLabPATCheck(CredentialCheck):
         return sorted(servers)
 
     def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
-        account = os.environ.get("USER", "")
+        account = credential_account()
         token = get_credential(config.keychain_gitlab, account)
         if not token:
             return CheckResult(
@@ -504,7 +531,7 @@ class GitLabPATCheck(CredentialCheck):
         )
 
     def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
-        account = os.environ.get("USER", "")
+        account = credential_account()
         token = get_credential(config.keychain_gitlab, account)
         if not token:
             return FixResult(
@@ -1542,7 +1569,7 @@ def _scoped_provider_credentials(
 
     providers = resolved_custom_providers(config.opencode)
     allowlist, disabled = _provider_credential_scope(config, profile)
-    account = os.environ.get("USER", "")
+    account = credential_account()
     keys: dict[str, str] = {}
     missing: list[str] = []
     for provider_id, provider in providers.items():
@@ -1585,7 +1612,7 @@ class CustomProvidersCheck(CredentialCheck):
         from sandboxctl.create import _in_scope, _provider_credential_scope
 
         allowlist, disabled = _provider_credential_scope(config, profile)
-        account = os.environ.get("USER", "")
+        account = credential_account()
         scoped = {provider_id for provider_id in providers if _in_scope({provider_id}, allowlist, disabled)}
         skipped = sorted(set(providers) - scoped)
         # Credential values are used for presence checks only — never reported.

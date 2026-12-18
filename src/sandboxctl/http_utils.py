@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -26,6 +27,33 @@ class GitHubApiResult:
     body: dict | list | None
 
 
+def _decode_body(resp: http.client.HTTPResponse | urllib.error.HTTPError) -> str:
+    """Read and decode a response body as text.
+
+    ``read()`` can raise :class:`http.client.IncompleteRead` (an
+    :class:`http.client.HTTPException`, not an ``OSError``) when the body is
+    truncated mid-transfer; re-raise it as ``OSError`` so callers' transport
+    handling sees one exception family — ``GitHubTokenManager._get``
+    converts it to ``TokenUnreachableError`` (#397 review) instead of it
+    escaping past every ``TokenValidationError`` handler.
+    """
+    try:
+        return resp.read().decode()
+    except http.client.HTTPException as exc:
+        raise OSError(f"truncated response body ({exc})") from exc
+
+
+def _parse_json_body(raw: str) -> dict | list | None:
+    """Parse ``raw`` as JSON; a non-JSON body fails closed as ``None``."""
+    try:
+        return json.loads(raw) if raw else None
+    except ValueError:
+        # A 2xx body that is not JSON (captive portal, proxy interception)
+        # must fail closed like an error status, not raise past the caller's
+        # TokenValidationError handling.
+        return None
+
+
 def github_api_get(token: str, path: str, timeout: int = 10) -> GitHubApiResult:
     """GET ``https://api.github.com<path>`` authenticated with ``token``.
 
@@ -47,22 +75,11 @@ def github_api_get(token: str, path: str, timeout: int = 10) -> GitHubApiResult:
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
             headers = {k.lower(): v for k, v in resp.headers.items()}
-            try:
-                raw = resp.read().decode()
-                body = json.loads(raw) if raw else None
-            except (ValueError, OSError):
-                # A 2xx body that is not JSON (captive portal, proxy
-                # interception) must fail closed like an error status, not
-                # raise past the caller's TokenValidationError handling.
-                body = None
+            body = _parse_json_body(_decode_body(resp))
             return GitHubApiResult(status=resp.status, headers=headers, body=body)
     except urllib.error.HTTPError as exc:
         headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
-        try:
-            raw = exc.read().decode()
-            body = json.loads(raw) if raw else None
-        except (ValueError, OSError):
-            body = None
+        body = _parse_json_body(_decode_body(exc))
         return GitHubApiResult(status=exc.code, headers=headers, body=body)
 
 

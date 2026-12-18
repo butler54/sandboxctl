@@ -46,7 +46,7 @@ from sandboxctl.doctor import (
 from sandboxctl.http_utils import GitHubApiResult
 from sandboxctl.models import CredentialConfig, OpencodeProfileConfig, Profile
 from sandboxctl.openshell import SandboxError, SshAliasAmbiguityError
-from sandboxctl.scoped_tokens import GithubRepoBaseline, TokenUnreachableError, TokenValidationError
+from sandboxctl.scoped_tokens import GitHubRepoBaseline, TokenUnreachableError, TokenValidationError
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -386,7 +386,7 @@ class TestGitHubPATCheck:
             patch("sandboxctl.scoped_tokens.GitHubTokenManager.list_pushable_repos", return_value=["owner/repo"]),
             patch(
                 "sandboxctl.doctor.collect_github_repos",
-                return_value=GithubRepoBaseline(repos=["owner/repo"], unloadable=[]),
+                return_value=GitHubRepoBaseline(repos=["owner/repo"], unloadable=[]),
             ),
             patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
         ):
@@ -455,7 +455,7 @@ class TestGitHubPATCheck:
             ),
             patch(
                 "sandboxctl.doctor.collect_github_repos",
-                return_value=GithubRepoBaseline(repos=["owner/merge-repo", "owner/read-repo"], unloadable=[]),
+                return_value=GitHubRepoBaseline(repos=["owner/merge-repo", "owner/read-repo"], unloadable=[]),
             ),
             patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
         ):
@@ -639,7 +639,7 @@ class TestGitHubPATCheck:
             ),
             patch(
                 "sandboxctl.doctor.collect_github_repos",
-                return_value=GithubRepoBaseline(repos=["owner/repo"], unloadable=[]),
+                return_value=GitHubRepoBaseline(repos=["owner/repo"], unloadable=[]),
             ),
             patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
         ):
@@ -647,6 +647,39 @@ class TestGitHubPATCheck:
         assert result.passed is True
         assert "warning" in result.details
         assert "owner/other" in result.details
+
+    def test_excess_coverage_comparison_is_case_insensitive(self) -> None:
+        """GitHub's canonical full_name casing can differ from the profile's
+        hand-written [repos] entries (required-coverage validation is
+        case-insensitive); a casing-only difference must not produce a
+        spurious excess-coverage warning (#397 review)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        profile = Profile(
+            name="p",
+            credentials=CredentialConfig(github="merge"),
+            repos={"github": ["owner/repo"]},
+        )
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r", WRITE_SERVICE: "github_pat_w"}),
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token", return_value="testuser"),
+            patch(
+                "sandboxctl.scoped_tokens.GitHubTokenManager.list_pushable_repos",
+                return_value=["Owner/Repo"],
+            ),
+            patch(
+                "sandboxctl.doctor.collect_github_repos",
+                return_value=GitHubRepoBaseline(repos=["owner/repo"], unloadable=[]),
+            ),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg, profile)
+        assert result.passed is True
+        assert "outside every profile's" not in result.details
 
     def test_excess_coverage_audit_failure_warns(self) -> None:
         """A failed excess-coverage audit is reported, not silently dropped."""
@@ -695,6 +728,31 @@ class TestGitHubPATCheck:
         assert encoded_token in script
         assert "base64 -d" in script
         assert "gh auth login --with-token" in script
+
+    def test_fix_reports_read_pat_reachability_failure(self) -> None:
+        """A transport failure validating the Read PAT is reported with the
+        same reachability framing as the legacy fallback branch below it,
+        not as a false validation failure (#397 review)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_read", LEGACY_SERVICE: "ghp_legacy"}),
+            ),
+            patch(
+                "sandboxctl.doctor.GitHubTokenManager.validate_read_token",
+                side_effect=TokenUnreachableError("could not reach api.github.com (connection refused)"),
+            ),
+            patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe,
+        ):
+            result = chk.fix("mybox", cfg)
+        assert result.success is False
+        assert "Could not reach api.github.com" in result.details
+        assert "check network connectivity" in result.details
+        assert "re-run: sandboxctl doctor --fix" in result.details
+        assert "invalid or expired" not in result.details
+        mock_pipe.assert_not_called()
 
     def test_fix_falls_back_to_legacy_token(self) -> None:
         cfg = _make_config()
@@ -813,6 +871,20 @@ class TestGitLabPATCheck:
             result = chk.check(cfg)
         assert result.passed is False
         assert "setup" in result.fix_hint.lower()
+
+    def test_account_fallback_matches_setup_store(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """With USER unset, doctor looks GitLab credentials up under the
+        same account setup stores them under — the pre-#397 lookup fallback
+        ("") made doctor report a just-provisioned credential as missing
+        (#397 review)."""
+        monkeypatch.delenv("USER", raising=False)
+        cfg = _make_config()
+        chk = GitLabPATCheck()
+        with patch("sandboxctl.doctor.get_credential", return_value=None) as mock_get:
+            chk.check(cfg)
+            chk.fix("mybox", cfg)
+        accounts = {call.args[1] for call in mock_get.call_args_list}
+        assert accounts == {"sandboxctl"}
 
     def test_token_present_no_servers(self) -> None:
         """Token exists but no servers configured in profiles."""

@@ -16,7 +16,7 @@ from sandboxctl.http_utils import GitHubApiResult
 from sandboxctl.openshell import PROVIDER_IDENTITY_LABEL, ProviderPinnedError, SandboxError
 from sandboxctl.provider_adoption import trusted_digest
 from sandboxctl.provider_profiles import GITHUB_PROFILE
-from sandboxctl.scoped_tokens import GithubRepoBaseline, TokenValidationError
+from sandboxctl.scoped_tokens import GitHubRepoBaseline, TokenUnreachableError, TokenValidationError
 from sandboxctl.setup_cmd import (
     GITHUB_PAT_SETTINGS_URL,
     _check_prerequisites,
@@ -286,6 +286,104 @@ class TestSetupGithubPats:
         output = capsys.readouterr().out
         assert "Expiry not recorded" in output
 
+    def test_stored_read_pat_reachability_failure_is_visible(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A transport failure validating the stored Read PAT is a
+        reachability problem, not a dead token: the user is not walked
+        through re-provisioning a possibly-fine PAT, and the provider
+        credential is not pushed unvalidated (#397 review)."""
+        cfg = self._config(tmp_path)
+
+        def fake_get(service: str, account: str) -> str | None:
+            return {
+                "sandboxctl-github-read-pat": "github_pat_read",
+                "sandboxctl-github-write-pat": "github_pat_write",
+            }.get(service)
+
+        with (
+            patch("sandboxctl.setup_cmd.get_credential", side_effect=fake_get),
+            patch("sandboxctl.setup_cmd.store_credential") as mock_store,
+            patch(
+                "sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token",
+                side_effect=TokenUnreachableError("could not reach api.github.com (connection refused)"),
+            ),
+            patch("sandboxctl.setup_cmd.typer.prompt") as mock_prompt,
+        ):
+            token = _setup_github_pats(cfg)
+        assert token is None
+        mock_prompt.assert_not_called()
+        mock_store.assert_not_called()
+        output = capsys.readouterr().out
+        assert "could not reach api.github.com" in output
+        assert "provider credential was not pushed" in output
+        assert "check connectivity and re-run sandboxctl setup" in output
+        assert "invalid or expired" not in output
+
+    def test_stored_write_pat_reachability_failure_keeps_stored_token(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Same reachability treatment on the stored Write PAT path: the
+        stored token is kept (it may be fine behind a flaky network) and no
+        re-provisioning prompt runs (#397 review)."""
+        cfg = self._config(tmp_path)
+        record_credential_expiry(tmp_path, "sandboxctl-github-read-pat", "2099-01-01")
+
+        def fake_get(service: str, account: str) -> str | None:
+            return {
+                "sandboxctl-github-read-pat": "github_pat_read",
+                "sandboxctl-github-write-pat": "github_pat_write",
+            }.get(service)
+
+        with (
+            patch("sandboxctl.setup_cmd.get_credential", side_effect=fake_get),
+            patch("sandboxctl.setup_cmd.store_credential") as mock_store,
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch(
+                "sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token",
+                side_effect=TokenUnreachableError("could not reach api.github.com (connection refused)"),
+            ),
+            patch("sandboxctl.setup_cmd.typer.prompt") as mock_prompt,
+        ):
+            token = _setup_github_pats(cfg)
+        # The valid Read PAT is still pushed as the provider credential.
+        assert token == "github_pat_read"
+        mock_prompt.assert_not_called()
+        mock_store.assert_not_called()
+        output = capsys.readouterr().out
+        assert "could not reach api.github.com" in output
+        assert "stored token was kept" in output
+        assert "check connectivity and re-run sandboxctl setup" in output
+        assert "invalid" not in output
+
+    def test_prompted_pat_reachability_failure_is_not_stored(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """In the guided prompt a transport failure is reported as
+        reachability (not 'invalid or expired'), the pasted token is never
+        stored, and the prompt loop stops instead of retrying a network
+        problem (#397 review)."""
+        cfg = self._config(tmp_path)
+        with (
+            patch("sandboxctl.setup_cmd.get_credential", return_value=None),
+            patch("sandboxctl.setup_cmd.store_credential") as mock_store,
+            patch(
+                "sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token",
+                side_effect=TokenUnreachableError("could not reach api.github.com (connection refused)"),
+            ),
+            patch("sandboxctl.setup_cmd.typer.prompt", side_effect=["github_pat_read", ""]) as mock_prompt,
+        ):
+            token = _setup_github_pats(cfg)
+        assert token is None
+        mock_store.assert_not_called()
+        # The Read prompt ran once (no retry loop); the Write prompt was skipped over.
+        assert mock_prompt.call_count == 2
+        output = capsys.readouterr().out
+        assert "could not reach api.github.com" in output
+        assert "the token was NOT stored" in output
+        assert "check connectivity and re-run sandboxctl setup" in output
+        assert "invalid" not in output
+
     def test_invalid_stored_tokens_trigger_guided_prompt(self, tmp_path: Path) -> None:
         cfg = self._config(tmp_path)
 
@@ -453,8 +551,8 @@ class TestSetupGithubPats:
         incomplete, so the coverage check fails closed (#397 review)."""
         cfg = self._config(tmp_path)
 
-        def fake_collect(config: object, *, merge_only: bool = False) -> GithubRepoBaseline:
-            return GithubRepoBaseline(repos=["owner/repo"], unloadable=["broken"])
+        def fake_collect(config: object, *, merge_only: bool = False) -> GitHubRepoBaseline:
+            return GitHubRepoBaseline(repos=["owner/repo"], unloadable=["broken"])
 
         with (
             patch("sandboxctl.setup_cmd.get_credential", return_value=None),

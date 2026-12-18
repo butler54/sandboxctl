@@ -267,6 +267,16 @@ def _prompt_github_pat(role: str, validate: Callable[[str], str]) -> tuple[str, 
             return None
         try:
             login = validate(token)
+        except TokenUnreachableError as exc:
+            # A transport failure is a reachability problem, not evidence the
+            # pasted token is bad — do not loop the prompt or call it invalid;
+            # re-running setup once connectivity is back validates properly
+            # (#397 review).
+            typer.echo(
+                f"  ✗ could not reach api.github.com ({exc}) — the token was NOT stored; "
+                "check connectivity and re-run sandboxctl setup"
+            )
+            return None
         except TokenValidationError as exc:
             typer.echo(f"  ✗ Validation failed: {exc}")
             typer.echo("    The token was NOT stored. Try again, or press Enter to skip.")
@@ -330,6 +340,17 @@ def _setup_github_pats(config: SandboxctlConfig) -> str | None:
     if read_token:
         try:
             login = manager.validate_read_token(read_token)
+        except TokenUnreachableError as exc:
+            # A transport failure is a reachability problem, not evidence the
+            # stored PAT is dead — do not discard it or walk the user through
+            # re-provisioning a possibly-fine PAT; the provider credential is
+            # not pushed unvalidated, mirroring the legacy-path handling below
+            # (#397 review).
+            typer.echo(
+                f"  ✗ could not reach api.github.com to validate the stored Read PAT ({exc}) — "
+                "the provider credential was not pushed; check connectivity and re-run sandboxctl setup"
+            )
+            return None
         except TokenValidationError as exc:
             typer.echo(f"  Stored Read PAT is invalid or expired: {exc}")
             read_token = None
@@ -368,6 +389,14 @@ def _setup_github_pats(config: SandboxctlConfig) -> str | None:
         if write_token:
             try:
                 login = manager.validate_write_token(write_token, merge_repos)
+            except TokenUnreachableError as exc:
+                # Same reachability treatment as the Read PAT path: keep the
+                # stored token (it may be fine behind a flaky network) and do
+                # not walk the user through re-provisioning it (#397 review).
+                typer.echo(
+                    f"  ✗ could not reach api.github.com to validate the stored Write PAT ({exc}) — "
+                    "the stored token was kept; check connectivity and re-run sandboxctl setup"
+                )
             except TokenValidationError as exc:
                 typer.echo(f"  Stored Write PAT is invalid or has insufficient coverage: {exc}")
                 write_token = None
@@ -442,7 +471,7 @@ def _setup_gitlab_pats(config: SandboxctlConfig) -> dict[str, str | None]:
 
     if not gitlab_urls:
         typer.echo("  No GitLab servers found in profiles.")
-        account = os.environ.get("USER", "sandboxctl")
+        account = credential_account()
         token = get_credential(config.keychain_gitlab, account)
         if token:
             typer.echo(f"  Existing token found for {config.keychain_gitlab}")
@@ -456,7 +485,7 @@ def _setup_gitlab_pats(config: SandboxctlConfig) -> dict[str, str | None]:
         return {}
 
     tokens: dict[str, str | None] = {}
-    account = os.environ.get("USER", "sandboxctl")
+    account = credential_account()
 
     for server in sorted(gitlab_urls):
         service = f"sandboxctl-gitlab-{server}"
@@ -604,7 +633,7 @@ def _setup_providers(config: SandboxctlConfig, github_token: str | None) -> None
     # provider like the managed github profile above.
     custom_providers = resolved_custom_providers(config.opencode)
     if custom_providers:
-        account = os.environ.get("USER", "sandboxctl")
+        account = credential_account()
         for provider_id, provider in custom_providers.items():
             if provider_id in reserved_custom_ids:
                 typer.echo(

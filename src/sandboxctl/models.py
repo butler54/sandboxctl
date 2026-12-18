@@ -84,8 +84,8 @@ class CredentialConfig(BaseModel):
 
     ``github`` (#391) is the GitHub credential mode:
 
-    * ``true`` (legacy, still accepted) — same as ``"read"``;
-    * ``false`` — GitHub credentials off for this profile;
+    * ``true`` / ``"true"`` (legacy, still accepted) — same as ``"read"``;
+    * ``false`` / ``"false"`` — GitHub credentials off for this profile;
     * ``"read"`` — requires the fine-grained Read PAT
       (``sandboxctl-github-read-pat``);
     * ``"merge"`` — requires the Read PAT **and** the fine-grained Write PAT
@@ -119,7 +119,12 @@ class CredentialConfig(BaseModel):
             mode = value.strip().lower()
             if mode in ("read", "merge", "off"):
                 return mode
-        msg = f'credentials.github must be true (read), false (off), "read", or "merge", got {value!r}'
+            if mode in ("true", "false"):
+                # Pydantic v2 previously coerced these string literals to
+                # bool; keep accepting them so profiles that loaded before
+                # the mode change do not fail on upgrade (#397 review).
+                return "read" if mode == "true" else "off"
+        msg = f'credentials.github must be true/false or "read"/"merge"/"off", got {value!r}'
         raise ValueError(msg)
 
     @property

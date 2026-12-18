@@ -43,8 +43,10 @@ from sandboxctl.doctor import (
     live_sandbox_names,
     remote_mcp_servers_from_fragment,
 )
+from sandboxctl.http_utils import GitHubApiResult
 from sandboxctl.models import CredentialConfig, OpencodeProfileConfig, Profile
 from sandboxctl.openshell import SandboxError, SshAliasAmbiguityError
+from sandboxctl.scoped_tokens import GitHubRepoBaseline, TokenUnreachableError, TokenValidationError
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -98,11 +100,22 @@ def _make_config(**overrides: object) -> MagicMock:
     """Build a MagicMock that behaves like SandboxctlConfig."""
     cfg = MagicMock()
     cfg.keychain_github = overrides.get("keychain_github", "sandboxctl-github-token")
+    cfg.keychain_github_read = overrides.get("keychain_github_read", "sandboxctl-github-read-pat")
+    cfg.keychain_github_write = overrides.get("keychain_github_write", "sandboxctl-github-write-pat")
     cfg.keychain_gitlab = overrides.get("keychain_gitlab", "sandboxctl-gitlab-token")
     cfg.ssh_key = overrides.get("ssh_key", Path("/home/testuser/.ssh/sandboxctl_ed25519"))
     cfg.ca_bundle = overrides.get("ca_bundle", None)
     cfg.ca_paths = overrides.get("ca_paths", [])
     return cfg
+
+
+def _credential_side_effect(values: dict[str, str | None]) -> Callable[[str, str], str | None]:
+    """get_credential side effect keyed by service name."""
+
+    def fake_get(service: str, account: str) -> str | None:
+        return values.get(service)
+
+    return fake_get
 
 
 # =========================================================================
@@ -131,58 +144,579 @@ class TestCheckResult:
 
 
 # =========================================================================
-# TestGitHubPATCheck
+# TestGitHubPATCheck (#391: fine-grained PAT pair)
 # =========================================================================
 
 
+READ_SERVICE = "sandboxctl-github-read-pat"
+WRITE_SERVICE = "sandboxctl-github-write-pat"
+LEGACY_SERVICE = "sandboxctl-github-token"
+
+
 class TestGitHubPATCheck:
-    def test_no_token_stored(self) -> None:
+    def test_no_read_pat_stored(self) -> None:
         cfg = _make_config()
         chk = GitHubPATCheck()
         with patch("sandboxctl.doctor.get_credential", return_value=None):
             result = chk.check(cfg)
         assert result.passed is False
+        assert "Read PAT" in result.details
         assert result.fix_hint is not None
         assert "setup" in result.fix_hint.lower()
 
-    def test_token_valid(self) -> None:
+    def test_legacy_token_without_read_pat_gets_deprecation_notice(self) -> None:
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with patch(
+            "sandboxctl.doctor.get_credential",
+            side_effect=_credential_side_effect({LEGACY_SERVICE: "ghp_legacy"}),
+        ):
+            result = chk.check(cfg)
+        assert result.passed is False
+        assert "deprecated" in result.details
+        assert "docs/configuration/credentials.md" in result.details
+
+    def test_valid_read_pat_passes(self) -> None:
         cfg = _make_config()
         chk = GitHubPATCheck()
         with (
-            patch("sandboxctl.doctor.get_credential", return_value="ghp_testtoken"),
-            patch("sandboxctl.http_utils.validate_github_token", return_value="testuser"),
+            patch(
+                "sandboxctl.doctor.get_credential", side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r"})
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
         ):
             result = chk.check(cfg)
         assert result.passed is True
         assert "testuser" in result.details
+        assert "Read PAT" in result.details
 
-    def test_token_expired(self) -> None:
+    def test_classic_read_pat_fails_with_actionable_message(self) -> None:
         cfg = _make_config()
         chk = GitHubPATCheck()
         with (
-            patch("sandboxctl.doctor.get_credential", return_value="ghp_expired"),
-            patch("sandboxctl.http_utils.validate_github_token", return_value=None),
+            patch(
+                "sandboxctl.doctor.get_credential", side_effect=_credential_side_effect({READ_SERVICE: "ghp_classic"})
+            ),
+            patch(
+                "sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token",
+                side_effect=TokenValidationError("classic PATs cannot be scoped"),
+            ),
         ):
             result = chk.check(cfg)
         assert result.passed is False
-        assert "expired" in result.fix_hint.lower()
+        assert "classic PATs cannot be scoped" in result.details
 
-    def test_token_validation_failed(self) -> None:
+    def test_read_pat_reachability_failure_is_not_misdiagnosed(self) -> None:
+        """A transport failure validating the Read PAT is a reachability
+        problem, not a dead token — the fix_hint must not direct the user to
+        re-provision a fine PAT (#397 review)."""
         cfg = _make_config()
         chk = GitHubPATCheck()
         with (
-            patch("sandboxctl.doctor.get_credential", return_value="ghp_token"),
-            patch("sandboxctl.http_utils.validate_github_token", return_value=None),
+            patch(
+                "sandboxctl.doctor.get_credential", side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r"})
+            ),
+            patch(
+                "sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token",
+                side_effect=TokenUnreachableError("could not reach api.github.com (connection refused)"),
+            ),
         ):
             result = chk.check(cfg)
         assert result.passed is False
-        assert "failed" in result.details.lower()
+        assert "could not reach api.github.com" in result.details
+        assert "Check network connectivity" in result.fix_hint
+        assert "re-run: sandboxctl doctor" in result.fix_hint
+        assert "expired, revoked" not in result.fix_hint
 
-    def test_fix_injects_token(self) -> None:
+    def test_write_pat_reachability_failure_is_not_misdiagnosed(self) -> None:
+        """Same reachability treatment on the Write PAT path (#397 review)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        profile = Profile(
+            name="p",
+            credentials=CredentialConfig(github="merge"),
+            repos={"github": ["owner/repo"]},
+        )
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r", WRITE_SERVICE: "github_pat_w"}),
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch(
+                "sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token",
+                side_effect=TokenUnreachableError("could not reach api.github.com (connection refused)"),
+            ),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg, profile)
+        assert result.passed is False
+        assert "could not reach api.github.com" in result.details
+        assert "Check network connectivity" in result.fix_hint
+        assert "provision a Write PAT" not in result.fix_hint
+
+    def test_account_fallback_matches_setup_store(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """With USER unset (cron, minimal containers), doctor looks the
+        PAT-pair credentials up under the same account setup stores them
+        under — a divergent fallback made doctor report a missing credential
+        that setup had just provisioned on keychain backends (#397 review)."""
+        monkeypatch.delenv("USER", raising=False)
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with patch("sandboxctl.doctor.get_credential", return_value=None) as mock_get:
+            chk.check(cfg)
+            chk.fix("mybox", cfg)
+        accounts = {call.args[1] for call in mock_get.call_args_list}
+        assert accounts == {"sandboxctl"}
+
+    def test_expired_read_pat_fails(self) -> None:
         cfg = _make_config()
         chk = GitHubPATCheck()
         with (
-            patch("sandboxctl.doctor.get_credential", return_value="ghp_mytoken"),
+            patch(
+                "sandboxctl.doctor.get_credential", side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r"})
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="expired"),
+        ):
+            result = chk.check(cfg)
+        assert result.passed is False
+        assert "expired" in result.details.lower()
+
+    def test_read_pat_expiry_warning(self) -> None:
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential", side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r"})
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="warn"),
+        ):
+            result = chk.check(cfg)
+        assert result.passed is True
+        assert "warning" in result.details
+        assert "expires" in result.details
+
+    def test_unknown_read_pat_expiry_metadata_warns(self) -> None:
+        """Missing/damaged expiry metadata is visible, not silent (#391)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential", side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r"})
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg)
+        assert result.passed is True
+        assert "expiry is unknown" in result.details
+        assert "warning" in result.details
+
+    def test_profile_mode_off_never_fails(self) -> None:
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        profile = Profile(name="p", credentials=CredentialConfig(github=False))
+        with patch("sandboxctl.doctor.get_credential", return_value=None):
+            result = chk.check(cfg, profile)
+        assert result.passed is True
+        assert "disabled" in result.details
+
+    def test_merge_profile_requires_write_pat(self) -> None:
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        profile = Profile(
+            name="p",
+            credentials=CredentialConfig(github="merge"),
+            repos={"github": ["owner/repo"]},
+        )
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential", side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r"})
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg, profile)
+        assert result.passed is False
+        assert "Write PAT" in result.details
+        assert "merge" in result.details
+
+    def test_merge_profile_write_coverage_failure_lists_repos(self) -> None:
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        profile = Profile(
+            name="p",
+            credentials=CredentialConfig(github="merge"),
+            repos={"github": ["owner/repo"]},
+        )
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r", WRITE_SERVICE: "github_pat_w"}),
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch(
+                "sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token",
+                side_effect=TokenValidationError("the Write PAT does not grant push on: owner/repo"),
+            ),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg, profile)
+        assert result.passed is False
+        assert "owner/repo" in result.details
+
+    def test_merge_profile_full_coverage_passes(self) -> None:
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        profile = Profile(
+            name="p",
+            credentials=CredentialConfig(github="merge"),
+            repos={"github": ["owner/repo"]},
+        )
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r", WRITE_SERVICE: "github_pat_w"}),
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token", return_value="testuser"),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.list_pushable_repos", return_value=["owner/repo"]),
+            patch(
+                "sandboxctl.doctor.collect_github_repos",
+                return_value=GitHubRepoBaseline(repos=["owner/repo"], unloadable=[]),
+            ),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg, profile)
+        assert result.passed is True
+        assert "Write PAT covers 1 required repo(s)" in result.details
+
+    def test_read_mode_profile_ignores_stored_write_pat(self) -> None:
+        """A stored Write PAT no merge profile requires must not fail a
+        read-mode profile (#391 mode contract)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        profile = Profile(
+            name="p",
+            credentials=CredentialConfig(github="read"),
+            repos={"github": ["owner/repo"]},
+        )
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect(
+                    {READ_SERVICE: "github_pat_r", WRITE_SERVICE: "github_pat_expired"}
+                ),
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token") as mock_validate_write,
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg, profile)
+        assert result.passed is True
+        mock_validate_write.assert_not_called()
+        assert "Write PAT" not in result.details
+
+    def test_host_run_requires_only_merge_profile_repos(self) -> None:
+        """Pin the doctor baseline: only merge-mode profiles' repos are
+        required Write PAT coverage (read-mode repos are not)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        merge_profile = Profile(
+            name="mergep",
+            credentials=CredentialConfig(github="merge"),
+            repos={"github": ["owner/merge-repo"]},
+        )
+        read_profile = Profile(
+            name="readp",
+            credentials=CredentialConfig(github="read"),
+            repos={"github": ["owner/read-repo"]},
+        )
+        with (
+            patch("sandboxctl.doctor.list_profiles", return_value=["mergep", "readp"]),
+            patch(
+                "sandboxctl.doctor.load_profile",
+                side_effect=lambda name, config: {"mergep": merge_profile, "readp": read_profile}[name],
+            ),
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r", WRITE_SERVICE: "github_pat_w"}),
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch(
+                "sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token", return_value="testuser"
+            ) as mock_validate_write,
+            patch(
+                "sandboxctl.scoped_tokens.GitHubTokenManager.list_pushable_repos",
+                return_value=["owner/merge-repo"],
+            ),
+            patch(
+                "sandboxctl.doctor.collect_github_repos",
+                return_value=GitHubRepoBaseline(repos=["owner/merge-repo", "owner/read-repo"], unloadable=[]),
+            ),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg)
+        assert result.passed is True
+        # Only the merge-mode profile's repos are required coverage.
+        assert mock_validate_write.call_args[0][1] == ["owner/merge-repo"]
+
+    def test_only_profile_broken_fails_closed_without_write_pat(self) -> None:
+        """Host-level run: the only (possibly merge-mode) profile is broken,
+        so the merge requirement cannot be determined — the check fails
+        closed instead of passing against an empty baseline (#397 review)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with (
+            patch("sandboxctl.doctor.list_profiles", return_value=["broken"]),
+            patch("sandboxctl.doctor.load_profile", side_effect=Exception("malformed TOML")),
+            patch(
+                "sandboxctl.doctor.get_credential", side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r"})
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg)
+        assert result.passed is False
+        assert "could not be verified" in result.details
+        assert "broken" in result.details
+        assert "profile readiness" in result.fix_hint
+
+    def test_only_profile_broken_fails_closed_with_stored_write_pat(self) -> None:
+        """A stored Write PAT must not pass unvalidated when the only
+        (possibly merge-mode) profile is broken (#397 review)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with (
+            patch("sandboxctl.doctor.list_profiles", return_value=["broken"]),
+            patch("sandboxctl.doctor.load_profile", side_effect=Exception("malformed TOML")),
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r", WRITE_SERVICE: "github_pat_w"}),
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token") as mock_validate_write,
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg)
+        assert result.passed is False
+        assert "could not be verified" in result.details
+        assert "broken" in result.details
+        # The gate is indeterminate: no partial-baseline validation is run.
+        mock_validate_write.assert_not_called()
+
+    def test_gate_failure_carries_accumulated_warnings(self) -> None:
+        """Warnings collected before the gate (e.g. the Read PAT expiry
+        window) are carried into the gate-failure result, not dropped
+        (#397 review)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        merge_profile = Profile(
+            name="mergep",
+            credentials=CredentialConfig(github="merge"),
+            repos={"github": ["owner/repo"]},
+        )
+
+        def _load(name: str, config: object) -> Profile:
+            if name == "broken":
+                raise Exception("malformed TOML")
+            return merge_profile
+
+        with (
+            patch("sandboxctl.doctor.list_profiles", return_value=["mergep", "broken"]),
+            patch("sandboxctl.doctor.load_profile", side_effect=_load),
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r", WRITE_SERVICE: "github_pat_w"}),
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="warn"),
+        ):
+            result = chk.check(cfg)
+        assert result.passed is False
+        assert "could not be verified" in result.details
+        assert "broken" in result.details
+        # The Read PAT expiry warning survived the gate's early return.
+        assert "warning" in result.details
+        assert "expires" in result.details
+
+    def test_write_pat_coverage_gate_fails_while_profiles_unloadable(self) -> None:
+        """A broken profile could be merge-mode, so the Write PAT coverage
+        gate must not pass against the reduced baseline (#397 review)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        merge_profile = Profile(
+            name="mergep",
+            credentials=CredentialConfig(github="merge"),
+            repos={"github": ["owner/repo"]},
+        )
+
+        def _load(name: str, config: object) -> Profile:
+            if name == "broken":
+                raise Exception("malformed TOML")
+            return merge_profile
+
+        with (
+            patch("sandboxctl.doctor.list_profiles", return_value=["mergep", "broken"]),
+            patch("sandboxctl.doctor.load_profile", side_effect=_load),
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r", WRITE_SERVICE: "github_pat_w"}),
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token") as mock_validate_write,
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg)
+        assert result.passed is False
+        assert "could not be verified" in result.details
+        assert "broken" in result.details
+        assert "profile readiness" in result.fix_hint
+        # The gate is indeterminate: no partial-baseline validation is run.
+        mock_validate_write.assert_not_called()
+
+    def test_per_profile_merge_run_names_broken_sibling_profile(self) -> None:
+        """A per-profile merge run surfaces profiles excluded from the
+        excess-coverage baseline — they are collected after the merge-mode
+        scan, which returns early for per-profile runs (#397 review)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        profile = Profile(
+            name="mergep",
+            credentials=CredentialConfig(github="merge"),
+            repos={"github": ["owner/repo"]},
+        )
+
+        def _load(name: str, config: object) -> Profile:
+            if name == "broken":
+                raise Exception("malformed TOML")
+            return profile
+
+        with (
+            patch("sandboxctl.profile.list_profiles", return_value=["mergep", "broken"]),
+            patch("sandboxctl.profile.load_profile", side_effect=_load),
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r", WRITE_SERVICE: "github_pat_w"}),
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token", return_value="testuser"),
+            patch(
+                "sandboxctl.scoped_tokens.GitHubTokenManager.list_pushable_repos",
+                return_value=["owner/repo", "owner/other"],
+            ),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg, profile)
+        assert result.passed is True
+        # The broken sibling is named as excluded from the baseline, so the
+        # excess-coverage warning is explained rather than spurious.
+        assert "broken" in result.details
+        assert "coverage baseline" in result.details
+        assert "owner/other" in result.details
+
+    def test_excess_write_coverage_warns(self) -> None:
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        profile = Profile(
+            name="p",
+            credentials=CredentialConfig(github="merge"),
+            repos={"github": ["owner/repo"]},
+        )
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r", WRITE_SERVICE: "github_pat_w"}),
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token", return_value="testuser"),
+            patch(
+                "sandboxctl.scoped_tokens.GitHubTokenManager.list_pushable_repos",
+                return_value=["owner/repo", "owner/other"],
+            ),
+            patch(
+                "sandboxctl.doctor.collect_github_repos",
+                return_value=GitHubRepoBaseline(repos=["owner/repo"], unloadable=[]),
+            ),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg, profile)
+        assert result.passed is True
+        assert "warning" in result.details
+        assert "owner/other" in result.details
+
+    def test_excess_coverage_comparison_is_case_insensitive(self) -> None:
+        """GitHub's canonical full_name casing can differ from the profile's
+        hand-written [repos] entries (required-coverage validation is
+        case-insensitive); a casing-only difference must not produce a
+        spurious excess-coverage warning (#397 review)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        profile = Profile(
+            name="p",
+            credentials=CredentialConfig(github="merge"),
+            repos={"github": ["owner/repo"]},
+        )
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r", WRITE_SERVICE: "github_pat_w"}),
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token", return_value="testuser"),
+            patch(
+                "sandboxctl.scoped_tokens.GitHubTokenManager.list_pushable_repos",
+                return_value=["Owner/Repo"],
+            ),
+            patch(
+                "sandboxctl.doctor.collect_github_repos",
+                return_value=GitHubRepoBaseline(repos=["owner/repo"], unloadable=[]),
+            ),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg, profile)
+        assert result.passed is True
+        assert "outside every profile's" not in result.details
+
+    def test_excess_coverage_audit_failure_warns(self) -> None:
+        """A failed excess-coverage audit is reported, not silently dropped."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        profile = Profile(
+            name="p",
+            credentials=CredentialConfig(github="merge"),
+            repos={"github": ["owner/repo"]},
+        )
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r", WRITE_SERVICE: "github_pat_w"}),
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token", return_value="testuser"),
+            patch(
+                "sandboxctl.scoped_tokens.GitHubTokenManager.list_pushable_repos",
+                side_effect=TokenValidationError("rate limited"),
+            ),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg, profile)
+        assert result.passed is True
+        assert "could not audit Write PAT excess coverage" in result.details
+        assert "rate limited" in result.details
+
+    def test_fix_prefers_read_pat(self) -> None:
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_read", LEGACY_SERVICE: "ghp_legacy"}),
+            ),
+            patch("sandboxctl.doctor.GitHubTokenManager.validate_read_token", return_value="testuser"),
             patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe,
         ):
             result = chk.fix("mybox", cfg)
@@ -190,10 +724,115 @@ class TestGitHubPATCheck:
         mock_pipe.assert_called_once()
         script = mock_pipe.call_args[0][1]
         # Token is base64-encoded, not raw in the script
-        encoded_token = base64.b64encode(b"ghp_mytoken").decode()
+        encoded_token = base64.b64encode(b"github_pat_read").decode()
         assert encoded_token in script
         assert "base64 -d" in script
         assert "gh auth login --with-token" in script
+
+    def test_fix_reports_read_pat_reachability_failure(self) -> None:
+        """A transport failure validating the Read PAT is reported with the
+        same reachability framing as the legacy fallback branch below it,
+        not as a false validation failure (#397 review)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_read", LEGACY_SERVICE: "ghp_legacy"}),
+            ),
+            patch(
+                "sandboxctl.doctor.GitHubTokenManager.validate_read_token",
+                side_effect=TokenUnreachableError("could not reach api.github.com (connection refused)"),
+            ),
+            patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe,
+        ):
+            result = chk.fix("mybox", cfg)
+        assert result.success is False
+        assert "Could not reach api.github.com" in result.details
+        assert "check network connectivity" in result.details
+        assert "re-run: sandboxctl doctor --fix" in result.details
+        assert "invalid or expired" not in result.details
+        mock_pipe.assert_not_called()
+
+    def test_fix_falls_back_to_legacy_token(self) -> None:
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential", side_effect=_credential_side_effect({LEGACY_SERVICE: "ghp_legacy"})
+            ),
+            patch(
+                "sandboxctl.scoped_tokens.github_api_get",
+                return_value=GitHubApiResult(status=200, headers={}, body={"login": "legacyuser"}),
+            ),
+            patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe,
+        ):
+            result = chk.fix("mybox", cfg)
+        assert result.success is True
+        script = mock_pipe.call_args[0][1]
+        encoded_token = base64.b64encode(b"ghp_legacy").decode()
+        assert encoded_token in script
+        # The deprecation note keeps `doctor --fix` output aligned with the
+        # check's guidance (#391).
+        assert "deprecated" in result.details
+        assert "docs/configuration/credentials.md" in result.details
+
+    def test_fix_refuses_read_pat_that_fails_validation(self) -> None:
+        """`doctor --fix` must not inject a Read PAT that check() just failed."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_dead"}),
+            ),
+            patch(
+                "sandboxctl.doctor.GitHubTokenManager.validate_read_token",
+                side_effect=TokenValidationError("GitHub rejected the Read PAT (HTTP 401)"),
+            ),
+            patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe,
+        ):
+            result = chk.fix("mybox", cfg)
+        assert result.success is False
+        assert "not injected" in result.details
+        mock_pipe.assert_not_called()
+
+    def test_fix_refuses_invalid_legacy_token(self) -> None:
+        """The legacy fallback is validated before it reaches the sandbox."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential", side_effect=_credential_side_effect({LEGACY_SERVICE: "ghp_stale"})
+            ),
+            patch(
+                "sandboxctl.scoped_tokens.github_api_get",
+                return_value=GitHubApiResult(status=401, headers={}, body={"message": "Bad credentials"}),
+            ),
+            patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe,
+        ):
+            result = chk.fix("mybox", cfg)
+        assert result.success is False
+        assert "legacy" in result.details.lower()
+        mock_pipe.assert_not_called()
+
+    def test_fix_reports_legacy_token_reachability_failure(self) -> None:
+        """A network failure validating the legacy token is reported as a
+        reachability problem, not a false 'invalid or expired' (#397 review)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with (
+            patch(
+                "sandboxctl.doctor.get_credential", side_effect=_credential_side_effect({LEGACY_SERVICE: "ghp_legacy"})
+            ),
+            patch("sandboxctl.scoped_tokens.github_api_get", side_effect=OSError("connection refused")),
+            patch("sandboxctl.doctor.osh.sandbox_exec_pipe") as mock_pipe,
+        ):
+            result = chk.fix("mybox", cfg)
+        assert result.success is False
+        assert "could not reach api.github.com" in result.details.lower()
+        assert "invalid or expired" not in result.details
+        mock_pipe.assert_not_called()
 
     def test_fix_no_token(self) -> None:
         cfg = _make_config()
@@ -212,6 +851,12 @@ class TestGitHubPATCheck:
         cred_config = CredentialConfig(github=False)
         assert chk.required_by(cred_config) is False
 
+    def test_required_for_read_and_merge_modes(self) -> None:
+        chk = GitHubPATCheck()
+        assert chk.required_by(CredentialConfig(github="read")) is True
+        assert chk.required_by(CredentialConfig(github=True)) is True
+        assert chk.required_by(CredentialConfig(github="merge")) is True
+
 
 # =========================================================================
 # TestGitLabPATCheck
@@ -226,6 +871,20 @@ class TestGitLabPATCheck:
             result = chk.check(cfg)
         assert result.passed is False
         assert "setup" in result.fix_hint.lower()
+
+    def test_account_fallback_matches_setup_store(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """With USER unset, doctor looks GitLab credentials up under the
+        same account setup stores them under — the pre-#397 lookup fallback
+        ("") made doctor report a just-provisioned credential as missing
+        (#397 review)."""
+        monkeypatch.delenv("USER", raising=False)
+        cfg = _make_config()
+        chk = GitLabPATCheck()
+        with patch("sandboxctl.doctor.get_credential", return_value=None) as mock_get:
+            chk.check(cfg)
+            chk.fix("mybox", cfg)
+        accounts = {call.args[1] for call in mock_get.call_args_list}
+        assert accounts == {"sandboxctl"}
 
     def test_token_present_no_servers(self) -> None:
         """Token exists but no servers configured in profiles."""

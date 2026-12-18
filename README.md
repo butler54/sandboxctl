@@ -112,9 +112,14 @@ default template:
 # ca_bundle = ""
 
 [keychain]
-# github_service = "sandboxctl-github-token"
+# github_service = "sandboxctl-github-token"          # legacy account-wide classic PAT (deprecated)
+# github_read_service = "sandboxctl-github-read-pat"   # fine-grained Read PAT (ambient GH_TOKEN)
+# github_write_service = "sandboxctl-github-write-pat" # fine-grained Write PAT (push on profile repos)
 # gitlab_service = "sandboxctl-gitlab-token"
 ```
+
+See [credentials](docs/configuration/credentials.md) for the GitHub PAT pair
+the read/write services provision.
 
 All values can also be set via environment variables with the `SANDBOXCTL_` prefix
 (e.g., `SANDBOXCTL_IDENTITY__USER_NAME`).

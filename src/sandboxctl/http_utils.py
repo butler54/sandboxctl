@@ -74,7 +74,6 @@ def gitlab_request(
     server: str,
     endpoint: str,
     token: str,
-    *,
     method: str = "GET",
     data: dict | None = None,
     timeout: int = 10,
@@ -159,14 +158,24 @@ def validate_gitlab_project_token(
     project: str,
     timeout: int = 10,
 ) -> GitLabTokenStatus:
-    """Validate a per-project access token: ``GET /projects/{path}`` → 200."""
+    """Validate a per-project access token: ``GET /projects/{path}`` → 200.
+
+    A 200 proves the token can *read* the project. GitLab does not expose
+    reliable role/scope introspection for access tokens, so the Developer
+    role and ``api`` scope (needed to push) cannot be probed here — push
+    capability is verified on first use. The validation still fails closed:
+    a token without any access to the project is rejected.
+    """
     encoded = urllib.parse.quote(project, safe="")
     try:
         result = gitlab_request(server, f"/projects/{encoded}", token, timeout=timeout)
     except GitLabAPIError as exc:
         return GitLabTokenStatus(
             ok=False,
-            message=f"token is not a valid project access token for {project} (role Developer, api scope): {exc}",
+            message=(
+                f"token does not grant read access to project {project} "
+                f"(push capability is verified on first use): {exc}"
+            ),
         )
     if not isinstance(result, dict) or "id" not in result:
         return GitLabTokenStatus(ok=False, message=f"unexpected response for project {project}")

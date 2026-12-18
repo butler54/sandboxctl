@@ -949,11 +949,11 @@ class TestGitlabServiceNames:
 
     def test_default_service_names(self, tmp_path: Path) -> None:
         cfg = load_config(config_dir=tmp_path)
-        assert cfg.gitlab_read_service("gitlab.com") == "sandboxctl-gitlab-read-gitlab-com"
-        assert cfg.gitlab_bootstrap_service("gitlab.com") == "sandboxctl-gitlab-bootstrap-gitlab-com"
+        assert cfg.keychain_gitlab_read("gitlab.com") == "sandboxctl-gitlab-read-gitlab-com"
+        assert cfg.keychain_gitlab_bootstrap("gitlab.com") == "sandboxctl-gitlab-bootstrap-gitlab-com"
         assert (
-            cfg.gitlab_project_service("gitlab.com", "group/sub/project")
-            == "sandboxctl-gitlab-project-gitlab-com-group-sub-project"
+            cfg.keychain_gitlab_project("gitlab.com", "group/sub/project")
+            == "sandboxctl-gitlab-project-gitlab-com-group%2Fsub%2Fproject"
         )
 
     def test_server_normalization(self, tmp_path: Path) -> None:
@@ -961,8 +961,16 @@ class TestGitlabServiceNames:
 
         assert gitlab_server_key("gitlab.com") == "gitlab-com"
         assert gitlab_server_key("https://gitlab.cee.redhat.com/") == "gitlab-cee-redhat-com"
-        assert gitlab_project_key("group/project") == "group-project"
-        assert gitlab_project_key("/group/sub/project/") == "group-sub-project"
+        assert gitlab_project_key("group/project") == "group%2Fproject"
+        assert gitlab_project_key("/group/sub/project/") == "group%2Fsub%2Fproject"
+
+    def test_project_key_encoding_is_injective(self, tmp_path: Path) -> None:
+        """Distinct project paths must never collide onto one service key."""
+        from sandboxctl.config import gitlab_project_key
+
+        assert gitlab_project_key("team/one") != gitlab_project_key("team-one")
+        assert gitlab_project_key("team/one") == "team%2Fone"
+        assert gitlab_project_key("team-one") == "team-one"
 
     def test_configurable_patterns(self, tmp_path: Path) -> None:
         config_file = tmp_path / "config.toml"
@@ -973,8 +981,16 @@ class TestGitlabServiceNames:
             'gitlab_project_service = "custom-proj-{server}-{project}"\n'
         )
         cfg = load_config(config_dir=tmp_path)
-        assert cfg.gitlab_read_service("gitlab.com") == "custom-read-gitlab-com"
-        assert cfg.gitlab_project_service("gitlab.com", "a/b") == "custom-proj-gitlab-com-a-b"
+        assert cfg.keychain_gitlab_read("gitlab.com") == "custom-read-gitlab-com"
+        assert cfg.keychain_gitlab_project("gitlab.com", "a/b") == "custom-proj-gitlab-com-a%2Fb"
+
+    def test_unknown_placeholder_fails_closed(self, tmp_path: Path) -> None:
+        from pydantic import ValidationError
+
+        config_file = tmp_path / "config.toml"
+        config_file.write_text('[keychain]\ngitlab_read_service = "custom-{server}-{env}"\n')
+        with pytest.raises(ValidationError, match="unsupported placeholder"):
+            load_config(config_dir=tmp_path)
 
     def test_pattern_without_placeholder_fails_closed(self, tmp_path: Path) -> None:
         from pydantic import ValidationError

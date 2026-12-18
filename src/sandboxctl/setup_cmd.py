@@ -5,14 +5,22 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+from datetime import date, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import typer
 
 from sandboxctl import openshell as osh
-from sandboxctl.config import SandboxctlConfig, ensure_config_dir, find_vscode_bin, resolved_custom_providers
+from sandboxctl.config import (
+    SandboxctlConfig,
+    ensure_config_dir,
+    find_vscode_bin,
+    gitlab_project_key,
+    resolved_custom_providers,
+)
 from sandboxctl.credentials import (
+    CredentialExpiryState,
     credential_expiry_state,
     get_credential,
     load_credentials_meta,
@@ -313,27 +321,34 @@ def _gitlab_pat_recipe(server: str, scopes: list[str], *, purpose: str) -> None:
 
 
 def _prompt_expiry(config: SandboxctlConfig, service: str) -> None:
-    """Prompt for a token's declared lifetime and record its expiry date."""
-    raw = typer.prompt(
-        f"  Token lifetime in days (Enter = {GITLAB_PROJECT_TOKEN_LIFETIME_DAYS})",
-        default=str(GITLAB_PROJECT_TOKEN_LIFETIME_DAYS),
-    )
-    try:
-        days = int(raw)
-    except ValueError:
-        days = GITLAB_PROJECT_TOKEN_LIFETIME_DAYS
-    from datetime import date, timedelta
+    """Prompt for the token's expiry date (as shown in GitLab) and record it.
 
-    expires_at = date.today() + timedelta(days=days)
-    record_credential_expiry(config.config_dir, service, expires_at)
-    typer.echo(f"  Expiry recorded: {expires_at.isoformat()}")
+    GitLab PATs get their expiry chosen at creation time, so the operator
+    enters the actual date — not a lifetime counted from today, which would
+    drift past the token's real expiry. Unparseable input re-prompts.
+    """
+    default = (date.today() + timedelta(days=GITLAB_PROJECT_TOKEN_LIFETIME_DAYS)).isoformat()
+    while True:
+        raw = typer.prompt(
+            f"  Expiry date of the token as shown in GitLab (YYYY-MM-DD, Enter = {default})",
+            default=default,
+        )
+        try:
+            expires_at = date.fromisoformat(raw)
+            break
+        except ValueError:
+            typer.echo(f"  '{raw}' is not a valid date — please use the YYYY-MM-DD format.")
+    if record_credential_expiry(config.config_dir, service, expires_at):
+        typer.echo(f"  Expiry recorded: {expires_at.isoformat()}")
+    else:
+        typer.echo("  Warning: could not record the expiry metadata — rotation warnings may be inaccurate.")
 
 
 def _setup_gitlab_read_pat(config: SandboxctlConfig, server: str, account: str) -> str | None:
     """Guide provisioning of a server's read PAT; validate fail-closed."""
     from sandboxctl.http_utils import validate_gitlab_read_pat
 
-    service = config.gitlab_read_service(server)
+    service = config.keychain_gitlab_read(server)
     token = get_credential(service, account)
     if token:
         status = validate_gitlab_read_pat(server, token)
@@ -346,6 +361,10 @@ def _setup_gitlab_read_pat(config: SandboxctlConfig, server: str, account: str) 
         server,
         ["read_api", "read_repository"],
         purpose="read access and your identity everywhere; staged into sandboxes as GITLAB_TOKEN",
+    )
+    typer.echo(
+        "  Note: validation cannot detect an over-scoped token — create the PAT "
+        "with only the read_api/read_repository scopes, never an account-wide api token."
     )
     token = typer.prompt("  Paste read PAT (or Enter to skip)", hide_input=True, default="")
     if not token:
@@ -370,7 +389,7 @@ def _setup_gitlab_bootstrap_pat(config: SandboxctlConfig, server: str, account: 
     """
     from sandboxctl.http_utils import validate_gitlab_bootstrap_pat
 
-    service = config.gitlab_bootstrap_service(server)
+    service = config.keychain_gitlab_bootstrap(server)
     token = get_credential(service, account)
     if token:
         status = validate_gitlab_bootstrap_pat(server, token)
@@ -418,7 +437,7 @@ def _ensure_gitlab_project_tokens(
     meta = load_credentials_meta(config.config_dir)
 
     for project in projects:
-        service = config.gitlab_project_service(server, project)
+        service = config.keychain_gitlab_project(server, project)
         stored = get_credential(service, account)
         needs_rotation = stored is None
         if stored:
@@ -427,11 +446,14 @@ def _ensure_gitlab_project_tokens(
             if not status.ok:
                 typer.echo(f"  {project}: stored project token is invalid — rotating.")
                 needs_rotation = True
-            elif state == "expired":
+            elif state == CredentialExpiryState.EXPIRED:
                 typer.echo(f"  {project}: stored project token expired — rotating.")
                 needs_rotation = True
-            elif state == "expiring":
+            elif state == CredentialExpiryState.EXPIRING:
                 typer.echo(f"  {project}: project token expires in {days_left} day(s) — rotating.")
+                needs_rotation = True
+            elif state == CredentialExpiryState.INVALID:
+                typer.echo(f"  {project}: recorded expiry is unreadable — rotating to re-record it.")
                 needs_rotation = True
             else:
                 typer.echo(f"  {project}: project token valid.")
@@ -439,8 +461,10 @@ def _ensure_gitlab_project_tokens(
             continue
 
         if bootstrap_token:
-            from sandboxctl.config import gitlab_project_key
-
+            # Deviation from the issue's ``sandboxctl-{profile}-{project}``
+            # naming: tokens are minted per server/project across all
+            # profiles, so the profile segment is omitted; the sandboxctl-
+            # prefix still scopes cleanup to tokens this tooling owns.
             name = f"{GITLAB_TOKEN_NAME_PREFIX}{gitlab_project_key(project)}"
             try:
                 minted = manager.mint_project_token(project, name=name)
@@ -449,14 +473,24 @@ def _ensure_gitlab_project_tokens(
                 _gitlab_manual_project_recipe(server, project)
                 _store_manual_project_token(config, server, project, account=account, manager=manager)
                 continue
-            manager.cleanup_owned_tokens(project, keep_token_id=minted.get("id"))
+            # Store the new token (and its expiry) BEFORE revoking stale
+            # ones: a store failure must never leave the project without a
+            # working push credential.
             store_credential(service, account, minted["token"])
             minted_expiry = minted.get("expires_at")
             if minted_expiry:
-                record_credential_expiry(config.config_dir, service, minted_expiry)
-            typer.echo(
-                f"  {project}: minted project token (Developer role, api scope, expires {minted.get('expires_at')})"
-            )
+                if record_credential_expiry(config.config_dir, service, minted_expiry):
+                    typer.echo(
+                        f"  {project}: minted project token (Developer role, api scope, expires {minted_expiry})"
+                    )
+                else:
+                    typer.echo(
+                        f"  {project}: minted project token (Developer role, api scope, expires {minted_expiry}); "
+                        "warning: could not record the expiry metadata"
+                    )
+            else:
+                typer.echo(f"  {project}: minted project token (Developer role, api scope)")
+            manager.cleanup_owned_tokens(project, keep_token_id=minted["id"])
         else:
             _gitlab_manual_project_recipe(server, project)
             _store_manual_project_token(config, server, project, account=account, manager=manager)
@@ -491,7 +525,7 @@ def _store_manual_project_token(
     if not status.ok:
         typer.echo(f"  {project}: token validation failed — not stored: {status.message}")
         return
-    service = config.gitlab_project_service(server, project)
+    service = config.keychain_gitlab_project(server, project)
     store_credential(service, account, token)
     _prompt_expiry(config, service)
     typer.echo(f"  {project}: project token validated and stored.")

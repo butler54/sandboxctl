@@ -224,7 +224,7 @@ class TestSetupGitlabPats:
                 tmpdir,
                 profiles={"dev": profile},
                 credentials={},
-                prompts=["glpat-read", "90", "glpat-boot", "90"],
+                prompts=["glpat-read", expires_at, "glpat-boot", expires_at],
                 validator_results={
                     ("read", "gitlab.example.com", "glpat-read"): GitLabTokenStatus(ok=True, login="tester"),
                     ("bootstrap", "gitlab.example.com", "glpat-boot"): GitLabTokenStatus(ok=True, login="tester"),
@@ -234,11 +234,11 @@ class TestSetupGitlabPats:
             assert stored["sandboxctl-gitlab-read-gitlab-example-com"] == "glpat-read"
             assert stored["sandboxctl-gitlab-bootstrap-gitlab-example-com"] == "glpat-boot"
             # Minted project token stored under its project slot.
-            assert stored["sandboxctl-gitlab-project-gitlab-example-com-group-project"] == "gpat-minted"
+            assert stored["sandboxctl-gitlab-project-gitlab-example-com-group%2Fproject"] == "gpat-minted"
             meta = json.loads((config.config_dir / "credentials-meta.json").read_text())
             assert meta["sandboxctl-gitlab-read-gitlab-example-com"] == expires_at
             assert meta["sandboxctl-gitlab-bootstrap-gitlab-example-com"] == expires_at
-            assert meta["sandboxctl-gitlab-project-gitlab-example-com-group-project"] == expires_at
+            assert meta["sandboxctl-gitlab-project-gitlab-example-com-group%2Fproject"] == expires_at
 
     def test_invalid_read_pat_never_stored(self) -> None:
         import tempfile
@@ -251,7 +251,7 @@ class TestSetupGitlabPats:
                 tmpdir,
                 profiles={"dev": profile},
                 credentials={},
-                prompts=["bad-read", "glpat-boot", "90"],
+                prompts=["bad-read", "glpat-boot", "2099-01-01"],
                 validator_results={
                     ("read", "gitlab.example.com", "bad-read"): GitLabTokenStatus(ok=False, message="401 Unauthorized"),
                     ("bootstrap", "gitlab.example.com", "glpat-boot"): GitLabTokenStatus(ok=True, login="tester"),
@@ -275,7 +275,7 @@ class TestSetupGitlabPats:
                 tmpdir,
                 profiles={"dev": profile},
                 credentials={"sandboxctl-gitlab-read-gitlab-example-com": "glpat-read"},
-                prompts=["", "gpat-manual", "90"],
+                prompts=["", "gpat-manual", "2099-01-01"],
                 # Skip bootstrap (empty prompt), then paste a manual project token.
                 validator_results={
                     ("read", "gitlab.example.com", "glpat-read"): GitLabTokenStatus(ok=True, login="tester"),
@@ -286,7 +286,7 @@ class TestSetupGitlabPats:
             assert result == {"gitlab.example.com": "glpat-read"}
             assert "sandboxctl-gitlab-bootstrap-gitlab-example-com" not in stored
             # The manual token occupies the same slot a minted token would.
-            assert stored["sandboxctl-gitlab-project-gitlab-example-com-group-project"] == "gpat-manual"
+            assert stored["sandboxctl-gitlab-project-gitlab-example-com-group%2Fproject"] == "gpat-manual"
             manager.mint_project_token.assert_not_called()
 
     def test_bootstrap_never_staged_into_sandbox(self) -> None:
@@ -357,13 +357,13 @@ class TestSetupGitlabPats:
 
             record_credential_expiry(
                 config.config_dir,
-                "sandboxctl-gitlab-project-gitlab-example-com-group-project",
+                "sandboxctl-gitlab-project-gitlab-example-com-group%2Fproject",
                 stale_expiry,
             )
             stored = {
                 "sandboxctl-gitlab-read-gitlab-example-com": "glpat-read",
                 "sandboxctl-gitlab-bootstrap-gitlab-example-com": "glpat-boot",
-                "sandboxctl-gitlab-project-gitlab-example-com-group-project": "gpat-stale",
+                "sandboxctl-gitlab-project-gitlab-example-com-group%2Fproject": "gpat-stale",
             }
             minted_expiry = (date.today() + timedelta(days=90)).isoformat()
 
@@ -376,7 +376,7 @@ class TestSetupGitlabPats:
             manager = MagicMock()
             manager.validate_project_token.return_value = GitLabTokenStatus(ok=True)
             manager.mint_project_token.return_value = {"id": 42, "token": "gpat-new", "expires_at": minted_expiry}
-            manager.cleanup_owned_tokens.return_value = ["sandboxctl-group-project"]
+            manager.cleanup_owned_tokens.return_value = ["sandboxctl-group%2Fproject"]
 
             with (
                 patch("sandboxctl.setup_cmd.list_profiles", return_value=["dev"]),
@@ -398,11 +398,11 @@ class TestSetupGitlabPats:
                 _setup_gitlab_pats(config)
 
             # The stale token was rotated with the minted one.
-            assert stored["sandboxctl-gitlab-project-gitlab-example-com-group-project"] == "gpat-new"
-            manager.mint_project_token.assert_called_once_with("group/project", name="sandboxctl-group-project")
+            assert stored["sandboxctl-gitlab-project-gitlab-example-com-group%2Fproject"] == "gpat-new"
+            manager.mint_project_token.assert_called_once_with("group/project", name="sandboxctl-group%2Fproject")
             manager.cleanup_owned_tokens.assert_called_once_with("group/project", keep_token_id=42)
             meta = json.loads((config.config_dir / "credentials-meta.json").read_text())
-            assert meta["sandboxctl-gitlab-project-gitlab-example-com-group-project"] == minted_expiry
+            assert meta["sandboxctl-gitlab-project-gitlab-example-com-group%2Fproject"] == minted_expiry
             assert mock_mgr.call_args.kwargs["bootstrap_token"] == "glpat-boot"
 
     def test_mint_failure_falls_back_to_manual(self) -> None:
@@ -436,7 +436,7 @@ class TestSetupGitlabPats:
                 patch("sandboxctl.setup_cmd.load_profile", return_value=profile),
                 patch("sandboxctl.setup_cmd.get_credential", side_effect=fake_get),
                 patch("sandboxctl.setup_cmd.store_credential", side_effect=fake_store),
-                patch("sandboxctl.setup_cmd.typer.prompt", side_effect=["gpat-manual", "90"]),
+                patch("sandboxctl.setup_cmd.typer.prompt", side_effect=["gpat-manual", "2099-01-01"]),
                 patch("sandboxctl.setup_cmd.typer.echo"),
                 patch("sandboxctl.setup_cmd.GitLabTokenManager", return_value=manager),
                 patch(
@@ -450,4 +450,4 @@ class TestSetupGitlabPats:
             ):
                 _setup_gitlab_pats(config)
 
-            assert stored["sandboxctl-gitlab-project-gitlab-example-com-group-project"] == "gpat-manual"
+            assert stored["sandboxctl-gitlab-project-gitlab-example-com-group%2Fproject"] == "gpat-manual"

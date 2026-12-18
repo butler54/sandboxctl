@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import fcntl
 import json
 import os
 import re
@@ -228,13 +229,43 @@ def load_credentials_meta(config_dir: Path) -> dict[str, str]:
     return {str(service): str(expires_at) for service, expires_at in data.items() if expires_at}
 
 
-def record_credential_expiry(config_dir: Path, service: str, expires_at: date | str) -> None:
-    """Record a credential service's expiry in the metadata file."""
+def record_credential_expiry(config_dir: Path, service: str, expires_at: date | str) -> bool:
+    """Record a credential service's expiry in the metadata file.
+
+    The write is atomic (temp file + ``os.replace``) under a lock file so
+    concurrent writers (setup, ``doctor --fix``) cannot lose each other's
+    entries via last-writer-wins. Returns ``True`` on success; on failure the
+    caller is expected to warn and continue (rotation warnings may be
+    inaccurate, but the onboarding flow must not abort).
+    """
     path = credentials_meta_path(config_dir)
-    meta = load_credentials_meta(config_dir)
-    meta[service] = expires_at.isoformat() if isinstance(expires_at, date) else str(expires_at)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+    value = expires_at.isoformat() if isinstance(expires_at, date) else str(expires_at)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = path.with_name(path.name + ".lock")
+        with open(lock_path, "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            except OSError:
+                pass  # best-effort on filesystems without flock support
+            meta = load_credentials_meta(config_dir)
+            meta[service] = value
+            tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+            tmp_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+            os.replace(tmp_path, path)
+    except OSError:
+        return False
+    return True
+
+
+class CredentialExpiryState(StrEnum):
+    """Classification of a recorded credential expiry (see :func:`credential_expiry_state`)."""
+
+    MISSING = "missing"
+    INVALID = "invalid"
+    EXPIRED = "expired"
+    EXPIRING = "expiring"
+    VALID = "valid"
 
 
 def credential_expiry_state(
@@ -242,7 +273,7 @@ def credential_expiry_state(
     *,
     warn_days: int = EXPIRY_WARNING_DAYS,
     today: date | None = None,
-) -> tuple[str, int]:
+) -> tuple[CredentialExpiryState, int]:
     """Classify a recorded expiry date.
 
     Returns ``(state, days_left)`` where state is one of:
@@ -254,18 +285,18 @@ def credential_expiry_state(
     - ``valid`` — more than ``warn_days`` remaining
     """
     if not expires_at:
-        return "missing", 0
+        return CredentialExpiryState.MISSING, 0
     try:
         expiry = date.fromisoformat(expires_at)
     except ValueError:
-        return "invalid", 0
+        return CredentialExpiryState.INVALID, 0
     reference = today or date.today()
     days_left = (expiry - reference).days
     if days_left < 0:
-        return "expired", days_left
+        return CredentialExpiryState.EXPIRED, days_left
     if days_left <= warn_days:
-        return "expiring", days_left
-    return "valid", days_left
+        return CredentialExpiryState.EXPIRING, days_left
+    return CredentialExpiryState.VALID, days_left
 
 
 _ENV_VAR_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")

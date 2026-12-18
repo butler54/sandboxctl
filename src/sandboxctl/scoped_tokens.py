@@ -120,12 +120,16 @@ class GitLabTokenManager:
         return gitlab_request(self.server, endpoint, effective, method=method, data=data)
 
     def _bootstrap_api(self, endpoint: str, method: str = "GET", data: dict | None = None) -> dict | list:
-        """Call the GitLab REST API with the bootstrap PAT."""
-        effective = self.bootstrap_token or self.token
-        if not effective:
+        """Call the GitLab REST API with the bootstrap PAT (host-only role).
+
+        Privileged operations (mint/list/revoke) must never silently run
+        with the sandbox-staged read PAT (#392): a missing bootstrap PAT
+        fails closed instead of falling back to ``self.token``.
+        """
+        if not self.bootstrap_token:
             msg = "no bootstrap PAT configured for this GitLab server"
             raise GitLabMintError(msg)
-        return self._api(endpoint, method, data, token=effective)
+        return self._api(endpoint, method, data, token=self.bootstrap_token)
 
     @staticmethod
     def _urlencoded_project(project: str) -> str:
@@ -215,6 +219,11 @@ class GitLabTokenManager:
             raise GitLabMintError(msg) from exc
         if not isinstance(result, dict) or not result.get("token"):
             msg = f"GitLab returned no token for {project} on {self.server}"
+            raise GitLabMintError(msg)
+        if "id" not in result:
+            # Without the token id, cleanup cannot preserve the freshly
+            # minted token — fail closed instead of revoking it later.
+            msg = f"GitLab mint response for {project} on {self.server} omitted the token id"
             raise GitLabMintError(msg)
         return result
 

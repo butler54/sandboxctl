@@ -445,7 +445,7 @@ class TestGitLabPATCheck:
         cfg = self._real_config(tmp_path)
         record_credential_expiry(
             cfg.config_dir,
-            "sandboxctl-gitlab-project-gitlab-example-com-group-proj",
+            "sandboxctl-gitlab-project-gitlab-example-com-group%2Fproj",
             (date.today() - timedelta(days=3)).isoformat(),
         )
         chk = GitLabPATCheck()
@@ -455,7 +455,7 @@ class TestGitLabPATCheck:
         stored = {
             "sandboxctl-gitlab-read-gitlab-example-com": "glpat-read",
             "sandboxctl-gitlab-bootstrap-gitlab-example-com": "glpat-boot",
-            "sandboxctl-gitlab-project-gitlab-example-com-group-proj": "gpat-expired",
+            "sandboxctl-gitlab-project-gitlab-example-com-group%2Fproj": "gpat-expired",
         }
 
         def fake_get(service: str, account: str) -> str | None:
@@ -491,7 +491,7 @@ class TestGitLabPATCheck:
         cfg = self._real_config(tmp_path)
         record_credential_expiry(
             cfg.config_dir,
-            "sandboxctl-gitlab-project-gitlab-example-com-group-proj",
+            "sandboxctl-gitlab-project-gitlab-example-com-group%2Fproj",
             (date.today() + timedelta(days=5)).isoformat(),
         )
         chk = GitLabPATCheck()
@@ -501,7 +501,7 @@ class TestGitLabPATCheck:
         stored = {
             "sandboxctl-gitlab-read-gitlab-example-com": "glpat-read",
             "sandboxctl-gitlab-bootstrap-gitlab-example-com": "glpat-boot",
-            "sandboxctl-gitlab-project-gitlab-example-com-group-proj": "gpat-soon",
+            "sandboxctl-gitlab-project-gitlab-example-com-group%2Fproj": "gpat-soon",
         }
 
         def fake_get(service: str, account: str) -> str | None:
@@ -585,7 +585,8 @@ class TestGitLabPATCheck:
         ):
             result = chk.check(cfg, profile=profile)
         assert result.passed is True
-        assert "gitlab.scoped.com" in result.details
+        assert "Validated 1 server(s)" in result.details
+        assert "read PAT valid" in result.details
 
     def test_required_by_checks_flag(self) -> None:
         chk = GitLabPATCheck()
@@ -641,6 +642,8 @@ class TestGitLabPATCheck:
         With scoped credentials stored, ``fix()`` must stage the read PAT as
         ``GITLAB_TOKEN`` and never touch the host-only bootstrap PAT.
         """
+        from sandboxctl.http_utils import GitLabTokenStatus
+
         cfg = self._real_config(tmp_path)
         profile = MagicMock()
         profile.repos = {"gitlab.example.com": []}
@@ -658,18 +661,149 @@ class TestGitLabPATCheck:
             patch("sandboxctl.doctor.list_profiles", return_value=["dev"]),
             patch("sandboxctl.doctor.load_profile", return_value=profile),
             patch(
+                "sandboxctl.http_utils.validate_gitlab_read_pat",
+                return_value=GitLabTokenStatus(ok=True, login="tester"),
+            ),
+            patch(
                 "sandboxctl.openshell.sandbox_exec_pipe_result",
                 return_value=MagicMock(exit_code=0, stdout="bashrc export: configured\n", stderr=""),
             ) as mock_exec,
-            patch("sandboxctl.openshell.sandbox_exec_pipe") as mock_helper,
         ):
             result = GitLabPATCheck().fix("mybox", cfg, profile=profile)
         assert result.success is True
         all_scripts = " ".join(call.args[1] for call in mock_exec.call_args_list)
-        all_scripts += " " + " ".join(str(call.args[1]) for call in mock_helper.call_args_list)
         assert base64.b64encode(b"glpat-read").decode() in all_scripts
         assert base64.b64encode(b"glpat-boot").decode() not in all_scripts
         assert "glpat-boot" not in all_scripts
+
+    def test_fix_helper_script_is_shell_quoted(self, tmp_path: Path) -> None:
+        """The credential-helper command must be a valid, quoted shell command.
+
+        Guards the regression where the helper value lost its opening quote:
+        bash then aborts with a syntax error before ``git config`` runs, and
+        the sandbox silently ends up without a credential helper.
+        """
+        import subprocess
+
+        from sandboxctl.http_utils import GitLabTokenStatus
+
+        cfg = self._real_config(tmp_path)
+        profile = MagicMock()
+        profile.repos = {"gitlab.example.com": []}
+        profile.credentials.gitlab_servers = []
+
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value="glpat-read"),
+            patch("sandboxctl.doctor.list_profiles", return_value=["dev"]),
+            patch("sandboxctl.doctor.load_profile", return_value=profile),
+            patch(
+                "sandboxctl.http_utils.validate_gitlab_read_pat",
+                return_value=GitLabTokenStatus(ok=True, login="tester"),
+            ),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="bashrc export: configured\n", stderr=""),
+            ) as mock_exec,
+        ):
+            result = GitLabPATCheck().fix("mybox", cfg, profile=profile)
+        assert result.success is True
+        helper_calls = [call for call in mock_exec.call_args_list if "credential.https://" in call.args[1]]
+        assert helper_calls, "expected a credential-helper command to run"
+        for call in helper_calls:
+            script = call.args[1]
+            assert (
+                "git config --global credential.https://gitlab.example.com.helper "
+                '\'!f() { echo "username=oauth2"; echo "password=$GITLAB_TOKEN"; }; f\'' in script
+            )
+            # The command must parse as a shell command (bash -n).
+            subprocess.run(["bash", "-n", "-c", script], check=True)
+
+    def test_fix_multi_server_stages_per_server_tokens(self, tmp_path: Path) -> None:
+        """Each server's helper must echo only that server's own credential."""
+        import base64 as b64
+
+        from sandboxctl.http_utils import GitLabTokenStatus
+
+        cfg = self._real_config(tmp_path)
+        profile = MagicMock()
+        profile.repos = {"gitlab.a.example.com": [], "gitlab.b.example.com": []}
+        profile.credentials.gitlab_servers = []
+        stored = {
+            "sandboxctl-gitlab-read-gitlab-a-example-com": "glpat-a",
+            "sandboxctl-gitlab-read-gitlab-b-example-com": "glpat-b",
+        }
+
+        def fake_get(service: str, account: str) -> str | None:
+            return stored.get(service)
+
+        with (
+            patch("sandboxctl.doctor.get_credential", side_effect=fake_get),
+            patch("sandboxctl.doctor.list_profiles", return_value=["dev"]),
+            patch("sandboxctl.doctor.load_profile", return_value=profile),
+            patch(
+                "sandboxctl.http_utils.validate_gitlab_read_pat",
+                return_value=GitLabTokenStatus(ok=True, login="tester"),
+            ),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="bashrc export: configured\n", stderr=""),
+            ) as mock_exec,
+        ):
+            result = GitLabPATCheck().fix("mybox", cfg, profile=profile)
+        assert result.success is True
+        scripts = [call.args[1] for call in mock_exec.call_args_list]
+        helper_scripts = [s for s in scripts if "credential.https://" in s]
+        assert len(helper_scripts) == 2
+        # Each helper echoes its own server's env var, never a shared token.
+        for script in helper_scripts:
+            assert "password=$GITLAB_TOKEN_" in script
+        helpers = "\n".join(helper_scripts)
+        assert "gitlab.a.example.com.helper" in helpers
+        assert "gitlab.b.example.com.helper" in helpers
+        exports = [s for s in scripts if "GITLAB_TOKEN=" in s or "GITLAB_TOKEN_" in s]
+        joined = "\n".join(exports)
+        assert b64.b64encode(b"glpat-a").decode() in joined
+        assert b64.b64encode(b"glpat-b").decode() in joined
+
+    def test_fix_invalid_read_pat_falls_back_to_valid_legacy(self, tmp_path: Path) -> None:
+        """An invalid read PAT must not be staged; a valid legacy token may."""
+        import base64 as b64
+
+        from sandboxctl.http_utils import GitLabTokenStatus
+
+        cfg = self._real_config(tmp_path)
+        profile = MagicMock()
+        profile.repos = {"gitlab.example.com": []}
+        profile.credentials.gitlab_servers = []
+        stored = {
+            "sandboxctl-gitlab-read-gitlab-example-com": "glpat-stale",
+            "sandboxctl-gitlab-token": "glpat-legacy",
+        }
+
+        def fake_get(service: str, account: str) -> str | None:
+            return stored.get(service)
+
+        def fake_read_pat(server: str, token: str) -> GitLabTokenStatus:
+            if token == "glpat-stale":
+                return GitLabTokenStatus(ok=False, message="401")
+            return GitLabTokenStatus(ok=True, login="tester")
+
+        with (
+            patch("sandboxctl.doctor.get_credential", side_effect=fake_get),
+            patch("sandboxctl.doctor.list_profiles", return_value=["dev"]),
+            patch("sandboxctl.doctor.load_profile", return_value=profile),
+            patch("sandboxctl.http_utils.validate_gitlab_read_pat", side_effect=fake_read_pat),
+            patch("sandboxctl.http_utils.validate_gitlab_token", return_value=True),
+            patch(
+                "sandboxctl.openshell.sandbox_exec_pipe_result",
+                return_value=MagicMock(exit_code=0, stdout="bashrc export: configured\n", stderr=""),
+            ) as mock_exec,
+        ):
+            result = GitLabPATCheck().fix("mybox", cfg, profile=profile)
+        assert result.success is True
+        scripts = "\n".join(call.args[1] for call in mock_exec.call_args_list)
+        assert b64.b64encode(b"glpat-legacy").decode() in scripts
+        assert b64.b64encode(b"glpat-stale").decode() not in scripts
 
 
 # =========================================================================

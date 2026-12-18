@@ -58,6 +58,13 @@ export SANDBOXCTL_GITHUB_TOKEN="ghp_your_token_here"
 
 ### GitLab Token
 
+> **Deprecated (scoped credentials, #392):** account-wide GitLab PATs are
+> the legacy layout. They are still validated (with a migration note) and
+> still staged as `GITLAB_TOKEN` when no scoped read PAT exists, but new
+> setups should provision the [scoped three-role layout](#gitlab-scoped-credentials)
+> below — an account-wide `api` PAT inside a sandbox is full read/write
+> everywhere on the instance.
+
 Store a GitLab personal access token:
 
 **macOS (Keychain):**
@@ -409,10 +416,111 @@ At creation, `stage_mcp_credentials()` reads the host keychain, filters to the
 listed servers, and stages their `mcpOAuth` tokens into the sandbox so the MCP
 servers authenticate without re-login. Servers with no stored token are skipped.
 
+## GitLab Scoped Credentials
+
+sandboxctl supports a least-privilege, three-role GitLab credential layout per
+server (#392, part of the scoped-credentials umbrella #389). Each GitLab server
+named in a profile's `[repos]` (or `[credentials] gitlab_servers`) gets its own
+set of credentials:
+
+| Role | Scopes | Where it lives | Purpose |
+|---|---|---|---|
+| Read PAT | `read_api`, `read_repository` | host keychain; staged into sandboxes as `GITLAB_TOKEN` | read/issue/MR view everywhere, user identity |
+| Bootstrap PAT | `api` | host keychain **only** — never staged into a sandbox | mints and rotates project tokens |
+| Project access token | `api`, Developer role (access level 30), 90 days | host keychain, staged per project | push / MR on explicit projects |
+
+### Keychain Services
+
+Per server (hostname with dots replaced by hyphens) and project (path with
+slashes replaced by hyphens):
+
+```
+sandboxctl-gitlab-read-{server}                       # e.g. sandboxctl-gitlab-read-gitlab-com
+sandboxctl-gitlab-bootstrap-{server}                   # e.g. sandboxctl-gitlab-bootstrap-gitlab-com
+sandboxctl-gitlab-project-{server}-{project}           # e.g. sandboxctl-gitlab-project-gitlab-com-group-sub-project
+```
+
+The patterns are configurable in `config.toml` and validated fail-closed — a
+`gitlab_read_service` without `{server}`, or a `gitlab_project_service`
+without both `{server}` and `{project}`, is rejected instead of collapsing
+servers onto one keychain entry:
+
+```toml
+[keychain]
+# gitlab_read_service = "sandboxctl-gitlab-read-{server}"
+# gitlab_bootstrap_service = "sandboxctl-gitlab-bootstrap-{server}"
+# gitlab_project_service = "sandboxctl-gitlab-project-{server}-{project}"
+```
+
+### Provisioning (`sandboxctl setup`)
+
+For every GitLab server discovered in profiles, setup prints the exact
+creation recipes, prompts, validates each token fail-closed (an invalid token
+is never stored), and records its expiry:
+
+1. **Read PAT** — create at
+   `https://{server}/-/user_settings/personal_access_tokens`
+   (older GitLab: `/-/profile/personal_access_tokens`) with scopes
+   `read_api`, `read_repository`. Validated with `GET /user` plus a capability
+   probe (`GET /projects?membership=true`), because token-scope introspection
+   is not reliably exposed across GitLab versions.
+2. **Bootstrap PAT** — same URL with scope `api`. This token **stays on the
+   host and never enters a sandbox**; it only mints and rotates project
+   tokens. Skipping it is allowed.
+3. **Project access tokens** — for each project under the server's `[repos]`
+   entry, setup mints a 90-day Developer-role token via
+   `POST /projects/{path}/access_tokens` (scopes `api`, `access_level` 30)
+   using the bootstrap PAT, rotating any stored token that is missing,
+   invalid, or expiring within 14 days. Stale tokens this tooling owns (name
+   prefix `sandboxctl-`) are cleaned up after a successful rotation. Instance
+   policies (maximum token lifetime, allowed roles for project tokens) can
+   reject minting — the API error is printed verbatim with the manual
+   fallback below.
+
+### Manual Fallback
+
+Without a bootstrap PAT, setup prints per-project instructions instead of
+minting: create a project access token at
+`https://{server}/{project}/-/settings/access_tokens` with **role Developer**,
+**scope `api`**, and an expiry you choose (90 days recommended), then paste it
+when prompted. The token is stored under the *same* keychain slot a minted
+token uses (`sandboxctl-gitlab-project-{server}-{project}`), so the rest of
+the pipeline — validation, expiry tracking, doctor — is identical.
+
+### Expiry Metadata
+
+Provisioning records each credential's expiry in a host-side JSON file,
+`~/.config/sandboxctl/credentials-meta.json`, mapping keychain service names
+to ISO expiry dates (`{service: expires_at}`). This is the same shared-format
+file the GitHub PAT-pair work uses. `sandboxctl doctor` reports:
+
+- expiring within 14 days → warning
+- expired → error
+- no recorded expiry → "no expiry recorded" (informational)
+
+### Doctor
+
+`sandboxctl doctor` checks, per server and per profile:
+
+- read PAT validity (`GET /user` + capability probe), with the legacy
+  account-wide token as a validated fallback carrying a migration note;
+- bootstrap PAT presence — absent is info-level (manual mode), invalid is an
+  error;
+- per-project token validity (`GET /projects/{path}`) and expiry for every
+  `[repos]` project.
+
+`doctor --fix` stages the scoped read PAT (falling back to the legacy token)
+as `GITLAB_TOKEN` with a per-server git credential helper. The bootstrap PAT
+is host-only and is never staged into any sandbox.
+
 ## Scoped Git Tokens
 
 When a profile lists repositories, sandboxctl resolves credentials per provider
 using the `resolve_token_strategy()` function.
+
+> For the scoped three-role GitLab layout (read PAT / bootstrap PAT /
+> project tokens) see [GitLab Scoped Credentials](#gitlab-scoped-credentials)
+> above; this section describes the legacy generic-token resolution.
 
 ### GitHub
 
@@ -482,6 +590,10 @@ The default service names used for credential lookup are configured in the
 [keychain]
 github_service = "sandboxctl-github-token"
 gitlab_service = "sandboxctl-gitlab-token"
+# Scoped GitLab services (#392) — see "GitLab Scoped Credentials" above.
+# gitlab_read_service = "sandboxctl-gitlab-read-{server}"
+# gitlab_bootstrap_service = "sandboxctl-gitlab-bootstrap-{server}"
+# gitlab_project_service = "sandboxctl-gitlab-project-{server}-{project}"
 ```
 
 These defaults can be overridden if your organization uses different naming

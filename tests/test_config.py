@@ -942,3 +942,52 @@ class TestResolveHerdrEnabled:
         monkeypatch.setenv(name, "maybe")
         with pytest.raises(ValueError, match=name):
             resolve_herdr_enabled(self.config, is_tty=True, ci=False)
+
+
+class TestGitlabServiceNames:
+    """Scoped GitLab keychain service naming (#392)."""
+
+    def test_default_service_names(self, tmp_path: Path) -> None:
+        cfg = load_config(config_dir=tmp_path)
+        assert cfg.gitlab_read_service("gitlab.com") == "sandboxctl-gitlab-read-gitlab-com"
+        assert cfg.gitlab_bootstrap_service("gitlab.com") == "sandboxctl-gitlab-bootstrap-gitlab-com"
+        assert (
+            cfg.gitlab_project_service("gitlab.com", "group/sub/project")
+            == "sandboxctl-gitlab-project-gitlab-com-group-sub-project"
+        )
+
+    def test_server_normalization(self, tmp_path: Path) -> None:
+        from sandboxctl.config import gitlab_project_key, gitlab_server_key
+
+        assert gitlab_server_key("gitlab.com") == "gitlab-com"
+        assert gitlab_server_key("https://gitlab.cee.redhat.com/") == "gitlab-cee-redhat-com"
+        assert gitlab_project_key("group/project") == "group-project"
+        assert gitlab_project_key("/group/sub/project/") == "group-sub-project"
+
+    def test_configurable_patterns(self, tmp_path: Path) -> None:
+        config_file = tmp_path / "config.toml"
+        config_file.write_text(
+            "[keychain]\n"
+            'gitlab_read_service = "custom-read-{server}"\n'
+            'gitlab_bootstrap_service = "custom-boot-{server}"\n'
+            'gitlab_project_service = "custom-proj-{server}-{project}"\n'
+        )
+        cfg = load_config(config_dir=tmp_path)
+        assert cfg.gitlab_read_service("gitlab.com") == "custom-read-gitlab-com"
+        assert cfg.gitlab_project_service("gitlab.com", "a/b") == "custom-proj-gitlab-com-a-b"
+
+    def test_pattern_without_placeholder_fails_closed(self, tmp_path: Path) -> None:
+        from pydantic import ValidationError
+
+        config_file = tmp_path / "config.toml"
+        config_file.write_text('[keychain]\ngitlab_read_service = "fixed-name"\n')
+        with pytest.raises(ValidationError, match="server"):
+            load_config(config_dir=tmp_path)
+
+    def test_project_pattern_without_project_placeholder_fails_closed(self, tmp_path: Path) -> None:
+        from pydantic import ValidationError
+
+        config_file = tmp_path / "config.toml"
+        config_file.write_text('[keychain]\ngitlab_project_service = "p-{server}"\n')
+        with pytest.raises(ValidationError, match="project"):
+            load_config(config_dir=tmp_path)

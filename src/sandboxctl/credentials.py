@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 import re
 import shutil
@@ -11,7 +12,9 @@ import sys
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import date
 from enum import StrEnum
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -186,6 +189,83 @@ def store_credential(service: str, account: str, secret: str) -> None:
 def delete_credential(service: str, account: str) -> bool:
     """Delete a credential using the detected backend."""
     return get_backend().delete(service, account)
+
+
+# ---------------------------------------------------------------------------
+# Credential expiry metadata (host-side, shared format with the GitHub
+# scoped-credential work: #391/#392 of the #389 umbrella)
+# ---------------------------------------------------------------------------
+
+#: Host-side JSON file under ``config_dir`` recording each credential
+#: service's user-declared (or mint-declared) expiry as ``{service: expires_at}``
+#: with ISO ``YYYY-MM-DD`` dates. Keychain backends expose no expiry field, so
+#: this file is the single source for doctor's rotation warnings.
+CREDENTIALS_META_FILENAME = "credentials-meta.json"
+
+#: A credential whose recorded expiry is within this many days is reported as
+#: expiring; at/past the expiry it is reported as expired.
+EXPIRY_WARNING_DAYS = 14
+
+
+def credentials_meta_path(config_dir: Path) -> Path:
+    """Path of the credential expiry metadata file for a config directory."""
+    return Path(config_dir) / CREDENTIALS_META_FILENAME
+
+
+def load_credentials_meta(config_dir: Path) -> dict[str, str]:
+    """Read ``{service: expires_at}`` from the expiry metadata file.
+
+    Missing, unreadable, or malformed files yield an empty mapping — callers
+    treat a missing entry as "expiry unknown", never as valid.
+    """
+    path = credentials_meta_path(config_dir)
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(service): str(expires_at) for service, expires_at in data.items() if expires_at}
+
+
+def record_credential_expiry(config_dir: Path, service: str, expires_at: date | str) -> None:
+    """Record a credential service's expiry in the metadata file."""
+    path = credentials_meta_path(config_dir)
+    meta = load_credentials_meta(config_dir)
+    meta[service] = expires_at.isoformat() if isinstance(expires_at, date) else str(expires_at)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+
+
+def credential_expiry_state(
+    expires_at: str | None,
+    *,
+    warn_days: int = EXPIRY_WARNING_DAYS,
+    today: date | None = None,
+) -> tuple[str, int]:
+    """Classify a recorded expiry date.
+
+    Returns ``(state, days_left)`` where state is one of:
+
+    - ``missing`` — no expiry recorded (treated as unknown, not valid)
+    - ``invalid`` — recorded value is not an ISO date
+    - ``expired`` — at or past the expiry date (error)
+    - ``expiring`` — within ``warn_days`` of expiry (warning)
+    - ``valid`` — more than ``warn_days`` remaining
+    """
+    if not expires_at:
+        return "missing", 0
+    try:
+        expiry = date.fromisoformat(expires_at)
+    except ValueError:
+        return "invalid", 0
+    reference = today or date.today()
+    days_left = (expiry - reference).days
+    if days_left < 0:
+        return "expired", days_left
+    if days_left <= warn_days:
+        return "expiring", days_left
+    return "valid", days_left
 
 
 _ENV_VAR_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")

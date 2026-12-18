@@ -84,9 +84,63 @@ class PathsConfig(_SubConfig):
         return self
 
 
+def gitlab_server_key(server: str) -> str:
+    """Normalize a GitLab server reference to a keychain/service key.
+
+    Accepts a bare hostname (``gitlab.com``) or a URL
+    (``https://gitlab.com/``) and returns the hostname with dots replaced by
+    hyphens (``gitlab-com``), matching the documented legacy service-name
+    convention (``sandboxctl-gitlab-gitlab-com``).
+    """
+    host = server.strip()
+    for scheme in ("https://", "http://"):
+        if host.startswith(scheme):
+            host = host[len(scheme) :]
+            break
+    host = host.split("/", 1)[0].strip(".")
+    return host.replace(".", "-")
+
+
+def gitlab_project_key(project: str) -> str:
+    """Encode a GitLab project path (``group/sub/project``) for service names.
+
+    Slashes become hyphens so the path is a single keychain service token
+    (``group-sub-project``). Leading/trailing slashes are stripped.
+    """
+    return project.strip("/").replace("/", "-")
+
+
 class KeychainConfig(_SubConfig):
     github_service: str = "sandboxctl-github-token"
     gitlab_service: str = "sandboxctl-gitlab-token"
+    # Scoped GitLab credential services (#392): per-server patterns.
+    # ``{server}`` is the GitLab hostname with dots replaced by hyphens;
+    # ``{project}`` is the project path with slashes replaced by hyphens.
+    gitlab_read_service: str = "sandboxctl-gitlab-read-{server}"
+    gitlab_bootstrap_service: str = "sandboxctl-gitlab-bootstrap-{server}"
+    gitlab_project_service: str = "sandboxctl-gitlab-project-{server}-{project}"
+
+    @model_validator(mode="after")
+    def _validate_gitlab_patterns(self) -> KeychainConfig:
+        """Fail closed on patterns missing their placeholders.
+
+        A ``gitlab_read_service`` without ``{server}`` would collapse every
+        server onto one keychain entry, silently crossing credentials between
+        instances — reject the configuration instead.
+        """
+        if "{server}" not in self.gitlab_read_service:
+            msg = f"keychain.gitlab_read_service must contain '{{server}}': {self.gitlab_read_service!r}"
+            raise ValueError(msg)
+        if "{server}" not in self.gitlab_bootstrap_service:
+            msg = f"keychain.gitlab_bootstrap_service must contain '{{server}}': {self.gitlab_bootstrap_service!r}"
+            raise ValueError(msg)
+        if "{server}" not in self.gitlab_project_service or "{project}" not in self.gitlab_project_service:
+            msg = (
+                "keychain.gitlab_project_service must contain both '{server}' and '{project}': "
+                f"{self.gitlab_project_service!r}"
+            )
+            raise ValueError(msg)
+        return self
 
 
 class TlsConfig(_SubConfig):
@@ -620,6 +674,21 @@ class SandboxctlConfig(BaseSettings):
     def keychain_gitlab(self) -> str:
         return self.keychain.gitlab_service
 
+    def gitlab_read_service(self, server: str) -> str:
+        """Keychain service for a server's read PAT (staged as GITLAB_TOKEN)."""
+        return self.keychain.gitlab_read_service.format(server=gitlab_server_key(server))
+
+    def gitlab_bootstrap_service(self, server: str) -> str:
+        """Keychain service for a server's host-only bootstrap PAT (never staged)."""
+        return self.keychain.gitlab_bootstrap_service.format(server=gitlab_server_key(server))
+
+    def gitlab_project_service(self, server: str, project: str) -> str:
+        """Keychain service for a server's per-project access token."""
+        return self.keychain.gitlab_project_service.format(
+            server=gitlab_server_key(server),
+            project=gitlab_project_key(project),
+        )
+
     @property
     def ca_paths(self) -> list[Path]:
         return self.tls.ca_paths
@@ -904,6 +973,12 @@ CONFIG_TEMPLATE = """\
 [keychain]
 # github_service = "sandboxctl-github-token"
 # gitlab_service = "sandboxctl-gitlab-token"
+# Scoped GitLab credentials (#392). {server} is the GitLab hostname with
+# dots replaced by hyphens; {project} is the project path with slashes
+# replaced by hyphens.
+# gitlab_read_service = "sandboxctl-gitlab-read-{server}"
+# gitlab_bootstrap_service = "sandboxctl-gitlab-bootstrap-{server}"
+# gitlab_project_service = "sandboxctl-gitlab-project-{server}-{project}"
 
 [tls]
 # ca_paths = ["~/.config/certs/custom-ca.pem"]

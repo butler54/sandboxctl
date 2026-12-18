@@ -5,8 +5,35 @@ from __future__ import annotations
 import json
 import subprocess
 from dataclasses import dataclass
+from datetime import date, timedelta
 
 from sandboxctl.credentials import get_credential
+from sandboxctl.http_utils import (
+    GitLabAPIError,
+    GitLabTokenStatus,
+    gitlab_request,
+    validate_gitlab_bootstrap_pat,
+    validate_gitlab_project_token,
+    validate_gitlab_read_pat,
+)
+
+#: Scopes granted to minted project access tokens: ``api`` only, so the token
+#: can push and open merge requests on its project and nothing else.
+GITLAB_PROJECT_TOKEN_SCOPES = ["api"]
+
+#: GitLab ``access_level`` 30 = Developer role, the minimum that can push.
+GITLAB_PROJECT_TOKEN_ACCESS_LEVEL = 30
+
+#: Lifetime of minted project access tokens (days).
+GITLAB_PROJECT_TOKEN_LIFETIME_DAYS = 90
+
+#: A stored project token is rotated when its recorded expiry is nearer than
+#: this many days.
+GITLAB_ROTATE_WITHIN_DAYS = 14
+
+#: Name prefix identifying project access tokens this tooling owns; cleanup
+#: only ever deletes tokens with this prefix.
+GITLAB_TOKEN_NAME_PREFIX = "sandboxctl-"  # noqa: S105 — a name prefix, not a secret
 
 
 @dataclass
@@ -62,47 +89,169 @@ class GitHubTokenManager:
 class GitLabTokenManager:
     """Generate and manage GitLab project/group access tokens.
 
-    Supports both gitlab.com and private GitLab instances.
-    Token strategy (project vs group) is determined by the profile.
+    Supports both gitlab.com and private GitLab instances. Token strategy
+    (project vs group) is determined by the profile.
+
+    Two host-side credential roles (#392) drive project-token minting:
+
+    - ``token`` — the server's read PAT (``read_api``, ``read_repository``),
+      the ambient ``GITLAB_TOKEN`` staged into sandboxes.
+    - ``bootstrap_token`` — the server's host-only ``api`` PAT that mints and
+      rotates project access tokens. It never enters a sandbox.
     """
 
-    def __init__(self, server: str = "https://gitlab.com", token: str = "") -> None:
+    def __init__(self, server: str = "https://gitlab.com", token: str = "", bootstrap_token: str = "") -> None:
         if not server.startswith("https://"):
             server = f"https://{server}"
         self.server = server.rstrip("/")
         self.token = token
+        self.bootstrap_token = bootstrap_token
 
-    def _api(self, endpoint: str, method: str = "GET", data: dict | None = None) -> dict | list:
-        """Call the GitLab REST API."""
-        import urllib.request
+    def _api(
+        self,
+        endpoint: str,
+        method: str = "GET",
+        data: dict | None = None,
+        *,
+        token: str | None = None,
+    ) -> dict | list:
+        """Call the GitLab REST API, raising GitLabAPIError on failure."""
+        effective = token if token is not None else self.token
+        return gitlab_request(self.server, endpoint, effective, method=method, data=data)
 
-        url = f"{self.server}/api/v4{endpoint}"
-        headers = {"PRIVATE-TOKEN": self.token, "Content-Type": "application/json"}
-        body = json.dumps(data).encode() if data else None
-        req = urllib.request.Request(url, data=body, headers=headers, method=method)  # noqa: S310
-        with urllib.request.urlopen(req) as resp:  # noqa: S310
-            return json.loads(resp.read().decode())
+    def _bootstrap_api(self, endpoint: str, method: str = "GET", data: dict | None = None) -> dict | list:
+        """Call the GitLab REST API with the bootstrap PAT."""
+        effective = self.bootstrap_token or self.token
+        if not effective:
+            msg = "no bootstrap PAT configured for this GitLab server"
+            raise GitLabMintError(msg)
+        return self._api(endpoint, method, data, token=effective)
+
+    @staticmethod
+    def _urlencoded_project(project: str) -> str:
+        import urllib.parse
+
+        return urllib.parse.quote(project, safe="")
 
     def validate_server(self) -> bool:
         """Check connectivity to the GitLab instance."""
         try:
             result = self._api("/user")
             return isinstance(result, dict) and "id" in result
-        except Exception:
+        except Exception:  # noqa: BLE001
             return False
 
     def validate_projects(self, projects: list[str]) -> list[str]:
         """Validate project paths exist. Returns list of invalid projects."""
-        import urllib.parse
-
         invalid = []
         for project in projects:
             try:
-                encoded = urllib.parse.quote(project, safe="")
-                self._api(f"/projects/{encoded}")
-            except Exception:
+                self._api(f"/projects/{self._urlencoded_project(project)}")
+            except Exception:  # noqa: BLE001
                 invalid.append(project)
         return invalid
+
+    # --
+    # Scoped credential validation (#392). Each validator fails closed and
+    # reports a clear message instead of a bare boolean.
+    # --
+
+    def validate_read_pat(self) -> GitLabTokenStatus:
+        """Validate the read PAT (GET /user + capability probe)."""
+        return validate_gitlab_read_pat(self.server, self.token)
+
+    def validate_bootstrap_pat(self) -> GitLabTokenStatus:
+        """Validate the bootstrap PAT (GET /user)."""
+        return validate_gitlab_bootstrap_pat(self.server, self.bootstrap_token)
+
+    def validate_project_token(self, project: str, token: str) -> GitLabTokenStatus:
+        """Validate a per-project access token against its project."""
+        return validate_gitlab_project_token(self.server, token, project)
+
+    # --
+    # Project access token minting / rotation / cleanup (bootstrap PAT only)
+    # --
+
+    def list_project_access_tokens(self, project: str) -> list[dict]:
+        """List the project's access tokens (via the bootstrap PAT)."""
+        result = self._bootstrap_api(f"/projects/{self._urlencoded_project(project)}/access_tokens")
+        return [entry for entry in result if isinstance(entry, dict)] if isinstance(result, list) else []
+
+    def mint_project_token(
+        self,
+        project: str,
+        *,
+        name: str,
+        expires_at: date | None = None,
+    ) -> dict:
+        """Mint a project access token (Developer role, api scope, 90 days).
+
+        Uses the bootstrap PAT. Instance policies (maximum token lifetime,
+        allowed roles for project tokens) can reject the request — the API
+        error is re-raised verbatim in a :class:`GitLabMintError` with the
+        manual fallback documented alongside it.
+        """
+        if expires_at is None:
+            expires_at = date.today() + timedelta(days=GITLAB_PROJECT_TOKEN_LIFETIME_DAYS)
+        payload = {
+            "name": name,
+            "scopes": list(GITLAB_PROJECT_TOKEN_SCOPES),
+            "expires_at": expires_at.isoformat(),
+            "access_level": GITLAB_PROJECT_TOKEN_ACCESS_LEVEL,
+        }
+        try:
+            result = self._bootstrap_api(
+                f"/projects/{self._urlencoded_project(project)}/access_tokens",
+                method="POST",
+                data=payload,
+            )
+        except GitLabAPIError as exc:
+            msg = (
+                f"GitLab refused to mint a project access token for {project} on {self.server}: {exc} "
+                "Instance policies (maximum token lifetime, allowed roles for project tokens) can reject "
+                "minting. Fallback: create a project access token manually (role Developer, api scope) per "
+                "docs/configuration/credentials.md and re-run 'sandboxctl setup' to store it."
+            )
+            raise GitLabMintError(msg) from exc
+        if not isinstance(result, dict) or not result.get("token"):
+            msg = f"GitLab returned no token for {project} on {self.server}"
+            raise GitLabMintError(msg)
+        return result
+
+    def revoke_project_token(self, project: str, token_id: int) -> bool:
+        """Revoke one project access token by id (bootstrap PAT)."""
+        try:
+            self._bootstrap_api(
+                f"/projects/{self._urlencoded_project(project)}/access_tokens/{token_id}",
+                method="DELETE",
+            )
+        except GitLabAPIError:
+            return False
+        return True
+
+    def cleanup_owned_tokens(self, project: str, *, keep_token_id: int | None = None) -> list[str]:
+        """Delete stale project access tokens this tooling owns.
+
+        Only tokens whose name starts with the ``sandboxctl-`` prefix are
+        considered owned; everything else is left untouched. The token minted
+        in the current rotation (``keep_token_id``) is preserved.
+        Returns the names of the deleted tokens.
+        """
+        deleted: list[str] = []
+        for entry in self.list_project_access_tokens(project):
+            token_id = entry.get("id")
+            token_name = entry.get("name")
+            if not isinstance(token_name, str) or not token_name.startswith(GITLAB_TOKEN_NAME_PREFIX):
+                continue
+            if keep_token_id is not None and token_id == keep_token_id:
+                continue
+            if self.revoke_project_token(project, token_id):
+                deleted.append(token_name)
+        return deleted
+
+
+class GitLabMintError(Exception):
+    """Minting a GitLab project access token failed (fail-closed)."""
 
 
 def resolve_token_strategy(

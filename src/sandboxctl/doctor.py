@@ -169,75 +169,193 @@ class GitHubPATCheck(CredentialCheck):
 
 
 class GitLabPATCheck(CredentialCheck):
-    """Validate and inject GitLab personal access token."""
+    """Validate and inject GitLab credentials (scoped three-role layout, #392).
+
+    Per server discovered in profiles (or the resolved profile's servers):
+
+    - read PAT validity (``GET /user`` plus a capability probe), with the
+      legacy account-wide token as a validated fallback carrying a migration
+      note;
+    - bootstrap PAT presence — absent is info-level (manual mode), invalid is
+      an error;
+    - per-``[repos]``-project token validity and expiry (from the shared
+      ``credentials-meta.json`` file): expiring soon is a warning, expired is
+      an error.
+
+    ``fix()`` stages the read PAT (or the legacy token) as ``GITLAB_TOKEN``.
+    The bootstrap PAT is host-only and is never staged into a sandbox.
+    """
 
     @property
     def check_name(self) -> str:
         return "GitLab PAT"
 
-    def _discover_servers(self, config: SandboxctlConfig) -> list[str]:
+    def _discover_servers(self, config: SandboxctlConfig, profile: Profile | None = None) -> list[str]:
         """Discover GitLab servers from profiles and config."""
         servers: set[str] = set()
+        if profile is not None:
+            # Profile-scoped (#240): only the servers this profile declares.
+            servers.update(s for s in profile.repos if "gitlab" in s.lower())
+            servers.update(profile.credentials.gitlab_servers)
+            return sorted(servers)
         for profile_name in list_profiles(config):
             try:
-                profile = load_profile(profile_name, config)
+                prof = load_profile(profile_name, config)
             except Exception:  # noqa: BLE001, S112
                 continue
             # Check repos dict keys for GitLab servers
-            for server_key in profile.repos:
+            for server_key in prof.repos:
                 if "gitlab" in server_key.lower():
                     servers.add(server_key)
             # Check explicit gitlab_servers in credentials config
-            for srv in profile.credentials.gitlab_servers:
+            for srv in prof.credentials.gitlab_servers:
                 servers.add(srv)
         return sorted(servers)
 
+    def _discover_projects(self, config: SandboxctlConfig, profile: Profile | None, server: str) -> list[str]:
+        """Discover the ``[repos]`` projects listed under one GitLab server."""
+        projects: set[str] = set()
+        profiles: list[Profile] = []
+        if profile is not None:
+            profiles.append(profile)
+        else:
+            for profile_name in list_profiles(config):
+                try:
+                    profiles.append(load_profile(profile_name, config))
+                except Exception:  # noqa: BLE001, S112
+                    continue
+        for prof in profiles:
+            projects.update(prof.repos.get(server, []))
+        return sorted(projects)
+
     def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
+        from sandboxctl.credentials import credential_expiry_state, load_credentials_meta
+        from sandboxctl.http_utils import (
+            validate_gitlab_bootstrap_pat,
+            validate_gitlab_project_token,
+            validate_gitlab_read_pat,
+            validate_gitlab_token,
+        )
+
         account = os.environ.get("USER", "")
-        token = get_credential(config.keychain_gitlab, account)
-        if not token:
+        legacy_token = get_credential(config.keychain_gitlab, account)
+        servers = self._discover_servers(config, profile)
+        if not servers:
+            if legacy_token:
+                return CheckResult(
+                    passed=True,
+                    name=self.check_name,
+                    details="Token present but no GitLab servers configured in profiles",
+                )
             return CheckResult(
                 passed=False,
                 name=self.check_name,
                 details="No GitLab token found in credential store",
-                fix_hint="Run: sandboxctl setup --gitlab-token",
+                fix_hint="Run: sandboxctl setup",
             )
-        servers = self._discover_servers(config)
-        if not servers:
-            return CheckResult(
-                passed=True,
-                name=self.check_name,
-                details="Token present but no GitLab servers configured in profiles",
-            )
-        from sandboxctl.http_utils import validate_gitlab_token
 
-        errors: list[str] = []
+        meta = load_credentials_meta(config.config_dir)
+        failures: list[str] = []
+        notes: list[str] = []
+        warnings: list[str] = []
+
         for server in servers:
-            if not validate_gitlab_token(server, token):
-                errors.append(f"{server}: token invalid or expired")
-        if errors:
+            read_token = get_credential(config.gitlab_read_service(server), account)
+            if read_token:
+                status = validate_gitlab_read_pat(server, read_token)
+                if status.ok:
+                    notes.append(f"{server}: read PAT valid (user {status.login})")
+                else:
+                    failures.append(f"{server}: read PAT invalid — {status.message}")
+            elif legacy_token:
+                # Legacy account-wide token: still honored, with a migration note.
+                if validate_gitlab_token(server, legacy_token):
+                    notes.append(
+                        f"{server}: legacy token valid — migrate to a scoped read PAT "
+                        "(docs/configuration/credentials.md)"
+                    )
+                else:
+                    failures.append(f"{server}: token invalid or expired")
+            else:
+                failures.append(f"{server}: no read PAT stored")
+
+            bootstrap_token = get_credential(config.gitlab_bootstrap_service(server), account)
+            manual_mode = True
+            if bootstrap_token:
+                manual_mode = False
+                status = validate_gitlab_bootstrap_pat(server, bootstrap_token)
+                if status.ok:
+                    notes.append(f"{server}: bootstrap PAT present")
+                else:
+                    failures.append(f"{server}: bootstrap PAT invalid — {status.message}")
+            else:
+                # Info-level: no bootstrap means per-project tokens are
+                # created manually; the read PAT is unaffected.
+                notes.append(f"{server}: no bootstrap PAT (manual mode for project tokens)")
+
+            for project in self._discover_projects(config, profile, server):
+                service = config.gitlab_project_service(server, project)
+                project_token = get_credential(service, account)
+                if not project_token:
+                    if manual_mode:
+                        notes.append(f"{server}/{project}: manual project token not stored yet")
+                    else:
+                        warnings.append(f"{server}/{project}: project token missing — run 'sandboxctl setup' to mint")
+                    continue
+                status = validate_gitlab_project_token(server, project_token, project)
+                if not status.ok:
+                    failures.append(f"{server}/{project}: project token invalid — {status.message}")
+                    continue
+                state, days_left = credential_expiry_state(meta.get(service))
+                if state == "expired":
+                    failures.append(f"{server}/{project}: project token expired {-days_left} day(s) ago")
+                elif state == "expiring":
+                    warnings.append(f"{server}/{project}: project token expires in {days_left} day(s)")
+                elif state == "missing":
+                    notes.append(f"{server}/{project}: project token valid (no expiry recorded)")
+                else:
+                    notes.append(f"{server}/{project}: project token valid")
+
+        details = f"Validated {len(servers)} server(s)"
+        if notes:
+            details += "; " + "; ".join(notes)
+        if warnings:
+            details += "; warning: " + "; ".join(warnings)
+        if failures:
+            details += "; " + "; ".join(failures)
             return CheckResult(
                 passed=False,
                 name=self.check_name,
-                details="; ".join(errors),
-                fix_hint="Token may be expired or lack API scope",
+                details=details,
+                fix_hint=(
+                    "Run: sandboxctl setup to re-provision GitLab credentials "
+                    "(token may be expired or lack the required scope)"
+                ),
             )
         return CheckResult(
             passed=True,
             name=self.check_name,
-            details=f"Validated against {len(servers)} server(s)",
+            details=details,
         )
 
     def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
         account = os.environ.get("USER", "")
-        token = get_credential(config.keychain_gitlab, account)
+        servers = self._discover_servers(config, profile)
+        # Stage the scoped read PAT when one is stored; fall back to the
+        # legacy token. The bootstrap PAT is host-only and is never staged.
+        token = None
+        for server in servers:
+            token = get_credential(config.gitlab_read_service(server), account)
+            if token:
+                break
+        if not token:
+            token = get_credential(config.keychain_gitlab, account)
         if not token:
             return FixResult(
                 success=False,
                 name=self.check_name,
                 details="No GitLab token available to inject",
             )
-        servers = self._discover_servers(config)
         # Upsert GITLAB_TOKEN (replaces a stale export after rotation) and
         # configure the git credential helper per server.
         upsert_bashrc_export(sandbox_name, "GITLAB_TOKEN", token)
@@ -245,7 +363,7 @@ class GitLabPATCheck(CredentialCheck):
             osh.sandbox_exec_pipe(
                 sandbox_name,
                 f"git config --global credential.https://{server}.helper "
-                f'\'!f() {{ echo "username=oauth2"; echo "password=$GITLAB_TOKEN"; }}; f\'',
+                f'!f() {{ echo "username=oauth2"; echo "password=$GITLAB_TOKEN"; }}; f\'',
             )
         return FixResult(
             success=True,

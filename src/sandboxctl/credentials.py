@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import fcntl
 import json
 import os
 import re
@@ -20,6 +19,14 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from sandboxctl.openshell import ExecOutcome
+
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover — POSIX only, guarded so the
+    # package stays importable on non-POSIX hosts; locking degrades to
+    # best-effort (the write itself stays atomic via os.replace).
+    fcntl = None  # type: ignore[assignment]
 
 
 class CredentialBackend(ABC):
@@ -244,10 +251,11 @@ def record_credential_expiry(config_dir: Path, service: str, expires_at: date | 
         path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = path.with_name(path.name + ".lock")
         with open(lock_path, "w") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-            except OSError:
-                pass  # best-effort on filesystems without flock support
+            if fcntl is not None:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                except OSError:
+                    pass  # best-effort on filesystems without flock support
             meta = load_credentials_meta(config_dir)
             meta[service] = value
             tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")

@@ -471,9 +471,13 @@ is never stored), and records its expiry:
    (older GitLab: `/-/profile/personal_access_tokens`) with scopes
    `read_api`, `read_repository`. Validated with `GET /user` plus a capability
    probe (`GET /projects?membership=true`), because token-scope introspection
-   is not reliably exposed across GitLab versions. Note: validation cannot
-   detect an over-scoped token — create the PAT with only the
-   `read_api`/`read_repository` scopes, never an account-wide `api` token.
+   is not reliably exposed across GitLab versions. Where the instance
+   supports it (`GET /personal_access_tokens/self`), tokens carrying write
+   scopes (`api`, `write_api`, `write_repository`) are rejected fail-closed —
+   an account-wide token must never occupy the read-PAT slot. On instances
+   without introspection, validation cannot detect an over-scoped token —
+   create the PAT with only the `read_api`/`read_repository` scopes, never an
+   account-wide `api` token.
 2. **Bootstrap PAT** — same URL with scope `api`. This token **stays on the
    host and never enters a sandbox**; it only mints and rotates project
    tokens. Skipping it is allowed.
@@ -490,8 +494,10 @@ is never stored), and records its expiry:
    working credential. Instance policies (maximum token lifetime, allowed
    roles for project tokens) can reject minting — the API error is printed
    verbatim with the manual fallback below. Validation proves read access to
-   the project; the push capability (Developer role, `api` scope) is verified
-   on first use.
+   the project and, where the instance exposes it, verifies the token
+   authenticates as the project's bot user (`project_{id}_bot…`) so a
+   personal or group token cannot occupy the project slot; the push
+   capability (Developer role, `api` scope) is verified on first use.
 
 ### Manual Fallback
 

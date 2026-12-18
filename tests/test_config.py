@@ -1007,3 +1007,47 @@ class TestGitlabServiceNames:
         config_file.write_text('[keychain]\ngitlab_project_service = "p-{server}"\n')
         with pytest.raises(ValidationError, match="project"):
             load_config(config_dir=tmp_path)
+
+    def test_escaped_braces_fail_closed(self, tmp_path: Path) -> None:
+        """A doubled-brace pattern renders literally at format() time and
+        would collapse every server onto one service — reject it."""
+        from pydantic import ValidationError
+
+        config_file = tmp_path / "config.toml"
+        config_file.write_text('[keychain]\ngitlab_read_service = "prefix-{{server}}"\n')
+        with pytest.raises(ValidationError, match="escaped braces"):
+            load_config(config_dir=tmp_path)
+
+    def test_closing_escaped_brace_fail_closed(self, tmp_path: Path) -> None:
+        from pydantic import ValidationError
+
+        config_file = tmp_path / "config.toml"
+        config_file.write_text('[keychain]\ngitlab_read_service = "prefix-{server}}"\n')
+        with pytest.raises(ValidationError, match="escaped braces"):
+            load_config(config_dir=tmp_path)
+
+    def test_server_key_collision_detection(self, tmp_path: Path) -> None:
+        """gitlab.com and gitlab-com must not silently share a service."""
+        from sandboxctl.config import gitlab_server_key_collision
+
+        # No collision: distinct keys.
+        assert gitlab_server_key_collision(["gitlab.com", "gitlab.example.com", "https://gitlab.org/"]) is None
+        # Collision: dot-vs-hyphen hosts collapse onto one key.
+        assert gitlab_server_key_collision(["gitlab.com", "gitlab-com"]) == ("gitlab-com", "gitlab.com", "gitlab-com")
+        # URL and bare forms of the same host are the same server, not a collision.
+        assert gitlab_server_key_collision(["gitlab.com", "https://gitlab.com/"]) is None
+
+    def test_server_host_normalization(self, tmp_path: Path) -> None:
+        from sandboxctl.config import gitlab_server_host
+
+        assert gitlab_server_host("gitlab.com") == "gitlab.com"
+        assert gitlab_server_host("https://gitlab.example.com/") == "gitlab.example.com"
+        assert gitlab_server_host("http://gitlab.example.com:8443/some/path") == "gitlab.example.com:8443"
+
+    def test_config_template_documents_project_encoding(self, tmp_path: Path) -> None:
+        """The config.toml template must match gitlab_project_key's
+        ``/`` → ``%2F`` encoding, or users pre-populate unreadable services."""
+        from sandboxctl.config import CONFIG_TEMPLATE
+
+        assert "percent-encoded as `%2F`" in CONFIG_TEMPLATE
+        assert "slashes\n# replaced by hyphens" not in CONFIG_TEMPLATE

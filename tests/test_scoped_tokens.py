@@ -88,6 +88,20 @@ class TestGitLabTokenManager:
         mgr = GitLabTokenManager(server="https://gitlab.internal.example.com", token="glpat-test")
         assert mgr.server == "https://gitlab.internal.example.com"
 
+    def test_bare_hostname_normalized_to_https(self) -> None:
+        mgr = GitLabTokenManager(server="gitlab.example.com", token="glpat-test")
+        assert mgr.server == "https://gitlab.example.com"
+
+    def test_plaintext_http_server_fails_closed(self) -> None:
+        """An http:// server must not silently send tokens unencrypted."""
+        from sandboxctl.http_utils import GitLabAPIError
+
+        mgr = GitLabTokenManager(server="http://gitlab.example.com", token="glpat-test")
+        assert mgr.server == "http://gitlab.example.com"  # preserved, not mangled
+        with pytest.raises(GitLabAPIError) as exc_info:
+            mgr._api("/user")
+        assert "plaintext http://" in str(exc_info.value)
+
 
 class TestResolveTokenStrategy:
     """Tests for token resolution from profile repos."""

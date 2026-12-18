@@ -17,6 +17,7 @@ from sandboxctl.config import (
     ensure_config_dir,
     find_vscode_bin,
     gitlab_project_key,
+    gitlab_server_key_collision,
     resolved_custom_providers,
 )
 from sandboxctl.credentials import (
@@ -272,6 +273,22 @@ def _setup_gitlab_pats(config: SandboxctlConfig) -> dict[str, str | None]:
         typer.echo("  No GitLab servers found in profiles.")
         return {}
 
+    # ``gitlab.com`` and ``gitlab-com`` collapse onto one keychain service and
+    # one staged env var — refuse to provision so one instance's read PAT can
+    # never be staged for the other (fail closed instead of crossing
+    # credentials between instances).
+    collision = gitlab_server_key_collision(server_projects)
+    if collision is not None:
+        first, second, key = collision
+        typer.echo(
+            f"  GitLab servers {first!r} and {second!r} both map to service key {key!r} "
+            "(dots and hyphens are not distinguished) — refusing to provision GitLab "
+            "credentials to avoid crossing credentials between instances. Use distinct, "
+            "non-colliding hostnames.",
+            err=True,
+        )
+        return {}
+
     account = os.environ.get("USER", "sandboxctl")
     tokens: dict[str, str | None] = {}
 
@@ -296,19 +313,27 @@ def _setup_gitlab_pats(config: SandboxctlConfig) -> dict[str, str | None]:
 
 
 def _gitlab_server_projects(config: SandboxctlConfig) -> dict[str, list[str]]:
-    """Map each GitLab server named in profiles to its ``[repos]`` projects."""
+    """Map each GitLab server named in profiles to its ``[repos]`` projects.
+
+    Mirrors doctor's ``GitLabPATCheck`` discovery contract: a server is any
+    ``credentials.gitlab_servers`` entry plus any ``[repos]`` key containing
+    "gitlab", and its projects are looked up directly under the server's
+    own ``[repos]`` key — a server like ``git.corp`` declared via
+    ``credentials.gitlab_servers`` must discover its projects even though
+    its name does not contain "gitlab".
+    """
     servers: dict[str, set[str]] = {}
     for profile_name in list_profiles(config):
         try:
             prof = load_profile(profile_name, config)
         except Exception:  # noqa: BLE001, S112
             continue
-        for server in prof.credentials.gitlab_servers:
-            servers.setdefault(server, set())
-        for server, projects in prof.repos.items():
-            if "gitlab" not in server.lower():
-                continue
-            servers.setdefault(server, set()).update(projects)
+        declared = set(prof.credentials.gitlab_servers)
+        for repos_key in prof.repos:
+            if "gitlab" in repos_key.lower():
+                declared.add(repos_key)
+        for server in declared:
+            servers.setdefault(server, set()).update(prof.repos.get(server, []))
     return {server: sorted(projects) for server, projects in servers.items()}
 
 
@@ -325,7 +350,10 @@ def _prompt_expiry(config: SandboxctlConfig, service: str) -> None:
 
     GitLab PATs get their expiry chosen at creation time, so the operator
     enters the actual date — not a lifetime counted from today, which would
-    drift past the token's real expiry. Unparseable input re-prompts.
+    drift past the token's real expiry. Unparseable input re-prompts; a
+    past date is recorded with a warning (doctor will report it as expired
+    and setup will rotate the token), since the operator may be transcribing
+    an existing token whose expiry has genuinely passed.
     """
     default = (date.today() + timedelta(days=GITLAB_PROJECT_TOKEN_LIFETIME_DAYS)).isoformat()
     while True:
@@ -338,6 +366,11 @@ def _prompt_expiry(config: SandboxctlConfig, service: str) -> None:
             break
         except ValueError:
             typer.echo(f"  '{raw}' is not a valid date — please use the YYYY-MM-DD format.")
+    if expires_at < date.today():
+        typer.echo(
+            f"  Warning: {expires_at.isoformat()} is in the past — recorded anyway; "
+            "doctor will report the credential as expired and setup will rotate it."
+        )
     if record_credential_expiry(config.config_dir, service, expires_at):
         typer.echo(f"  Expiry recorded: {expires_at.isoformat()}")
     else:
@@ -363,8 +396,10 @@ def _setup_gitlab_read_pat(config: SandboxctlConfig, server: str, account: str) 
         purpose="read access and your identity everywhere; staged into sandboxes as GITLAB_TOKEN",
     )
     typer.echo(
-        "  Note: validation cannot detect an over-scoped token — create the PAT "
-        "with only the read_api/read_repository scopes, never an account-wide api token."
+        "  Note: validation rejects tokens carrying write scopes (api, write_api, "
+        "write_repository) where the instance exposes token introspection; create "
+        "the PAT with only the read_api/read_repository scopes, never an account-wide "
+        "api token."
     )
     token = typer.prompt("  Paste read PAT (or Enter to skip)", hide_input=True, default="")
     if not token:

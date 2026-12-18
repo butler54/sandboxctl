@@ -24,6 +24,22 @@ def _default_config_dir() -> Path:
     return Path.home() / ".config" / "sandboxctl"
 
 
+def gitlab_server_host(server: str) -> str:
+    """Reduce a GitLab server reference to a bare host (``gitlab.com:8443``).
+
+    Accepts a bare hostname (``gitlab.com``) or a URL
+    (``https://gitlab.com/``) and returns the host with any scheme prefix and
+    path stripped. Unlike :func:`gitlab_server_key` the dots are preserved, so
+    the result can be embedded in URLs and git ``credential.<url>`` keys.
+    """
+    host = server.strip()
+    for scheme in ("https://", "http://"):
+        if host.startswith(scheme):
+            host = host[len(scheme) :]
+            break
+    return host.split("/", 1)[0].strip(".")
+
+
 def gitlab_server_key(server: str) -> str:
     """Normalize a GitLab server reference to a keychain/service key.
 
@@ -31,14 +47,39 @@ def gitlab_server_key(server: str) -> str:
     (``https://gitlab.com/``) and returns the hostname with dots replaced by
     hyphens (``gitlab-com``), matching the documented legacy service-name
     convention (``sandboxctl-gitlab-gitlab-com``).
+
+    The mapping is not injective (``gitlab.com`` and ``gitlab-com`` collapse
+    onto the same key), so configurations with colliding servers must be
+    rejected — see :func:`gitlab_server_key_collision`.
     """
-    host = server.strip()
-    for scheme in ("https://", "http://"):
-        if host.startswith(scheme):
-            host = host[len(scheme) :]
-            break
-    host = host.split("/", 1)[0].strip(".")
-    return host.replace(".", "-")
+    return gitlab_server_host(server).replace(".", "-")
+
+
+def gitlab_server_key_collision(servers: Iterable[str]) -> tuple[str, str, str] | None:
+    """Detect distinct GitLab servers that would collapse onto one key.
+
+    ``gitlab_server_key`` maps both ``.`` and ``-`` to ``-``, so the distinct
+    hosts ``gitlab.com`` and ``gitlab-com`` normalize to the same keychain
+    service *and* the same staged ``GITLAB_TOKEN_*`` env var — one instance's
+    read PAT would be echoed by the other host's credential helper. Returns
+    ``(first_server, second_server, shared_key)`` for the first colliding
+    pair, or ``None`` when all servers stay distinct. Callers reject the
+    configuration instead of crossing credentials between instances.
+    """
+    seen: dict[str, str] = {}
+    hosts: set[str] = set()
+    for server in sorted(set(servers)):
+        host = gitlab_server_host(server)
+        if host in hosts:
+            # Same server in two spellings (bare vs URL form) — not a
+            # collision, it genuinely is one instance.
+            continue
+        key = gitlab_server_key(server)
+        if key in seen:
+            return seen[key], server, key
+        seen[key] = server
+        hosts.add(host)
+    return None
 
 
 def gitlab_project_key(project: str) -> str:
@@ -137,6 +178,15 @@ class KeychainConfig(_SubConfig):
             ("gitlab_bootstrap_service", self.gitlab_bootstrap_service, {"server"}),
             ("gitlab_project_service", self.gitlab_project_service, {"server", "project"}),
         ):
+            if "{{" in pattern or "}}" in pattern:
+                # Escaped braces slip past the ``{\w+}`` scan below but render
+                # literally at format() time, collapsing every server onto one
+                # keychain service — reject them so the gate stays fail-closed.
+                msg = (
+                    f"keychain.{field_name} must not contain escaped braces "
+                    f"('{{' or '}}') — use single braces around placeholders: {pattern!r}"
+                )
+                raise ValueError(msg)
             found = set(re.findall(r"\{(\w+)\}", pattern))
             missing = required - found
             if missing:
@@ -983,8 +1033,8 @@ CONFIG_TEMPLATE = """\
 # github_service = "sandboxctl-github-token"
 # gitlab_service = "sandboxctl-gitlab-token"
 # Scoped GitLab credentials (#392). {server} is the GitLab hostname with
-# dots replaced by hyphens; {project} is the project path with slashes
-# replaced by hyphens.
+# dots replaced by hyphens; {project} is the project path with `/`
+# percent-encoded as `%2F` (e.g. group%2Fsub%2Fproject).
 # gitlab_read_service = "sandboxctl-gitlab-read-{server}"
 # gitlab_bootstrap_service = "sandboxctl-gitlab-bootstrap-{server}"
 # gitlab_project_service = "sandboxctl-gitlab-project-{server}-{project}"

@@ -132,19 +132,72 @@ class TestGitlabRequest:
         assert json.loads(req.data.decode()) == {"name": "n"}
         assert req.get_method() == "POST"
 
+    def test_optional_parameters_are_keyword_only(self) -> None:
+        """method/data/timeout must be passed by keyword — positional calls
+        would silently swap the method and data arguments."""
+        with pytest.raises(TypeError):
+            gitlab_request("gitlab.test", "/user", "glpat-x", "POST")
+
+    def test_plaintext_http_server_refused(self) -> None:
+        """A token must never travel over plaintext http://."""
+        with pytest.raises(GitLabAPIError) as exc_info:
+            gitlab_request("http://gitlab.test", "/user", "glpat-x")
+        assert "plaintext http://" in str(exc_info.value)
+        assert "https" in str(exc_info.value)
+
 
 class TestValidateGitlabReadPat:
     def test_valid_with_capability_probe(self) -> None:
         responses = [
             _gitlab_response({"id": 1, "username": "tester"}),
             _gitlab_response([{"id": 3}]),
+            _gitlab_response({"id": 2, "scopes": ["read_api", "read_repository"]}),
         ]
         with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=responses) as mock_open:
             status = validate_gitlab_read_pat("gitlab.test", "glpat-read")
         assert status.ok is True
         assert status.login == "tester"
-        assert mock_open.call_count == 2
+        assert mock_open.call_count == 3
         assert "membership=true" in mock_open.call_args_list[1].args[0].full_url
+        assert "/personal_access_tokens/self" in mock_open.call_args_list[2].args[0].full_url
+
+    def test_over_scoped_token_rejected_via_introspection(self) -> None:
+        """An account-wide api PAT must never pass as the read PAT (#392)."""
+        responses = [
+            _gitlab_response({"id": 1, "username": "tester"}),
+            _gitlab_response([{"id": 3}]),
+            _gitlab_response({"id": 2, "scopes": ["api", "read_api"]}),
+        ]
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=responses):
+            status = validate_gitlab_read_pat("gitlab.test", "glpat-wide")
+        assert status.ok is False
+        assert status.login == "tester"
+        assert "over-scoped" in status.message
+        assert "api" in status.message
+
+    def test_write_api_scope_rejected_via_introspection(self) -> None:
+        responses = [
+            _gitlab_response({"id": 1, "username": "tester"}),
+            _gitlab_response([{"id": 3}]),
+            _gitlab_response({"id": 2, "scopes": ["read_api", "write_repository"]}),
+        ]
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=responses):
+            status = validate_gitlab_read_pat("gitlab.test", "glpat-write")
+        assert status.ok is False
+        assert "write_repository" in status.message
+
+    def test_introspection_unavailable_still_validates(self) -> None:
+        """Instances without /personal_access_tokens/self fall back to the
+        probe-only validation (documented limitation, not a failure)."""
+        responses = [
+            _gitlab_response({"id": 1, "username": "tester"}),
+            _gitlab_response([{"id": 3}]),
+            _gitlab_http_error(404, "Not Found"),
+        ]
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=responses) as mock_open:
+            status = validate_gitlab_read_pat("gitlab.test", "glpat-read")
+        assert status.ok is True
+        assert mock_open.call_count == 3
 
     def test_probe_failure_reports_clearly(self) -> None:
         responses = [
@@ -191,11 +244,58 @@ class TestValidateGitlabProjectToken:
     def test_valid(self) -> None:
         with patch(
             "sandboxctl.http_utils.urllib.request.urlopen",
-            return_value=_gitlab_response({"id": 5, "path": "group/proj"}),
+            side_effect=[
+                _gitlab_response({"id": 5, "path": "group/proj"}),
+                _gitlab_response({"id": 55, "username": "project_5_bot7"}),
+            ],
         ) as mock_open:
             status = validate_gitlab_project_token("gitlab.test", "gpat-x", "group/sub/proj")
         assert status.ok is True
-        assert "group%2Fsub%2Fproj" in mock_open.call_args.args[0].full_url
+        assert "group%2Fsub%2Fproj" in mock_open.call_args_list[0].args[0].full_url
+
+    def test_project_bot_identity_verified(self) -> None:
+        """A token authenticating as the project's bot user is accepted."""
+        responses = [
+            _gitlab_response({"id": 5, "path": "group/proj"}),
+            _gitlab_response({"id": 55, "username": "project_5_bot42"}),
+        ]
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=responses) as mock_open:
+            status = validate_gitlab_project_token("gitlab.test", "gpat-x", "group/proj")
+        assert status.ok is True
+        assert "/api/v4/user" in mock_open.call_args_list[1].args[0].full_url
+
+    def test_human_user_token_rejected(self) -> None:
+        """A personal PAT with read access must not occupy the project slot."""
+        responses = [
+            _gitlab_response({"id": 5, "path": "group/proj"}),
+            _gitlab_response({"id": 1, "username": "alice"}),
+        ]
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=responses):
+            status = validate_gitlab_project_token("gitlab.test", "glpat-human", "group/proj")
+        assert status.ok is False
+        assert "alice" in status.message
+        assert "project access token" in status.message
+
+    def test_other_projects_bot_rejected(self) -> None:
+        """A bot user of a *different* project is not this project's token."""
+        responses = [
+            _gitlab_response({"id": 5, "path": "group/proj"}),
+            _gitlab_response({"id": 2, "username": "project_999_bot1"}),
+        ]
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=responses):
+            status = validate_gitlab_project_token("gitlab.test", "gpat-other", "group/proj")
+        assert status.ok is False
+        assert "project_999_bot1" in status.message
+
+    def test_user_endpoint_unavailable_falls_back_to_read_probe(self) -> None:
+        """When /user cannot be consulted, the read-access probe still holds."""
+        responses = [
+            _gitlab_response({"id": 5, "path": "group/proj"}),
+            _gitlab_http_error(403, "insufficient_scope"),
+        ]
+        with patch("sandboxctl.http_utils.urllib.request.urlopen", side_effect=responses):
+            status = validate_gitlab_project_token("gitlab.test", "gpat-x", "group/proj")
+        assert status.ok is True
 
     def test_invalid(self) -> None:
         with patch(

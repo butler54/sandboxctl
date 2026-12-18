@@ -101,7 +101,11 @@ class GitLabTokenManager:
     """
 
     def __init__(self, server: str = "https://gitlab.com", token: str = "", bootstrap_token: str = "") -> None:
-        if not server.startswith("https://"):
+        # Bare hostnames get the https:// default; an explicit http:// is
+        # preserved verbatim (not mangled into "https://http://…") so the
+        # token-bearing calls fail closed in gitlab_request with the
+        # plaintext-HTTP error instead of a confusing transport failure.
+        if not server.startswith(("https://", "http://")):
             server = f"https://{server}"
         self.server = server.rstrip("/")
         self.token = token

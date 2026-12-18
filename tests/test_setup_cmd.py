@@ -127,6 +127,27 @@ class TestGitlabServerProjects:
             "gitlab.second.com": [],
         }
 
+    def test_discovers_projects_for_servers_without_gitlab_substring(self) -> None:
+        """A server declared via credentials.gitlab_servers discovers its
+        [repos] projects even when its name does not contain "gitlab"
+        (matching doctor's _discover_projects contract)."""
+        import tempfile
+        from unittest.mock import patch
+
+        from sandboxctl.setup_cmd import _gitlab_server_projects
+
+        profile = MagicMock()
+        profile.repos = {"git.corp": ["group/proj"], "github": ["owner/repo"]}
+        profile.credentials.gitlab_servers = ["git.corp", "source.internal"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = _gitlab_setup_config(tmpdir)
+            with (
+                patch("sandboxctl.setup_cmd.list_profiles", return_value=["dev"]),
+                patch("sandboxctl.setup_cmd.load_profile", return_value=profile),
+            ):
+                result = _gitlab_server_projects(config)
+        assert result == {"git.corp": ["group/proj"], "source.internal": []}
+
     def test_no_servers(self) -> None:
         import tempfile
         from unittest.mock import patch
@@ -338,6 +359,166 @@ class TestSetupGitlabPats:
             mock_upsert.assert_not_called()
             for call in mock_store.call_args_list:
                 assert "bootstrap" not in call.args[0]
+
+    def test_rotation_on_unreadable_expiry_re_records(self) -> None:
+        """A corrupt (non-ISO) recorded expiry must trigger rotation so the
+        metadata is re-recorded — a regression that rotated on every run or
+        never would go unnoticed without this."""
+        import json
+        import tempfile
+        from datetime import date, timedelta
+        from unittest.mock import patch
+
+        from sandboxctl.http_utils import GitLabTokenStatus
+        from sandboxctl.setup_cmd import _setup_gitlab_pats
+
+        profile = _profile_with_gitlab("gitlab.example.com", "group/project")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = _gitlab_setup_config(tmpdir)
+            # Corrupt expiry for a stored, still-valid token → must rotate.
+            from sandboxctl.credentials import record_credential_expiry
+
+            record_credential_expiry(
+                config.config_dir,
+                "sandboxctl-gitlab-project-gitlab-example-com-group%2Fproject",
+                "someday",
+            )
+            stored = {
+                "sandboxctl-gitlab-read-gitlab-example-com": "glpat-read",
+                "sandboxctl-gitlab-bootstrap-gitlab-example-com": "glpat-boot",
+                "sandboxctl-gitlab-project-gitlab-example-com-group%2Fproject": "gpat-valid",
+            }
+            minted_expiry = (date.today() + timedelta(days=90)).isoformat()
+
+            def fake_get(service: str, account: str) -> str | None:
+                return stored.get(service)
+
+            def fake_store(service: str, account: str, secret: str) -> None:
+                stored[service] = secret
+
+            manager = MagicMock()
+            manager.validate_project_token.return_value = GitLabTokenStatus(ok=True)
+            manager.mint_project_token.return_value = {"id": 7, "token": "gpat-new", "expires_at": minted_expiry}
+            manager.cleanup_owned_tokens.return_value = []
+
+            with (
+                patch("sandboxctl.setup_cmd.list_profiles", return_value=["dev"]),
+                patch("sandboxctl.setup_cmd.load_profile", return_value=profile),
+                patch("sandboxctl.setup_cmd.get_credential", side_effect=fake_get),
+                patch("sandboxctl.setup_cmd.store_credential", side_effect=fake_store),
+                patch("sandboxctl.setup_cmd.typer.prompt"),
+                patch("sandboxctl.setup_cmd.typer.echo"),
+                patch("sandboxctl.setup_cmd.GitLabTokenManager", return_value=manager),
+                patch(
+                    "sandboxctl.http_utils.validate_gitlab_read_pat",
+                    return_value=GitLabTokenStatus(ok=True, login="tester"),
+                ),
+                patch(
+                    "sandboxctl.http_utils.validate_gitlab_bootstrap_pat",
+                    return_value=GitLabTokenStatus(ok=True, login="tester"),
+                ),
+            ):
+                _setup_gitlab_pats(config)
+
+            # Rotation was triggered: the still-valid token was replaced and
+            # its (previously unreadable) expiry re-recorded.
+            manager.mint_project_token.assert_called_once_with("group/project", name="sandboxctl-group%2Fproject")
+            assert stored["sandboxctl-gitlab-project-gitlab-example-com-group%2Fproject"] == "gpat-new"
+            meta = json.loads((config.config_dir / "credentials-meta.json").read_text())
+            assert meta["sandboxctl-gitlab-project-gitlab-example-com-group%2Fproject"] == minted_expiry
+
+    def test_valid_project_token_without_recorded_expiry_is_not_rotated(self) -> None:
+        """A missing (unknown) expiry must not churn tokens on every run."""
+        import tempfile
+        from unittest.mock import patch
+
+        from sandboxctl.http_utils import GitLabTokenStatus
+        from sandboxctl.setup_cmd import _setup_gitlab_pats
+
+        profile = _profile_with_gitlab("gitlab.example.com", "group/project")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = _gitlab_setup_config(tmpdir)
+            stored = {
+                "sandboxctl-gitlab-read-gitlab-example-com": "glpat-read",
+                "sandboxctl-gitlab-bootstrap-gitlab-example-com": "glpat-boot",
+                "sandboxctl-gitlab-project-gitlab-example-com-group%2Fproject": "gpat-valid",
+            }
+
+            def fake_get(service: str, account: str) -> str | None:
+                return stored.get(service)
+
+            manager = MagicMock()
+            manager.validate_project_token.return_value = GitLabTokenStatus(ok=True)
+
+            with (
+                patch("sandboxctl.setup_cmd.list_profiles", return_value=["dev"]),
+                patch("sandboxctl.setup_cmd.load_profile", return_value=profile),
+                patch("sandboxctl.setup_cmd.get_credential", side_effect=fake_get),
+                patch("sandboxctl.setup_cmd.typer.echo"),
+                patch("sandboxctl.setup_cmd.GitLabTokenManager", return_value=manager),
+                patch(
+                    "sandboxctl.http_utils.validate_gitlab_read_pat",
+                    return_value=GitLabTokenStatus(ok=True, login="tester"),
+                ),
+                patch(
+                    "sandboxctl.http_utils.validate_gitlab_bootstrap_pat",
+                    return_value=GitLabTokenStatus(ok=True, login="tester"),
+                ),
+            ):
+                _setup_gitlab_pats(config)
+
+            manager.mint_project_token.assert_not_called()
+
+    def test_colliding_server_names_refuse_provisioning(self) -> None:
+        """gitlab.com and gitlab-com collapse onto one service — refuse
+        instead of crossing credentials between instances."""
+        import tempfile
+        from unittest.mock import patch
+
+        from sandboxctl.setup_cmd import _setup_gitlab_pats
+
+        profile = MagicMock()
+        profile.repos = {"gitlab.com": ["group/a"], "gitlab-com": ["group/b"]}
+        profile.credentials.gitlab_servers = []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = _gitlab_setup_config(tmpdir)
+            with (
+                patch("sandboxctl.setup_cmd.list_profiles", return_value=["dev"]),
+                patch("sandboxctl.setup_cmd.load_profile", return_value=profile),
+                patch("sandboxctl.setup_cmd.get_credential") as mock_get,
+                patch("sandboxctl.setup_cmd.store_credential") as mock_store,
+                patch("sandboxctl.setup_cmd.typer.echo") as mock_echo,
+                patch("sandboxctl.setup_cmd.typer.prompt") as mock_prompt,
+            ):
+                result = _setup_gitlab_pats(config)
+            assert result == {}
+            mock_get.assert_not_called()
+            mock_store.assert_not_called()
+            mock_prompt.assert_not_called()
+            echoed = " ".join(str(call.args[0]) for call in mock_echo.call_args_list)
+            assert "map to service key" in echoed
+
+    def test_prompt_expiry_warns_on_past_date(self) -> None:
+        """A past expiry is recorded but the operator is warned that doctor
+        will report it as expired (typo guard, 2007-01-01 etc.)."""
+        import tempfile
+        from unittest.mock import patch
+
+        from sandboxctl.credentials import load_credentials_meta
+        from sandboxctl.setup_cmd import _prompt_expiry
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = _gitlab_setup_config(tmpdir)
+            with (
+                patch("sandboxctl.setup_cmd.typer.prompt", return_value="2007-01-01"),
+                patch("sandboxctl.setup_cmd.typer.echo") as mock_echo,
+            ):
+                _prompt_expiry(config, "sandboxctl-gitlab-read-gitlab-example-com")
+            echoed = " ".join(str(call.args[0]) for call in mock_echo.call_args_list)
+            assert "in the past" in echoed
+            assert "recorded anyway" in echoed
+            meta = load_credentials_meta(config.config_dir)
+            assert meta["sandboxctl-gitlab-read-gitlab-example-com"] == "2007-01-01"
 
     def test_rotation_via_bootstrap_mints_and_records_expiry(self) -> None:
         import json

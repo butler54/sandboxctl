@@ -20,7 +20,13 @@ if TYPE_CHECKING:
     from sandboxctl.herdr import AgentListEntry, HerdrClient
 
 from sandboxctl import openshell as osh
-from sandboxctl.config import SandboxctlConfig, resolved_custom_providers
+from sandboxctl.config import (
+    SandboxctlConfig,
+    gitlab_server_host,
+    gitlab_server_key,
+    gitlab_server_key_collision,
+    resolved_custom_providers,
+)
 from sandboxctl.credentials import (
     ExportRemovalStatus,
     get_credential,
@@ -244,6 +250,19 @@ class GitLabPATCheck(CredentialCheck):
         account = os.environ.get("USER", "")
         legacy_token = get_credential(config.keychain_gitlab, account)
         servers = self._discover_servers(config, profile)
+        collision = gitlab_server_key_collision(servers)
+        if collision is not None:
+            first, second, key = collision
+            return CheckResult(
+                passed=False,
+                name=self.check_name,
+                details=(
+                    f"GitLab servers {first!r} and {second!r} both map to service key "
+                    f"{key!r} (dots and hyphens are not distinguished) — refusing to "
+                    "cross credentials between instances"
+                ),
+                fix_hint="Use distinct, non-colliding GitLab hostnames in profiles",
+            )
         if not servers:
             if legacy_token:
                 return CheckResult(
@@ -281,8 +300,8 @@ class GitLabPATCheck(CredentialCheck):
                 if validate_gitlab_token(server, legacy_token):
                     notes.append(
                         f"{server}: legacy token valid — migrate to a scoped read PAT "
-                        "(docs/configuration/credentials.md); note: validation cannot detect "
-                        "an over-scoped account-wide token"
+                        "(docs/configuration/credentials.md); note: an account-wide "
+                        "token is inherently over-scoped"
                     )
                 else:
                     failures.append(f"{server}: token invalid or expired")
@@ -354,11 +373,22 @@ class GitLabPATCheck(CredentialCheck):
         )
 
     def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
-        from sandboxctl.config import gitlab_server_key
         from sandboxctl.http_utils import validate_gitlab_read_pat, validate_gitlab_token
 
         account = os.environ.get("USER", "")
         servers = self._discover_servers(config, profile)
+        collision = gitlab_server_key_collision(servers)
+        if collision is not None:
+            first, second, key = collision
+            return FixResult(
+                success=False,
+                name=self.check_name,
+                details=(
+                    f"GitLab servers {first!r} and {second!r} both map to service key "
+                    f"{key!r} — refusing to stage credentials to avoid crossing "
+                    "credentials between instances"
+                ),
+            )
         if not servers:
             # No servers declared: stage the legacy token (when present) as
             # the single shared GITLAB_TOKEN.
@@ -397,14 +427,21 @@ class GitLabPATCheck(CredentialCheck):
             if not token:
                 failures.append(f"{server}: no valid GitLab credential to stage")
                 continue
+            # Normalize the server to a bare host: URL-form references
+            # (``https://gitlab.example.com``) must produce a git config key
+            # that matches real URLs, and the env-var suffix must satisfy the
+            # ``[A-Za-z_][A-Za-z0-9_]*`` pattern whatever the server contains
+            # (a port like ``:8443`` would otherwise abort staging with a
+            # cryptic "Invalid environment variable name").
+            host = gitlab_server_host(server)
             var = (
                 "GITLAB_TOKEN"
                 if single_server
-                else f"GITLAB_TOKEN_{gitlab_server_key(server).upper().replace('-', '_')}"
+                else "GITLAB_TOKEN_" + re.sub(r"[^A-Za-z0-9_]", "_", gitlab_server_key(host).upper())
             )
             upsert_bashrc_export(sandbox_name, var, token)
             script = (
-                f"git config --global credential.https://{server}.helper "
+                f"git config --global credential.https://{host}.helper "
                 f'\'!f() {{ echo "username=oauth2"; echo "password=${var}"; }}; f\''
             )
             # Fail on a non-zero exit: a bash syntax error must surface, not

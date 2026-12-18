@@ -106,7 +106,10 @@ class TestFineGrainedValidation:
         with patch("sandboxctl.scoped_tokens.github_api_get", side_effect=OSError("refused")):
             with pytest.raises(TokenValidationError) as excinfo:
                 mgr.validate_read_token(FINE_GRAINED)
-        assert "api.github.com" in str(excinfo.value)
+        # Position-anchored: the host is where the error message says it is,
+        # not merely somewhere inside it (CodeQL: incomplete URL substring
+        # sanitization).
+        assert str(excinfo.value).startswith("could not reach api.github.com")
 
 
 class TestValidateWriteToken:
@@ -189,6 +192,19 @@ class TestValidateWriteToken:
                 mgr.validate_write_token(FINE_GRAINED, ["owner/../user"])
         mock_get.assert_called_once()  # only the /user shape check; no /repos call
         assert "owner/../user" in str(excinfo.value)
+
+    def test_dot_segment_repo_name_is_rejected(self) -> None:
+        """Single-slash dot-segment names (../user, owner/..) match the
+        character class but must never reach the request path (#397 review)."""
+        mgr = GitHubTokenManager()
+        with patch("sandboxctl.scoped_tokens.github_api_get", return_value=self_user()) as mock_get:
+            with pytest.raises(TokenValidationError) as excinfo:
+                mgr.validate_write_token(FINE_GRAINED, ["../user", "owner/..", "./repo"])
+        mock_get.assert_called_once()  # only the /user shape check; no /repos call
+        message = str(excinfo.value)
+        assert "invalid repository name" in message
+        assert "dot-only" in message
+        assert "'../user'" in message
 
 
 def self_user() -> GitHubApiResult:

@@ -23,8 +23,12 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from sandboxctl.http_utils import GitHubApiResult, github_api_get
+
+if TYPE_CHECKING:
+    from sandboxctl.config import SandboxctlConfig
 
 #: Fine-grained PATs carry this token prefix; classic PATs do not.
 GITHUB_FINE_GRAINED_PREFIX = "github_pat_"
@@ -42,8 +46,22 @@ EXPIRY_WARNING_DAYS = 14
 #: GitHub repository identifiers are ``owner/name`` using only letters,
 #: digits, ``.``, ``_``, and ``-``. Anything else (path traversal, query
 #: strings, fragments) must never be interpolated into a request path that
-#: carries the Write PAT.
+#: carries the Write PAT. Dot-only segments (``.``, ``..``) match the
+#: character class, so :func:`_valid_repo_name` rejects them separately —
+#: dot-segment path traversal must never reach the request path either.
 _REPO_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def _valid_repo_name(repo: str) -> bool:
+    """Whether ``repo`` is a GitHub ``owner/name`` safe to interpolate.
+
+    The pattern rejects query strings, fragments, and multi-slash forms;
+    the segment check additionally rejects ``.``/``..`` segments, which the
+    character class alone would admit (e.g. ``../user``).
+    """
+    if not _REPO_NAME_PATTERN.match(repo):
+        return False
+    return all(segment not in (".", "..") for segment in repo.split("/"))
 
 
 class TokenValidationError(Exception):
@@ -132,10 +150,11 @@ class GitHubTokenManager:
         insufficient: list[str] = []
         inaccessible: list[str] = []
         for repo in repos:
-            if not _REPO_NAME_PATTERN.match(repo):
+            if not _valid_repo_name(repo):
                 msg = (
                     f"invalid repository name {repo!r} in the profile's [repos] — expected "
-                    "'owner/name' built from letters, digits, '.', '_', and '-'; fix the profile"
+                    "'owner/name' built from letters, digits, '.', '_', and '-' (dot-only "
+                    "segments are not allowed); fix the profile"
                 )
                 raise TokenValidationError(msg)
             result = self._get(token, f"/repos/{repo}")
@@ -238,7 +257,7 @@ class GitLabTokenManager:
 
 
 def collect_github_repos(
-    config: object,
+    config: SandboxctlConfig,
     *,
     merge_only: bool = False,
     unloadable: list[str] | None = None,
@@ -254,9 +273,12 @@ def collect_github_repos(
     load are excluded from the baseline; pass ``unloadable`` to receive
     their names so callers can surface the exclusion (doctor reports broken
     profiles via profile readiness separately) instead of silently
-    shrinking the coverage requirement. ``config`` is a
-    :class:`~sandboxctl.config.SandboxctlConfig`; the import is deferred to
-    keep this module free of a config/profile import cycle at load time.
+    shrinking the coverage requirement. Callers fail the Write PAT
+    coverage gate closed while any profile is unloadable (#397 review):
+    an unloadable profile could be merge-mode, so the gate must not pass
+    against the reduced baseline. The profile import is deferred inside
+    the function to keep this module free of a config/profile import
+    cycle at load time.
     """
     from sandboxctl.profile import list_profiles, load_profile
 

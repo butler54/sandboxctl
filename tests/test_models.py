@@ -19,7 +19,6 @@ from sandboxctl.models import (
 def test_github_credential_mode_parsing() -> None:
     """[credentials] github accepts booleans (back-compat) and modes (#391)."""
     assert CredentialConfig().github == "read"
-    assert CredentialConfig().github_mode == "read"
     assert CredentialConfig(github=True).github == "read"
     assert CredentialConfig(github=False).github == "off"
     assert CredentialConfig(github="read").github == "read"

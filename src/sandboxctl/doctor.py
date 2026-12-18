@@ -125,7 +125,10 @@ class GitHubPATCheck(CredentialCheck):
     user-declared expiry recorded at provision time warns below
     :data:`EXPIRY_WARNING_DAYS` days and errors once expired. A Write PAT
     that also grants push outside every profile's repos is reported as a
-    warning (excess coverage). A legacy account-wide classic PAT stored
+    warning (excess coverage). While any profile fails to load, the Write
+    PAT coverage check fails closed: an unloadable profile could be
+    merge-mode, so the gate must not pass against a reduced baseline.
+    A legacy account-wide classic PAT stored
     without a Read PAT produces a deprecation notice pointing at the docs.
     """
 
@@ -153,8 +156,10 @@ class GitHubPATCheck(CredentialCheck):
 
         Profiles that fail to load are excluded from the baseline; their
         names are appended to ``unloadable`` (when given) so the caller can
-        surface the exclusion — doctor reports broken profiles via profile
-        readiness separately, and the exclusion must not be silent.
+        surface the exclusion — and fail the Write PAT coverage gate closed
+        while any name is collected (#397 review) — doctor reports broken
+        profiles via profile readiness separately, and the exclusion must
+        not be silent.
         """
         if profile is not None:
             return [profile] if profile.credentials.github == "merge" else []
@@ -238,20 +243,31 @@ class GitHubPATCheck(CredentialCheck):
         # reported distinctly). A stored Write PAT that no profile in scope
         # requires is not validated: per the mode contract only "merge"
         # profiles need it, so an unused (possibly stale) credential must
-        # not fail a read-mode profile's readiness.
+        # not fail a read-mode profile's readiness. While any profile fails
+        # to load, the coverage gate fails closed: an unloadable profile
+        # could be merge-mode, so a broken profile must not loosen the gate.
         unloadable_profiles: list[str] = []
         merge_profiles = self._merge_profiles(config, profile, unloadable_profiles)
-        if unloadable_profiles:
-            warnings.append(
-                "profiles excluded from the Write PAT coverage baseline (failed to load; "
-                "see profile readiness): " + ", ".join(sorted(set(unloadable_profiles)))
-            )
         required_repos: set[str] = set()
         for merge_profile in merge_profiles:
             required_repos.update(self._profile_github_repos(merge_profile))
 
+        # The excess-coverage baseline collects its own unloadable names so
+        # per-profile runs (where _merge_profiles returns early) surface
+        # baseline exclusions too, instead of silently shrinking them.
+        baseline_unloadable: list[str] = []
         write_token = get_credential(config.keychain_github_write, account)
         if write_token and merge_profiles:
+            if unloadable_profiles:
+                return CheckResult(
+                    passed=False,
+                    name=self.check_name,
+                    details=(
+                        "Write PAT coverage could not be verified — profiles failed to load "
+                        "and may list required repos: " + ", ".join(sorted(set(unloadable_profiles)))
+                    ),
+                    fix_hint="Fix the broken profiles (see profile readiness), then re-run: sandboxctl doctor",
+                )
             try:
                 manager.validate_write_token(write_token, sorted(required_repos))
             except TokenValidationError as exc:
@@ -286,7 +302,8 @@ class GitHubPATCheck(CredentialCheck):
                 # transient API failure (rate limiting, pagination error).
                 warnings.append(f"could not audit Write PAT excess coverage: {exc}")
             if pushable is not None:
-                excess = sorted(pushable - set(collect_github_repos(config, unloadable=unloadable_profiles)))
+                all_profile_repos = collect_github_repos(config, unloadable=baseline_unloadable)
+                excess = sorted(pushable - set(all_profile_repos))
                 if excess:
                     warnings.append("Write PAT also grants push outside every profile's [repos]: " + ", ".join(excess))
             details += f"; Write PAT covers {len(required_repos)} required repo(s)"
@@ -298,6 +315,12 @@ class GitHubPATCheck(CredentialCheck):
                 fix_hint="Run: sandboxctl setup to provision the Write PAT",
             )
 
+        excluded_profiles = sorted(set(unloadable_profiles) | set(baseline_unloadable))
+        if excluded_profiles:
+            warnings.append(
+                "profiles excluded from the Write PAT coverage baseline (failed to load; "
+                "see profile readiness): " + ", ".join(excluded_profiles)
+            )
         if warnings:
             details += " — warning: " + "; ".join(warnings)
         return CheckResult(passed=True, name=self.check_name, details=details)
@@ -324,9 +347,26 @@ class GitHubPATCheck(CredentialCheck):
                 )
             token = read_token
         elif legacy_token:
-            from sandboxctl.http_utils import validate_github_token
+            from sandboxctl.http_utils import github_api_get
 
-            if not validate_github_token(legacy_token):
+            # Validate via the fail-closed REST helper so a transport failure
+            # is reported as a reachability problem, not a false "invalid or
+            # expired" (#397 review); both fix() paths share the idiom.
+            try:
+                result = github_api_get(legacy_token, "/user")
+            except OSError as exc:
+                return FixResult(
+                    success=False,
+                    name=self.check_name,
+                    details=(
+                        "Could not reach api.github.com to validate the stored legacy GitHub "
+                        f"token ({exc}) — check network connectivity and re-run: "
+                        "sandboxctl doctor --fix"
+                    ),
+                )
+            body = result.body if isinstance(result.body, dict) else {}
+            login = body.get("login")
+            if result.status != 200 or not isinstance(login, str) or not login:
                 return FixResult(
                     success=False,
                     name=self.check_name,

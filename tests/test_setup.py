@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 
 from sandboxctl.bundled_profiles import PROFILES
 from sandboxctl.cli import app
+from sandboxctl.http_utils import GitHubApiResult
 from sandboxctl.openshell import PROVIDER_IDENTITY_LABEL, ProviderPinnedError, SandboxError
 from sandboxctl.provider_adoption import trusted_digest
 from sandboxctl.provider_profiles import GITHUB_PROFILE
@@ -324,10 +325,87 @@ class TestSetupGithubPats:
             patch("sandboxctl.setup_cmd.get_credential", side_effect=fake_get),
             patch("sandboxctl.setup_cmd.store_credential"),
             patch("sandboxctl.setup_cmd.typer.prompt", return_value=""),
-            patch("sandboxctl.http_utils.validate_github_token", return_value="legacyuser"),
+            patch(
+                "sandboxctl.http_utils.github_api_get",
+                return_value=GitHubApiResult(status=200, headers={}, body={"login": "legacyuser"}),
+            ),
         ):
             token = _setup_github_pats(cfg)
         assert token == "ghp_legacy"
+
+    def test_legacy_token_reachability_failure_is_visible(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A transient network failure validating the legacy token must be
+        reported, not silently drop the provider credential push (#397)."""
+        cfg = self._config(tmp_path)
+
+        def fake_get(service: str, account: str) -> str | None:
+            return {"sandboxctl-github-token": "ghp_legacy"}.get(service)
+
+        with (
+            patch("sandboxctl.setup_cmd.get_credential", side_effect=fake_get),
+            patch("sandboxctl.setup_cmd.store_credential"),
+            patch("sandboxctl.setup_cmd.typer.prompt", return_value=""),
+            patch("sandboxctl.http_utils.github_api_get", side_effect=OSError("connection refused")),
+        ):
+            token = _setup_github_pats(cfg)
+        assert token is None
+        output = capsys.readouterr().out
+        assert "could not validate the legacy GitHub token (network:" in output
+        assert "provider credential was not pushed" in output
+
+    def test_invalid_legacy_token_is_reported_not_silent(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A rejected legacy token also says why the push did not happen."""
+        cfg = self._config(tmp_path)
+
+        def fake_get(service: str, account: str) -> str | None:
+            return {"sandboxctl-github-token": "ghp_stale"}.get(service)
+
+        with (
+            patch("sandboxctl.setup_cmd.get_credential", side_effect=fake_get),
+            patch("sandboxctl.setup_cmd.store_credential"),
+            patch("sandboxctl.setup_cmd.typer.prompt", return_value=""),
+            patch(
+                "sandboxctl.http_utils.github_api_get",
+                return_value=GitHubApiResult(status=401, headers={}, body={"message": "Bad credentials"}),
+            ),
+        ):
+            token = _setup_github_pats(cfg)
+        assert token is None
+        output = capsys.readouterr().out
+        assert "invalid or expired" in output
+        assert "provider credential was not pushed" in output
+
+    def test_broken_profile_defers_write_pat_provisioning(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """While a profile fails to load, the Write PAT coverage baseline is
+        incomplete, so the coverage check fails closed (#397 review)."""
+        cfg = self._config(tmp_path)
+
+        def fake_collect(config: object, *, merge_only: bool = False, unloadable: list[str] | None = None) -> list[str]:
+            if unloadable is not None:
+                unloadable.append("broken")
+            return ["owner/repo"]
+
+        with (
+            patch("sandboxctl.setup_cmd.get_credential", return_value=None),
+            patch("sandboxctl.setup_cmd.store_credential") as mock_store,
+            patch("sandboxctl.setup_cmd.collect_github_repos", side_effect=fake_collect),
+            patch("sandboxctl.setup_cmd.typer.prompt", return_value="") as mock_prompt,
+        ):
+            token = _setup_github_pats(cfg)
+        assert token is None
+        output = capsys.readouterr().out
+        assert "Write PAT provisioning skipped" in output
+        assert "broken" in output
+        assert "coverage baseline is incomplete" in output
+        # Only the Read PAT was prompted; nothing was stored.
+        assert mock_prompt.call_count == 1
+        mock_store.assert_not_called()
 
     def test_recipes_are_printed_with_permission_matrices(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

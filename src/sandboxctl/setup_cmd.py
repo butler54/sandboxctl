@@ -289,7 +289,9 @@ def _setup_github_pats(config: SandboxctlConfig) -> str | None:
     never stored), records the user-declared expiry, and returns the token to
     push into the provider credential: the Read PAT, falling back to a
     still-valid legacy classic PAT so existing setups keep working until
-    they migrate. Skipping is allowed — doctor guides later.
+    they migrate. Skipping is allowed — doctor guides later. While any
+    profile fails to load, Write PAT provisioning is deferred: the coverage
+    baseline is incomplete and the coverage check fails closed.
     """
     typer.echo("\n--- GitHub PATs ---")
 
@@ -297,14 +299,12 @@ def _setup_github_pats(config: SandboxctlConfig) -> str | None:
     manager = GitHubTokenManager()
     # The Write PAT coverage baseline is the union of the merge-mode
     # profiles' [repos] — the mode contract makes only those repos required
-    # coverage, matching doctor's per-mode validation.
+    # coverage, matching doctor's per-mode validation. A profile that fails
+    # to load could be merge-mode, so while any profile is unloadable the
+    # baseline is incomplete and the Write PAT coverage check fails closed
+    # (#397 review): provisioning is deferred until the profiles are fixed.
     unloadable: list[str] = []
     merge_repos = collect_github_repos(config, merge_only=True, unloadable=unloadable)
-    if unloadable:
-        typer.echo(
-            "  Note: profiles excluded from the Write PAT coverage baseline (failed to load): "
-            + ", ".join(sorted(set(unloadable)))
-        )
 
     # Read PAT (ambient credential).
     read_token = get_credential(config.keychain_github_read, account)
@@ -328,27 +328,38 @@ def _setup_github_pats(config: SandboxctlConfig) -> str | None:
             typer.echo(f"  Read PAT validated and stored (authenticated as {login}).")
             _prompt_credential_expiry(config, config.keychain_github_read)
 
-    # Write PAT (push + `gh pr merge` on explicit repos only).
-    write_token = get_credential(config.keychain_github_write, account)
-    if write_token:
-        try:
-            login = manager.validate_write_token(write_token, merge_repos)
-        except TokenValidationError as exc:
-            typer.echo(f"  Stored Write PAT is invalid or has insufficient coverage: {exc}")
-            write_token = None
-        else:
-            typer.echo(f"  Write PAT: authenticated as {login} (covers {len(merge_repos)} merge-mode profile repo(s))")
+    # Write PAT (push + `gh pr merge` on explicit repos only). While any
+    # profile fails to load, the required-coverage baseline is incomplete,
+    # so the coverage check fails closed: provisioning is deferred until
+    # the broken profiles are fixed (doctor re-validates on the next run).
+    if unloadable:
+        typer.echo(
+            "  ✗ Write PAT provisioning skipped — profiles failed to load, so the required "
+            "coverage baseline is incomplete; fix them and re-run setup: " + ", ".join(sorted(set(unloadable)))
+        )
+    else:
+        write_token = get_credential(config.keychain_github_write, account)
+        if write_token:
+            try:
+                login = manager.validate_write_token(write_token, merge_repos)
+            except TokenValidationError as exc:
+                typer.echo(f"  Stored Write PAT is invalid or has insufficient coverage: {exc}")
+                write_token = None
+            else:
+                typer.echo(
+                    f"  Write PAT: authenticated as {login} (covers {len(merge_repos)} merge-mode profile repo(s))"
+                )
 
-    if not write_token:
-        _print_write_pat_recipe(merge_repos)
-        entered = _prompt_github_pat("Write", lambda token: manager.validate_write_token(token, merge_repos))
-        if entered is None:
-            typer.echo("  Write PAT skipped — doctor will guide you later.")
-        else:
-            write_token, login = entered
-            store_credential(config.keychain_github_write, account, write_token)
-            typer.echo(f"  Write PAT validated and stored (authenticated as {login}).")
-            _prompt_credential_expiry(config, config.keychain_github_write)
+        if not write_token:
+            _print_write_pat_recipe(merge_repos)
+            entered = _prompt_github_pat("Write", lambda token: manager.validate_write_token(token, merge_repos))
+            if entered is None:
+                typer.echo("  Write PAT skipped — doctor will guide you later.")
+            else:
+                write_token, login = entered
+                store_credential(config.keychain_github_write, account, write_token)
+                typer.echo(f"  Write PAT validated and stored (authenticated as {login}).")
+                _prompt_credential_expiry(config, config.keychain_github_write)
 
     # Provider credential (#391): push the Read PAT. The legacy account-wide
     # classic PAT remains the fallback so existing setups keep working; the
@@ -357,15 +368,34 @@ def _setup_github_pats(config: SandboxctlConfig) -> str | None:
         return read_token
     legacy = get_credential(config.keychain_github, account)
     if legacy:
-        from sandboxctl.http_utils import validate_github_token
+        from sandboxctl.http_utils import github_api_get
 
-        if validate_github_token(legacy):
+        # Validate via the fail-closed REST helper so a transport failure is
+        # reported as a reachability problem instead of silently skipping
+        # the provider credential push (#397 review).
+        try:
+            result = github_api_get(legacy, "/user")
+        except OSError as exc:
             typer.echo(
-                "  Note: using the legacy account-wide GitHub token "
-                f"({config.keychain_github}) — it is deprecated; provision the Read PAT "
+                f"  ✗ could not validate the legacy GitHub token (network: {exc}) — the "
+                "provider credential was not pushed; check connectivity and re-run sandboxctl setup"
+            )
+            return None
+        body = result.body if isinstance(result.body, dict) else {}
+        login = body.get("login")
+        if result.status != 200 or not isinstance(login, str) or not login:
+            typer.echo(
+                "  The stored legacy GitHub token is invalid or expired — the provider "
+                "credential was not pushed; provision the Read PAT "
                 "(see docs/configuration/credentials.md)."
             )
-            return legacy
+            return None
+        typer.echo(
+            "  Note: using the legacy account-wide GitHub token "
+            f"({config.keychain_github}) — it is deprecated; provision the Read PAT "
+            "(see docs/configuration/credentials.md)."
+        )
+        return legacy
     return None
 
 

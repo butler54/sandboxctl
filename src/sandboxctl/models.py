@@ -117,11 +117,6 @@ class CredentialConfig(BaseModel):
         msg = f'credentials.github must be true (read), false (off), "read", or "merge", got {value!r}'
         raise ValueError(msg)
 
-    @property
-    def github_mode(self) -> str:
-        """The normalized GitHub credential mode: "off", "read", or "merge"."""
-        return self.github
-
 
 class Extensions(BaseModel):
     """VS Code extension declarations."""

@@ -91,6 +91,11 @@ class CredentialConfig(BaseModel):
     * ``"merge"`` — requires the Read PAT **and** the fine-grained Write PAT
       (``sandboxctl-github-write-pat``), whose coverage must include every
       repo in the profile's ``[repos]``.
+
+    .. note:: (#397 review) The field previously held a ``bool``; code
+       reading it programmatically must not use truthiness — the mode
+       string ``"off"`` is truthy. Use the :attr:`github_enabled`
+       property for the previous boolean semantics.
     """
 
     github: str = "read"
@@ -116,6 +121,17 @@ class CredentialConfig(BaseModel):
                 return mode
         msg = f'credentials.github must be true (read), false (off), "read", or "merge", got {value!r}'
         raise ValueError(msg)
+
+    @property
+    def github_enabled(self) -> bool:
+        """Whether GitHub credentials are enabled for this profile.
+
+        Compatibility accessor for the mode change (#397 review): ``github``
+        holds the mode string (``"read"``/``"merge"``/``"off"``), so legacy
+        truthiness checks (``if creds.github:``) would treat ``"off"`` as
+        enabled. Use this property for the previous boolean semantics.
+        """
+        return self.github != "off"
 
 
 class Extensions(BaseModel):

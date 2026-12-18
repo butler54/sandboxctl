@@ -9,18 +9,21 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from sandboxctl.http_utils import GitHubApiResult
-from sandboxctl.scoped_tokens import (
+from sandboxctl.credentials import (
     CREDENTIALS_META_FILENAME,
     EXPIRY_WARNING_DAYS,
+    credential_expiry_status,
+    load_credential_expiry,
+    record_credential_expiry,
+)
+from sandboxctl.http_utils import GitHubApiResult
+from sandboxctl.scoped_tokens import (
     GitHubTokenManager,
     GitLabTokenManager,
     ScopedToken,
     TokenValidationError,
     collect_github_repos,
-    credential_expiry_status,
-    load_credential_expiry,
-    record_credential_expiry,
+    resolve_token_strategy,
 )
 
 FINE_GRAINED = "github_pat_finegrained123"
@@ -206,6 +209,19 @@ class TestValidateWriteToken:
         assert "dot-only" in message
         assert "'../user'" in message
 
+    def test_repo_name_with_trailing_newline_is_rejected(self) -> None:
+        """A trailing newline passes the ``$`` anchor (which matches just
+        before one) but must never reach the request path: urllib would
+        silently strip it and validate a different repo (#397 review)."""
+        mgr = GitHubTokenManager()
+        with patch("sandboxctl.scoped_tokens.github_api_get", return_value=self_user()) as mock_get:
+            with pytest.raises(TokenValidationError) as excinfo:
+                mgr.validate_write_token(FINE_GRAINED, ["owner/name\n"])
+        mock_get.assert_called_once()  # only the /user shape check; no /repos call
+        message = str(excinfo.value)
+        assert "invalid repository name" in message
+        assert "owner/name" in message
+
 
 def self_user() -> GitHubApiResult:
     return _api_result(body={"login": "testuser"})
@@ -386,3 +402,26 @@ class TestGitLabValidateProjects:
         with patch("urllib.request.urlopen", side_effect=Exception("404")):
             invalid = mgr.validate_projects(["group/nonexistent"])
             assert invalid == ["group/nonexistent"]
+
+
+class TestDeprecatedAliases:
+    """Removed pre-PAT-pair names stay importable one release cycle (#397
+    review): they warn and raise an actionable error instead of breaking
+    downstream imports."""
+
+    def test_resolve_token_strategy_warns_and_raises(self) -> None:
+        with pytest.deprecated_call():
+            with pytest.raises(NotImplementedError, match="PAT pair"):
+                resolve_token_strategy({"github": ["owner/repo"]})
+
+    def test_validate_repos_warns_and_raises(self) -> None:
+        mgr = GitHubTokenManager()
+        with pytest.deprecated_call():
+            with pytest.raises(NotImplementedError, match="validate_write_token"):
+                mgr.validate_repos(["owner/repo"])
+
+    def test_get_authenticated_user_warns_and_raises(self) -> None:
+        mgr = GitHubTokenManager()
+        with pytest.deprecated_call():
+            with pytest.raises(NotImplementedError, match="validate_read_token"):
+                mgr.get_authenticated_user()

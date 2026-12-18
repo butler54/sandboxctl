@@ -32,6 +32,20 @@ def test_github_credential_mode_rejects_unknown_values() -> None:
         CredentialConfig(github="write")  # type: ignore[arg-type]
 
 
+def test_github_enabled_compatibility_accessor() -> None:
+    """github_enabled restores the pre-mode boolean semantics (#397 review):
+    the mode string "off" is truthy, so legacy truthiness checks on the
+    field itself would treat disabled profiles as enabled."""
+    assert CredentialConfig().github_enabled is True
+    assert CredentialConfig(github=True).github_enabled is True
+    assert CredentialConfig(github="read").github_enabled is True
+    assert CredentialConfig(github="merge").github_enabled is True
+    assert CredentialConfig(github=False).github_enabled is False
+    assert CredentialConfig(github="off").github_enabled is False
+    # The exact trap the accessor exists for:
+    assert bool(CredentialConfig(github="off").github) is True
+
+
 def test_profile_defaults() -> None:
     """Profile with only name uses sensible defaults."""
     p = Profile(name="test")

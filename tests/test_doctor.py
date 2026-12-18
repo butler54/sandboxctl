@@ -398,9 +398,10 @@ class TestGitHubPATCheck:
         # Only the merge-mode profile's repos are required coverage.
         assert mock_validate_write.call_args[0][1] == ["owner/merge-repo"]
 
-    def test_unloadable_profile_warned_in_coverage_baseline(self) -> None:
-        """A profile that fails to load is named, not silently excluded from
-        the Write PAT coverage baseline."""
+    def test_only_profile_broken_fails_closed_without_write_pat(self) -> None:
+        """Host-level run: the only (possibly merge-mode) profile is broken,
+        so the merge requirement cannot be determined — the check fails
+        closed instead of passing against an empty baseline (#397 review)."""
         cfg = _make_config()
         chk = GitHubPATCheck()
         with (
@@ -413,9 +414,68 @@ class TestGitHubPATCheck:
             patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
         ):
             result = chk.check(cfg)
-        assert result.passed is True
+        assert result.passed is False
+        assert "could not be verified" in result.details
         assert "broken" in result.details
-        assert "coverage baseline" in result.details
+        assert "profile readiness" in result.fix_hint
+
+    def test_only_profile_broken_fails_closed_with_stored_write_pat(self) -> None:
+        """A stored Write PAT must not pass unvalidated when the only
+        (possibly merge-mode) profile is broken (#397 review)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with (
+            patch("sandboxctl.doctor.list_profiles", return_value=["broken"]),
+            patch("sandboxctl.doctor.load_profile", side_effect=Exception("malformed TOML")),
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r", WRITE_SERVICE: "github_pat_w"}),
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_write_token") as mock_validate_write,
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="unknown"),
+        ):
+            result = chk.check(cfg)
+        assert result.passed is False
+        assert "could not be verified" in result.details
+        assert "broken" in result.details
+        # The gate is indeterminate: no partial-baseline validation is run.
+        mock_validate_write.assert_not_called()
+
+    def test_gate_failure_carries_accumulated_warnings(self) -> None:
+        """Warnings collected before the gate (e.g. the Read PAT expiry
+        window) are carried into the gate-failure result, not dropped
+        (#397 review)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        merge_profile = Profile(
+            name="mergep",
+            credentials=CredentialConfig(github="merge"),
+            repos={"github": ["owner/repo"]},
+        )
+
+        def _load(name: str, config: object) -> Profile:
+            if name == "broken":
+                raise Exception("malformed TOML")
+            return merge_profile
+
+        with (
+            patch("sandboxctl.doctor.list_profiles", return_value=["mergep", "broken"]),
+            patch("sandboxctl.doctor.load_profile", side_effect=_load),
+            patch(
+                "sandboxctl.doctor.get_credential",
+                side_effect=_credential_side_effect({READ_SERVICE: "github_pat_r", WRITE_SERVICE: "github_pat_w"}),
+            ),
+            patch("sandboxctl.scoped_tokens.GitHubTokenManager.validate_read_token", return_value="testuser"),
+            patch("sandboxctl.doctor.credential_expiry_status", return_value="warn"),
+        ):
+            result = chk.check(cfg)
+        assert result.passed is False
+        assert "could not be verified" in result.details
+        assert "broken" in result.details
+        # The Read PAT expiry warning survived the gate's early return.
+        assert "warning" in result.details
+        assert "expires" in result.details
 
     def test_write_pat_coverage_gate_fails_while_profiles_unloadable(self) -> None:
         """A broken profile could be merge-mode, so the Write PAT coverage

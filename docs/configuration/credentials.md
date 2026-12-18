@@ -147,6 +147,19 @@ Validation is fail-closed in both `setup` and `doctor`:
 > early skips create-time provider registration. It can be removed once the
 > create-time wiring follow-up reads the Read PAT instead.
 
+> **Breaking change — Python API (#397 review):** the exported Pydantic field
+> `CredentialConfig.github` now holds the credential mode
+> (`"read"` / `"merge"` / `"off"`) instead of a boolean. The legacy boolean
+> forms still parse from profile files (`true` → `"read"`, `false` →
+> `"off"`), but code reading the field programmatically must not use
+> truthiness — the mode string `"off"` is truthy. Use the new boolean
+> property `CredentialConfig.github_enabled` for the previous semantics.
+> The removed `sandboxctl.scoped_tokens` helpers (`resolve_token_strategy`,
+> `GitHubTokenManager.validate_repos`, `GitHubTokenManager.get_authenticated_user`)
+> remain importable for one release cycle as deprecated aliases that emit a
+> `DeprecationWarning` and raise `NotImplementedError` — migrate to
+> `validate_read_token(token)` / `validate_write_token(token, repos)`.
+
 ### GitLab Token
 
 Store a GitLab personal access token:

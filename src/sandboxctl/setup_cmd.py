@@ -13,7 +13,11 @@ import typer
 
 from sandboxctl import openshell as osh
 from sandboxctl.config import SandboxctlConfig, ensure_config_dir, find_vscode_bin, resolved_custom_providers
-from sandboxctl.credentials import get_credential, store_credential
+from sandboxctl.credentials import (
+    get_credential,
+    record_credential_expiry,
+    store_credential,
+)
 from sandboxctl.openshell import (
     PROVIDER_IDENTITY_LABEL,
     SandboxError,
@@ -42,7 +46,6 @@ from sandboxctl.scoped_tokens import (
     GitHubTokenManager,
     TokenValidationError,
     collect_github_repos,
-    record_credential_expiry,
 )
 
 if TYPE_CHECKING:

@@ -915,9 +915,9 @@ CONFIG_TEMPLATE = """\
 # ca_bundle = ""
 
 [keychain]
-# github_service = "sandboxctl-github-token"        # legacy account-wide classic PAT (deprecated, #391)
-# github_read_service = "sandboxctl-github-read-pat"  # fine-grained Read PAT (ambient GH_TOKEN)
-# github_write_service = "sandboxctl-github-write-pat" # fine-grained Write PAT (push on profile repos)
+# github_service = "sandboxctl-github-token"            # legacy account-wide classic PAT (deprecated, #391)
+# github_read_service = "sandboxctl-github-read-pat"    # fine-grained Read PAT (ambient GH_TOKEN)
+# github_write_service = "sandboxctl-github-write-pat"  # fine-grained Write PAT (push on profile repos)
 # gitlab_service = "sandboxctl-gitlab-token"
 
 [tls]

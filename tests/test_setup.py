@@ -310,7 +310,7 @@ class TestSetupGithubPats:
         stored_services = [call.args[0] for call in mock_store.call_args_list]
         assert stored_services == ["sandboxctl-github-read-pat", "sandboxctl-github-write-pat"]
         # Expiry metadata is recorded host-side next to the config.
-        from sandboxctl.scoped_tokens import CREDENTIALS_META_FILENAME, load_credential_expiry
+        from sandboxctl.credentials import CREDENTIALS_META_FILENAME, load_credential_expiry
 
         assert load_credential_expiry(tmp_path, "sandboxctl-github-read-pat").isoformat() == "2027-01-31"
         assert (tmp_path / CREDENTIALS_META_FILENAME).exists()

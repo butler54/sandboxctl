@@ -20,9 +20,8 @@ from __future__ import annotations
 import json
 import re
 import urllib.request
+import warnings
 from dataclasses import dataclass
-from datetime import date
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sandboxctl.http_utils import GitHubApiResult, github_api_get
@@ -36,20 +35,15 @@ GITHUB_FINE_GRAINED_PREFIX = "github_pat_"
 #: Guidance appended to every classic-PAT rejection so the error is actionable.
 CLASSIC_PAT_GUIDANCE = "classic PATs cannot be scoped — create a fine-grained PAT per docs/configuration/credentials.md"
 
-#: Host-side JSON file (under ``config_dir``) recording the user-declared
-#: expiry of each provisioned credential service: ``{service: expires_at}``.
-CREDENTIALS_META_FILENAME = "credentials-meta.json"
-
-#: Doctor warns when a recorded expiry is this many days away or closer.
-EXPIRY_WARNING_DAYS = 14
-
 #: GitHub repository identifiers are ``owner/name`` using only letters,
 #: digits, ``.``, ``_``, and ``-``. Anything else (path traversal, query
-#: strings, fragments) must never be interpolated into a request path that
-#: carries the Write PAT. Dot-only segments (``.``, ``..``) match the
-#: character class, so :func:`_valid_repo_name` rejects them separately —
-#: dot-segment path traversal must never reach the request path either.
-_REPO_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+#: strings, fragments, a trailing newline) must never be interpolated into
+#: a request path that carries the Write PAT. The anchor is ``\Z`` (not
+#: ``$``, which also matches just before a single trailing newline), and
+#: dot-only segments (``.``, ``..``) match the character class, so
+#: :func:`_valid_repo_name` rejects them separately — dot-segment path
+#: traversal must never reach the request path either.
+_REPO_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 
 
 def _valid_repo_name(repo: str) -> bool:
@@ -211,6 +205,38 @@ class GitHubTokenManager:
             page += 1
         return sorted(pushable)
 
+    # -- Deprecated aliases (#397 review) ---------------------------------
+    # The pre-PAT-pair helpers were removed with the PAT-pair change; these
+    # shims keep the names importable for one release cycle so downstream
+    # code fails with an actionable error at call time instead of an
+    # ImportError at import time.
+
+    def validate_repos(self, repos: list[str]) -> list[str]:
+        """Deprecated: removed with the PAT-pair change; kept one release.
+
+        Use :meth:`validate_write_token` (which reports the repos a Write PAT
+        cannot see or push) instead.
+        """
+        _warn_removed("GitHubTokenManager.validate_repos")
+        msg = (
+            "GitHubTokenManager.validate_repos() is no longer implemented — use "
+            "validate_write_token(token, repos) to validate Write PAT coverage; " + _DEPRECATION_GUIDANCE
+        )
+        raise NotImplementedError(msg)
+
+    def get_authenticated_user(self) -> str:
+        """Deprecated: removed with the PAT-pair change; kept one release.
+
+        Use :meth:`validate_read_token` (which returns the authenticated
+        login) instead.
+        """
+        _warn_removed("GitHubTokenManager.get_authenticated_user")
+        msg = (
+            "GitHubTokenManager.get_authenticated_user() is no longer implemented — use "
+            "validate_read_token(token) to validate the Read PAT and get the login; " + _DEPRECATION_GUIDANCE
+        )
+        raise NotImplementedError(msg)
+
 
 class GitLabTokenManager:
     """Generate and manage GitLab project/group access tokens.
@@ -301,90 +327,38 @@ def collect_github_repos(
 
 
 # ---------------------------------------------------------------------------
-# Credential expiry metadata (#391)
+# Deprecated alias (#397 review)
 # ---------------------------------------------------------------------------
 
+#: Guidance attached to every deprecated-alias error so the migration path
+#: is actionable.
+_DEPRECATION_GUIDANCE = (
+    "the GitHub fine-grained PAT pair (#391) replaces scoped-token resolution; see docs/configuration/credentials.md"
+)
 
-def credentials_meta_path(config_dir: Path) -> Path:
-    """Path of the host-side credential expiry metadata file."""
-    return Path(config_dir) / CREDENTIALS_META_FILENAME
+
+def _warn_removed(name: str) -> None:
+    """Emit the DeprecationWarning for a removed compatibility alias."""
+    warnings.warn(
+        f"sandboxctl.scoped_tokens.{name} is deprecated and will be removed in a "
+        f"future release — {_DEPRECATION_GUIDANCE}",
+        DeprecationWarning,
+        stacklevel=3,
+    )
 
 
-def load_credential_expiry(config_dir: Path, service: str) -> date | None:
-    """The recorded expiry for ``service``, or None when unknown.
+def resolve_token_strategy(
+    repos: dict[str, list[str]],
+    github_token_manager: GitHubTokenManager | None = None,
+    gitlab_managers: dict[str, GitLabTokenManager] | None = None,
+) -> list[ScopedToken]:
+    """Deprecated: removed with the PAT-pair change; kept one release.
 
-    Unknown covers a missing file/entry, damaged JSON, and an unparseable
-    date: expiry metadata is advisory bookkeeping, never a hard dependency.
+    The pre-PAT-pair generic-credential fallback was replaced by the
+    fine-grained Read/Write PAT pair; this alias keeps the import working
+    for one release cycle, warns, and raises a clear error instead of
+    silently returning tokens with different semantics.
     """
-    path = credentials_meta_path(config_dir)
-    try:
-        data = json.loads(path.read_text())
-    except (OSError, TypeError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    raw = data.get(service)
-    if not isinstance(raw, str):
-        return None
-    try:
-        return date.fromisoformat(raw)
-    except ValueError:
-        return None
-
-
-def record_credential_expiry(config_dir: Path, service: str, expires_at: date | str) -> None:
-    """Record the user-declared expiry for ``service`` in the metadata file.
-
-    Writes ``{service: "YYYY-MM-DD"}`` atomically, preserving other services'
-    entries. Raises ``ValueError`` for an unparseable date or a damaged
-    existing file (which must not be silently overwritten — it may hold
-    other services' expiries).
-    """
-    if isinstance(expires_at, str):
-        try:
-            parsed = date.fromisoformat(expires_at.strip())
-        except ValueError as exc:
-            msg = f"invalid expiry date {expires_at!r} — use the YYYY-MM-DD form GitHub shows"
-            raise ValueError(msg) from exc
-    else:
-        parsed = expires_at
-
-    path = credentials_meta_path(config_dir)
-    try:
-        raw_text = path.read_text()
-    except OSError:
-        raw_text = None
-    if raw_text is None:
-        data = {}
-    else:
-        try:
-            data = json.loads(raw_text)
-        except ValueError as exc:
-            msg = f"{path} is damaged (not valid JSON); fix or remove it so expiry metadata can be recorded"
-            raise ValueError(msg) from exc
-        if not isinstance(data, dict):
-            msg = f"{path} is damaged (not a JSON object); fix or remove it so expiry metadata can be recorded"
-            raise ValueError(msg)
-
-    data[service] = parsed.isoformat()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
-    tmp.replace(path)
-
-
-def credential_expiry_status(config_dir: Path, service: str, today: date | None = None) -> str:
-    """Classify a recorded expiry: ``"unknown"``, ``"ok"``, ``"warn"``, ``"expired"``.
-
-    Doctor warns at :data:`EXPIRY_WARNING_DAYS` days or closer and treats an
-    expired credential as an error.
-    """
-    expires_at = load_credential_expiry(config_dir, service)
-    if expires_at is None:
-        return "unknown"
-    today = today or date.today()
-    if expires_at < today:
-        return "expired"
-    if (expires_at - today).days <= EXPIRY_WARNING_DAYS:
-        return "warn"
-    return "ok"
+    _warn_removed("resolve_token_strategy")
+    msg = f"resolve_token_strategy() is no longer implemented — {_DEPRECATION_GUIDANCE}"
+    raise NotImplementedError(msg)

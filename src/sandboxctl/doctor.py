@@ -22,7 +22,9 @@ if TYPE_CHECKING:
 from sandboxctl import openshell as osh
 from sandboxctl.config import SandboxctlConfig, resolved_custom_providers
 from sandboxctl.credentials import (
+    EXPIRY_WARNING_DAYS,
     ExportRemovalStatus,
+    credential_expiry_status,
     get_credential,
     remove_bashrc_exports,
     upsert_bashrc_export,
@@ -38,11 +40,9 @@ from sandboxctl.policy import (
 )
 from sandboxctl.profile import list_profiles, load_profile
 from sandboxctl.scoped_tokens import (
-    EXPIRY_WARNING_DAYS,
     GitHubTokenManager,
     TokenValidationError,
     collect_github_repos,
-    credential_expiry_status,
 )
 
 logger = logging.getLogger(__name__)
@@ -126,8 +126,9 @@ class GitHubPATCheck(CredentialCheck):
     :data:`EXPIRY_WARNING_DAYS` days and errors once expired. A Write PAT
     that also grants push outside every profile's repos is reported as a
     warning (excess coverage). While any profile fails to load, the Write
-    PAT coverage check fails closed: an unloadable profile could be
-    merge-mode, so the gate must not pass against a reduced baseline.
+    PAT coverage check fails closed — even when no loadable profile is
+    merge-mode: an unloadable profile could be merge-mode, so the gate must
+    not pass against a reduced baseline.
     A legacy account-wide classic PAT stored
     without a Read PAT produces a deprecation notice pointing at the docs.
     """
@@ -243,14 +244,35 @@ class GitHubPATCheck(CredentialCheck):
         # reported distinctly). A stored Write PAT that no profile in scope
         # requires is not validated: per the mode contract only "merge"
         # profiles need it, so an unused (possibly stale) credential must
-        # not fail a read-mode profile's readiness. While any profile fails
-        # to load, the coverage gate fails closed: an unloadable profile
-        # could be merge-mode, so a broken profile must not loosen the gate.
+        # not fail a read-mode profile's readiness.
         unloadable_profiles: list[str] = []
         merge_profiles = self._merge_profiles(config, profile, unloadable_profiles)
         required_repos: set[str] = set()
         for merge_profile in merge_profiles:
             required_repos.update(self._profile_github_repos(merge_profile))
+
+        # Fail-closed gate (#397 review): hoisted ahead of the write_token /
+        # merge_profiles branching so it also fires when NO loadable profile
+        # is merge-mode — the broken profile could be the only merge-mode
+        # one, so the merge requirement cannot be determined and a stored
+        # Write PAT must not pass unvalidated against a baseline that
+        # silently excludes it. Mirrors setup's unconditional deferral
+        # while any profile is unloadable. Warnings accumulated so far
+        # (e.g. the Read PAT expiry window) are carried into the result
+        # instead of being dropped.
+        if unloadable_profiles:
+            gate_details = (
+                "Write PAT coverage could not be verified — profiles failed to load "
+                "and may list required repos: " + ", ".join(sorted(set(unloadable_profiles)))
+            )
+            if warnings:
+                gate_details += " — warning: " + "; ".join(warnings)
+            return CheckResult(
+                passed=False,
+                name=self.check_name,
+                details=gate_details,
+                fix_hint="Fix the broken profiles (see profile readiness), then re-run: sandboxctl doctor",
+            )
 
         # The excess-coverage baseline collects its own unloadable names so
         # per-profile runs (where _merge_profiles returns early) surface
@@ -258,16 +280,6 @@ class GitHubPATCheck(CredentialCheck):
         baseline_unloadable: list[str] = []
         write_token = get_credential(config.keychain_github_write, account)
         if write_token and merge_profiles:
-            if unloadable_profiles:
-                return CheckResult(
-                    passed=False,
-                    name=self.check_name,
-                    details=(
-                        "Write PAT coverage could not be verified — profiles failed to load "
-                        "and may list required repos: " + ", ".join(sorted(set(unloadable_profiles)))
-                    ),
-                    fix_hint="Fix the broken profiles (see profile readiness), then re-run: sandboxctl doctor",
-                )
             try:
                 manager.validate_write_token(write_token, sorted(required_repos))
             except TokenValidationError as exc:

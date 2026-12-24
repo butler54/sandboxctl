@@ -27,6 +27,34 @@ sandboxctl doctor NAME [OPTIONS]
 exports in the sandbox profile, so rotated credentials are refreshed without
 recreating the sandbox.
 
+## GitHub PAT pair checks
+
+The GitHub PAT check (#391) validates the fine-grained PAT pair per the
+profile's `[credentials] github` mode (see
+[credentials](../configuration/credentials.md#github-fine-grained-pat-pair-read-write)):
+
+* `"read"` (and the legacy `true`) requires a valid fine-grained Read PAT
+  (`sandboxctl-github-read-pat`); `false` disables the check for that
+  profile.
+* `"merge"` additionally requires the Write PAT
+  (`sandboxctl-github-write-pat`) with push coverage of every repo in the
+  profile's `[repos]`. Repos the token cannot see (403/404 — typically an
+  org personal-access-token policy) are reported distinctly from repos with
+  insufficient permission, and the offending repos are listed.
+* When a merge-mode profile is in scope, a Write PAT that also grants push
+  outside every profile's `[repos]` is reported as an **excess-coverage
+  warning** (it widens the write boundary the pair exists to enforce). The
+  audit only runs in that configuration: a stored Write PAT that no
+  merge-mode profile requires is not validated.
+* Recorded expiry metadata (`credentials-meta.json`) warns within 14 days
+  of the expiry date and fails once expired.
+* A legacy account-wide classic PAT (`sandboxctl-github-token`) stored
+  without a Read PAT produces a **deprecation notice** pointing at the
+  credentials documentation.
+
+`doctor --fix` injects the Read PAT (falling back to the legacy token for
+not-yet-migrated setups) via `gh auth login`.
+
 The host checks include *Provider model drift*: for every custom provider
 declared in both `config.toml` and the host OpenCode config, differing model
 lists are flagged (the host OpenCode config wins at create time — see *Single

@@ -80,7 +80,25 @@ class McpServerConfig(BaseModel):
 
 
 class CredentialConfig(BaseModel):
-    github: bool = True
+    """Per-profile credential requirements.
+
+    ``github`` (#391) is the GitHub credential mode:
+
+    * ``true`` / ``"true"`` (legacy, still accepted) — same as ``"read"``;
+    * ``false`` / ``"false"`` — GitHub credentials off for this profile;
+    * ``"read"`` — requires the fine-grained Read PAT
+      (``sandboxctl-github-read-pat``);
+    * ``"merge"`` — requires the Read PAT **and** the fine-grained Write PAT
+      (``sandboxctl-github-write-pat``), whose coverage must include every
+      repo in the profile's ``[repos]``.
+
+    .. note:: (#397 review) The field previously held a ``bool``; code
+       reading it programmatically must not use truthiness — the mode
+       string ``"off"`` is truthy. Use the :attr:`github_enabled`
+       property for the previous boolean semantics.
+    """
+
+    github: str = "read"
     gitlab: bool = False
     gitlab_servers: list[str] = Field(default_factory=list)
     gcloud_adc: bool = False
@@ -88,6 +106,37 @@ class CredentialConfig(BaseModel):
     ssh_key: bool = True
     mcp: McpServerConfig = Field(default_factory=McpServerConfig)
     model_config = {"extra": "ignore"}
+
+    @field_validator("github", mode="before")
+    @classmethod
+    def _normalize_github_mode(cls, value: object) -> str:
+        """Normalize the legacy boolean forms and validate the mode names."""
+        if value is True:
+            return "read"
+        if value is False:
+            return "off"
+        if isinstance(value, str):
+            mode = value.strip().lower()
+            if mode in ("read", "merge", "off"):
+                return mode
+            if mode in ("true", "false"):
+                # Pydantic v2 previously coerced these string literals to
+                # bool; keep accepting them so profiles that loaded before
+                # the mode change do not fail on upgrade (#397 review).
+                return "read" if mode == "true" else "off"
+        msg = f'credentials.github must be true/false or "read"/"merge"/"off", got {value!r}'
+        raise ValueError(msg)
+
+    @property
+    def github_enabled(self) -> bool:
+        """Whether GitHub credentials are enabled for this profile.
+
+        Compatibility accessor for the mode change (#397 review): ``github``
+        holds the mode string (``"read"``/``"merge"``/``"off"``), so legacy
+        truthiness checks (``if creds.github:``) would treat ``"off"`` as
+        enabled. Use this property for the previous boolean semantics.
+        """
+        return self.github != "off"
 
 
 class Extensions(BaseModel):

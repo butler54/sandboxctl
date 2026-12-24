@@ -70,9 +70,22 @@ def test_config_properties(tmp_path: Path) -> None:
     assert cfg.default_zoom == -1
     assert cfg.vertex_project_id == ""
     assert cfg.keychain_github == "sandboxctl-github-token"
+    assert cfg.keychain_github_read == "sandboxctl-github-read-pat"
+    assert cfg.keychain_github_write == "sandboxctl-github-write-pat"
     assert cfg.keychain_gitlab == "sandboxctl-gitlab-token"
     assert isinstance(cfg.ssh_key, Path)
     assert cfg.ca_bundle is None
+
+
+def test_keychain_pat_services_overridable(tmp_path: Path) -> None:
+    """The fine-grained PAT-pair services are configurable (#391)."""
+    config_file = tmp_path / "config.toml"
+    config_file.write_text('[keychain]\ngithub_read_service = "custom-read"\ngithub_write_service = "custom-write"\n')
+    cfg = load_config(config_dir=tmp_path)
+    assert cfg.keychain_github_read == "custom-read"
+    assert cfg.keychain_github_write == "custom-write"
+    # The legacy service keeps its default (deprecation path).
+    assert cfg.keychain_github == "sandboxctl-github-token"
 
 
 def test_vertex_env_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

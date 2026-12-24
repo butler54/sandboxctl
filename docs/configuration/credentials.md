@@ -28,33 +28,140 @@ sandboxctl selects a credential backend using the following logic:
 
 ## Storing Credentials
 
-### GitHub Token
+### GitHub Fine-Grained PAT Pair (Read + Write)
 
-Store a GitHub personal access token:
+GitHub credentials use a **pair of fine-grained personal access tokens**
+(#391). The pair replaces the single account-wide classic PAT
+(`sandboxctl-github-token`, deprecated — see the migration note below):
+
+| | Read PAT | Write PAT |
+|---|---|---|
+| Type | Fine-grained (`github_pat_` prefix) | Fine-grained (`github_pat_` prefix) |
+| Repository access | All repositories | Only select repositories, covering every merge-mode profile's `[repos]` |
+| Permissions | Contents:Read, Issues:Read-write, Pull requests:Read-write, Metadata:Read | Contents:Read-write, Issues:Read-write, Pull requests:Read-write, Workflows:Read-write, Metadata:Read |
+| Role | Ambient `GH_TOKEN`: `gh`, fetch, issues/PRs everywhere | Push + `gh pr merge` on explicit repos |
+
+Fine-grained PATs structurally cannot create repositories or touch account
+settings — those restrictions come from the GitHub permission model itself.
+
+`sandboxctl setup` provisions both tokens with a guided flow: it prints the
+exact creation recipe (settings URL, repository-access choice, the permission
+matrix above, a recommended 90-day expiry), prompts for each token, validates
+it **fail-closed**, and only then stores it. Classic PATs are rejected with
+an actionable message (classic PATs cannot be scoped). Skipping is allowed —
+`doctor` guides you later.
+
+**Create each PAT at:**
+
+```
+https://github.com/settings/personal-access-tokens/new
+```
+
+* **Read PAT** — Repository access: *All repositories*; Permissions:
+  Contents: **Read**, Issues: **Read and write**, Pull requests: **Read and
+  write**, Metadata: **Read** (automatically granted).
+* **Write PAT** — Repository access: *Only select repositories*, covering
+  every repo listed in every merge-mode profile's `[repos]`; Permissions:
+  Contents: **Read and write**, Issues: **Read and write**, Pull requests:
+  **Read and write**, Workflows: **Read and write**, Metadata: **Read**.
+
+**Keychain services** (configurable in `[keychain]`, see below):
+
+| Service | Default |
+|---|---|
+| Read PAT | `sandboxctl-github-read-pat` |
+| Write PAT | `sandboxctl-github-write-pat` |
+| Legacy classic PAT (deprecated) | `sandboxctl-github-token` |
 
 **macOS (Keychain):**
 
 ```bash
 security add-generic-password \
-  -s sandboxctl-github-token \
-  -a default \
-  -w "ghp_your_token_here"
+  -s sandboxctl-github-read-pat \
+  -a "$USER" \
+  -w "github_pat_your_token_here"
 ```
 
 **Linux (secret-tool):**
 
 ```bash
-echo -n "ghp_your_token_here" | secret-tool store \
-  --label "sandboxctl-github-token/default" \
-  service sandboxctl-github-token \
-  account default
+echo -n "github_pat_your_token_here" | secret-tool store \
+  --label "sandboxctl-github-read-pat/$USER" \
+  service sandboxctl-github-read-pat \
+  account "$USER"
 ```
 
 **Environment variable fallback:**
 
 ```bash
-export SANDBOXCTL_GITHUB_TOKEN="ghp_your_token_here"
+export SANDBOXCTL_GITHUB_READ_PAT="github_pat_your_token_here"
+export SANDBOXCTL_GITHUB_WRITE_PAT="github_pat_your_token_here"
 ```
+
+**Expiry metadata.** At provision time, `setup` also asks for the expiry you
+configured on GitHub and records it host-side in
+`~/.config/sandboxctl/credentials-meta.json` (`{service: expires_at}`).
+`doctor` warns when a token is within 14 days of its recorded expiry and
+reports an expired token as an error. Provisioning with the recommended
+90-day expiry keeps the rotation cadence comfortable.
+
+**Profile mode.** A profile's `[credentials] github` selects what it needs:
+
+| Value | Meaning |
+|---|---|
+| `true` (legacy, same as `"read"`) | requires the Read PAT |
+| `false` | no GitHub credential for this profile |
+| `"read"` | requires the Read PAT |
+| `"merge"` | requires the Read **and** Write PATs; the Write PAT's coverage must include every repo in the profile's `[repos]` |
+| `"off"` | same as `false` — no GitHub credential for this profile |
+
+```toml
+# profile.toml
+[credentials]
+github = "merge"  # or "read" / "off" / true / false
+```
+
+
+Validation is fail-closed in both `setup` and `doctor`:
+
+* Both PAT slots must be fine-grained (`github_pat_` prefix, and an empty
+  `x-oauth-scopes` response header on `GET /user` — classic PATs set it).
+* The Write PAT must see every repo in every merge-mode profile's
+  `[repos]` (`GET /repos/{repo}` → 200 **and** `permissions.push == true`);
+  this is the required coverage both `setup` and `doctor` enforce (per the
+  mode table, only `"merge"` profiles require the Write PAT). Missing or
+  insufficient coverage fails with the offending repos listed; repos the
+  token cannot see at all (403/404 — typically an org personal-access-token
+  policy) are reported distinctly.
+* When a merge-mode profile is in scope, `doctor` additionally warns when
+  the Write PAT grants push on repos *outside* every profile's `[repos]`
+  (excess coverage).
+
+> **Migration note:** the legacy account-wide classic PAT
+> (`sandboxctl-github-token`) still works as a fallback — `setup` pushes it
+> into the provider credential and `doctor --fix` injects it when no Read PAT
+> is stored — but it is deprecated: it is account-wide read/write, and
+> nothing validates what it can do. When it is present without a Read PAT,
+> `doctor` prints a deprecation notice pointing here. Provision the PAT pair
+> with `sandboxctl setup`, but **keep the legacy entry for now**: the
+> create-time wiring still consumes it — `sandboxctl create` plans the
+> GitHub provider credential from `sandboxctl-github-token`, so removing it
+> early skips create-time provider registration. It can be removed once the
+> create-time wiring follow-up reads the Read PAT instead.
+
+> **Breaking change — Python API (#397 review):** the exported Pydantic field
+> `CredentialConfig.github` now holds the credential mode
+> (`"read"` / `"merge"` / `"off"`) instead of a boolean. The legacy boolean
+> forms still parse from profile files (`true`/`"true"` → `"read"`,
+> `false`/`"false"` → `"off"`), but code reading the field programmatically
+> must not use truthiness — the mode string `"off"` is truthy. Use the new
+> boolean property `CredentialConfig.github_enabled` for the previous
+> semantics.
+> The removed `sandboxctl.scoped_tokens` helpers (`resolve_token_strategy`,
+> `GitHubTokenManager.validate_repos`, `GitHubTokenManager.get_authenticated_user`)
+> remain importable for one release cycle as deprecated aliases that emit a
+> `DeprecationWarning` and raise `NotImplementedError` — migrate to
+> `validate_read_token(token)` / `validate_write_token(token, repos)`.
 
 ### GitLab Token
 
@@ -411,18 +518,14 @@ servers authenticate without re-login. Servers with no stored token are skipped.
 
 ## Scoped Git Tokens
 
-When a profile lists repositories, sandboxctl resolves credentials per provider
-using the `resolve_token_strategy()` function.
-
 ### GitHub
 
-For repositories listed under `github` or `github.com` in a profile's `[repos]`
-section, sandboxctl looks up the credential stored under the
-`sandboxctl-github-token` service.
-
-The `GitHubTokenManager` supports fine-grained personal access tokens (PATs)
-via the `gh` CLI API. Fine-grained PATs can provide repo-level read/write access
-for listed repositories and read-only access elsewhere.
+GitHub credentials are the fine-grained PAT pair described in
+[GitHub Fine-Grained PAT Pair](#github-fine-grained-pat-pair-read-write).
+The `GitHubTokenManager` validates both slots fail-closed against the GitHub
+REST API (it no longer shells out to the `gh` CLI): it rejects classic PATs,
+resolves the login, and checks that the Write PAT can push to every repo
+listed under `github` or `github.com` in the profiles' `[repos]` sections.
 
 ### GitLab
 
@@ -442,16 +545,15 @@ The `GitLabTokenManager` supports both `gitlab.com` and private GitLab instances
 with a configurable `server` parameter. It uses project-level or group-level
 access tokens via the GitLab REST API.
 
-### Token Resolution Summary
+### Credential Service Summary
 
-| Profile `[repos]` key | Credential service lookup | Fallback |
+| Credential | Service | Fallback |
 |---|---|---|
-| `github` or `github.com` | `sandboxctl-github-token` | None |
+| GitHub Read PAT | `sandboxctl-github-read-pat` | None |
+| GitHub Write PAT | `sandboxctl-github-write-pat` | None |
+| GitHub legacy classic PAT (deprecated) | `sandboxctl-github-token` | None |
 | `gitlab.com` | `sandboxctl-gitlab-gitlab-com` | `sandboxctl-gitlab-token` |
 | `gitlab.example.com` | `sandboxctl-gitlab-gitlab-example-com` | `sandboxctl-gitlab-token` |
-
-Resolved credentials are returned as `ScopedToken` objects containing the
-provider name, token value, list of repositories, and a scope description.
 
 ## Environment Variable Fallback
 
@@ -464,7 +566,9 @@ environment variable key using this rule:
 
 | Service Name | Environment Variable |
 |---|---|
-| `sandboxctl-github-token` | `SANDBOXCTL_GITHUB_TOKEN` |
+| `sandboxctl-github-read-pat` | `SANDBOXCTL_GITHUB_READ_PAT` |
+| `sandboxctl-github-write-pat` | `SANDBOXCTL_GITHUB_WRITE_PAT` |
+| `sandboxctl-github-token` (legacy) | `SANDBOXCTL_GITHUB_TOKEN` |
 | `sandboxctl-gitlab-token` | `SANDBOXCTL_GITLAB_TOKEN` |
 | `sandboxctl-gitlab-gitlab-com` | `SANDBOXCTL_GITLAB_GITLAB_COM` |
 
@@ -480,7 +584,9 @@ The default service names used for credential lookup are configured in the
 
 ```toml
 [keychain]
-github_service = "sandboxctl-github-token"
+github_service = "sandboxctl-github-token"          # legacy classic PAT (deprecated)
+github_read_service = "sandboxctl-github-read-pat"   # fine-grained Read PAT
+github_write_service = "sandboxctl-github-write-pat"  # fine-grained Write PAT
 gitlab_service = "sandboxctl-gitlab-token"
 ```
 

@@ -25,8 +25,9 @@ sandboxctl create --profile ai-dev
 
 ## Profile Structure
 
-A profile has four sections: `[sandbox]`, `[workspace]`, `[repos]`, and `[ssh]`
-(deprecated — see below). All sections and keys are optional.
+A profile has five sections: `[sandbox]`, `[workspace]`, `[repos]`,
+`[credentials]`, and `[ssh]` (deprecated — see below). All sections and
+keys are optional.
 
 ```toml
 # Sandbox profile: my-project
@@ -58,6 +59,13 @@ github = [
 # "gitlab.corp.com" = [
 #     "team/internal-repo",
 # ]
+
+[credentials]
+# GitHub credential mode: "read" (default) requires the fine-grained Read
+# PAT; "merge" additionally requires the Write PAT covering this profile's
+# [repos]; "off" disables GitHub credentials for this profile. `true` and
+# `false` are accepted as legacy aliases for "read" and "off".
+# github = "read"
 
 # [ssh] — DEPRECATED: parsed but ignored; see "Section Reference" below
 # "hostname.example.com" = { user = "root" }
@@ -105,6 +113,16 @@ github = [
 - Use `github` (or `github.com`) for GitHub repositories.
 - Use the GitLab server hostname as the key for GitLab repositories.
 - Private GitLab instances are supported by using their hostname directly.
+
+#### `[credentials]`
+
+The `[credentials]` section declares which credentials a profile needs.
+The `github` key selects the GitHub credential mode (see
+[credentials](credentials.md) for the full reference):
+
+| Key | Default | Description |
+|---|---|---|
+| `github` | `"read"` | GitHub credential mode: `"read"` requires the fine-grained Read PAT; `"merge"` additionally requires the Write PAT with push coverage of this profile's `[repos]`; `"off"` disables GitHub credentials for this profile. `true`/`false` are accepted as legacy aliases for `"read"`/`"off"` |
 
 #### `[ssh]` (deprecated)
 

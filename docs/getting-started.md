@@ -56,7 +56,9 @@ Run `sandboxctl config init` to create the default configuration file at
 # ca_bundle = ""
 
 [keychain]
-# github_service = "sandboxctl-github-token"
+# github_service = "sandboxctl-github-token"          # legacy account-wide classic PAT (deprecated)
+# github_read_service = "sandboxctl-github-read-pat"   # fine-grained Read PAT (ambient GH_TOKEN)
+# github_write_service = "sandboxctl-github-write-pat" # fine-grained Write PAT (push on profile repos)
 # gitlab_service = "sandboxctl-gitlab-token"
 ```
 
@@ -75,7 +77,10 @@ Run `sandboxctl config init` to create the default configuration file at
   CA certificate bundle for corporate environments.
 
 - **`[keychain]`** -- Service names used by the credential storage backend
-  (macOS Keychain, libsecret, etc.) for GitHub and GitLab tokens.
+  (macOS Keychain, libsecret, etc.) for the GitHub fine-grained PAT pair
+  (`github_read_service` / `github_write_service`) and GitLab tokens; the
+  legacy `github_service` entry (account-wide classic PAT) is deprecated —
+  see [credentials](configuration/credentials.md).
 
 ### Environment variable overrides
 

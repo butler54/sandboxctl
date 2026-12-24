@@ -60,7 +60,9 @@ Full template with all available options:
 # ca_bundle = ""
 
 [keychain]
-# github_service = "sandboxctl-github-token"
+# github_service = "sandboxctl-github-token"          # legacy account-wide classic PAT (deprecated)
+# github_read_service = "sandboxctl-github-read-pat"   # fine-grained Read PAT (ambient GH_TOKEN)
+# github_write_service = "sandboxctl-github-write-pat" # fine-grained Write PAT (push on profile repos)
 # gitlab_service = "sandboxctl-gitlab-token"
 
 [herdr]
@@ -92,7 +94,9 @@ Full template with all available options:
 | | `vertex_region` | `"global"` | Vertex AI region (vertex only) |
 | `[paths]` | `ssh_key` | `"~/.ssh/sandboxctl_ed25519"` | Path to SSH private key |
 | | `ca_bundle` | `None` | Path to custom CA certificate bundle |
-| `[keychain]` | `github_service` | `"sandboxctl-github-token"` | Keychain service name for GitHub token |
+| `[keychain]` | `github_service` | `"sandboxctl-github-token"` | Keychain service name for the legacy account-wide GitHub classic PAT (deprecated — see [credentials](credentials.md)) |
+| | `github_read_service` | `"sandboxctl-github-read-pat"` | Keychain service name for the fine-grained GitHub Read PAT |
+| | `github_write_service` | `"sandboxctl-github-write-pat"` | Keychain service name for the fine-grained GitHub Write PAT (push on profile repos) |
 | | `gitlab_service` | `"sandboxctl-gitlab-token"` | Keychain service name for GitLab token |
 | `[herdr]` | `enabled` | `false` | Auto-activate herdr integration for a plain `open` in an agent mode (see [Herdr cockpit](#herdr-cockpit)) |
 | | `layout` | `"pane"` | Which layout an integration-on `open` builds: `"pane"` (agent alone) or `"cockpit"` (agent + sandbox shell); `--herdr-cockpit` overrides it |

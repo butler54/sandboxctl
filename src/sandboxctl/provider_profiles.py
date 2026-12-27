@@ -249,26 +249,29 @@ credentials:
 discovery:
   credentials: [api_token]
 endpoints:
+  # API is read-write: profiles need gh issue/PR creates (osac architect
+  # workflow). Per-repo API scoping is not expressible in a provider profile;
+  # the GitHub token's scope remains the per-repo authorization.
   - host: api.github.com
     port: 443
     protocol: rest
-    access: read-only
+    access: read-write
     enforcement: enforce
   - host: api.github.com
     port: 443
     path: /graphql
     protocol: graphql
-    access: read-only
+    access: read-write
     enforcement: enforce
+  # Git transport is read-write: pushes go over HTTPS like every other git
+  # operation, replacing the SSH port-22 workaround. Egress stays coarse;
+  # the GitHub token's scope is the per-repo authorization (fine-grained
+  # PATs tracked separately).
   - host: github.com
     port: 443
     protocol: rest
+    access: read-write
     enforcement: enforce
-    rules:
-      - allow: { method: GET, path: "**" }
-      - allow: { method: HEAD, path: "**" }
-      - allow: { method: OPTIONS, path: "**" }
-      - allow: { method: POST, path: "/**/git-upload-pack" }
 binaries: [/usr/bin/gh, /usr/local/bin/gh, /usr/bin/git, /usr/local/bin/git]
 """
 

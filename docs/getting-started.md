@@ -58,6 +58,10 @@ Run `sandboxctl config init` to create the default configuration file at
 [keychain]
 # github_service = "sandboxctl-github-token"
 # gitlab_service = "sandboxctl-gitlab-token"
+# Scoped GitLab services (#392) — see docs/configuration/credentials.md:
+# gitlab_read_service = "sandboxctl-gitlab-read-{server}"
+# gitlab_bootstrap_service = "sandboxctl-gitlab-bootstrap-{server}"
+# gitlab_project_service = "sandboxctl-gitlab-project-{server}-{project}"
 ```
 
 ### Configuration sections

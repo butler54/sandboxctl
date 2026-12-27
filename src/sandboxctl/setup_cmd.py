@@ -5,14 +5,31 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+from datetime import date, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import typer
 
 from sandboxctl import openshell as osh
-from sandboxctl.config import SandboxctlConfig, ensure_config_dir, find_vscode_bin, resolved_custom_providers
-from sandboxctl.credentials import get_credential, store_credential
+from sandboxctl.config import (
+    SandboxctlConfig,
+    ensure_config_dir,
+    find_vscode_bin,
+    gitlab_project_key,
+    gitlab_server_host,
+    gitlab_server_key_collision,
+    resolved_custom_providers,
+)
+from sandboxctl.credentials import (
+    CredentialExpiryState,
+    credential_expiry_state,
+    credentials_meta_corrupt,
+    get_credential,
+    load_credentials_meta,
+    record_credential_expiry,
+    store_credential,
+)
 from sandboxctl.openshell import (
     PROVIDER_IDENTITY_LABEL,
     SandboxError,
@@ -36,6 +53,15 @@ from sandboxctl.provider_profiles import (
     custom_provider_profile,
     kebab_provider_id,
     reserved_provider_name_collisions,
+)
+from sandboxctl.scoped_tokens import (
+    GITLAB_PROJECT_TOKEN_ACCESS_LEVEL,
+    GITLAB_PROJECT_TOKEN_LIFETIME_DAYS,
+    GITLAB_PROJECT_TOKEN_SCOPES,
+    GITLAB_ROTATE_WITHIN_DAYS,
+    GITLAB_TOKEN_NAME_PREFIX,
+    GitLabMintError,
+    GitLabTokenManager,
 )
 
 if TYPE_CHECKING:
@@ -232,69 +258,346 @@ def _setup_github_pat(config: SandboxctlConfig) -> str | None:
 
 
 def _setup_gitlab_pats(config: SandboxctlConfig) -> dict[str, str | None]:
-    typer.echo("\n--- GitLab PATs ---")
+    """Provision scoped GitLab credentials per server (#392).
 
-    gitlab_urls: set[str] = set()
-    profiles = list_profiles(config)
-    for profile_name in profiles:
-        try:
-            prof = load_profile(profile_name, config)
-            for server in prof.repos:
-                if "gitlab" in server.lower():
-                    gitlab_urls.add(server)
-        except Exception:  # noqa: BLE001, S112
-            continue
+    Per GitLab server discovered in profiles, guide the operator through the
+    three credential roles — read PAT (staged into sandboxes), host-only
+    bootstrap PAT (mints/rotates project tokens), and per-project access
+    tokens — validating each fail-closed before it is stored. With no
+    bootstrap PAT, the manual per-project fallback stores tokens under the
+    same keychain slot minted tokens use, so the rest of the pipeline is
+    identical.
+    """
+    typer.echo("\n--- GitLab Credentials ---")
 
-    if not gitlab_urls:
+    server_projects = _gitlab_server_projects(config)
+    if not server_projects:
         typer.echo("  No GitLab servers found in profiles.")
-        account = os.environ.get("USER", "sandboxctl")
-        token = get_credential(config.keychain_gitlab, account)
-        if token:
-            typer.echo(f"  Existing token found for {config.keychain_gitlab}")
-            return {"gitlab": token}
-        token = typer.prompt("  Paste GitLab PAT (or Enter to skip)", hide_input=True, default="")
-        if token:
-            store_credential(config.keychain_gitlab, account, token)
-            typer.echo("  Token stored.")
-            return {"gitlab": token}
-        typer.echo("  Skipped.")
         return {}
 
-    tokens: dict[str, str | None] = {}
-    account = os.environ.get("USER", "sandboxctl")
+    # ``gitlab.com`` and ``gitlab-com`` collapse onto one keychain service and
+    # one staged env var — refuse to provision so one instance's read PAT can
+    # never be staged for the other (fail closed instead of crossing
+    # credentials between instances).
+    collision = gitlab_server_key_collision(server_projects)
+    if collision is not None:
+        first, second, shared, kind = collision
+        typer.echo(
+            f"  GitLab servers {first!r} and {second!r} both map to the same {kind} {shared!r} "
+            "— refusing to provision GitLab credentials to avoid crossing "
+            "credentials between instances. Use distinct, non-colliding hostnames.",
+            err=True,
+        )
+        return {}
 
-    for server in sorted(gitlab_urls):
-        service = f"sandboxctl-gitlab-{server}"
+    account = os.environ.get("USER", "sandboxctl")
+    tokens: dict[str, str | None] = {}
+
+    for server in sorted(server_projects):
         typer.echo(f"\n  [{server}]")
 
-        token = get_credential(service, account)
-        if token:
-            from sandboxctl.http_utils import validate_gitlab_token
+        read_token = _setup_gitlab_read_pat(config, server, account)
+        tokens[server] = read_token
 
-            if validate_gitlab_token(server, token):
-                typer.echo("  Authenticated (stored token valid)")
-                tokens[server] = token
-                continue
-            else:
-                typer.echo("  Stored token is invalid or expired.")
+        bootstrap_token = _setup_gitlab_bootstrap_pat(config, server, account)
 
-        token = typer.prompt(f"  Paste PAT for {server} (or Enter to skip)", hide_input=True, default="")
-        if not token:
-            typer.echo("  Skipped.")
-            tokens[server] = None
-            continue
-
-        from sandboxctl.http_utils import validate_gitlab_token
-
-        if validate_gitlab_token(server, token):
-            store_credential(service, account, token)
-            typer.echo("  Token validated and stored.")
-            tokens[server] = token
-        else:
-            typer.echo("  Token validation failed. Not stored.")
-            tokens[server] = None
+        _ensure_gitlab_project_tokens(
+            config,
+            server,
+            server_projects[server],
+            account=account,
+            read_token=read_token,
+            bootstrap_token=bootstrap_token,
+        )
 
     return tokens
+
+
+def _gitlab_server_projects(config: SandboxctlConfig) -> dict[str, list[str]]:
+    """Map each GitLab server named in profiles to its ``[repos]`` projects.
+
+    Mirrors doctor's ``GitLabPATCheck`` discovery contract: a server is any
+    ``credentials.gitlab_servers`` entry plus any ``[repos]`` key containing
+    "gitlab", and its projects are looked up directly under the server's
+    own ``[repos]`` key — a server like ``git.corp`` declared via
+    ``credentials.gitlab_servers`` must discover its projects even though
+    its name does not contain "gitlab".
+    """
+    servers: dict[str, set[str]] = {}
+    for profile_name in list_profiles(config):
+        try:
+            prof = load_profile(profile_name, config)
+        except Exception:  # noqa: BLE001, S112
+            continue
+        declared = set(prof.credentials.gitlab_servers)
+        for repos_key in prof.repos:
+            if "gitlab" in repos_key.lower():
+                declared.add(repos_key)
+        for server in declared:
+            servers.setdefault(server, set()).update(prof.repos.get(server, []))
+    return {server: sorted(projects) for server, projects in servers.items()}
+
+
+def _gitlab_pat_recipe(server: str, scopes: list[str], *, purpose: str) -> None:
+    """Print the exact creation recipe for a GitLab personal access token."""
+    # Normalize to a bare host: URL-form server references would otherwise
+    # produce malformed recipe URLs (https://https://gitlab.example.com/...).
+    host = gitlab_server_host(server)
+    typer.echo(f"  Recipe: create a personal access token at https://{host}/-/user_settings/personal_access_tokens")
+    typer.echo(f"    (older GitLab: https://{host}/-/profile/personal_access_tokens)")
+    typer.echo(f"    with scopes: {', '.join(scopes)}")
+    typer.echo(f"    Purpose: {purpose}")
+
+
+def _prompt_expiry(config: SandboxctlConfig, service: str) -> None:
+    """Prompt for the token's expiry date (as shown in GitLab) and record it.
+
+    GitLab PATs get their expiry chosen at creation time, so the operator
+    enters the actual date — not a lifetime counted from today, which would
+    drift past the token's real expiry. Unparseable input re-prompts; a
+    past date is recorded with a warning (doctor will report it as expired
+    and setup will rotate the token), since the operator may be transcribing
+    an existing token whose expiry has genuinely passed.
+    """
+    default = (date.today() + timedelta(days=GITLAB_PROJECT_TOKEN_LIFETIME_DAYS)).isoformat()
+    while True:
+        raw = typer.prompt(
+            f"  Expiry date of the token as shown in GitLab (YYYY-MM-DD, Enter = {default})",
+            default=default,
+        )
+        try:
+            expires_at = date.fromisoformat(raw)
+            break
+        except ValueError:
+            typer.echo(f"  '{raw}' is not a valid date — please use the YYYY-MM-DD format.")
+    if expires_at < date.today():
+        typer.echo(
+            f"  Warning: {expires_at.isoformat()} is in the past — recorded anyway; "
+            "doctor will report the credential as expired and setup will rotate it."
+        )
+    if record_credential_expiry(config.config_dir, service, expires_at):
+        typer.echo(f"  Expiry recorded: {expires_at.isoformat()}")
+    else:
+        typer.echo("  Warning: could not record the expiry metadata — rotation warnings may be inaccurate.")
+
+
+def _setup_gitlab_read_pat(config: SandboxctlConfig, server: str, account: str) -> str | None:
+    """Guide provisioning of a server's read PAT; validate fail-closed."""
+    from sandboxctl.http_utils import validate_gitlab_read_pat
+
+    service = config.keychain_gitlab_read(server)
+    token = get_credential(service, account)
+    if token:
+        status = validate_gitlab_read_pat(server, token)
+        if status.ok:
+            note = f"  Read PAT: stored token valid (authenticated as {status.login})"
+            if status.message:
+                note += f" — {status.message}"
+            typer.echo(note)
+            return token
+        typer.echo(f"  Read PAT: stored token is invalid ({status.message})")
+
+    _gitlab_pat_recipe(
+        server,
+        ["read_api", "read_repository"],
+        purpose="read access and your identity everywhere; staged into sandboxes as GITLAB_TOKEN",
+    )
+    typer.echo(
+        "  Note: where the instance exposes token introspection, validation rejects "
+        "tokens carrying any scope beyond the read set (read_api, read_repository, "
+        "read_user, read_registry, read_runner) — including write scopes (api, "
+        "write_api, write_repository, write_registry) and admin-capable scopes "
+        "(sudo, admin_mode); create the PAT with only the read_api/read_repository "
+        "scopes, never an account-wide or admin-capable token."
+    )
+    token = typer.prompt("  Paste read PAT (or Enter to skip)", hide_input=True, default="")
+    if not token:
+        typer.echo("  Read PAT: skipped.")
+        return None
+    status = validate_gitlab_read_pat(server, token)
+    if not status.ok:
+        typer.echo(f"  Read PAT validation failed — not stored: {status.message}")
+        return None
+    store_credential(service, account, token)
+    stored_note = f"  Read PAT: validated and stored (authenticated as {status.login})"
+    if status.message:
+        stored_note += f" — {status.message}"
+    typer.echo(stored_note)
+    _prompt_expiry(config, service)
+    return token
+
+
+def _setup_gitlab_bootstrap_pat(config: SandboxctlConfig, server: str, account: str) -> str | None:
+    """Guide provisioning of a server's host-only bootstrap PAT.
+
+    The bootstrap PAT (api scope) stays on the host and is never staged into
+    any sandbox; it mints and rotates per-project access tokens. Skipping is
+    allowed — the per-project manual fallback keeps the pipeline identical.
+    """
+    from sandboxctl.http_utils import validate_gitlab_bootstrap_pat
+
+    service = config.keychain_gitlab_bootstrap(server)
+    token = get_credential(service, account)
+    if token:
+        status = validate_gitlab_bootstrap_pat(server, token)
+        if status.ok:
+            typer.echo(f"  Bootstrap PAT: stored token valid (authenticated as {status.login})")
+            return token
+        typer.echo(f"  Bootstrap PAT: stored token is invalid ({status.message})")
+
+    _gitlab_pat_recipe(
+        server,
+        ["api"],
+        purpose="mints and rotates per-project access tokens — stays on the host, NEVER enters a sandbox",
+    )
+    typer.echo("  WARNING: the bootstrap PAT never enters a sandbox; it lives in the host keychain only.")
+    token = typer.prompt(
+        "  Paste bootstrap PAT (or Enter to skip → manual mode for project tokens)",
+        hide_input=True,
+        default="",
+    )
+    if not token:
+        typer.echo("  Bootstrap PAT: skipped — project tokens will be created manually (fallback instructions below).")
+        return None
+    status = validate_gitlab_bootstrap_pat(server, token)
+    if not status.ok:
+        typer.echo(f"  Bootstrap PAT validation failed — not stored: {status.message}")
+        typer.echo("  Continuing in manual mode for project tokens.")
+        return None
+    store_credential(service, account, token)
+    typer.echo("  Bootstrap PAT: validated and stored (host-only).")
+    _prompt_expiry(config, service)
+    return token
+
+
+def _ensure_gitlab_project_tokens(
+    config: SandboxctlConfig,
+    server: str,
+    projects: list[str],
+    *,
+    account: str,
+    read_token: str | None,
+    bootstrap_token: str | None,
+) -> None:
+    """Mint/rotate (or manually collect) a project token for each project."""
+    manager = GitLabTokenManager(server=server, token=read_token or "", bootstrap_token=bootstrap_token or "")
+    meta = load_credentials_meta(config.config_dir)
+    # A corrupt metadata file must not silently read as "no expiry recorded"
+    # (which never rotates): fail closed — treat recorded expiries as INVALID
+    # so stored tokens are rotated and their expiry re-recorded (repairing
+    # the file), and tell the operator why.
+    meta_corrupt = credentials_meta_corrupt(config.config_dir)
+    if meta_corrupt:
+        typer.echo(
+            "  Warning: credentials-meta.json is present but unreadable — recorded "
+            "project-token expiries cannot be trusted; stored tokens will be rotated "
+            "to re-record them."
+        )
+
+    for project in projects:
+        service = config.keychain_gitlab_project(server, project)
+        stored = get_credential(service, account)
+        needs_rotation = stored is None
+        if stored:
+            status = manager.validate_project_token(project, stored)
+            if meta_corrupt:
+                state, days_left = CredentialExpiryState.INVALID, 0
+            else:
+                state, days_left = credential_expiry_state(meta.get(service), warn_days=GITLAB_ROTATE_WITHIN_DAYS)
+            if not status.ok:
+                typer.echo(f"  {project}: stored project token is invalid — rotating.")
+                needs_rotation = True
+            elif state == CredentialExpiryState.EXPIRED:
+                typer.echo(f"  {project}: stored project token expired — rotating.")
+                needs_rotation = True
+            elif state == CredentialExpiryState.EXPIRING:
+                typer.echo(f"  {project}: project token expires in {days_left} day(s) — rotating.")
+                needs_rotation = True
+            elif state == CredentialExpiryState.INVALID:
+                typer.echo(f"  {project}: recorded expiry is unreadable — rotating to re-record it.")
+                needs_rotation = True
+            else:
+                note = f"  {project}: project token valid."
+                if status.message:
+                    # Degraded bot-identity verification — surface it.
+                    note += f" — {status.message}"
+                typer.echo(note)
+        if not needs_rotation:
+            continue
+
+        if bootstrap_token:
+            # Deviation from the issue's ``sandboxctl-{profile}-{project}``
+            # naming: tokens are minted per server/project across all
+            # profiles, so the profile segment is omitted; the sandboxctl-
+            # prefix still scopes cleanup to tokens this tooling owns.
+            name = f"{GITLAB_TOKEN_NAME_PREFIX}{gitlab_project_key(project)}"
+            try:
+                minted = manager.mint_project_token(project, name=name)
+            except GitLabMintError as exc:
+                typer.echo(f"  {project}: {exc}")
+                _gitlab_manual_project_recipe(server, project)
+                _store_manual_project_token(config, server, project, account=account, manager=manager)
+                continue
+            # Store the new token (and its expiry) BEFORE revoking stale
+            # ones: a store failure must never leave the project without a
+            # working push credential.
+            store_credential(service, account, minted["token"])
+            minted_expiry = minted.get("expires_at")
+            if minted_expiry:
+                if record_credential_expiry(config.config_dir, service, minted_expiry):
+                    typer.echo(
+                        f"  {project}: minted project token (Developer role, api scope, expires {minted_expiry})"
+                    )
+                else:
+                    typer.echo(
+                        f"  {project}: minted project token (Developer role, api scope, expires {minted_expiry}); "
+                        "warning: could not record the expiry metadata"
+                    )
+            else:
+                typer.echo(f"  {project}: minted project token (Developer role, api scope)")
+            manager.cleanup_owned_tokens(project, keep_token_id=minted["id"])
+        else:
+            _gitlab_manual_project_recipe(server, project)
+            _store_manual_project_token(config, server, project, account=account, manager=manager)
+
+
+def _gitlab_manual_project_recipe(server: str, project: str) -> None:
+    """Print the manual fallback recipe for one project access token."""
+    host = gitlab_server_host(server)
+    typer.echo(
+        f"  Manual fallback for {project}: create a project access token at "
+        f"https://{host}/{project}/-/settings/access_tokens"
+    )
+    typer.echo(
+        f"    with role: Developer (access level {GITLAB_PROJECT_TOKEN_ACCESS_LEVEL}), "
+        f"scopes: {', '.join(GITLAB_PROJECT_TOKEN_SCOPES)}, and an expiry you choose (90 days recommended)."
+    )
+
+
+def _store_manual_project_token(
+    config: SandboxctlConfig,
+    server: str,
+    project: str,
+    *,
+    account: str,
+    manager: GitLabTokenManager,
+) -> None:
+    """Prompt for and store a manually created project token (same slot as minted)."""
+    token = typer.prompt(f"  Paste project access token for {project} (or Enter to skip)", hide_input=True, default="")
+    if not token:
+        typer.echo(f"  {project}: project token skipped — 'sandboxctl doctor' will flag it until stored.")
+        return
+    status = manager.validate_project_token(project, token)
+    if not status.ok:
+        typer.echo(f"  {project}: token validation failed — not stored: {status.message}")
+        return
+    service = config.keychain_gitlab_project(server, project)
+    store_credential(service, account, token)
+    _prompt_expiry(config, service)
+    stored_msg = f"  {project}: project token validated and stored."
+    if status.message:
+        stored_msg += f" — {status.message}"
+    typer.echo(stored_msg)
 
 
 def _write_vertex_provider_yaml(config_dir: Path) -> Path:

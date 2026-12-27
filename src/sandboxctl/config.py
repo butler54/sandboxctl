@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import sys
+import urllib.parse
 import warnings
 from collections.abc import Iterable
 from pathlib import Path
@@ -21,6 +22,97 @@ def _default_config_dir() -> Path:
     if xdg:
         return Path(xdg) / "sandboxctl"
     return Path.home() / ".config" / "sandboxctl"
+
+
+def gitlab_server_host(server: str) -> str:
+    """Reduce a GitLab server reference to a bare host (``gitlab.com:8443``).
+
+    Accepts a bare hostname (``gitlab.com``) or a URL
+    (``https://gitlab.com/``) and returns the host with any scheme prefix and
+    path stripped. Unlike :func:`gitlab_server_key` the dots are preserved, so
+    the result can be embedded in URLs and git ``credential.<url>`` keys.
+    """
+    host = server.strip()
+    for scheme in ("https://", "http://"):
+        if host.startswith(scheme):
+            host = host[len(scheme) :]
+            break
+    return host.split("/", 1)[0].strip(".")
+
+
+def gitlab_server_key(server: str) -> str:
+    """Normalize a GitLab server reference to a keychain/service key.
+
+    Accepts a bare hostname (``gitlab.com``) or a URL
+    (``https://gitlab.com/``) and returns the hostname with dots replaced by
+    hyphens (``gitlab-com``), matching the documented legacy service-name
+    convention (``sandboxctl-gitlab-gitlab-com``).
+
+    The mapping is not injective (``gitlab.com`` and ``gitlab-com`` collapse
+    onto the same key), so configurations with colliding servers must be
+    rejected — see :func:`gitlab_server_key_collision`.
+    """
+    return gitlab_server_host(server).replace(".", "-")
+
+
+def gitlab_server_env_suffix(server: str) -> str:
+    """Derive the staged ``GITLAB_TOKEN_*`` env-var suffix for a server.
+
+    Used by ``doctor --fix`` for multi-server profiles: non-alphanumeric
+    characters (a port's ``:``) collapse to underscores and the result is
+    upper-cased so the variable name is always a valid shell identifier.
+    This map is strictly more collapsing than :func:`gitlab_server_key`
+    (it also folds case), so it needs its own collision check — see
+    :func:`gitlab_server_key_collision`.
+    """
+    return re.sub(r"[^A-Za-z0-9_]", "_", gitlab_server_key(server).upper())
+
+
+def gitlab_server_key_collision(servers: Iterable[str]) -> tuple[str, str, str, str] | None:
+    """Detect distinct GitLab servers that would collapse onto one key.
+
+    ``gitlab_server_key`` maps both ``.`` and ``-`` to ``-``, so the distinct
+    hosts ``gitlab.com`` and ``gitlab-com`` normalize to the same keychain
+    service. The staged env-var suffix
+    (:func:`gitlab_server_env_suffix`) collapses even more — it also folds
+    case, so ``gitlab.com`` and ``GITLAB.COM`` share a ``GITLAB_TOKEN_*``
+    variable — so both namespaces are compared: either collision crosses
+    credentials between instances (one instance's read PAT echoed by the
+    other host's credential helper). Returns ``(first_server, second_server,
+    shared_value, shared_kind)`` for the first colliding pair — where
+    ``shared_kind`` is ``"keychain service"`` or ``"staged env var"`` — or
+    ``None`` when all servers stay distinct. Callers reject the
+    configuration instead of crossing credentials between instances.
+    """
+    seen: dict[str, str] = {}
+    suffixes: dict[str, str] = {}
+    hosts: set[str] = set()
+    for server in sorted(set(servers)):
+        host = gitlab_server_host(server)
+        if host in hosts:
+            # Same server in two spellings (bare vs URL form) — not a
+            # collision, it genuinely is one instance.
+            continue
+        key = gitlab_server_key(server)
+        if key in seen:
+            return seen[key], server, key, "keychain service"
+        suffix = gitlab_server_env_suffix(server)
+        if suffix in suffixes:
+            return suffixes[suffix], server, suffix, "staged env var"
+        seen[key] = server
+        suffixes[suffix] = server
+        hosts.add(host)
+    return None
+
+
+def gitlab_project_key(project: str) -> str:
+    """Encode a GitLab project path (``group/sub/project``) for service names.
+
+    The path is percent-encoded (``/`` → ``%2F``) so distinct projects can
+    never collide onto one keychain service — ``team/one`` and ``team-one``
+    stay distinct keys. Leading/trailing slashes are stripped.
+    """
+    return urllib.parse.quote(project.strip("/"), safe="-._~")
 
 
 class _SubConfig(BaseModel):
@@ -87,6 +179,61 @@ class PathsConfig(_SubConfig):
 class KeychainConfig(_SubConfig):
     github_service: str = "sandboxctl-github-token"
     gitlab_service: str = "sandboxctl-gitlab-token"
+    # Scoped GitLab credential services (#392): per-server patterns.
+    # ``{server}`` is the GitLab hostname with dots replaced by hyphens;
+    # ``{project}`` is the project path with ``/`` percent-encoded as ``%2F``.
+    gitlab_read_service: str = "sandboxctl-gitlab-read-{server}"
+    gitlab_bootstrap_service: str = "sandboxctl-gitlab-bootstrap-{server}"
+    gitlab_project_service: str = "sandboxctl-gitlab-project-{server}-{project}"
+
+    @model_validator(mode="after")
+    def _validate_gitlab_patterns(self) -> KeychainConfig:
+        """Fail closed on patterns missing their placeholders.
+
+        A ``gitlab_read_service`` without ``{server}`` would collapse every
+        server onto one keychain entry, silently crossing credentials between
+        instances — reject the configuration instead. Unknown placeholders
+        (e.g. ``{env}``) are rejected too: they pass this check but raise
+        ``KeyError`` when the pattern is formatted inside doctor/setup.
+        """
+        for field_name, pattern, required in (
+            ("gitlab_read_service", self.gitlab_read_service, {"server"}),
+            ("gitlab_bootstrap_service", self.gitlab_bootstrap_service, {"server"}),
+            ("gitlab_project_service", self.gitlab_project_service, {"server", "project"}),
+        ):
+            if "{{" in pattern or "}}" in pattern:
+                # Escaped braces slip past the ``{\w+}`` scan below but render
+                # literally at format() time, collapsing every server onto one
+                # keychain service — reject them so the gate stays fail-closed.
+                msg = (
+                    f"keychain.{field_name} must not contain escaped braces "
+                    f"('{{' or '}}') — use single braces around placeholders: {pattern!r}"
+                )
+                raise ValueError(msg)
+            found = set(re.findall(r"\{(\w+)\}", pattern))
+            # Unbalanced braces (``{server}-}``) pass the placeholder scan
+            # but raise an unhandled ValueError when the pattern is
+            # formatted at runtime — reject them here so a hand-edited
+            # misconfiguration fails at config-load time instead.
+            residual = re.sub(r"\{\w+\}", "", pattern)
+            if "{" in residual or "}" in residual:
+                msg = (
+                    f"keychain.{field_name} contains an unbalanced brace — every brace "
+                    f"must belong to a recognized placeholder: {pattern!r}"
+                )
+                raise ValueError(msg)
+            missing = required - found
+            if missing:
+                msg = f"keychain.{field_name} must contain '{{{sorted(missing)[0]}}}': {pattern!r}"
+                raise ValueError(msg)
+            unknown = found - required
+            if unknown:
+                msg = (
+                    f"keychain.{field_name} contains unsupported placeholder(s) "
+                    f"{sorted(unknown)}; only {sorted(required)} are supported: {pattern!r}"
+                )
+                raise ValueError(msg)
+        return self
 
 
 class TlsConfig(_SubConfig):
@@ -620,6 +767,21 @@ class SandboxctlConfig(BaseSettings):
     def keychain_gitlab(self) -> str:
         return self.keychain.gitlab_service
 
+    def keychain_gitlab_read(self, server: str) -> str:
+        """Keychain service for a server's read PAT (staged as GITLAB_TOKEN)."""
+        return self.keychain.gitlab_read_service.format(server=gitlab_server_key(server))
+
+    def keychain_gitlab_bootstrap(self, server: str) -> str:
+        """Keychain service for a server's host-only bootstrap PAT (never staged)."""
+        return self.keychain.gitlab_bootstrap_service.format(server=gitlab_server_key(server))
+
+    def keychain_gitlab_project(self, server: str, project: str) -> str:
+        """Keychain service for a server's per-project access token."""
+        return self.keychain.gitlab_project_service.format(
+            server=gitlab_server_key(server),
+            project=gitlab_project_key(project),
+        )
+
     @property
     def ca_paths(self) -> list[Path]:
         return self.tls.ca_paths
@@ -904,6 +1066,12 @@ CONFIG_TEMPLATE = """\
 [keychain]
 # github_service = "sandboxctl-github-token"
 # gitlab_service = "sandboxctl-gitlab-token"
+# Scoped GitLab credentials (#392). {server} is the GitLab hostname with
+# dots replaced by hyphens; {project} is the project path with `/`
+# percent-encoded as `%2F` (e.g. group%2Fsub%2Fproject).
+# gitlab_read_service = "sandboxctl-gitlab-read-{server}"
+# gitlab_bootstrap_service = "sandboxctl-gitlab-bootstrap-{server}"
+# gitlab_project_service = "sandboxctl-gitlab-project-{server}-{project}"
 
 [tls]
 # ca_paths = ["~/.config/certs/custom-ca.pem"]

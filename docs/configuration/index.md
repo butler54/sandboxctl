@@ -62,6 +62,10 @@ Full template with all available options:
 [keychain]
 # github_service = "sandboxctl-github-token"
 # gitlab_service = "sandboxctl-gitlab-token"
+# Scoped GitLab services (#392) — see docs/configuration/credentials.md:
+# gitlab_read_service = "sandboxctl-gitlab-read-{server}"
+# gitlab_bootstrap_service = "sandboxctl-gitlab-bootstrap-{server}"
+# gitlab_project_service = "sandboxctl-gitlab-project-{server}-{project}"
 
 [herdr]
 # Herdr integration (live-validated against herdr 0.9.5): a herdr workspace
@@ -94,6 +98,9 @@ Full template with all available options:
 | | `ca_bundle` | `None` | Path to custom CA certificate bundle |
 | `[keychain]` | `github_service` | `"sandboxctl-github-token"` | Keychain service name for GitHub token |
 | | `gitlab_service` | `"sandboxctl-gitlab-token"` | Keychain service name for GitLab token |
+| | `gitlab_read_service` | `"sandboxctl-gitlab-read-{server}"` | Keychain service pattern for a server's GitLab read PAT ([GitLab Scoped Credentials](credentials.md#gitlab-scoped-credentials)) |
+| | `gitlab_bootstrap_service` | `"sandboxctl-gitlab-bootstrap-{server}"` | Keychain service pattern for a server's host-only GitLab bootstrap PAT |
+| | `gitlab_project_service` | `"sandboxctl-gitlab-project-{server}-{project}"` | Keychain service pattern for a server's per-project GitLab access token |
 | `[herdr]` | `enabled` | `false` | Auto-activate herdr integration for a plain `open` in an agent mode (see [Herdr cockpit](#herdr-cockpit)) |
 | | `layout` | `"pane"` | Which layout an integration-on `open` builds: `"pane"` (agent alone) or `"cockpit"` (agent + sandbox shell); `--herdr-cockpit` overrides it |
 | | `binary` | `""` | Explicit herdr binary path (empty: discover on `PATH`) |

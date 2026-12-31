@@ -297,6 +297,95 @@ def _setup_gitlab_pats(config: SandboxctlConfig) -> dict[str, str | None]:
     return tokens
 
 
+def _gitlab_servers_from_profiles(config: SandboxctlConfig) -> list[str]:
+    """Discover GitLab servers from every profile (mirrors doctor's check)."""
+    servers: set[str] = set()
+    for profile_name in list_profiles(config):
+        try:
+            prof = load_profile(profile_name, config)
+        except Exception:  # noqa: BLE001, S112
+            continue
+        for server_key in prof.repos:
+            if "gitlab" in server_key.lower():
+                servers.add(server_key)
+        for server in prof.credentials.gitlab_servers:
+            servers.add(server)
+    return sorted(servers)
+
+
+def _print_token_followup() -> None:
+    typer.echo("\nRe-inject the token into running sandboxes with:")
+    typer.echo("  sandboxctl doctor <sandbox> --fix")
+    typer.echo("  sandboxctl doctor --all --fix")
+
+
+def run_github_token_recovery(config: SandboxctlConfig) -> None:
+    """Replace the stored GitHub PAT (``sandboxctl setup --github-token``).
+
+    Targeted recovery path advertised by ``sandboxctl doctor`` when the stored
+    PAT is missing, invalid, or expired: prompt for a replacement (hidden
+    input), validate it against the GitHub API, and store it under the
+    configured keychain service and ``$USER`` account. Fails closed — an
+    invalid or empty token is never stored. No first-run onboarding steps run.
+    """
+    account = os.environ.get("USER", "sandboxctl")
+    typer.echo("=" * 40)
+    typer.echo("sandboxctl setup --github-token")
+    typer.echo("=" * 40)
+
+    token = typer.prompt("  Paste GitHub PAT", hide_input=True, default="")
+    if not token:
+        typer.echo("  No token entered. Nothing stored.")
+        raise typer.Exit(1)
+
+    login = _validate_github_token(token)
+    if not login:
+        typer.echo("  Token validation failed. Not stored.")
+        raise typer.Exit(1)
+
+    store_credential(config.keychain_github, account, token)
+    typer.echo(f"  Authenticated as: {login}")
+    typer.echo(f"  Token stored (service: {config.keychain_github}, account: {account})")
+    _print_token_followup()
+
+
+def run_gitlab_token_recovery(config: SandboxctlConfig) -> None:
+    """Replace the stored GitLab PAT (``sandboxctl setup --gitlab-token``).
+
+    Targeted recovery path advertised by ``sandboxctl doctor``: prompt for a
+    replacement (hidden input), validate it against every GitLab server
+    configured in profiles (fail closed on any rejection), and store it under
+    the configured keychain service and ``$USER`` account. With no servers
+    configured the token is stored unvalidated, mirroring the doctor check
+    that passes on a present token alone. No first-run onboarding steps run.
+    """
+    account = os.environ.get("USER", "sandboxctl")
+    typer.echo("=" * 40)
+    typer.echo("sandboxctl setup --gitlab-token")
+    typer.echo("=" * 40)
+
+    token = typer.prompt("  Paste GitLab PAT", hide_input=True, default="")
+    if not token:
+        typer.echo("  No token entered. Nothing stored.")
+        raise typer.Exit(1)
+
+    servers = _gitlab_servers_from_profiles(config)
+    if servers:
+        from sandboxctl.http_utils import validate_gitlab_token
+
+        invalid = [server for server in servers if not validate_gitlab_token(server, token)]
+        if invalid:
+            typer.echo(f"  Token validation failed against: {', '.join(invalid)}. Not stored.")
+            raise typer.Exit(1)
+        typer.echo(f"  Token validated against {len(servers)} server(s).")
+    else:
+        typer.echo("  No GitLab servers configured in profiles; storing without validation.")
+
+    store_credential(config.keychain_gitlab, account, token)
+    typer.echo(f"  Token stored (service: {config.keychain_gitlab}, account: {account})")
+    _print_token_followup()
+
+
 def _write_vertex_provider_yaml(config_dir: Path) -> Path:
     """Write the OpenShell 0.1 Google Vertex provider profile."""
     providers_dir = config_dir / "providers"

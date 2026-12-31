@@ -145,6 +145,14 @@ class TestGitHubPATCheck:
         assert result.fix_hint is not None
         assert "setup" in result.fix_hint.lower()
 
+    def test_missing_token_hint_advertises_github_token_flag(self) -> None:
+        """The advertised recovery command must exist (regression guard for #403)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with patch("sandboxctl.doctor.get_credential", return_value=None):
+            result = chk.check(cfg)
+        assert result.fix_hint == "Run: sandboxctl setup --github-token"
+
     def test_token_valid(self) -> None:
         cfg = _make_config()
         chk = GitHubPATCheck()
@@ -226,6 +234,14 @@ class TestGitLabPATCheck:
             result = chk.check(cfg)
         assert result.passed is False
         assert "setup" in result.fix_hint.lower()
+
+    def test_missing_token_hint_advertises_gitlab_token_flag(self) -> None:
+        """The advertised recovery command must exist (regression guard for #403)."""
+        cfg = _make_config()
+        chk = GitLabPATCheck()
+        with patch("sandboxctl.doctor.get_credential", return_value=None):
+            result = chk.check(cfg)
+        assert result.fix_hint == "Run: sandboxctl setup --gitlab-token"
 
     def test_token_present_no_servers(self) -> None:
         """Token exists but no servers configured in profiles."""

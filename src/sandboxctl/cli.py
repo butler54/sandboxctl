@@ -844,10 +844,33 @@ def setup(
         "--gateway",
         help="Gateway key to adopt providers on (default: the active gateway).",
     ),
+    github_token: bool = typer.Option(
+        False,
+        "--github-token",
+        help=(
+            "Replace the stored GitHub PAT: prompt (hidden input), validate against the GitHub "
+            "API, and store it under the configured keychain service. Targeted recovery "
+            "advertised by 'sandboxctl doctor'; first-run steps are skipped."
+        ),
+    ),
+    gitlab_token: bool = typer.Option(
+        False,
+        "--gitlab-token",
+        help=(
+            "Replace the stored GitLab PAT: prompt (hidden input), validate against configured "
+            "GitLab servers, and store it under the configured keychain service. Targeted "
+            "recovery advertised by 'sandboxctl doctor'; first-run steps are skipped."
+        ),
+    ),
 ) -> None:
     """First-time setup: prerequisites, SSH key, credentials, providers."""
     from sandboxctl.provider_adoption import AdoptionRecordError
-    from sandboxctl.setup_cmd import run_provider_adoption, run_setup
+    from sandboxctl.setup_cmd import (
+        run_github_token_recovery,
+        run_gitlab_token_recovery,
+        run_provider_adoption,
+        run_setup,
+    )
 
     cfg = load_config()
     if adopt_providers:
@@ -860,6 +883,15 @@ def setup(
             raise typer.Exit(1) from None
         if failures:
             raise typer.Exit(1)
+        return
+    if github_token or gitlab_token:
+        # Targeted credential recovery — the path doctor's fix hints advertise.
+        # Only prompt, validate, and store; none of the first-run steps run.
+        # Each recovery raises typer.Exit(1) itself when nothing is stored.
+        if github_token:
+            run_github_token_recovery(cfg)
+        if gitlab_token:
+            run_gitlab_token_recovery(cfg)
         return
     run_setup(cfg)
 

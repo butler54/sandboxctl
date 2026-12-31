@@ -177,7 +177,7 @@ class GitLabPATCheck(CredentialCheck):
     def check_name(self) -> str:
         return "GitLab PAT"
 
-    def _discover(self, config: SandboxctlConfig) -> GitLabServerDiscovery:
+    def _discover_gitlab_servers(self, config: SandboxctlConfig) -> GitLabServerDiscovery:
         """Discover GitLab servers and any profiles that could not be read."""
         return discover_gitlab_servers(
             config,
@@ -187,15 +187,10 @@ class GitLabPATCheck(CredentialCheck):
 
     def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
         account = keychain_account()
-        token = get_credential(config.keychain_gitlab, account)
-        if not token:
-            return CheckResult(
-                passed=False,
-                name=self.check_name,
-                details="No GitLab token found in credential store",
-                fix_hint="Run: sandboxctl setup --gitlab-token",
-            )
-        discovery = self._discover(config)
+        # Discover first: the recovery command is only usable when at least
+        # one GitLab server is configured, and unreadable profiles make the
+        # server set (and therefore token validation) unknowable.
+        discovery = self._discover_gitlab_servers(config)
         if discovery.failed_profiles:
             return CheckResult(
                 passed=False,
@@ -207,11 +202,27 @@ class GitLabPATCheck(CredentialCheck):
                 fix_hint="Fix or remove the unreadable profile(s), then rerun doctor",
             )
         servers = list(discovery.servers)
+        token = get_credential(config.keychain_gitlab, account)
         if not servers:
+            # No server means there is nothing to validate a token against:
+            # report the check as not applicable instead of advertising a
+            # recovery command that would fail closed before prompting.
+            details = (
+                "Token present but no GitLab servers configured in profiles"
+                if token
+                else "Not applicable: no GitLab servers configured in profiles; GitLab PAT not required"
+            )
             return CheckResult(
                 passed=True,
                 name=self.check_name,
-                details="Token present but no GitLab servers configured in profiles",
+                details=details,
+            )
+        if not token:
+            return CheckResult(
+                passed=False,
+                name=self.check_name,
+                details="No GitLab token found in credential store",
+                fix_hint="Run: sandboxctl setup --gitlab-token",
             )
         from sandboxctl.http_utils import validate_gitlab_token
 
@@ -224,7 +235,7 @@ class GitLabPATCheck(CredentialCheck):
                 passed=False,
                 name=self.check_name,
                 details="; ".join(errors),
-                fix_hint="Token may be expired or lack API scope",
+                fix_hint="Token may be expired or lack API scope — re-run: sandboxctl setup --gitlab-token",
             )
         return CheckResult(
             passed=True,
@@ -241,7 +252,7 @@ class GitLabPATCheck(CredentialCheck):
                 name=self.check_name,
                 details="No GitLab token available to inject",
             )
-        discovery = self._discover(config)
+        discovery = self._discover_gitlab_servers(config)
         if discovery.failed_profiles:
             return FixResult(
                 success=False,

@@ -24,7 +24,8 @@ sandboxctl setup [--adopt-providers] [--gateway KEY] [--github-token] [--gitlab-
 ## Recovering a GitHub or GitLab token
 
 `sandboxctl doctor` advertises these targeted recovery commands when a stored
-PAT is missing, invalid, or expired:
+PAT is missing, invalid, or expired (for GitLab, when at least one GitLab
+server is configured):
 
 ```
 sandboxctl setup --github-token
@@ -48,7 +49,9 @@ An empty or rejected token is never stored. GitLab validation covers every
 server discovered in readable profiles; unreadable profiles abort the recovery
 rather than silently reducing validation coverage. If no GitLab servers are
 configured, recovery also exits non-zero without prompting or storing anything,
-because there is no server against which the token could be validated.
+because there is no server against which the token could be validated. Doctor
+reports the GitLab PAT check as not applicable in that configuration instead
+of advertising a recovery command that cannot succeed.
 
 `--adopt-providers` is a separate operation and cannot be combined with either
 token-recovery flag.

@@ -24,6 +24,7 @@ from sandboxctl.setup_cmd import (
     _install_profiles,
     _install_shell_completion,
     _setup_github_pat,
+    _setup_gitlab_pats,
     _setup_providers,
     _setup_ssh_key,
     run_github_token_recovery,
@@ -372,6 +373,55 @@ class TestGithubTokenRecovery:
         assert result.passed is True
 
 
+class TestSetupGitlabPat:
+    def test_token_stored_in_service_used_by_doctor_and_create(self) -> None:
+        """Regression: credential-only discovery must not use a private service."""
+        cfg = MagicMock(keychain_gitlab="custom-gitlab-service")
+        profile = MagicMock()
+        profile.repos = {"gitlab.example.com": ["repo1"]}
+        profile.credentials.gitlab_servers = ["gitlab.internal.example.com"]
+
+        with (
+            patch("sandboxctl.setup_cmd.get_credential", return_value=None),
+            patch("sandboxctl.setup_cmd.list_profiles", return_value=["dev"]),
+            patch("sandboxctl.setup_cmd.load_profile", return_value=profile),
+            patch("sandboxctl.setup_cmd.typer.prompt", return_value="glpat-new"),
+            patch("sandboxctl.http_utils.validate_gitlab_token", return_value=True) as mock_validate,
+            patch("sandboxctl.setup_cmd.store_credential") as mock_store,
+            patch("sandboxctl.setup_cmd.typer.echo"),
+        ):
+            tokens = _setup_gitlab_pats(cfg)
+
+        assert [invocation.args for invocation in mock_validate.call_args_list] == [
+            ("gitlab.example.com", "glpat-new"),
+            ("gitlab.internal.example.com", "glpat-new"),
+        ]
+        mock_store.assert_called_once_with("custom-gitlab-service", keychain_account(), "glpat-new")
+        assert tokens == {
+            "gitlab.example.com": "glpat-new",
+            "gitlab.internal.example.com": "glpat-new",
+        }
+
+    def test_explicit_credentials_valid_token_reused(self) -> None:
+        cfg = MagicMock(keychain_gitlab="custom-gitlab-service")
+        profile = MagicMock()
+        profile.repos = {"github.com": ["repo1"]}
+        profile.credentials.gitlab_servers = ["gitlab.internal.example.com"]
+
+        with (
+            patch("sandboxctl.setup_cmd.get_credential", return_value="glpat-stored"),
+            patch("sandboxctl.setup_cmd.list_profiles", return_value=["dev"]),
+            patch("sandboxctl.setup_cmd.load_profile", return_value=profile),
+            patch("sandboxctl.http_utils.validate_gitlab_token", return_value=True),
+            patch("sandboxctl.setup_cmd.store_credential") as mock_store,
+            patch("sandboxctl.setup_cmd.typer.echo"),
+        ):
+            tokens = _setup_gitlab_pats(cfg)
+
+        assert tokens == {"gitlab.internal.example.com": "glpat-stored"}
+        mock_store.assert_not_called()
+
+
 class TestGitlabTokenRecovery:
     """`sandboxctl setup --gitlab-token` (the path doctor's fix hints advertise)."""
 
@@ -432,23 +482,24 @@ class TestGitlabTokenRecovery:
 
         mock_store.assert_not_called()
 
-    def test_no_servers_stores_without_validation(self) -> None:
+    def test_no_servers_fails_closed_without_prompting_or_storing(self) -> None:
         cfg = MagicMock(keychain_gitlab="sandboxctl-gitlab-token")
 
         with (
-            patch("sandboxctl.setup_cmd.typer.prompt", return_value="glpat-new"),
+            patch("sandboxctl.setup_cmd.typer.prompt", return_value="glpat-new") as mock_prompt,
             patch("sandboxctl.setup_cmd.list_profiles", return_value=[]),
             patch("sandboxctl.http_utils.validate_gitlab_token") as mock_validate,
             patch("sandboxctl.setup_cmd.store_credential") as mock_store,
             patch("sandboxctl.setup_cmd.typer.echo") as mock_echo,
         ):
-            run_gitlab_token_recovery(cfg)
+            with pytest.raises(typer.Exit) as exc_info:
+                run_gitlab_token_recovery(cfg)
 
+        assert exc_info.value.exit_code == 1
+        mock_prompt.assert_not_called()
         mock_validate.assert_not_called()
-        mock_store.assert_called_once_with("sandboxctl-gitlab-token", keychain_account(), "glpat-new")
-        assert any(
-            "WARNING" in call.args[0] and "WITHOUT validation" in call.args[0] for call in mock_echo.call_args_list
-        )
+        mock_store.assert_not_called()
+        assert any("cannot be validated" in call.args[0] for call in mock_echo.call_args_list)
 
     def test_unreadable_profile_fails_closed_without_storing(self) -> None:
         cfg = MagicMock(keychain_gitlab="sandboxctl-gitlab-token")
@@ -479,9 +530,14 @@ class TestGitlabTokenRecovery:
 
     def test_empty_prompt_rejects_and_does_not_store(self) -> None:
         cfg = MagicMock(keychain_gitlab="sandboxctl-gitlab-token")
+        profile = MagicMock()
+        profile.repos = {"gitlab.example.com": ["repo1"]}
+        profile.credentials.gitlab_servers = []
 
         with (
             patch("sandboxctl.setup_cmd.typer.prompt", return_value=""),
+            patch("sandboxctl.setup_cmd.list_profiles", return_value=["dev"]),
+            patch("sandboxctl.setup_cmd.load_profile", return_value=profile),
             patch("sandboxctl.setup_cmd.store_credential") as mock_store,
             patch("sandboxctl.setup_cmd.typer.echo"),
         ):
@@ -490,19 +546,20 @@ class TestGitlabTokenRecovery:
 
         mock_store.assert_not_called()
 
-    def test_cli_setup_gitlab_token_stores_and_exits_zero(self) -> None:
+    def test_cli_setup_gitlab_token_without_servers_exits_nonzero(self) -> None:
         cfg = MagicMock(keychain_gitlab="sandboxctl-gitlab-token")
 
         with (
             patch("sandboxctl.cli.load_config", return_value=cfg),
-            patch("sandboxctl.setup_cmd.typer.prompt", return_value="glpat-new"),
+            patch("sandboxctl.setup_cmd.typer.prompt", return_value="glpat-new") as mock_prompt,
             patch("sandboxctl.setup_cmd.list_profiles", return_value=[]),
             patch("sandboxctl.setup_cmd.store_credential") as mock_store,
         ):
             result = runner.invoke(app, ["setup", "--gitlab-token"])
 
-        assert result.exit_code == 0
-        mock_store.assert_called_once_with("sandboxctl-gitlab-token", keychain_account(), "glpat-new")
+        assert result.exit_code == 1
+        mock_prompt.assert_not_called()
+        mock_store.assert_not_called()
 
 
 class TestTokenRecoveryCliValidation:

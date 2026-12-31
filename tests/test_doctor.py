@@ -287,6 +287,31 @@ class TestGitLabPATCheck:
         assert result.passed is False
         assert "expired" in result.fix_hint.lower() or "scope" in result.fix_hint.lower()
 
+    def test_unreadable_profile_fails_closed(self) -> None:
+        """A readable subset must not hide a profile that could not be read."""
+        cfg = _make_config()
+        chk = GitLabPATCheck()
+        profile = MagicMock()
+        profile.repos = {"gitlab.example.com": ["repo1"]}
+        profile.credentials.gitlab_servers = []
+
+        def load(name: str, config: object) -> object:
+            if name == "broken":
+                raise ValueError("invalid TOML")
+            return profile
+
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value="glpat-test"),
+            patch("sandboxctl.doctor.list_profiles", return_value=["dev", "broken"]),
+            patch("sandboxctl.doctor.load_profile", side_effect=load),
+            patch("sandboxctl.http_utils.validate_gitlab_token", return_value=True) as mock_validate,
+        ):
+            result = chk.check(cfg)
+        assert result.passed is False
+        assert "broken" in result.details
+        assert "incomplete" in result.details
+        mock_validate.assert_not_called()
+
     def test_required_by_checks_flag(self) -> None:
         chk = GitLabPATCheck()
         assert chk.required_by(CredentialConfig(gitlab=True)) is True
@@ -311,6 +336,29 @@ class TestGitLabPATCheck:
         assert base64.b64encode(b"glpat-test").decode() in script
         # The plaintext token never appears in the transport script.
         assert "glpat-test" not in script
+
+    def test_fix_unreadable_profile_refuses_partial_server_set(self) -> None:
+        cfg = _make_config()
+        profile = MagicMock()
+        profile.repos = {"gitlab.example.com": ["repo1"]}
+        profile.credentials.gitlab_servers = []
+
+        def load(name: str, config: object) -> object:
+            if name == "broken":
+                raise ValueError("invalid TOML")
+            return profile
+
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value="glpat-test"),
+            patch("sandboxctl.doctor.list_profiles", return_value=["dev", "broken"]),
+            patch("sandboxctl.doctor.load_profile", side_effect=load),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result") as mock_exec,
+        ):
+            result = GitLabPATCheck().fix("mybox", cfg)
+        assert result.success is False
+        assert "broken" in result.details
+        assert "partial" in result.details
+        mock_exec.assert_not_called()
 
     def test_fix_replaces_rotated_credential(self) -> None:
         """A second fix with a rotated token must replace the stale export."""

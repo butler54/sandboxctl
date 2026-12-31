@@ -28,7 +28,7 @@ from sandboxctl.credentials import (
     remove_bashrc_exports,
     upsert_bashrc_export,
 )
-from sandboxctl.gitlab_discovery import discover_gitlab_servers
+from sandboxctl.gitlab_discovery import GitLabServerDiscovery, discover_gitlab_servers
 from sandboxctl.health import diagnose
 from sandboxctl.models import SSH_DEPRECATION_MESSAGE, CredentialConfig, Profile
 from sandboxctl.policy import (
@@ -177,14 +177,13 @@ class GitLabPATCheck(CredentialCheck):
     def check_name(self) -> str:
         return "GitLab PAT"
 
-    def _discover_servers(self, config: SandboxctlConfig) -> list[str]:
-        """Discover GitLab servers from profiles and config."""
-        discovery = discover_gitlab_servers(
+    def _discover(self, config: SandboxctlConfig) -> GitLabServerDiscovery:
+        """Discover GitLab servers and any profiles that could not be read."""
+        return discover_gitlab_servers(
             config,
             profile_lister=list_profiles,
             profile_loader=load_profile,
         )
-        return list(discovery.servers)
 
     def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
         account = keychain_account()
@@ -196,7 +195,18 @@ class GitLabPATCheck(CredentialCheck):
                 details="No GitLab token found in credential store",
                 fix_hint="Run: sandboxctl setup --gitlab-token",
             )
-        servers = self._discover_servers(config)
+        discovery = self._discover(config)
+        if discovery.failed_profiles:
+            return CheckResult(
+                passed=False,
+                name=self.check_name,
+                details=(
+                    f"Could not read profile(s): {', '.join(discovery.failed_profiles)}; "
+                    "GitLab server discovery is incomplete"
+                ),
+                fix_hint="Fix or remove the unreadable profile(s), then rerun doctor",
+            )
+        servers = list(discovery.servers)
         if not servers:
             return CheckResult(
                 passed=True,
@@ -231,7 +241,17 @@ class GitLabPATCheck(CredentialCheck):
                 name=self.check_name,
                 details="No GitLab token available to inject",
             )
-        servers = self._discover_servers(config)
+        discovery = self._discover(config)
+        if discovery.failed_profiles:
+            return FixResult(
+                success=False,
+                name=self.check_name,
+                details=(
+                    f"Could not read profile(s): {', '.join(discovery.failed_profiles)}; "
+                    "refusing to configure a partial GitLab server set"
+                ),
+            )
+        servers = list(discovery.servers)
         # Upsert GITLAB_TOKEN (replaces a stale export after rotation) and
         # configure the git credential helper per server.
         upsert_bashrc_export(sandbox_name, "GITLAB_TOKEN", token)

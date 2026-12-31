@@ -12,7 +12,8 @@ import typer
 
 from sandboxctl import openshell as osh
 from sandboxctl.config import SandboxctlConfig, ensure_config_dir, find_vscode_bin, resolved_custom_providers
-from sandboxctl.credentials import get_credential, store_credential
+from sandboxctl.credentials import get_credential, keychain_account, store_credential
+from sandboxctl.gitlab_discovery import GitLabServerDiscovery, discover_gitlab_servers
 from sandboxctl.openshell import (
     PROVIDER_IDENTITY_LABEL,
     SandboxError,
@@ -206,7 +207,7 @@ def _validate_github_token(token: str) -> str | None:
 def _setup_github_pat(config: SandboxctlConfig) -> str | None:
     typer.echo("\n--- GitHub PAT ---")
 
-    account = os.environ.get("USER", "sandboxctl")
+    account = keychain_account()
     token = get_credential(config.keychain_github, account)
 
     if token:
@@ -234,20 +235,17 @@ def _setup_github_pat(config: SandboxctlConfig) -> str | None:
 def _setup_gitlab_pats(config: SandboxctlConfig) -> dict[str, str | None]:
     typer.echo("\n--- GitLab PATs ---")
 
-    gitlab_urls: set[str] = set()
-    profiles = list_profiles(config)
-    for profile_name in profiles:
-        try:
-            prof = load_profile(profile_name, config)
-            for server in prof.repos:
-                if "gitlab" in server.lower():
-                    gitlab_urls.add(server)
-        except Exception:  # noqa: BLE001, S112
-            continue
+    discovery = _discover_gitlab_servers(config)
+    gitlab_urls = set(discovery.servers)
+    if discovery.failed_profiles:
+        typer.echo(
+            "  WARNING: could not read profile(s): "
+            f"{', '.join(discovery.failed_profiles)}; GitLab server discovery may be incomplete."
+        )
 
     if not gitlab_urls:
         typer.echo("  No GitLab servers found in profiles.")
-        account = os.environ.get("USER", "sandboxctl")
+        account = keychain_account()
         token = get_credential(config.keychain_gitlab, account)
         if token:
             typer.echo(f"  Existing token found for {config.keychain_gitlab}")
@@ -261,7 +259,7 @@ def _setup_gitlab_pats(config: SandboxctlConfig) -> dict[str, str | None]:
         return {}
 
     tokens: dict[str, str | None] = {}
-    account = os.environ.get("USER", "sandboxctl")
+    account = keychain_account()
 
     for server in sorted(gitlab_urls):
         service = f"sandboxctl-gitlab-{server}"
@@ -297,20 +295,14 @@ def _setup_gitlab_pats(config: SandboxctlConfig) -> dict[str, str | None]:
     return tokens
 
 
+def _discover_gitlab_servers(config: SandboxctlConfig) -> GitLabServerDiscovery:
+    """Discover GitLab servers with this module's patchable profile helpers."""
+    return discover_gitlab_servers(config, profile_lister=list_profiles, profile_loader=load_profile)
+
+
 def _gitlab_servers_from_profiles(config: SandboxctlConfig) -> list[str]:
     """Discover GitLab servers from every profile (mirrors doctor's check)."""
-    servers: set[str] = set()
-    for profile_name in list_profiles(config):
-        try:
-            prof = load_profile(profile_name, config)
-        except Exception:  # noqa: BLE001, S112
-            continue
-        for server_key in prof.repos:
-            if "gitlab" in server_key.lower():
-                servers.add(server_key)
-        for server in prof.credentials.gitlab_servers:
-            servers.add(server)
-    return sorted(servers)
+    return list(_discover_gitlab_servers(config).servers)
 
 
 def _print_token_followup() -> None:
@@ -328,7 +320,7 @@ def run_github_token_recovery(config: SandboxctlConfig) -> None:
     configured keychain service and ``$USER`` account. Fails closed — an
     invalid or empty token is never stored. No first-run onboarding steps run.
     """
-    account = os.environ.get("USER", "sandboxctl")
+    account = keychain_account()
     typer.echo("=" * 40)
     typer.echo("sandboxctl setup --github-token")
     typer.echo("=" * 40)
@@ -355,11 +347,13 @@ def run_gitlab_token_recovery(config: SandboxctlConfig) -> None:
     Targeted recovery path advertised by ``sandboxctl doctor``: prompt for a
     replacement (hidden input), validate it against every GitLab server
     configured in profiles (fail closed on any rejection), and store it under
-    the configured keychain service and ``$USER`` account. With no servers
-    configured the token is stored unvalidated, mirroring the doctor check
-    that passes on a present token alone. No first-run onboarding steps run.
+    the configured keychain service and ``$USER`` account. Unreadable profiles
+    fail closed because they make validation coverage unknown. With no servers
+    configured the token is stored unvalidated with an explicit warning,
+    mirroring the doctor check that passes on a present token alone. No
+    first-run onboarding steps run.
     """
-    account = os.environ.get("USER", "sandboxctl")
+    account = keychain_account()
     typer.echo("=" * 40)
     typer.echo("sandboxctl setup --gitlab-token")
     typer.echo("=" * 40)
@@ -369,7 +363,15 @@ def run_gitlab_token_recovery(config: SandboxctlConfig) -> None:
         typer.echo("  No token entered. Nothing stored.")
         raise typer.Exit(1)
 
-    servers = _gitlab_servers_from_profiles(config)
+    discovery = _discover_gitlab_servers(config)
+    if discovery.failed_profiles:
+        typer.echo(
+            "  Could not read profile(s): "
+            f"{', '.join(discovery.failed_profiles)}. Token validation would be incomplete; not stored."
+        )
+        raise typer.Exit(1)
+
+    servers = list(discovery.servers)
     if servers:
         from sandboxctl.http_utils import validate_gitlab_token
 
@@ -379,7 +381,7 @@ def run_gitlab_token_recovery(config: SandboxctlConfig) -> None:
             raise typer.Exit(1)
         typer.echo(f"  Token validated against {len(servers)} server(s).")
     else:
-        typer.echo("  No GitLab servers configured in profiles; storing without validation.")
+        typer.echo("  WARNING: no GitLab servers configured in profiles; token will be stored WITHOUT validation.")
 
     store_credential(config.keychain_gitlab, account, token)
     typer.echo(f"  Token stored (service: {config.keychain_gitlab}, account: {account})")
@@ -498,7 +500,7 @@ def _setup_providers(config: SandboxctlConfig, github_token: str | None) -> None
     # provider like the managed github profile above.
     custom_providers = resolved_custom_providers(config.opencode)
     if custom_providers:
-        account = os.environ.get("USER", "sandboxctl")
+        account = keychain_account()
         for provider_id, provider in custom_providers.items():
             if provider_id in reserved_custom_ids:
                 typer.echo(

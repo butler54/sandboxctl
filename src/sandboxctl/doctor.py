@@ -24,9 +24,11 @@ from sandboxctl.config import SandboxctlConfig, resolved_custom_providers
 from sandboxctl.credentials import (
     ExportRemovalStatus,
     get_credential,
+    keychain_account,
     remove_bashrc_exports,
     upsert_bashrc_export,
 )
+from sandboxctl.gitlab_discovery import discover_gitlab_servers
 from sandboxctl.health import diagnose
 from sandboxctl.models import SSH_DEPRECATION_MESSAGE, CredentialConfig, Profile
 from sandboxctl.policy import (
@@ -116,7 +118,7 @@ class GitHubPATCheck(CredentialCheck):
         return "GitHub PAT"
 
     def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
-        account = os.environ.get("USER", "")
+        account = keychain_account()
         token = get_credential(config.keychain_github, account)
         if not token:
             return CheckResult(
@@ -142,7 +144,7 @@ class GitHubPATCheck(CredentialCheck):
         )
 
     def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
-        account = os.environ.get("USER", "")
+        account = keychain_account()
         token = get_credential(config.keychain_github, account)
         if not token:
             return FixResult(
@@ -177,23 +179,15 @@ class GitLabPATCheck(CredentialCheck):
 
     def _discover_servers(self, config: SandboxctlConfig) -> list[str]:
         """Discover GitLab servers from profiles and config."""
-        servers: set[str] = set()
-        for profile_name in list_profiles(config):
-            try:
-                profile = load_profile(profile_name, config)
-            except Exception:  # noqa: BLE001, S112
-                continue
-            # Check repos dict keys for GitLab servers
-            for server_key in profile.repos:
-                if "gitlab" in server_key.lower():
-                    servers.add(server_key)
-            # Check explicit gitlab_servers in credentials config
-            for srv in profile.credentials.gitlab_servers:
-                servers.add(srv)
-        return sorted(servers)
+        discovery = discover_gitlab_servers(
+            config,
+            profile_lister=list_profiles,
+            profile_loader=load_profile,
+        )
+        return list(discovery.servers)
 
     def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
-        account = os.environ.get("USER", "")
+        account = keychain_account()
         token = get_credential(config.keychain_gitlab, account)
         if not token:
             return CheckResult(
@@ -229,7 +223,7 @@ class GitLabPATCheck(CredentialCheck):
         )
 
     def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
-        account = os.environ.get("USER", "")
+        account = keychain_account()
         token = get_credential(config.keychain_gitlab, account)
         if not token:
             return FixResult(
@@ -1267,7 +1261,7 @@ def _scoped_provider_credentials(
 
     providers = resolved_custom_providers(config.opencode)
     allowlist, disabled = _provider_credential_scope(config, profile)
-    account = os.environ.get("USER", "")
+    account = keychain_account()
     keys: dict[str, str] = {}
     missing: list[str] = []
     for provider_id, provider in providers.items():
@@ -1310,7 +1304,7 @@ class CustomProvidersCheck(CredentialCheck):
         from sandboxctl.create import _in_scope, _provider_credential_scope
 
         allowlist, disabled = _provider_credential_scope(config, profile)
-        account = os.environ.get("USER", "")
+        account = keychain_account()
         scoped = {provider_id for provider_id in providers if _in_scope({provider_id}, allowlist, disabled)}
         skipped = sorted(set(providers) - scoped)
         # Credential values are used for presence checks only — never reported.

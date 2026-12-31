@@ -850,7 +850,8 @@ def setup(
         help=(
             "Replace the stored GitHub PAT: prompt (hidden input), validate against the GitHub "
             "API, and store it under the configured keychain service. Targeted recovery "
-            "advertised by 'sandboxctl doctor'; first-run steps are skipped."
+            "advertised by 'sandboxctl doctor'; first-run steps are skipped. May be combined "
+            "with --gitlab-token, but not --adopt-providers."
         ),
     ),
     gitlab_token: bool = typer.Option(
@@ -859,7 +860,8 @@ def setup(
         help=(
             "Replace the stored GitLab PAT: prompt (hidden input), validate against configured "
             "GitLab servers, and store it under the configured keychain service. Targeted "
-            "recovery advertised by 'sandboxctl doctor'; first-run steps are skipped."
+            "recovery advertised by 'sandboxctl doctor'; first-run steps are skipped. May be "
+            "combined with --github-token, but not --adopt-providers."
         ),
     ),
 ) -> None:
@@ -871,6 +873,10 @@ def setup(
         run_provider_adoption,
         run_setup,
     )
+
+    if adopt_providers and (github_token or gitlab_token):
+        typer.echo("✗ --adopt-providers cannot be combined with --github-token or --gitlab-token.")
+        raise typer.Exit(2)
 
     cfg = load_config()
     if adopt_providers:

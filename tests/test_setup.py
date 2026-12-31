@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import inspect
-import os
 import re
 import tomllib
 from pathlib import Path
@@ -15,6 +14,7 @@ from typer.testing import CliRunner
 
 from sandboxctl.bundled_profiles import PROFILES
 from sandboxctl.cli import app
+from sandboxctl.credentials import keychain_account
 from sandboxctl.openshell import PROVIDER_IDENTITY_LABEL, ProviderPinnedError, SandboxError
 from sandboxctl.provider_adoption import trusted_digest
 from sandboxctl.provider_profiles import GITHUB_PROFILE
@@ -256,9 +256,7 @@ class TestGithubTokenRecovery:
         ):
             run_github_token_recovery(cfg)
 
-        mock_store.assert_called_once_with(
-            "custom-github-service", os.environ.get("USER", "sandboxctl"), "ghp_newtoken"
-        )
+        mock_store.assert_called_once_with("custom-github-service", keychain_account(), "ghp_newtoken")
 
     def test_invalid_token_rejected_and_not_stored(self) -> None:
         cfg = MagicMock(keychain_github="sandboxctl-github-token")
@@ -301,9 +299,7 @@ class TestGithubTokenRecovery:
             result = runner.invoke(app, ["setup", "--github-token"])
 
         assert result.exit_code == 0
-        mock_store.assert_called_once_with(
-            "sandboxctl-github-token", os.environ.get("USER", "sandboxctl"), "ghp_newtoken"
-        )
+        mock_store.assert_called_once_with("sandboxctl-github-token", keychain_account(), "ghp_newtoken")
 
     def test_cli_setup_github_token_invalid_exits_nonzero(self) -> None:
         cfg = MagicMock(keychain_github="sandboxctl-github-token")
@@ -324,13 +320,13 @@ class TestGithubTokenRecovery:
         from sandboxctl.doctor import GitHubPATCheck
 
         cfg = MagicMock(keychain_github="custom-github-service")
-        store: dict[str, str] = {}
+        store: dict[tuple[str, str], str] = {}
 
         def fake_store(service: str, account: str, secret: str) -> None:
-            store[service] = secret
+            store[(service, account)] = secret
 
         def fake_get(service: str, account: str) -> str | None:
-            return store.get(service)
+            return store.get((service, account))
 
         with (
             patch("sandboxctl.setup_cmd.typer.prompt", return_value="ghp_newtoken"),
@@ -345,6 +341,35 @@ class TestGithubTokenRecovery:
 
         assert result.passed is True
         assert result.details == "Authenticated as newuser"
+        assert store == {("custom-github-service", keychain_account()): "ghp_newtoken"}
+
+    def test_user_unset_recovery_and_doctor_share_account(self) -> None:
+        """Regression: recovery and doctor must key the same account with USER unset."""
+        from sandboxctl.doctor import GitHubPATCheck
+
+        cfg = MagicMock(keychain_github="custom-github-service")
+        store: dict[tuple[str, str], str] = {}
+
+        def fake_store(service: str, account: str, secret: str) -> None:
+            store[(service, account)] = secret
+
+        def fake_get(service: str, account: str) -> str | None:
+            return store.get((service, account))
+
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            patch("sandboxctl.setup_cmd.typer.prompt", return_value="ghp_newtoken"),
+            patch("sandboxctl.setup_cmd._validate_github_token", return_value="newuser"),
+            patch("sandboxctl.setup_cmd.store_credential", side_effect=fake_store),
+            patch("sandboxctl.setup_cmd.typer.echo"),
+            patch("sandboxctl.doctor.get_credential", side_effect=fake_get),
+            patch("sandboxctl.http_utils.validate_github_token", return_value="newuser"),
+        ):
+            run_github_token_recovery(cfg)
+            result = GitHubPATCheck().check(cfg)
+
+        assert store == {("custom-github-service", "sandboxctl"): "ghp_newtoken"}
+        assert result.passed is True
 
 
 class TestGitlabTokenRecovery:
@@ -367,7 +392,26 @@ class TestGitlabTokenRecovery:
             run_gitlab_token_recovery(cfg)
 
         mock_validate.assert_called_once_with("gitlab.example.com", "glpat-new")
-        mock_store.assert_called_once_with("custom-gitlab-service", os.environ.get("USER", "sandboxctl"), "glpat-new")
+        mock_store.assert_called_once_with("custom-gitlab-service", keychain_account(), "glpat-new")
+
+    def test_explicit_credential_servers_are_validated(self) -> None:
+        cfg = MagicMock(keychain_gitlab="custom-gitlab-service")
+        profile = MagicMock()
+        profile.repos = {"github.com": ["repo1"]}
+        profile.credentials.gitlab_servers = ["gitlab.internal.example.com"]
+
+        with (
+            patch("sandboxctl.setup_cmd.typer.prompt", return_value="glpat-new"),
+            patch("sandboxctl.setup_cmd.list_profiles", return_value=["dev"]),
+            patch("sandboxctl.setup_cmd.load_profile", return_value=profile),
+            patch("sandboxctl.http_utils.validate_gitlab_token", return_value=True) as mock_validate,
+            patch("sandboxctl.setup_cmd.store_credential") as mock_store,
+            patch("sandboxctl.setup_cmd.typer.echo"),
+        ):
+            run_gitlab_token_recovery(cfg)
+
+        mock_validate.assert_called_once_with("gitlab.internal.example.com", "glpat-new")
+        mock_store.assert_called_once_with("custom-gitlab-service", keychain_account(), "glpat-new")
 
     def test_invalid_token_rejected_and_not_stored(self) -> None:
         cfg = MagicMock(keychain_gitlab="sandboxctl-gitlab-token")
@@ -396,12 +440,42 @@ class TestGitlabTokenRecovery:
             patch("sandboxctl.setup_cmd.list_profiles", return_value=[]),
             patch("sandboxctl.http_utils.validate_gitlab_token") as mock_validate,
             patch("sandboxctl.setup_cmd.store_credential") as mock_store,
-            patch("sandboxctl.setup_cmd.typer.echo"),
+            patch("sandboxctl.setup_cmd.typer.echo") as mock_echo,
         ):
             run_gitlab_token_recovery(cfg)
 
         mock_validate.assert_not_called()
-        mock_store.assert_called_once_with("sandboxctl-gitlab-token", os.environ.get("USER", "sandboxctl"), "glpat-new")
+        mock_store.assert_called_once_with("sandboxctl-gitlab-token", keychain_account(), "glpat-new")
+        assert any(
+            "WARNING" in call.args[0] and "WITHOUT validation" in call.args[0] for call in mock_echo.call_args_list
+        )
+
+    def test_unreadable_profile_fails_closed_without_storing(self) -> None:
+        cfg = MagicMock(keychain_gitlab="sandboxctl-gitlab-token")
+        readable = MagicMock()
+        readable.repos = {"gitlab.example.com": ["repo1"]}
+        readable.credentials.gitlab_servers = []
+
+        def load_profile_side_effect(name: str, _config: object) -> MagicMock:
+            if name == "broken":
+                raise ValueError("invalid profile")
+            return readable
+
+        with (
+            patch("sandboxctl.setup_cmd.typer.prompt", return_value="glpat-new"),
+            patch("sandboxctl.setup_cmd.list_profiles", return_value=["dev", "broken"]),
+            patch("sandboxctl.setup_cmd.load_profile", side_effect=load_profile_side_effect),
+            patch("sandboxctl.http_utils.validate_gitlab_token") as mock_validate,
+            patch("sandboxctl.setup_cmd.store_credential") as mock_store,
+            patch("sandboxctl.setup_cmd.typer.echo") as mock_echo,
+        ):
+            with pytest.raises(typer.Exit) as exc_info:
+                run_gitlab_token_recovery(cfg)
+
+        assert exc_info.value.exit_code == 1
+        mock_validate.assert_not_called()
+        mock_store.assert_not_called()
+        assert any("broken" in call.args[0] for call in mock_echo.call_args_list)
 
     def test_empty_prompt_rejects_and_does_not_store(self) -> None:
         cfg = MagicMock(keychain_gitlab="sandboxctl-gitlab-token")
@@ -428,7 +502,45 @@ class TestGitlabTokenRecovery:
             result = runner.invoke(app, ["setup", "--gitlab-token"])
 
         assert result.exit_code == 0
-        mock_store.assert_called_once_with("sandboxctl-gitlab-token", os.environ.get("USER", "sandboxctl"), "glpat-new")
+        mock_store.assert_called_once_with("sandboxctl-gitlab-token", keychain_account(), "glpat-new")
+
+
+class TestTokenRecoveryCliValidation:
+    @pytest.mark.parametrize(
+        "recovery_flags",
+        [
+            ["--github-token"],
+            ["--gitlab-token"],
+            ["--github-token", "--gitlab-token"],
+        ],
+    )
+    def test_adopt_providers_rejects_token_recovery_flags(self, recovery_flags: list[str]) -> None:
+        """The adopt path returns before recovery, so reject the ambiguous combination."""
+        with (
+            patch("sandboxctl.cli.load_config", return_value=MagicMock()),
+            patch("sandboxctl.setup_cmd.run_provider_adoption") as mock_adopt,
+            patch("sandboxctl.setup_cmd.run_github_token_recovery") as mock_github,
+            patch("sandboxctl.setup_cmd.run_gitlab_token_recovery") as mock_gitlab,
+        ):
+            result = runner.invoke(app, ["setup", "--adopt-providers", *recovery_flags])
+
+        assert result.exit_code == 2
+        mock_adopt.assert_not_called()
+        mock_github.assert_not_called()
+        mock_gitlab.assert_not_called()
+
+    def test_both_recovery_flags_run_in_one_invocation(self) -> None:
+        cfg = MagicMock()
+        with (
+            patch("sandboxctl.cli.load_config", return_value=cfg),
+            patch("sandboxctl.setup_cmd.run_github_token_recovery") as mock_github,
+            patch("sandboxctl.setup_cmd.run_gitlab_token_recovery") as mock_gitlab,
+        ):
+            result = runner.invoke(app, ["setup", "--github-token", "--gitlab-token"])
+
+        assert result.exit_code == 0
+        mock_github.assert_called_once_with(cfg)
+        mock_gitlab.assert_called_once_with(cfg)
 
 
 class TestDoctorFixHintParserGuard:

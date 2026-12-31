@@ -9,15 +9,47 @@ credentials, gateway providers, and optional MLflow.
 ## Usage
 
 ```
-sandboxctl setup [--adopt-providers] [--gateway KEY]
+sandboxctl setup [--adopt-providers] [--gateway KEY] [--github-token] [--gitlab-token]
 ```
 
 ## Options
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `--adopt-providers` | Verify configured gateway providers against the live gateway and record trusted identities for pre-2.x providers. Non-destructive: nothing is deleted. | `False` |
+| `--adopt-providers` | Verify configured gateway providers against the live gateway and record trusted identities for pre-2.x providers. Non-destructive: nothing is deleted. Cannot be combined with either token-recovery flag. | `False` |
 | `--gateway KEY` | Gateway key to adopt providers on (with `--adopt-providers`). | Active gateway |
+| `--github-token` | Prompt for a replacement GitHub PAT with hidden input, validate it against the GitHub API, and store it under the configured `keychain.github_service`. Skips all first-run steps. May be combined with `--gitlab-token`. | `False` |
+| `--gitlab-token` | Prompt for a replacement GitLab PAT with hidden input, validate it against every GitLab server configured in profiles, and store it under the configured `keychain.gitlab_service`. Skips all first-run steps. May be combined with `--github-token`. | `False` |
+
+## Recovering a GitHub or GitLab token
+
+`sandboxctl doctor` advertises these targeted recovery commands when a stored
+PAT is missing, invalid, or expired:
+
+```
+sandboxctl setup --github-token
+sandboxctl setup --gitlab-token
+```
+
+Each command prompts with hidden input, validates before storing, and leaves
+the other first-run onboarding steps untouched. Pass both flags together to
+replace both tokens in one invocation. On success, the command prints the
+`sandboxctl doctor <sandbox> --fix` follow-up for re-injecting the token into
+running sandboxes.
+
+Tokens are stored in the configured keychain service (`keychain.github_service`
+or `keychain.gitlab_service`) under the current `$USER` account. When `USER` is
+unset, setup, create, recovery, and doctor all use the shared `sandboxctl`
+account so the stored token remains visible to `doctor`.
+
+An empty or rejected token is never stored. GitLab validation covers every
+server discovered in readable profiles; unreadable profiles abort the recovery
+rather than silently reducing validation coverage. If no GitLab servers are
+configured, the command prints an explicit warning and stores the token without
+validation, matching doctor's token-present check for that configuration.
+
+`--adopt-providers` is a separate operation and cannot be combined with either
+token-recovery flag.
 
 ## Adopting pre-2.x providers
 

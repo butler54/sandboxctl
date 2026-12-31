@@ -204,9 +204,25 @@ class GitLabPATCheck(CredentialCheck):
         servers = list(discovery.servers)
         token = get_credential(config.keychain_gitlab, account)
         if not servers:
+            # A per-profile requirement cannot be satisfied by an aggregate
+            # "not applicable": check_profile_readiness() only calls this
+            # check after required_by() returned true for the profile.
+            if profile is not None and not token and self.required_by(profile.credentials):
+                return CheckResult(
+                    passed=False,
+                    name=self.check_name,
+                    details=(
+                        "GitLab is required by this profile, but no GitLab token is stored "
+                        "and no GitLab servers are configured"
+                    ),
+                    fix_hint=(
+                        "Configure credentials.gitlab_servers so the token can be validated, "
+                        "or disable credentials.gitlab for this profile"
+                    ),
+                )
             # No server means there is nothing to validate a token against:
-            # report the check as not applicable instead of advertising a
-            # recovery command that would fail closed before prompting.
+            # report the aggregate check as not applicable instead of
+            # advertising a recovery command that would fail closed.
             details = (
                 "Token present but no GitLab servers configured in profiles"
                 if token

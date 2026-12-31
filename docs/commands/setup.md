@@ -45,13 +45,17 @@ so a token validated during onboarding remains visible to both. When `USER` is
 unset, setup, create, recovery, and doctor all use the shared `sandboxctl`
 account so the stored token remains visible to `doctor`.
 
-An empty or rejected token is never stored. GitLab validation covers every
-server discovered in readable profiles; unreadable profiles abort the recovery
-rather than silently reducing validation coverage. If no GitLab servers are
-configured, recovery also exits non-zero without prompting or storing anything,
-because there is no server against which the token could be validated. Doctor
-reports the GitLab PAT check as not applicable in that configuration instead
-of advertising a recovery command that cannot succeed.
+An empty or rejected token is never stored. GitLab validation covers the
+effective server set of every readable profile: an explicit
+`credentials.gitlab_servers` list overrides that profile's repository keys,
+and repository keys are only a fallback when the list is empty. Unreadable
+profiles abort the recovery rather than silently reducing validation coverage.
+If no GitLab servers are configured, recovery also exits non-zero without
+prompting or storing anything, because there is no server against which the
+token could be validated. Doctor reports the aggregate GitLab PAT check as not
+applicable in that configuration instead of advertising a recovery command
+that cannot succeed; a profile that explicitly requires GitLab still fails
+readiness until a token is available.
 
 `--adopt-providers` is a separate operation and cannot be combined with either
 token-recovery flag.

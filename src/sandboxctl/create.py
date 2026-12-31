@@ -32,6 +32,7 @@ from sandboxctl.config import (
     validate_openai_provider_id_collisions,
 )
 from sandboxctl.credentials import get_credential, keychain_account, upsert_bashrc_export
+from sandboxctl.gitlab_discovery import gitlab_servers_for_profile
 from sandboxctl.models import (
     SSH_DEPRECATION_MESSAGE,
     ClaudePermissions,
@@ -5092,9 +5093,7 @@ def post_launch_setup(
         # create/re-attach; the helper also keeps the plaintext out of .bashrc.
         upsert_bashrc_export(name, "GITLAB_TOKEN", gitlab_token)
         osh.sandbox_exec_pipe(name, 'echo "GitLab token: configured"')
-        gitlab_servers = list(profile.credentials.gitlab_servers)
-        if not gitlab_servers:
-            gitlab_servers = [s for s in profile.repos if s != "github"]
+        gitlab_servers = list(gitlab_servers_for_profile(profile))
         for server in gitlab_servers:
             _validate_repo_ref(server)
             osh.sandbox_exec_pipe(

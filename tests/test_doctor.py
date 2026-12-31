@@ -273,6 +273,34 @@ class TestGitLabPATCheck:
         assert "no gitlab servers" in result.details.lower()
         assert "not required" in result.details.lower()
 
+    def test_profile_requirement_with_no_servers_and_no_token_fails(self) -> None:
+        """An explicit per-profile GitLab requirement is not aggregate N/A."""
+        cfg = _make_config()
+        chk = GitLabPATCheck()
+        profile = MagicMock()
+        profile.credentials = CredentialConfig(gitlab=True)
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value=None),
+            patch("sandboxctl.doctor.list_profiles", return_value=[]),
+        ):
+            result = chk.check(cfg, profile)
+        assert result.passed is False
+        assert "no gitlab servers" in result.details.lower()
+        assert "credentials.gitlab_servers" in result.fix_hint
+        assert "disable credentials.gitlab" in result.fix_hint
+
+    def test_profile_readiness_required_gitlab_no_servers_fails(self, tmp_path: Path) -> None:
+        """Per-profile zero-server readiness must report the required PAT missing."""
+        profiles = tmp_path / "profiles"
+        profiles.mkdir()
+        (profiles / "gitlab-required.toml").write_text("[credentials]\ngitlab = true\n")
+        cfg = load_config(config_dir=tmp_path)
+
+        with patch("sandboxctl.doctor.get_credential", return_value=None):
+            readiness = check_profile_readiness(cfg)
+
+        assert "GitLab PAT" in readiness["gitlab-required"]
+
     def test_missing_token_unreadable_profile_fails_closed(self) -> None:
         """Discovery runs before the missing-token hint; an unknown server set is not 'none'."""
         cfg = _make_config()

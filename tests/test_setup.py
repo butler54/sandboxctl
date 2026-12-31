@@ -374,8 +374,8 @@ class TestGithubTokenRecovery:
 
 
 class TestSetupGitlabPat:
-    def test_token_stored_in_service_used_by_doctor_and_create(self) -> None:
-        """Regression: credential-only discovery must not use a private service."""
+    def test_explicit_servers_override_repo_keys(self) -> None:
+        """Recovery must validate the same server set create will configure."""
         cfg = MagicMock(keychain_gitlab="custom-gitlab-service")
         profile = MagicMock()
         profile.repos = {"gitlab.example.com": ["repo1"]}
@@ -393,14 +393,30 @@ class TestSetupGitlabPat:
             tokens = _setup_gitlab_pats(cfg)
 
         assert [invocation.args for invocation in mock_validate.call_args_list] == [
-            ("gitlab.example.com", "glpat-new"),
             ("gitlab.internal.example.com", "glpat-new"),
         ]
         mock_store.assert_called_once_with("custom-gitlab-service", keychain_account(), "glpat-new")
-        assert tokens == {
-            "gitlab.example.com": "glpat-new",
-            "gitlab.internal.example.com": "glpat-new",
-        }
+        assert tokens == {"gitlab.internal.example.com": "glpat-new"}
+
+    def test_repo_key_without_gitlab_substring_is_discovered(self) -> None:
+        """Create treats any non-github repo key as GitLab when no override exists."""
+        cfg = MagicMock(keychain_gitlab="custom-gitlab-service")
+        profile = MagicMock()
+        profile.repos = {"git.example.com": ["repo1"]}
+        profile.credentials.gitlab_servers = []
+
+        with (
+            patch("sandboxctl.setup_cmd.get_credential", return_value=None),
+            patch("sandboxctl.setup_cmd.list_profiles", return_value=["dev"]),
+            patch("sandboxctl.setup_cmd.load_profile", return_value=profile),
+            patch("sandboxctl.setup_cmd.typer.prompt", return_value="glpat-new"),
+            patch("sandboxctl.http_utils.validate_gitlab_token", return_value=True) as mock_validate,
+            patch("sandboxctl.setup_cmd.store_credential"),
+            patch("sandboxctl.setup_cmd.typer.echo"),
+        ):
+            _setup_gitlab_pats(cfg)
+
+        mock_validate.assert_called_once_with("git.example.com", "glpat-new")
 
     def test_explicit_credentials_valid_token_reused(self) -> None:
         cfg = MagicMock(keychain_gitlab="custom-gitlab-service")

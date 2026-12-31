@@ -28,6 +28,11 @@ sandboxctl selects a credential backend using the following logic:
 
 ## Storing Credentials
 
+sandboxctl reads manually stored tokens from the current `$USER` account, with
+the shared `sandboxctl` account as a fallback when `USER` is unset. Set
+`ACCOUNT="${USER-sandboxctl}"` as shown below so the entry is visible to
+setup, create, recovery, and doctor.
+
 ### GitHub Token
 
 Store a GitHub personal access token:
@@ -35,19 +40,21 @@ Store a GitHub personal access token:
 **macOS (Keychain):**
 
 ```bash
+ACCOUNT="${USER-sandboxctl}"
 security add-generic-password \
   -s sandboxctl-github-token \
-  -a default \
+  -a "$ACCOUNT" \
   -w "ghp_your_token_here"
 ```
 
 **Linux (secret-tool):**
 
 ```bash
+ACCOUNT="${USER-sandboxctl}"
 echo -n "ghp_your_token_here" | secret-tool store \
-  --label "sandboxctl-github-token/default" \
+  --label "sandboxctl-github-token/$ACCOUNT" \
   service sandboxctl-github-token \
-  account default
+  account "$ACCOUNT"
 ```
 
 **Environment variable fallback:**
@@ -63,19 +70,21 @@ Store a GitLab personal access token:
 **macOS (Keychain):**
 
 ```bash
+ACCOUNT="${USER-sandboxctl}"
 security add-generic-password \
   -s sandboxctl-gitlab-token \
-  -a default \
+  -a "$ACCOUNT" \
   -w "glpat-your_token_here"
 ```
 
 **Linux (secret-tool):**
 
 ```bash
+ACCOUNT="${USER-sandboxctl}"
 echo -n "glpat-your_token_here" | secret-tool store \
-  --label "sandboxctl-gitlab-token/default" \
+  --label "sandboxctl-gitlab-token/$ACCOUNT" \
   service sandboxctl-gitlab-token \
-  account default
+  account "$ACCOUNT"
 ```
 
 **Environment variable fallback:**

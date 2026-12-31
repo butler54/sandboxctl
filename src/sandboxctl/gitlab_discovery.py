@@ -16,6 +16,19 @@ ProfileLister = Callable[["SandboxctlConfig"], list[str]]
 ProfileLoader = Callable[[str, "SandboxctlConfig"], "Profile"]
 
 
+def gitlab_servers_for_profile(profile: Profile) -> tuple[str, ...]:
+    """Return the GitLab servers create will configure for ``profile``.
+
+    An explicit ``credentials.gitlab_servers`` list is an override. Only when
+    it is empty do repository keys provide the fallback server set, matching
+    ``create.post_launch_setup``. Keeping this selection in one place prevents
+    setup and doctor from validating a different server set than create uses.
+    """
+    if profile.credentials.gitlab_servers:
+        return tuple(profile.credentials.gitlab_servers)
+    return tuple(server for server in profile.repos if server != "github")
+
+
 @dataclass(frozen=True)
 class GitLabServerDiscovery:
     """GitLab servers found in profiles, plus profiles that could not be read."""
@@ -32,8 +45,10 @@ def discover_gitlab_servers(
 ) -> GitLabServerDiscovery:
     """Discover GitLab servers from every readable profile.
 
-    Both repository keys containing ``gitlab`` and explicit
-    ``credentials.gitlab_servers`` entries count. Callers that need to
+    Server selection matches ``create.post_launch_setup``: an explicit
+    ``credentials.gitlab_servers`` list overrides repository keys for that
+    profile, and repository keys are only a fallback when the list is empty.
+    Servers are unioned across readable profiles. Callers that need to
     distinguish a genuinely empty configuration from incomplete discovery can
     inspect ``failed_profiles`` instead of silently treating both as "no
     servers configured".
@@ -52,8 +67,5 @@ def discover_gitlab_servers(
         except Exception:  # noqa: BLE001, S112
             failed_profiles.append(profile_name)
             continue
-        for server_key in profile.repos:
-            if "gitlab" in server_key.lower():
-                servers.add(server_key)
-        servers.update(profile.credentials.gitlab_servers)
+        servers.update(gitlab_servers_for_profile(profile))
     return GitLabServerDiscovery(tuple(sorted(servers)), tuple(failed_profiles))

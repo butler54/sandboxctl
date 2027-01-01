@@ -31,7 +31,8 @@ from sandboxctl.config import (
     validate_openai_account_aliases,
     validate_openai_provider_id_collisions,
 )
-from sandboxctl.credentials import get_credential, upsert_bashrc_export
+from sandboxctl.credentials import get_credential, keychain_account, upsert_bashrc_export
+from sandboxctl.gitlab_discovery import gitlab_servers_for_profile
 from sandboxctl.models import (
     SSH_DEPRECATION_MESSAGE,
     ClaudePermissions,
@@ -1294,7 +1295,7 @@ def _pi_missing_openai_account_credential(
     account = _pi_openai_account(config, profile, enabled)
     if account is None:
         return None
-    key = get_credential(_pi_openai_account_service(account), os.environ.get("USER", "sandboxctl"))
+    key = get_credential(_pi_openai_account_service(account), keychain_account())
     return None if key else account
 
 
@@ -3138,7 +3139,7 @@ def plan_providers(
     # replace a built-in profile; a pi-only provider's namespaced id must not
     # block unrelated OpenCode profiles.
     custom_gateway_names = in_scope_custom_provider_gateway_names(config, profile)
-    account_user = os.environ.get("USER", "sandboxctl")
+    account_user = keychain_account()
     github_service = config.keychain_github
 
     github_token = _plan_credential(github_service, account_user)
@@ -3460,7 +3461,7 @@ def _inject_custom_provider_secrets(
     allowlist — but an out-of-scope provider's secret never reaches the
     sandbox. An empty allowlist keeps the pre-#240 behavior (inject all).
     """
-    account_user = os.environ.get("USER", "sandboxctl")
+    account_user = keychain_account()
     allowlist, disabled = _provider_credential_scope(config, profile)
     agent = profile.agent if profile is not None else None
     # Single source of truth for model lists (#231): when the host opencode
@@ -3560,7 +3561,7 @@ def _inject_pi_openai_account_secrets(name: str, config: SandboxctlConfig, profi
     account = _pi_openai_account(config, profile, enabled)
     if account is None:
         return
-    account_user = os.environ.get("USER", "sandboxctl")
+    account_user = keychain_account()
     key = get_credential(_pi_openai_account_service(account), account_user)
     if not key:
         raise RuntimeError(_pi_missing_openai_credential_message(account))
@@ -3616,7 +3617,7 @@ def _refresh_opencode_configuration(
     # the host opencode config wins outright; config.toml's openai_models (or
     # the curated fallback) only applies when the host declares none.
     host_models = host_provider_model_entries(load_host_opencode_config())
-    account_user = os.environ.get("USER", "sandboxctl")
+    account_user = keychain_account()
     allowlist, disabled = _provider_credential_scope(config, profile)
     opencode_providers: dict[str, dict] = {}
     for index, account in enumerate(openai_accounts):
@@ -5086,15 +5087,13 @@ def post_launch_setup(
             'echo "Git identity: configured"',
         )
 
-    gitlab_token = get_credential(config.keychain_gitlab, os.environ.get("USER", "sandboxctl"))
+    gitlab_token = get_credential(config.keychain_gitlab, keychain_account())
     if gitlab_token:
         # Upsert (rather than append-if-missing) so rotated tokens propagate on
         # create/re-attach; the helper also keeps the plaintext out of .bashrc.
         upsert_bashrc_export(name, "GITLAB_TOKEN", gitlab_token)
         osh.sandbox_exec_pipe(name, 'echo "GitLab token: configured"')
-        gitlab_servers = list(profile.credentials.gitlab_servers)
-        if not gitlab_servers:
-            gitlab_servers = [s for s in profile.repos if s != "github"]
+        gitlab_servers = list(gitlab_servers_for_profile(profile))
         for server in gitlab_servers:
             _validate_repo_ref(server)
             osh.sandbox_exec_pipe(

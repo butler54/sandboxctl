@@ -24,9 +24,11 @@ from sandboxctl.config import SandboxctlConfig, resolved_custom_providers
 from sandboxctl.credentials import (
     ExportRemovalStatus,
     get_credential,
+    keychain_account,
     remove_bashrc_exports,
     upsert_bashrc_export,
 )
+from sandboxctl.gitlab_discovery import GitLabServerDiscovery, discover_gitlab_servers
 from sandboxctl.health import diagnose
 from sandboxctl.models import SSH_DEPRECATION_MESSAGE, CredentialConfig, Profile
 from sandboxctl.policy import (
@@ -116,7 +118,7 @@ class GitHubPATCheck(CredentialCheck):
         return "GitHub PAT"
 
     def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
-        account = os.environ.get("USER", "")
+        account = keychain_account()
         token = get_credential(config.keychain_github, account)
         if not token:
             return CheckResult(
@@ -142,7 +144,7 @@ class GitHubPATCheck(CredentialCheck):
         )
 
     def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
-        account = os.environ.get("USER", "")
+        account = keychain_account()
         token = get_credential(config.keychain_github, account)
         if not token:
             return FixResult(
@@ -175,39 +177,68 @@ class GitLabPATCheck(CredentialCheck):
     def check_name(self) -> str:
         return "GitLab PAT"
 
-    def _discover_servers(self, config: SandboxctlConfig) -> list[str]:
-        """Discover GitLab servers from profiles and config."""
-        servers: set[str] = set()
-        for profile_name in list_profiles(config):
-            try:
-                profile = load_profile(profile_name, config)
-            except Exception:  # noqa: BLE001, S112
-                continue
-            # Check repos dict keys for GitLab servers
-            for server_key in profile.repos:
-                if "gitlab" in server_key.lower():
-                    servers.add(server_key)
-            # Check explicit gitlab_servers in credentials config
-            for srv in profile.credentials.gitlab_servers:
-                servers.add(srv)
-        return sorted(servers)
+    def _discover_gitlab_servers(self, config: SandboxctlConfig) -> GitLabServerDiscovery:
+        """Discover GitLab servers and any profiles that could not be read."""
+        return discover_gitlab_servers(
+            config,
+            profile_lister=list_profiles,
+            profile_loader=load_profile,
+        )
 
     def check(self, config: SandboxctlConfig, profile: Profile | None = None) -> CheckResult:
-        account = os.environ.get("USER", "")
+        account = keychain_account()
+        # Discover first: the recovery command is only usable when at least
+        # one GitLab server is configured, and unreadable profiles make the
+        # server set (and therefore token validation) unknowable.
+        discovery = self._discover_gitlab_servers(config)
+        if discovery.failed_profiles:
+            return CheckResult(
+                passed=False,
+                name=self.check_name,
+                details=(
+                    f"Could not read profile(s): {', '.join(discovery.failed_profiles)}; "
+                    "GitLab server discovery is incomplete"
+                ),
+                fix_hint="Fix or remove the unreadable profile(s), then rerun doctor",
+            )
+        servers = list(discovery.servers)
         token = get_credential(config.keychain_gitlab, account)
+        if not servers:
+            # A per-profile requirement cannot be satisfied by an aggregate
+            # "not applicable": check_profile_readiness() only calls this
+            # check after required_by() returned true for the profile.
+            if profile is not None and not token and self.required_by(profile.credentials):
+                return CheckResult(
+                    passed=False,
+                    name=self.check_name,
+                    details=(
+                        "GitLab is required by this profile, but no GitLab token is stored "
+                        "and no GitLab servers are configured"
+                    ),
+                    fix_hint=(
+                        "Configure credentials.gitlab_servers so the token can be validated, "
+                        "or disable credentials.gitlab for this profile"
+                    ),
+                )
+            # No server means there is nothing to validate a token against:
+            # report the aggregate check as not applicable instead of
+            # advertising a recovery command that would fail closed.
+            details = (
+                "Token present but no GitLab servers configured in profiles"
+                if token
+                else "Not applicable: no GitLab servers configured in profiles; GitLab PAT not required"
+            )
+            return CheckResult(
+                passed=True,
+                name=self.check_name,
+                details=details,
+            )
         if not token:
             return CheckResult(
                 passed=False,
                 name=self.check_name,
                 details="No GitLab token found in credential store",
                 fix_hint="Run: sandboxctl setup --gitlab-token",
-            )
-        servers = self._discover_servers(config)
-        if not servers:
-            return CheckResult(
-                passed=True,
-                name=self.check_name,
-                details="Token present but no GitLab servers configured in profiles",
             )
         from sandboxctl.http_utils import validate_gitlab_token
 
@@ -220,7 +251,7 @@ class GitLabPATCheck(CredentialCheck):
                 passed=False,
                 name=self.check_name,
                 details="; ".join(errors),
-                fix_hint="Token may be expired or lack API scope",
+                fix_hint="Token may be expired or lack API scope — re-run: sandboxctl setup --gitlab-token",
             )
         return CheckResult(
             passed=True,
@@ -229,7 +260,7 @@ class GitLabPATCheck(CredentialCheck):
         )
 
     def fix(self, sandbox_name: str, config: SandboxctlConfig, profile: Profile | None = None) -> FixResult:
-        account = os.environ.get("USER", "")
+        account = keychain_account()
         token = get_credential(config.keychain_gitlab, account)
         if not token:
             return FixResult(
@@ -237,7 +268,17 @@ class GitLabPATCheck(CredentialCheck):
                 name=self.check_name,
                 details="No GitLab token available to inject",
             )
-        servers = self._discover_servers(config)
+        discovery = self._discover_gitlab_servers(config)
+        if discovery.failed_profiles:
+            return FixResult(
+                success=False,
+                name=self.check_name,
+                details=(
+                    f"Could not read profile(s): {', '.join(discovery.failed_profiles)}; "
+                    "refusing to configure a partial GitLab server set"
+                ),
+            )
+        servers = list(discovery.servers)
         # Upsert GITLAB_TOKEN (replaces a stale export after rotation) and
         # configure the git credential helper per server.
         upsert_bashrc_export(sandbox_name, "GITLAB_TOKEN", token)
@@ -1267,7 +1308,7 @@ def _scoped_provider_credentials(
 
     providers = resolved_custom_providers(config.opencode)
     allowlist, disabled = _provider_credential_scope(config, profile)
-    account = os.environ.get("USER", "")
+    account = keychain_account()
     keys: dict[str, str] = {}
     missing: list[str] = []
     for provider_id, provider in providers.items():
@@ -1310,7 +1351,7 @@ class CustomProvidersCheck(CredentialCheck):
         from sandboxctl.create import _in_scope, _provider_credential_scope
 
         allowlist, disabled = _provider_credential_scope(config, profile)
-        account = os.environ.get("USER", "")
+        account = keychain_account()
         scoped = {provider_id for provider_id in providers if _in_scope({provider_id}, allowlist, disabled)}
         skipped = sorted(set(providers) - scoped)
         # Credential values are used for presence checks only — never reported.

@@ -173,6 +173,16 @@ def get_backend() -> CredentialBackend:
     return _backend
 
 
+def keychain_account() -> str:
+    """Return the account for user-scoped keychain entries.
+
+    Setup, create, recovery, and doctor must all resolve the account the same
+    way. Otherwise a token written while ``USER`` is unset can be invisible to
+    the checks that are supposed to find it.
+    """
+    return os.environ.get("USER", "sandboxctl")
+
+
 def get_credential(service: str, account: str) -> str | None:
     """Retrieve a credential using the detected backend."""
     return get_backend().get(service, account)

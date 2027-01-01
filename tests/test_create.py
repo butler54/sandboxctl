@@ -2188,6 +2188,7 @@ class TestPostLaunchSetup:
 
         profile = Profile(
             name="test",
+            repos={"gitlab.example.com": ["team/project"]},
             credentials=CredentialConfig(gitlab_servers=["gitlab.com", "gitlab.internal.co"]),
             mlflow=False,
         )

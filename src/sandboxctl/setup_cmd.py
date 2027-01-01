@@ -12,7 +12,8 @@ import typer
 
 from sandboxctl import openshell as osh
 from sandboxctl.config import SandboxctlConfig, ensure_config_dir, find_vscode_bin, resolved_custom_providers
-from sandboxctl.credentials import get_credential, store_credential
+from sandboxctl.credentials import get_credential, keychain_account, store_credential
+from sandboxctl.gitlab_discovery import GitLabServerDiscovery, discover_gitlab_servers
 from sandboxctl.openshell import (
     PROVIDER_IDENTITY_LABEL,
     SandboxError,
@@ -206,7 +207,7 @@ def _validate_github_token(token: str) -> str | None:
 def _setup_github_pat(config: SandboxctlConfig) -> str | None:
     typer.echo("\n--- GitHub PAT ---")
 
-    account = os.environ.get("USER", "sandboxctl")
+    account = keychain_account()
     token = get_credential(config.keychain_github, account)
 
     if token:
@@ -234,20 +235,16 @@ def _setup_github_pat(config: SandboxctlConfig) -> str | None:
 def _setup_gitlab_pats(config: SandboxctlConfig) -> dict[str, str | None]:
     typer.echo("\n--- GitLab PATs ---")
 
-    gitlab_urls: set[str] = set()
-    profiles = list_profiles(config)
-    for profile_name in profiles:
-        try:
-            prof = load_profile(profile_name, config)
-            for server in prof.repos:
-                if "gitlab" in server.lower():
-                    gitlab_urls.add(server)
-        except Exception:  # noqa: BLE001, S112
-            continue
+    discovery = _discover_gitlab_servers(config)
+    if discovery.failed_profiles:
+        typer.echo(
+            "  WARNING: could not read profile(s): "
+            f"{', '.join(discovery.failed_profiles)}; GitLab server discovery may be incomplete."
+        )
 
-    if not gitlab_urls:
+    account = keychain_account()
+    if not discovery.servers:
         typer.echo("  No GitLab servers found in profiles.")
-        account = os.environ.get("USER", "sandboxctl")
         token = get_credential(config.keychain_gitlab, account)
         if token:
             typer.echo(f"  Existing token found for {config.keychain_gitlab}")
@@ -260,41 +257,128 @@ def _setup_gitlab_pats(config: SandboxctlConfig) -> dict[str, str | None]:
         typer.echo("  Skipped.")
         return {}
 
-    tokens: dict[str, str | None] = {}
-    account = os.environ.get("USER", "sandboxctl")
-
-    for server in sorted(gitlab_urls):
-        service = f"sandboxctl-gitlab-{server}"
-        typer.echo(f"\n  [{server}]")
-
-        token = get_credential(service, account)
-        if token:
-            from sandboxctl.http_utils import validate_gitlab_token
-
-            if validate_gitlab_token(server, token):
-                typer.echo("  Authenticated (stored token valid)")
-                tokens[server] = token
-                continue
-            else:
-                typer.echo("  Stored token is invalid or expired.")
-
-        token = typer.prompt(f"  Paste PAT for {server} (or Enter to skip)", hide_input=True, default="")
-        if not token:
-            typer.echo("  Skipped.")
-            tokens[server] = None
-            continue
-
+    # doctor and create read one generic GitLab token, so first-run setup must
+    # store the token where they can find it. Validate that one token against
+    # every discovered server rather than storing per-server tokens that the
+    # rest of the single-PAT flow cannot see.
+    servers = list(discovery.servers)
+    token = get_credential(config.keychain_gitlab, account)
+    if token:
         from sandboxctl.http_utils import validate_gitlab_token
 
-        if validate_gitlab_token(server, token):
-            store_credential(service, account, token)
-            typer.echo("  Token validated and stored.")
-            tokens[server] = token
-        else:
-            typer.echo("  Token validation failed. Not stored.")
-            tokens[server] = None
+        invalid = [server for server in servers if not validate_gitlab_token(server, token)]
+        if not invalid:
+            typer.echo("  Authenticated (stored token valid)")
+            return dict.fromkeys(servers, token)
+        typer.echo("  Stored token is invalid or expired.")
 
-    return tokens
+    server_list = ", ".join(servers)
+    token = typer.prompt(
+        f"  Paste GitLab PAT for {server_list} (or Enter to skip)",
+        hide_input=True,
+        default="",
+    )
+    if not token:
+        typer.echo("  Skipped.")
+        return dict.fromkeys(servers, None)
+
+    from sandboxctl.http_utils import validate_gitlab_token
+
+    invalid = [server for server in servers if not validate_gitlab_token(server, token)]
+    if invalid:
+        typer.echo(f"  Token validation failed against: {', '.join(invalid)}. Not stored.")
+        return dict.fromkeys(servers, None)
+
+    store_credential(config.keychain_gitlab, account, token)
+    typer.echo("  Token validated and stored.")
+    return dict.fromkeys(servers, token)
+
+
+def _discover_gitlab_servers(config: SandboxctlConfig) -> GitLabServerDiscovery:
+    """Discover GitLab servers with this module's patchable profile helpers."""
+    return discover_gitlab_servers(config, profile_lister=list_profiles, profile_loader=load_profile)
+
+
+def _print_token_followup() -> None:
+    typer.echo("\nRe-inject the token into running sandboxes with:")
+    typer.echo("  sandboxctl doctor <sandbox> --fix")
+    typer.echo("  sandboxctl doctor --all --fix")
+
+
+def run_github_token_recovery(config: SandboxctlConfig) -> None:
+    """Replace the stored GitHub PAT (``sandboxctl setup --github-token``).
+
+    Targeted recovery path advertised by ``sandboxctl doctor`` when the stored
+    PAT is missing, invalid, or expired: prompt for a replacement (hidden
+    input), validate it against the GitHub API, and store it under the
+    configured keychain service and ``$USER`` account. Fails closed — an
+    invalid or empty token is never stored. No first-run onboarding steps run.
+    """
+    account = keychain_account()
+    typer.echo("=" * 40)
+    typer.echo("sandboxctl setup --github-token")
+    typer.echo("=" * 40)
+
+    token = typer.prompt("  Paste GitHub PAT", hide_input=True, default="")
+    if not token:
+        typer.echo("  No token entered. Nothing stored.")
+        raise typer.Exit(1)
+
+    login = _validate_github_token(token)
+    if not login:
+        typer.echo("  Token validation failed. Not stored.")
+        raise typer.Exit(1)
+
+    store_credential(config.keychain_github, account, token)
+    typer.echo(f"  Authenticated as: {login}")
+    typer.echo(f"  Token stored (service: {config.keychain_github}, account: {account})")
+    _print_token_followup()
+
+
+def run_gitlab_token_recovery(config: SandboxctlConfig) -> None:
+    """Replace the stored GitLab PAT (``sandboxctl setup --gitlab-token``).
+
+    Targeted recovery path advertised by ``sandboxctl doctor``: prompt for a
+    replacement (hidden input), validate it against every GitLab server
+    configured in profiles (fail closed on any rejection), and store it under
+    the configured keychain service and ``$USER`` account. Unreadable profiles
+    and a genuinely empty server set both fail closed because either condition
+    makes validation impossible. No first-run onboarding steps run.
+    """
+    account = keychain_account()
+    typer.echo("=" * 40)
+    typer.echo("sandboxctl setup --gitlab-token")
+    typer.echo("=" * 40)
+
+    discovery = _discover_gitlab_servers(config)
+    if discovery.failed_profiles:
+        typer.echo(
+            "  Could not read profile(s): "
+            f"{', '.join(discovery.failed_profiles)}. Token validation would be incomplete; not stored."
+        )
+        raise typer.Exit(1)
+
+    servers = list(discovery.servers)
+    if not servers:
+        typer.echo("  No GitLab servers configured in profiles; token cannot be validated. Not stored.")
+        raise typer.Exit(1)
+
+    token = typer.prompt("  Paste GitLab PAT", hide_input=True, default="")
+    if not token:
+        typer.echo("  No token entered. Nothing stored.")
+        raise typer.Exit(1)
+
+    from sandboxctl.http_utils import validate_gitlab_token
+
+    invalid = [server for server in servers if not validate_gitlab_token(server, token)]
+    if invalid:
+        typer.echo(f"  Token validation failed against: {', '.join(invalid)}. Not stored.")
+        raise typer.Exit(1)
+    typer.echo(f"  Token validated against {len(servers)} server(s).")
+
+    store_credential(config.keychain_gitlab, account, token)
+    typer.echo(f"  Token stored (service: {config.keychain_gitlab}, account: {account})")
+    _print_token_followup()
 
 
 def _write_vertex_provider_yaml(config_dir: Path) -> Path:
@@ -409,7 +493,7 @@ def _setup_providers(config: SandboxctlConfig, github_token: str | None) -> None
     # provider like the managed github profile above.
     custom_providers = resolved_custom_providers(config.opencode)
     if custom_providers:
-        account = os.environ.get("USER", "sandboxctl")
+        account = keychain_account()
         for provider_id, provider in custom_providers.items():
             if provider_id in reserved_custom_ids:
                 typer.echo(

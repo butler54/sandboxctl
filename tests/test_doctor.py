@@ -145,6 +145,14 @@ class TestGitHubPATCheck:
         assert result.fix_hint is not None
         assert "setup" in result.fix_hint.lower()
 
+    def test_missing_token_hint_advertises_github_token_flag(self) -> None:
+        """The advertised recovery command must exist (regression guard for #403)."""
+        cfg = _make_config()
+        chk = GitHubPATCheck()
+        with patch("sandboxctl.doctor.get_credential", return_value=None):
+            result = chk.check(cfg)
+        assert result.fix_hint == "Run: sandboxctl setup --github-token"
+
     def test_token_valid(self) -> None:
         cfg = _make_config()
         chk = GitHubPATCheck()
@@ -219,13 +227,93 @@ class TestGitHubPATCheck:
 
 
 class TestGitLabPATCheck:
+    @staticmethod
+    def _gitlab_profile() -> MagicMock:
+        profile = MagicMock()
+        profile.repos = {"gitlab.example.com": ["repo1"]}
+        profile.credentials.gitlab_servers = []
+        return profile
+
     def test_no_token_stored(self) -> None:
         cfg = _make_config()
         chk = GitLabPATCheck()
-        with patch("sandboxctl.doctor.get_credential", return_value=None):
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value=None),
+            patch("sandboxctl.doctor.list_profiles", return_value=["dev"]),
+            patch("sandboxctl.doctor.load_profile", return_value=self._gitlab_profile()),
+        ):
             result = chk.check(cfg)
         assert result.passed is False
         assert "setup" in result.fix_hint.lower()
+
+    def test_missing_token_hint_advertises_gitlab_token_flag(self) -> None:
+        """The advertised recovery command must exist (regression guard for #403)."""
+        cfg = _make_config()
+        chk = GitLabPATCheck()
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value=None),
+            patch("sandboxctl.doctor.list_profiles", return_value=["dev"]),
+            patch("sandboxctl.doctor.load_profile", return_value=self._gitlab_profile()),
+        ):
+            result = chk.check(cfg)
+        assert result.fix_hint == "Run: sandboxctl setup --gitlab-token"
+
+    def test_missing_token_no_servers_is_not_applicable(self) -> None:
+        """With no GitLab configured, doctor must not advertise a recovery that cannot run."""
+        cfg = _make_config()
+        chk = GitLabPATCheck()
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value=None),
+            patch("sandboxctl.doctor.list_profiles", return_value=[]),
+        ):
+            result = chk.check(cfg)
+        assert result.passed is True
+        assert result.fix_hint is None
+        assert "not applicable" in result.details.lower()
+        assert "no gitlab servers" in result.details.lower()
+        assert "not required" in result.details.lower()
+
+    def test_profile_requirement_with_no_servers_and_no_token_fails(self) -> None:
+        """An explicit per-profile GitLab requirement is not aggregate N/A."""
+        cfg = _make_config()
+        chk = GitLabPATCheck()
+        profile = MagicMock()
+        profile.credentials = CredentialConfig(gitlab=True)
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value=None),
+            patch("sandboxctl.doctor.list_profiles", return_value=[]),
+        ):
+            result = chk.check(cfg, profile)
+        assert result.passed is False
+        assert "no gitlab servers" in result.details.lower()
+        assert "credentials.gitlab_servers" in result.fix_hint
+        assert "disable credentials.gitlab" in result.fix_hint
+
+    def test_profile_readiness_required_gitlab_no_servers_fails(self, tmp_path: Path) -> None:
+        """Per-profile zero-server readiness must report the required PAT missing."""
+        profiles = tmp_path / "profiles"
+        profiles.mkdir()
+        (profiles / "gitlab-required.toml").write_text("[credentials]\ngitlab = true\n")
+        cfg = load_config(config_dir=tmp_path)
+
+        with patch("sandboxctl.doctor.get_credential", return_value=None):
+            readiness = check_profile_readiness(cfg)
+
+        assert "GitLab PAT" in readiness["gitlab-required"]
+
+    def test_missing_token_unreadable_profile_fails_closed(self) -> None:
+        """Discovery runs before the missing-token hint; an unknown server set is not 'none'."""
+        cfg = _make_config()
+        chk = GitLabPATCheck()
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value=None),
+            patch("sandboxctl.doctor.list_profiles", return_value=["broken"]),
+            patch("sandboxctl.doctor.load_profile", side_effect=ValueError("invalid TOML")),
+        ):
+            result = chk.check(cfg)
+        assert result.passed is False
+        assert "incomplete" in result.details
+        assert result.fix_hint == "Fix or remove the unreadable profile(s), then rerun doctor"
 
     def test_token_present_no_servers(self) -> None:
         """Token exists but no servers configured in profiles."""
@@ -270,6 +358,32 @@ class TestGitLabPATCheck:
             result = chk.check(cfg)
         assert result.passed is False
         assert "expired" in result.fix_hint.lower() or "scope" in result.fix_hint.lower()
+        assert "sandboxctl setup --gitlab-token" in result.fix_hint
+
+    def test_unreadable_profile_fails_closed(self) -> None:
+        """A readable subset must not hide a profile that could not be read."""
+        cfg = _make_config()
+        chk = GitLabPATCheck()
+        profile = MagicMock()
+        profile.repos = {"gitlab.example.com": ["repo1"]}
+        profile.credentials.gitlab_servers = []
+
+        def load(name: str, config: object) -> object:
+            if name == "broken":
+                raise ValueError("invalid TOML")
+            return profile
+
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value="glpat-test"),
+            patch("sandboxctl.doctor.list_profiles", return_value=["dev", "broken"]),
+            patch("sandboxctl.doctor.load_profile", side_effect=load),
+            patch("sandboxctl.http_utils.validate_gitlab_token", return_value=True) as mock_validate,
+        ):
+            result = chk.check(cfg)
+        assert result.passed is False
+        assert "broken" in result.details
+        assert "incomplete" in result.details
+        mock_validate.assert_not_called()
 
     def test_required_by_checks_flag(self) -> None:
         chk = GitLabPATCheck()
@@ -295,6 +409,29 @@ class TestGitLabPATCheck:
         assert base64.b64encode(b"glpat-test").decode() in script
         # The plaintext token never appears in the transport script.
         assert "glpat-test" not in script
+
+    def test_fix_unreadable_profile_refuses_partial_server_set(self) -> None:
+        cfg = _make_config()
+        profile = MagicMock()
+        profile.repos = {"gitlab.example.com": ["repo1"]}
+        profile.credentials.gitlab_servers = []
+
+        def load(name: str, config: object) -> object:
+            if name == "broken":
+                raise ValueError("invalid TOML")
+            return profile
+
+        with (
+            patch("sandboxctl.doctor.get_credential", return_value="glpat-test"),
+            patch("sandboxctl.doctor.list_profiles", return_value=["dev", "broken"]),
+            patch("sandboxctl.doctor.load_profile", side_effect=load),
+            patch("sandboxctl.openshell.sandbox_exec_pipe_result") as mock_exec,
+        ):
+            result = GitLabPATCheck().fix("mybox", cfg)
+        assert result.success is False
+        assert "broken" in result.details
+        assert "partial" in result.details
+        mock_exec.assert_not_called()
 
     def test_fix_replaces_rotated_credential(self) -> None:
         """A second fix with a rotated token must replace the stale export."""

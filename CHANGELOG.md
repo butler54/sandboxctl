@@ -2,6 +2,42 @@
 
 <!-- version list -->
 
+## v3.0.2 (2027-01-01)
+
+### Bug Fixes
+
+- Address GitLab token review findings ([#404](https://github.com/butler54/sandboxctl/pull/404),
+  [`555a111`](https://github.com/butler54/sandboxctl/commit/555a11109dfd06d6354919d1e628e8fdfb828e6b))
+
+- **doctor**: Avoid unusable GitLab recovery hint
+  ([#404](https://github.com/butler54/sandboxctl/pull/404),
+  [`555a111`](https://github.com/butler54/sandboxctl/commit/555a11109dfd06d6354919d1e628e8fdfb828e6b))
+
+- **setup**: Address token recovery review feedback
+  ([#404](https://github.com/butler54/sandboxctl/pull/404),
+  [`555a111`](https://github.com/butler54/sandboxctl/commit/555a11109dfd06d6354919d1e628e8fdfb828e6b))
+
+- **setup**: Align GitLab recovery server selection
+  ([#404](https://github.com/butler54/sandboxctl/pull/404),
+  [`555a111`](https://github.com/butler54/sandboxctl/commit/555a11109dfd06d6354919d1e628e8fdfb828e6b))
+
+- **setup**: Implement setup --github-token and --gitlab-token recovery
+  ([#404](https://github.com/butler54/sandboxctl/pull/404),
+  [`555a111`](https://github.com/butler54/sandboxctl/commit/555a11109dfd06d6354919d1e628e8fdfb828e6b))
+
+### Chores
+
+- Bump fullsend from v0.59.0 to v0.60.0 ([#402](https://github.com/butler54/sandboxctl/pull/402),
+  [`c1c8146`](https://github.com/butler54/sandboxctl/commit/c1c8146e122bf2e061dc47094dfaa31c906c9d32))
+
+- Bump the github-actions group across 1 directory with 5 updates
+  ([#401](https://github.com/butler54/sandboxctl/pull/401),
+  [`a1d246e`](https://github.com/butler54/sandboxctl/commit/a1d246eb896d0c14545e34b046ea1e2a4f7312c2))
+
+- Update fullsend per-repo installation ([#400](https://github.com/butler54/sandboxctl/pull/400),
+  [`203e49f`](https://github.com/butler54/sandboxctl/commit/203e49f7a7f1372de7805e0f833fff854b793196))
+
+
 ## v3.0.1 (2026-12-16)
 
 ### Bug Fixes
